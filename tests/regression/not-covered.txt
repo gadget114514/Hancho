@@ -1,0 +1,272 @@
+# Regression coverage inventory — items not yet covered by a scenario.
+#
+# Format: <layer>/<item>  <reason>
+# layer: core | cli | mcp
+# Blank lines and lines starting with # are ignored.
+#
+# Reasons used below:
+#   out-of-scope     Feature area excluded from this test suite (GUI, chat, terminal, power, hosts, translate, process management, agents/workers, LLM config, permits)
+#   future           Planned but not yet implemented in this test suite
+#   internal         Low-level / internal action not exercised via public API
+#   covered-via-mcp  Action is exercised indirectly through the MCP layer's scenario
+#   covered-via-cli  Action is exercised indirectly through the CLI layer's scenario
+
+# ---------------------------------------------------------------------------
+# CORE — out-of-scope feature areas
+# ---------------------------------------------------------------------------
+
+# GUI
+core/gui_show              out-of-scope: GUI window control, not part of CLI/MCP surface
+core/gui_status            out-of-scope: GUI window control, not part of CLI/MCP surface
+
+# Chat / ipmsg
+core/send                  out-of-scope: chat (ipmsg) system; not part of CLI/MCP surface
+
+# Terminal server
+core/term_endpoint         out-of-scope: terminal server; not part of CLI/MCP surface
+core/term_kill_session     out-of-scope: terminal server; not part of CLI/MCP surface
+core/term_remote_endpoint  out-of-scope: terminal server; not part of CLI/MCP surface
+core/term_sessions         out-of-scope: terminal server; not part of CLI/MCP surface
+core/term_set_token        out-of-scope: terminal server; not part of CLI/MCP surface
+
+# Power management
+core/power_cancel          out-of-scope: power management; dedicated MCP scenarios planned separately
+core/power_shutdown        out-of-scope: power management; dedicated MCP scenarios planned separately
+core/power_status          out-of-scope: power management; dedicated MCP scenarios planned separately
+core/power_suspend         out-of-scope: power management; dedicated MCP scenarios planned separately
+
+# Hosts
+core/hosts_add             out-of-scope: multi-host peer management; not tested in single-machine suite
+core/hosts_list            out-of-scope: multi-host peer management
+core/hosts_ping            out-of-scope: multi-host peer management
+core/hosts_reload          out-of-scope: multi-host peer management
+core/hosts_remove          out-of-scope: multi-host peer management
+core/remote_processes      out-of-scope: multi-host peer management
+core/remote_taskqueues     out-of-scope: multi-host peer management
+
+# Translation
+core/translate_clear       out-of-scope: translation subsystem; out of scope for this suite
+core/translate_get         out-of-scope: translation subsystem
+core/translate_status      out-of-scope: translation subsystem
+
+# Process management (start/kill/list/agent streams)
+core/start                 out-of-scope: raw process start; exercised by taskqueue/bt jobs indirectly
+core/kill                  out-of-scope: raw process kill; out of scope for this suite
+core/kill_all              out-of-scope: raw process kill
+core/list                  out-of-scope: raw process list
+core/remove                out-of-scope: raw process remove
+core/wait                  out-of-scope: raw process wait
+core/get_done              out-of-scope: raw process done-notification
+core/output                out-of-scope: raw process output stream
+core/get_agent_state       out-of-scope: agent/worker stream APIs; out of scope for this suite
+core/get_agent_stream      out-of-scope: agent/worker stream APIs
+core/update_agent_info     out-of-scope: agent/worker state update
+
+# Config
+core/config_get            out-of-scope: config read/write; tested implicitly via demo setup
+core/config_set            out-of-scope: config read/write
+
+# Permit system
+core/permit_draft          out-of-scope: LLM permit approval flow; out of scope for this suite
+core/permit_draft_get      out-of-scope: LLM permit approval flow
+
+# Internal / diagnostic
+core/clear                 internal: in-memory queue clear; used only by demo_smoke
+core/echo_large            internal: echo stress test; not a public API
+core/failure_diagnose      internal: internal diagnostics
+core/ping                  internal: liveness probe; exercised implicitly on every scenario startup
+core/quit                  internal: core shutdown; exercised on every scenario teardown
+core/reset_ids             internal: resets demo counter; used only by demo_smoke
+core/process_remove        internal: internal process tracking
+core/process_reset_ids     internal: internal process tracking
+core/logs                  internal: in-memory log access; not a public API
+
+# ---------------------------------------------------------------------------
+# CORE — future scenarios (planned but not yet written)
+# ---------------------------------------------------------------------------
+
+# BT extended operations
+core/bt_cancel             future: bt cancel/pause/resume/retry/update scenarios planned for P3 extension
+core/bt_pause              future: bt cancel/pause/resume/retry/update scenarios planned for P3 extension
+core/bt_register           future: bt register (preload definition without starting)
+core/bt_remove             future: bt remove
+core/bt_resume             future: bt cancel/pause/resume/retry/update scenarios planned for P3 extension
+core/bt_retry              future: bt retry (restart a failed BT)
+core/bt_update             future: bt update (patch a running BT)
+
+# Direction extended operations
+core/card_edit             future: direction edit/remove/redo/run scenarios planned for P3 extension
+core/card_redo             future: direction redo
+core/card_remove           future: direction remove
+core/card_run              future: direction run (execute a direction card as a BT job)
+
+# Memory extended operations
+core/memory_get            future: memory get by id; needs a seeded memory record
+core/memory_compare        future: memory compare/inject; requires a completed job run
+core/memory_inject_compare future: memory compare/inject
+core/memory_promote        future: memory promote (L2→L3); requires an L2 note
+core/memory_prune          future: memory prune; requires aged records
+core/memory_retract        future: memory retract by id; needs a seeded memory record
+
+# Task extended operations
+core/task_purge            future: task purge (older-than); requires aged tasks
+core/task_wait             future: task wait; blocked waiting for a running task to finish
+
+# Taskqueue extended operations
+core/taskqueue_link        future: taskqueue link/unlink (dynamic dependency); separate scenario planned
+core/taskqueue_unlink      future: taskqueue link/unlink
+core/taskqueue_update      future: taskqueue update (patch job before it runs)
+core/taskqueue_move        future: taskqueue move job to another task
+core/taskqueue_takeover    future: taskqueue takeover (take ownership of a running job)
+core/taskqueue_complete    future: taskqueue complete (mark a taken-over job done)
+core/taskqueue_changes     future: taskqueue changes (event stream); streaming not yet tested
+core/taskqueue_close       future: taskqueue close (soft-delete a finished queue)
+core/taskqueue_remove      future: taskqueue remove (hard-delete)
+core/taskqueue_resource_locks  future: taskqueue resource locks (read lock state)
+core/taskqueue_diagnose    future: taskqueue diagnose (failure analysis)
+core/taskqueue_resume_job  future: taskqueue resume-job (covered in CLI/MCP but not core layer directly)
+
+# Usage
+core/get_usage_history     future: in-memory usage ring; requires seeded usage data
+
+# Routine extended operations
+core/routine_approve       future: routine approve/reject (proposal flow); MCP layer covered
+core/routine_ask           future: routine ask (LLM-generated routine); requires LLM run
+core/routine_reject        future: routine approve/reject
+core/routine_save_from_bt  future: save a routine from an existing BT id
+
+# Triage extended operations
+core/triage_ack            future: triage ack/decide/handoff/manual scenarios planned for P4 extension
+core/triage_advise         future: triage advise (re-run advice); covered indirectly by triage slice
+core/triage_decide         future: triage decide
+core/triage_handoff        future: triage handoff
+core/triage_manual         future: triage manual override
+
+# ---------------------------------------------------------------------------
+# MCP — out-of-scope feature areas
+# ---------------------------------------------------------------------------
+
+# Chat
+mcp/chat_download          out-of-scope: chat system; not part of CLI/MCP regression suite
+mcp/chat_get               out-of-scope: chat system
+mcp/chat_handler           out-of-scope: chat system
+mcp/chat_hosts             out-of-scope: chat system
+mcp/chat_inbox             out-of-scope: chat system
+mcp/chat_log               out-of-scope: chat system
+mcp/chat_peers             out-of-scope: chat system
+mcp/chat_read              out-of-scope: chat system
+mcp/chat_refresh           out-of-scope: chat system
+mcp/chat_send              out-of-scope: chat system
+mcp/chat_status            out-of-scope: chat system
+mcp/chat_wait              out-of-scope: chat system
+
+# GUI
+mcp/dashboard_snapshot     out-of-scope: GUI window capture; dashboard not open in headless mode
+
+# Power management
+mcp/power_cancel           out-of-scope: power management
+mcp/power_shutdown         out-of-scope: power management
+mcp/power_status           out-of-scope: power management
+mcp/power_suspend          out-of-scope: power management
+
+# Translation
+mcp/translate_clear        out-of-scope: translation subsystem
+mcp/translate_get          out-of-scope: translation subsystem
+mcp/translate_status       out-of-scope: translation subsystem
+
+# Process management / agent / worker streams
+mcp/get_agent_state        out-of-scope: agent/worker stream APIs
+mcp/get_agent_stream       out-of-scope: agent/worker stream APIs
+mcp/get_process_output     out-of-scope: raw process output stream
+mcp/get_worker_state       out-of-scope: agent/worker stream APIs
+mcp/get_worker_stream      out-of-scope: agent/worker stream APIs
+mcp/kill_process           out-of-scope: raw process kill
+mcp/list_processes         out-of-scope: raw process list
+mcp/run_agent              out-of-scope: raw agent start
+mcp/run_worker             out-of-scope: raw worker start
+mcp/send_process_input     out-of-scope: raw process stdin
+mcp/start_process          out-of-scope: raw process start
+mcp/update_agent_info      out-of-scope: agent state update
+mcp/update_worker_info     out-of-scope: worker state update
+mcp/wait_agent             out-of-scope: agent/worker wait
+mcp/wait_process           out-of-scope: raw process wait
+mcp/wait_worker            out-of-scope: agent/worker wait
+mcp/agent_health           out-of-scope: agent/worker health check
+mcp/agent_probe            out-of-scope: agent/worker probe
+mcp/worker_health          out-of-scope: agent/worker health check
+mcp/worker_probe           out-of-scope: agent/worker probe
+
+# LLM config
+mcp/llm_add                out-of-scope: LLM engine configuration
+mcp/llm_approve            out-of-scope: LLM engine configuration
+mcp/llm_list               out-of-scope: LLM engine configuration
+mcp/llm_remove             out-of-scope: LLM engine configuration
+mcp/llm_set_enabled        out-of-scope: LLM engine configuration
+
+# Permit system
+mcp/permit_approve         out-of-scope: LLM permit approval flow
+mcp/permit_list            out-of-scope: LLM permit approval flow
+mcp/permit_request         out-of-scope: LLM permit approval flow
+mcp/permit_revoke          out-of-scope: LLM permit approval flow
+
+# Quickfix
+mcp/quickfix               out-of-scope: quickfix (one-shot deterministic edit); separate test suite planned
+
+# ---------------------------------------------------------------------------
+# MCP — future scenarios
+# ---------------------------------------------------------------------------
+
+# BT extended operations
+mcp/bt_cancel              future: bt cancel/pause/resume/retry/update scenarios planned for P3 extension
+mcp/bt_pause               future: bt cancel/pause/resume/retry/update
+mcp/bt_register            future: bt register (preload definition)
+mcp/bt_resume              future: bt cancel/pause/resume/retry/update
+mcp/bt_retry               future: bt retry
+mcp/bt_template            future: bt template (list built-in BT templates)
+mcp/bt_update              future: bt update
+
+# Direction extended operations
+mcp/direction_close        future: direction extended operations (close/edit/remove/redo/run/etc.)
+mcp/direction_edit         future: direction edit
+mcp/direction_export       future: direction export/import
+mcp/direction_import       future: direction export/import
+mcp/direction_move         future: direction move between tasks
+mcp/direction_purge        future: direction purge
+mcp/direction_redo         future: direction redo
+mcp/direction_remove       future: direction remove
+mcp/direction_reopen       future: direction reopen
+mcp/direction_run          future: direction run (execute as BT job)
+mcp/direction_translate    future: direction translate (i18n)
+
+# Memory extended operations
+mcp/memory_approve         future: memory approve (L2→L3); requires an L2 note
+mcp/memory_brief           future: memory brief (context window summary); requires a completed job
+mcp/memory_get             future: memory get by id; needs a seeded memory record
+mcp/memory_note            future: memory note (append L2 note)
+mcp/memory_retract         future: memory retract; needs a seeded memory record
+
+# Task extended operations
+mcp/task_purge             future: task purge (older-than); requires aged tasks
+mcp/task_wait              future: task wait; blocked waiting for a running task
+
+# Taskqueue extended operations
+mcp/taskqueue_complete     future: taskqueue complete (taken-over job done)
+mcp/taskqueue_link         future: taskqueue link/unlink; separate scenario planned
+mcp/taskqueue_move         future: taskqueue move job to another task
+mcp/taskqueue_resume_job   future: taskqueue resume-job (covered in core/CLI layer directly)
+mcp/taskqueue_takeover     future: taskqueue takeover
+mcp/taskqueue_unlink       future: taskqueue link/unlink
+mcp/taskqueue_update       future: taskqueue update (patch job)
+
+# Routine extended operations
+mcp/routine_approve        future: routine approve (proposal flow); covered via core layer
+mcp/routine_ask            future: routine ask (LLM-generated routine)
+mcp/routine_reject         future: routine reject
+
+# Triage extended
+mcp/triage_decide          future: triage decide; covered indirectly by triage slice
+mcp/update_agent_info      out-of-scope: agent state update (duplicated from process management)
+mcp/update_worker_info     out-of-scope: worker state update
+
+# Usage extended
+mcp/usage_export           future: usage export (CSV/JSON file); requires usage data

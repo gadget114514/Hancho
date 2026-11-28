@@ -621,8 +621,92 @@ def cmd_run(args, record):
     return 1 if failures else 0
 
 
+def _extract_core_actions():
+    """Return the set of IPC action names from src/ipc_server.cpp."""
+    src = REPO / "src" / "ipc_server.cpp"
+    if not src.exists():
+        return set()
+    text = src.read_text(encoding="utf-8", errors="replace")
+    return set(re.findall(r'action == "([^"]+)"', text))
+
+
+def _extract_mcp_tools():
+    """Return the set of MCP tool names from the most recent tools-list golden."""
+    best = None
+    for path in GOLDEN_DIR.rglob("00-tools-list.json"):
+        if best is None or path.stat().st_mtime > best.stat().st_mtime:
+            best = path
+    if best is None:
+        return set()
+    data = json.loads(best.read_text(encoding="utf-8"))
+    tools = data.get("tools") or data.get("result", {}).get("tools", [])
+    if not isinstance(tools, list):
+        return set()
+    return {t["name"] for t in tools if isinstance(t, dict) and "name" in t}
+
+
+def _load_not_covered():
+    """Return a dict {item: reason} from not-covered.txt.
+
+    Format: one entry per non-blank, non-comment line:
+        <layer>/<item>  <reason>
+    where <layer> is core, cli, or mcp.
+    """
+    path = HERE / "not-covered.txt"
+    result = {}
+    if not path.exists():
+        return result
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            result[parts[0]] = parts[1]
+        else:
+            result[parts[0]] = ""
+    return result
+
+
+def cmd_coverage(args):
+    scenarios = load_scenarios()
+    covered_core = set()
+    covered_cli = set()
+    covered_mcp = set()
+    for s in scenarios:
+        covers = s.get("covers", {})
+        covered_core.update(covers.get("core", []))
+        covered_cli.update(covers.get("cli", []))
+        covered_mcp.update(covers.get("mcp", []))
+
+    all_core = _extract_core_actions()
+    all_mcp = _extract_mcp_tools()
+
+    not_covered = _load_not_covered()
+
+    gaps = 0
+
+    def report_layer(label, all_items, covered, layer_prefix):
+        nonlocal gaps
+        missing = sorted(all_items - covered)
+        for item in missing:
+            key = "%s/%s" % (layer_prefix, item)
+            reason = not_covered.get(key)
+            if reason is not None:
+                print("OK     %s  %s  (%s)" % (layer_prefix, item, reason or "not-covered.txt"))
+            else:
+                print("GAP    %s  %s" % (layer_prefix, item))
+                gaps += 1
+
+    report_layer("core", all_core, covered_core, "core")
+    report_layer("mcp", all_mcp, covered_mcp, "mcp")
+
+    print("summary: gaps=%d scenarios=%d" % (gaps, len(scenarios)))
+    return 1 if gaps else 0
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Hancho regression runner (P1).")
+    parser = argparse.ArgumentParser(description="Hancho regression runner.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("run", "check", "record"):
         p = sub.add_parser(name)
@@ -631,12 +715,16 @@ def main(argv=None):
             p.add_argument("scenario", help="scenario id, for example taskqueue.add-list-get")
         else:
             p.add_argument("--filter", default=None)
+    cov = sub.add_parser("coverage")
+    cov.add_argument("--bin-dir", default=str(DEFAULT_BIN))
     args = parser.parse_args(argv)
     if args.cmd == "check":
         if not load_scenarios(exact=args.scenario):
             print("no scenario with id %s" % args.scenario)
             return 2
         args.filter = args.scenario
+    if args.cmd == "coverage":
+        return cmd_coverage(args)
     return cmd_run(args, record=(args.cmd == "record"))
 
 
