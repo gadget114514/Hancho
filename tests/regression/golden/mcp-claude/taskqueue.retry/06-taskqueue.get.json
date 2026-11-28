@@ -1,0 +1,193 @@
+{
+  "content": [
+    {
+      "json": {
+        "job": {
+          "attempts": [
+            {
+              "check_detail": "failed",
+              "end": "2026-11-21 15:00:00",
+              "exit_code": 1,
+              "failure": {
+                "class": "exit_nonzero",
+                "confidence": "high",
+                "detail": {
+                  "exitCode": 1,
+                  "expectedExitCode": 0,
+                  "rule": "builtin.exit_nonzero"
+                },
+                "evidence": [
+                  {
+                    "line": 42,
+                    "log": "<data>\\taskqueue\\regress-retry-a.1.log"
+                  }
+                ],
+                "lastActivity": {
+                  "activity": "output",
+                  "sinceSec": 0
+                },
+                "retryAt": null,
+                "suggestedAction": "retry",
+                "summary": "Exited with code 1 (expected 0)."
+              },
+              "instructions_rev": 1,
+              "last_lines_file": "<data>\\taskqueue\\regress-retry-a.1.tail.txt",
+              "n": 1,
+              "reason": "failed",
+              "start": "2026-11-21 15:00:00"
+            },
+            {
+              "check_detail": "failed",
+              "end": "2026-11-21 15:00:00",
+              "exit_code": 1,
+              "failure": {
+                "class": "exit_nonzero",
+                "confidence": "high",
+                "detail": {
+                  "exitCode": 1,
+                  "expectedExitCode": 0,
+                  "rule": "builtin.exit_nonzero"
+                },
+                "evidence": [
+                  {
+                    "line": 42,
+                    "log": "<data>\\taskqueue\\regress-retry-a.2.log"
+                  }
+                ],
+                "lastActivity": {
+                  "activity": "output",
+                  "sinceSec": 0
+                },
+                "retryAt": null,
+                "suggestedAction": "retry",
+                "summary": "Exited with code 1 (expected 0)."
+              },
+              "instructions_rev": 1,
+              "last_lines_file": "<data>\\taskqueue\\regress-retry-a.2.tail.txt",
+              "n": 2,
+              "reason": "failed",
+              "start": "2026-11-21 15:00:00"
+            }
+          ],
+          "blocked_by": null,
+          "command": "cmd /c exit 1",
+          "created_at": "2026-11-21 15:00:00",
+          "cwd": "<data>",
+          "defer": {
+            "delay_sec": 60,
+            "exit_codes": [
+              75
+            ],
+            "limit": 60
+          },
+          "depends_on": [],
+          "direction_id": "dir_1",
+          "engine_switch": true,
+          "env": {},
+          "estimate_sec": 0,
+          "failure": {
+            "class": "exit_nonzero",
+            "confidence": "high",
+            "detail": {
+              "exitCode": 1,
+              "expectedExitCode": 0,
+              "rule": "builtin.exit_nonzero"
+            },
+            "evidence": [
+              {
+                "line": 42,
+                "log": "<data>\\taskqueue\\regress-retry-a.2.log"
+              }
+            ],
+            "history": [
+              {
+                "attempt": 1,
+                "class": "exit_nonzero",
+                "suggestedAction": "retry",
+                "summary": "Exited with code 1 (expected 0)."
+              },
+              {
+                "attempt": 2,
+                "class": "exit_nonzero",
+                "suggestedAction": "retry",
+                "summary": "Exited with code 1 (expected 0)."
+              }
+            ],
+            "lastActivity": {
+              "activity": "output",
+              "sinceSec": 0
+            },
+            "retryAt": null,
+            "suggestedAction": "retry",
+            "summary": "Exited with code 1 (expected 0)."
+          },
+          "hidden": false,
+          "host": "",
+          "id": "regress-retry-a",
+          "idle": {
+            "cpu_sec": 0,
+            "first_event_sec": 0,
+            "output_sec": 0
+          },
+          "instructions": {
+            "captured_at": "2026-11-21 15:00:00",
+            "sha256": "",
+            "source": "",
+            "text": ""
+          },
+          "kill_exclude": [],
+          "max_attempts": 2,
+          "memory": {
+            "budget_chars": 1500,
+            "include_agent_notes": true,
+            "inject": false,
+            "scopes": []
+          },
+          "name": "regress-retry-a",
+          "needs": [],
+          "notes": "",
+          "on_permission_denied": "",
+          "origin": {
+            "client": "hancho-regression 0",
+            "cwd": "<cwd>",
+            "label": ""
+          },
+          "paused": false,
+          "permission_resume_count": 0,
+          "permission_resume_limit": 2,
+          "priority": 0,
+          "repeatedFailures": 1,
+          "resources": {
+            "read": [],
+            "write": []
+          },
+          "resume_session": "",
+          "retry_delay_sec": 0,
+          "shutdown_delay_sec": 0,
+          "shutdown_when_done": false,
+          "state": "failed",
+          "success": {
+            "exit_code": 0,
+            "files_newer": [],
+            "output_regex": null
+          },
+          "summary": "job that exits non-zero",
+          "suspend_delay_sec": 0,
+          "suspend_hibernate": false,
+          "suspend_when_done": false,
+          "task": {
+            "id": "regress-retry-a",
+            "state": "failed"
+          },
+          "taskqueue": "regress-retry",
+          "timeout_sec": 10,
+          "updated_at": "2026-11-21 15:00:00",
+          "wait_permits": []
+        },
+        "ok": true,
+        "source_changed": false,
+        "source_missing": false
+      }
+    }
+  ]
+}

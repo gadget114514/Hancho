@@ -1,0 +1,44 @@
+{
+  "id": "taskqueue.graph",
+  "description": "Add two jobs where B depends on A, run them, then read the dependency graph.",
+  "covers": {
+    "core": ["taskqueue_graph", "taskqueue_counts"],
+    "cli": ["taskqueue graph"],
+    "mcp": ["taskqueue_graph", "taskqueue_counts"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "queue": "regress-graph",
+    "triage": false,
+    "id": "regress-graph-a",
+    "timeout_ms": 60000,
+    "jobs": [
+      {
+        "id": "regress-graph-a",
+        "summary": "step A",
+        "command": "{dummy} --scenario usage --seed 6",
+        "cwd": "{data}",
+        "timeoutSec": 60,
+        "maxAttempts": 1
+      },
+      {
+        "id": "regress-graph-b",
+        "summary": "step B depends on A",
+        "command": "{dummy} --scenario usage --seed 7",
+        "cwd": "{data}",
+        "timeoutSec": 60,
+        "maxAttempts": 1,
+        "dependsOn": ["regress-graph-a"]
+      }
+    ]
+  },
+  "operations": [
+    {"op": "taskqueue.add", "expect": "ok", "keep": false},
+    {"op": "taskqueue.counts", "expect": "ok", "keep": true},
+    {"op": "taskqueue.wait", "expect": "ok", "keep": false},
+    {"op": "taskqueue.graph", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "startedAt", "finishedAt", "updatedAt", "createdAt", "sumRemainingSec"]
+}

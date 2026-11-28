@@ -29,5 +29,60 @@
     "core": {"action": "triage_get", "args": {"id": "{card_id}"}},
     "cli": {"argv": ["triage", "show", "{card_id}"]},
     "mcp": {"tool": "triage_get", "args": {"id": "{card_id}"}}
+  },
+  "taskqueue.cancel": {
+    "core": {"action": "taskqueue_cancel", "args": {"id": "{id}"}},
+    "cli": {"argv": ["taskqueue", "cancel", "{id}"]},
+    "mcp": {"tool": "taskqueue_cancel", "args": {"id": "{id}"}}
+  },
+  "taskqueue.purge": {
+    "core": {"action": "taskqueue_purge", "args": {"taskqueue": "{queue}", "states": "{states}"}},
+    "cli": {"argv": ["taskqueue", "purge", "{queue}", "--states", "{states_csv}"]},
+    "mcp": {"tool": "taskqueue_purge", "args": {"taskqueue": "{queue}", "states": "{states}"}}
+  },
+  "taskqueue.retry": {
+    "core": {"action": "taskqueue_retry", "args": {"id": "{id}", "reset_attempts": true}},
+    "cli": {"argv": ["taskqueue", "retry", "{id}"]},
+    "mcp": {"tool": "taskqueue_retry", "args": {"id": "{id}", "resetAttempts": true}}
+  },
+  "taskqueue.pause_queue": {
+    "core": {"action": "taskqueue_pause", "args": {"taskqueue": "{queue}"}},
+    "cli": {"argv": ["taskqueue", "pause", "{queue}"]},
+    "mcp": {"tool": "taskqueue_pause", "args": {"taskqueue": "{queue}"}}
+  },
+  "taskqueue.resume_queue": {
+    "core": {"action": "taskqueue_resume", "args": {"taskqueue": "{queue}"}},
+    "cli": {"argv": ["taskqueue", "resume", "{queue}"]},
+    "mcp": {"tool": "taskqueue_resume", "args": {"taskqueue": "{queue}"}}
+  },
+  "taskqueue.pause_job": {
+    "core": {"action": "taskqueue_pause_job", "args": {"id": "{id}"}},
+    "cli": {"argv": ["taskqueue", "pause-job", "{id}"]},
+    "mcp": {"tool": "taskqueue_pause_job", "args": {"id": "{id}"}}
+  },
+  "taskqueue.resume_job": {
+    "core": {"action": "taskqueue_resume_job", "args": {"id": "{id}"}},
+    "cli": {"argv": ["taskqueue", "resume-job", "{id}"]},
+    "mcp": {"tool": "taskqueue_resume_job", "args": {"id": "{id}"}}
+  },
+  "taskqueue.graph": {
+    "core": {"action": "taskqueue_graph", "args": {"taskqueue": "{queue}", "root": ""}},
+    "cli": {"argv": ["taskqueue", "graph", "{queue}"]},
+    "mcp": {"tool": "taskqueue_graph", "args": {"taskqueue": "{queue}"}}
+  },
+  "taskqueue.link": {
+    "core": {"action": "taskqueue_link", "args": {"job": "{job}", "depends_on": "{depends_on}", "on": ""}},
+    "cli": "not-applicable",
+    "mcp": {"tool": "taskqueue_link", "args": {"job": "{job}", "dependsOn": "{depends_on}"}}
+  },
+  "taskqueue.supersede": {
+    "core": {"action": "taskqueue_supersede", "args": {"id": "{id}", "reason": "{reason}", "new_id": "{new_id}", "patch": {"command": "{new_command}"}}},
+    "cli": {"argv": ["taskqueue", "supersede", "{id}", "--reason", "{reason}", "--id", "{new_id}", "--command", "{new_command}"]},
+    "mcp": {"tool": "taskqueue_supersede", "args": {"id": "{id}", "reason": "{reason}", "newId": "{new_id}", "patch": {"command": "{new_command}"}}}
+  },
+  "taskqueue.counts": {
+    "core": {"action": "taskqueue_counts", "args": {}},
+    "cli": "not-applicable",
+    "mcp": "not-applicable"
   }
 }

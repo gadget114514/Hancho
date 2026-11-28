@@ -261,12 +261,18 @@ def check_ok(inner, where):
 # inner is the parsed payload used for checks.
 # ---------------------------------------------------------------------------
 
+_NOT_APPLICABLE = object()  # sentinel returned when a layer has no mapping for an op
+
+
 class CoreLayer:
     def __init__(self, core):
         self.core = core
 
     def invoke(self, op, variables):
-        spec = op_spec(op)["core"]
+        entry = op_spec(op)["core"]
+        if entry == "not-applicable":
+            return _NOT_APPLICABLE, _NOT_APPLICABLE
+        spec = entry
         request = {"action": spec["action"]}
         request.update(substitute(spec["args"], variables))
         resp = pipe_request(self.core.pipe, request)
@@ -283,7 +289,10 @@ class CliLayer:
         self.cli = ctx["bin"] / "hancho-cli.exe"
 
     def invoke(self, op, variables):
-        spec = op_spec(op)["cli"]
+        entry = op_spec(op)["cli"]
+        if entry == "not-applicable":
+            return _NOT_APPLICABLE, _NOT_APPLICABLE
+        spec = entry
         argv = substitute(spec["argv"], variables)
         if op == "taskqueue.add":
             jobs_file = self.ctx["tmp"] / "jobs.json"
@@ -357,7 +366,10 @@ class McpLayer:
             return obj["result"]
 
     def invoke(self, op, variables):
-        spec = op_spec(op)["mcp"]
+        entry = op_spec(op)["mcp"]
+        if entry == "not-applicable":
+            return _NOT_APPLICABLE, _NOT_APPLICABLE
+        spec = entry
         args = substitute(spec["args"], variables)
         result = self._request("tools/call", {"name": spec["tool"], "arguments": args})
         if result.get("isError"):
@@ -479,10 +491,13 @@ def execute(layer, scenario, variables):
         name = "%02d-%s" % (index, op)
         if op == "taskqueue.wait":
             obs = wait_until_done(layer, variables, budget)
+            inner = obs
         elif step.get("until") == "advice":
             obs, inner = wait_until_advice(layer, variables, budget)
         else:
             obs, inner = layer.invoke(op, variables)
+            if obs is _NOT_APPLICABLE:
+                continue
             if step.get("expect", "ok") == "ok":
                 check_ok(inner, op)
         for var, spec in step.get("capture", {}).items():

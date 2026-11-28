@@ -1,0 +1,39 @@
+{
+  "id": "taskqueue.supersede",
+  "description": "Add a failing job, supersede it with a corrected command, wait for the new job to succeed, and list to verify both jobs' final states.",
+  "covers": {
+    "core": ["taskqueue_supersede"],
+    "cli": ["taskqueue supersede"],
+    "mcp": ["taskqueue_supersede"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "queue": "regress-sup",
+    "triage": false,
+    "id": "regress-sup-a",
+    "new_id": "regress-sup-b",
+    "reason": "fix command",
+    "new_command": "{dummy} --scenario usage --seed 5",
+    "timeout_ms": 60000,
+    "jobs": [
+      {
+        "id": "regress-sup-a",
+        "summary": "job that exits non-zero",
+        "command": "cmd /c exit 1",
+        "cwd": "{data}",
+        "timeoutSec": 10,
+        "maxAttempts": 1
+      }
+    ]
+  },
+  "operations": [
+    {"op": "taskqueue.add", "expect": "ok", "keep": false},
+    {"op": "taskqueue.wait", "expect": "ok", "keep": false},
+    {"op": "taskqueue.supersede", "expect": "ok", "keep": false},
+    {"op": "taskqueue.wait", "expect": "ok", "keep": false},
+    {"op": "taskqueue.list", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "startedAt", "finishedAt", "updatedAt", "createdAt"]
+}

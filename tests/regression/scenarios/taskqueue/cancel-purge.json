@@ -1,0 +1,38 @@
+{
+  "id": "taskqueue.cancel-purge",
+  "description": "Add a job, pause it immediately so it cannot run, cancel it, purge cancelled jobs, and confirm the queue is empty.",
+  "covers": {
+    "core": ["taskqueue_cancel", "taskqueue_purge", "taskqueue_pause_job"],
+    "cli": ["taskqueue cancel", "taskqueue purge", "taskqueue pause-job"],
+    "mcp": ["taskqueue_cancel", "taskqueue_purge", "taskqueue_pause_job"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "queue": "regress-cp",
+    "triage": false,
+    "id": "regress-cp-a",
+    "states": ["cancelled"],
+    "states_csv": "cancelled",
+    "jobs": [
+      {
+        "id": "regress-cp-a",
+        "summary": "job to cancel",
+        "command": "{dummy} --scenario usage --seed 2",
+        "cwd": "{data}",
+        "timeoutSec": 60,
+        "maxAttempts": 1
+      }
+    ]
+  },
+  "operations": [
+    {"op": "taskqueue.add", "expect": "ok", "keep": false},
+    {"op": "taskqueue.pause_job", "expect": "ok", "keep": false},
+    {"op": "taskqueue.cancel", "expect": "ok", "keep": false},
+    {"op": "taskqueue.list", "expect": "ok", "keep": true},
+    {"op": "taskqueue.purge", "expect": "ok", "keep": true},
+    {"op": "taskqueue.list", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session"]
+}
