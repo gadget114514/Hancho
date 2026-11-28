@@ -1,0 +1,31 @@
+{
+  "id": "direction.add-list-show",
+  "description": "Create a task, add a direction card, list cards, show the card, then close the task.",
+  "covers": {
+    "core": ["task_create", "task_show", "task_list", "task_close", "card_add", "card_list", "card_show"],
+    "cli": ["task create", "task show", "task list", "task close", "direction add", "direction list", "direction show"],
+    "mcp": ["task_create", "task_show", "task_list", "task_close", "direction_add", "direction_list", "direction_show"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "task_id": "task_regress-direction-1",
+    "task_title": "regression task for direction test",
+    "card_number": "1",
+    "card_title": "regression direction card",
+    "card_body": "This is a direction card body for regression testing.",
+    "task_result": "succeeded",
+    "task_close_reason": "regression test complete"
+  },
+  "operations": [
+    {"op": "task.create", "expect": "ok", "keep": false},
+    {"op": "task.list", "expect": "ok", "keep": true},
+    {"op": "direction.add", "expect": "ok", "keep": false, "capture": {"card_id": "id"}},
+    {"op": "direction.list", "expect": "ok", "keep": true},
+    {"op": "direction.show", "expect": "ok", "keep": true},
+    {"op": "task.show", "expect": "ok", "keep": true},
+    {"op": "task.close", "expect": "ok", "keep": false}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "createdAt", "updatedAt", "closedAt"]
+}

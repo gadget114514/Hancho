@@ -1,0 +1,64 @@
+{
+  "cards": [
+    {
+      "after": [],
+      "directionId": "dir_1",
+      "number": "1",
+      "state": "planned",
+      "title": "regression direction card",
+      "waitingFor": []
+    }
+  ],
+  "directions": [
+    {
+      "cardNumber": "1",
+      "id": "dir_1",
+      "kind": "card",
+      "state": "planned",
+      "title": "regression direction card"
+    }
+  ],
+  "jobs": [],
+  "log": [
+    {
+      "at": "2026-11-21 15:00:00",
+      "kind": "created",
+      "text": "regression task for direction test"
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "cardNumber": "1",
+      "directionId": "dir_1",
+      "kind": "card_added",
+      "text": "1: regression direction card",
+      "title": "regression direction card"
+    }
+  ],
+  "ok": true,
+  "repeatedFailures": 0,
+  "status": {
+    "state": "open"
+  },
+  "task": {
+    "closed": null,
+    "id": "task_regress-direction-1",
+    "intent": "",
+    "origin": {
+      "client": "",
+      "cwd": "",
+      "label": ""
+    },
+    "removedJobs": [],
+    "title": "regression task for direction test"
+  },
+  "why": [
+    {
+      "detail": "direction dir_1 (card) planned with no job yet",
+      "directionKind": "card",
+      "id": "dir_1",
+      "kind": "planned_direction",
+      "source": "direction",
+      "state": "planned"
+    }
+  ]
+}

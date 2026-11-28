@@ -1,0 +1,20 @@
+{
+  "content": [
+    {
+      "json": {
+        "more": false,
+        "next_before": "",
+        "ok": true,
+        "remaining": 0,
+        "tasks": [
+          {
+            "id": "task_regress-direction-1",
+            "state": "open",
+            "title": "regression task for direction test"
+          }
+        ],
+        "version": 2
+      }
+    }
+  ]
+}

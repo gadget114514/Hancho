@@ -1,0 +1,37 @@
+{
+  "after": [],
+  "card": {
+    "body": "This is a direction card body for regression testing.",
+    "number": "1",
+    "params": {},
+    "template": "card",
+    "title": "regression direction card"
+  },
+  "direction": {
+    "after": [],
+    "card": {
+      "body": "This is a direction card body for regression testing.",
+      "number": "1",
+      "params": {},
+      "template": "card",
+      "title": "regression direction card"
+    },
+    "closed": null,
+    "id": "dir_1",
+    "kind": "card",
+    "origin": {
+      "client": "hancho-cli-cli",
+      "cwd": "<cwd>",
+      "label": ""
+    },
+    "removedJobs": [],
+    "taskId": "task_regress-direction-1",
+    "title": "regression direction card"
+  },
+  "jobs": [],
+  "ok": true,
+  "status": {
+    "state": "planned"
+  },
+  "waitingFor": []
+}

@@ -1,0 +1,21 @@
+{
+  "directions": [
+    {
+      "after": [],
+      "btId": "",
+      "card": {
+        "number": "1",
+        "template": "card",
+        "title": "regression direction card"
+      },
+      "id": "dir_1",
+      "kind": "card",
+      "state": "planned",
+      "taskId": "task_regress-direction-1",
+      "title": "regression direction card",
+      "waitingFor": []
+    }
+  ],
+  "ok": true,
+  "version": 1
+}

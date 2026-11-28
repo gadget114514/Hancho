@@ -72,8 +72,13 @@
   },
   "taskqueue.link": {
     "core": {"action": "taskqueue_link", "args": {"job": "{job}", "depends_on": "{depends_on}", "on": ""}},
-    "cli": "not-applicable",
+    "cli": {"argv": ["taskqueue", "link", "--job", "{job}", "--depends-on", "{depends_on}"]},
     "mcp": {"tool": "taskqueue_link", "args": {"job": "{job}", "dependsOn": "{depends_on}"}}
+  },
+  "taskqueue.unlink": {
+    "core": {"action": "taskqueue_unlink", "args": {"job": "{job}", "depends_on": "{depends_on}"}},
+    "cli": {"argv": ["taskqueue", "unlink", "--job", "{job}", "--depends-on", "{depends_on}"]},
+    "mcp": {"tool": "taskqueue_unlink", "args": {"job": "{job}", "dependsOn": "{depends_on}"}}
   },
   "taskqueue.supersede": {
     "core": {"action": "taskqueue_supersede", "args": {"id": "{id}", "reason": "{reason}", "new_id": "{new_id}", "patch": {"command": "{new_command}"}}},
@@ -84,5 +89,80 @@
     "core": {"action": "taskqueue_counts", "args": {}},
     "cli": "not-applicable",
     "mcp": "not-applicable"
+  },
+  "bt.validate": {
+    "core": {"action": "bt_validate", "args": {"bt": "{bt_def}"}},
+    "cli": {"argv": ["bt", "validate", "--file", "{bt_file}"]},
+    "mcp": {"tool": "bt_validate", "args": {"bt": "{bt_def}"}}
+  },
+  "bt.start": {
+    "core": {"action": "bt_start", "args": {"bt": "{bt_def}", "triage": false}},
+    "cli": {"argv": ["bt", "start", "--file", "{bt_file}"]},
+    "mcp": {"tool": "bt_start", "args": {"bt": "{bt_def}", "triage": false}}
+  },
+  "bt.list": {
+    "core": {"action": "bt_list", "args": {}},
+    "cli": {"argv": ["bt", "list"]},
+    "mcp": {"tool": "bt_list", "args": {}}
+  },
+  "bt.wait": {
+    "core": {"action": "bt_wait", "args": {"id": "{bt_id}", "since_version": "{since_version}", "timeout_ms": "{timeout_ms}"}},
+    "cli": {"argv": ["bt", "wait", "--id", "{bt_id}", "--since-version", "{since_version}", "--timeout-ms", "{timeout_ms}"]},
+    "mcp": {"tool": "bt_wait", "args": {"id": "{bt_id}", "sinceVersion": "{since_version}", "timeoutMs": "{timeout_ms}"}}
+  },
+  "bt.get": {
+    "core": {"action": "bt_get", "args": {"id": "{bt_id}"}},
+    "cli": {"argv": ["bt", "get", "--id", "{bt_id}"]},
+    "mcp": {"tool": "bt_get", "args": {"id": "{bt_id}"}}
+  },
+  "bt.cancel": {
+    "core": {"action": "bt_cancel", "args": {"id": "{bt_id}"}},
+    "cli": {"argv": ["bt", "cancel", "--id", "{bt_id}"]},
+    "mcp": {"tool": "bt_cancel", "args": {"id": "{bt_id}"}}
+  },
+  "bt.pause": {
+    "core": {"action": "bt_pause", "args": {"id": "{bt_id}", "paused": true}},
+    "cli": {"argv": ["bt", "pause", "--id", "{bt_id}", "--paused", "true"]},
+    "mcp": {"tool": "bt_pause", "args": {"id": "{bt_id}", "paused": true}}
+  },
+  "bt.resume_bt": {
+    "core": {"action": "bt_pause", "args": {"id": "{bt_id}", "paused": false}},
+    "cli": {"argv": ["bt", "pause", "--id", "{bt_id}", "--paused", "false"]},
+    "mcp": {"tool": "bt_pause", "args": {"id": "{bt_id}", "paused": false}}
+  },
+  "direction.add": {
+    "core": {"action": "card_add", "args": {"task": "{task_id}", "number": "{card_number}", "title": "{card_title}", "body": "{card_body}"}},
+    "cli": {"argv": ["direction", "add", "--task", "{task_id}", "--number", "{card_number}", "--title", "{card_title}", "--body", "{card_body}"]},
+    "mcp": {"tool": "direction_add", "args": {"task": "{task_id}", "number": "{card_number}", "title": "{card_title}", "body": "{card_body}"}}
+  },
+  "direction.list": {
+    "core": {"action": "card_list", "args": {"task": "{task_id}"}},
+    "cli": {"argv": ["direction", "list", "--task", "{task_id}"]},
+    "mcp": {"tool": "direction_list", "args": {"task": "{task_id}"}}
+  },
+  "direction.show": {
+    "core": {"action": "card_show", "args": {"task": "{task_id}", "id": "{card_id}"}},
+    "cli": {"argv": ["direction", "show", "{card_id}", "--task", "{task_id}"]},
+    "mcp": {"tool": "direction_show", "args": {"task": "{task_id}", "id": "{card_id}"}}
+  },
+  "task.create": {
+    "core": {"action": "task_create", "args": {"title": "{task_title}", "id": "{task_id}"}},
+    "cli": {"argv": ["task", "create", "--title", "{task_title}", "--id", "{task_id}"]},
+    "mcp": {"tool": "task_create", "args": {"title": "{task_title}", "id": "{task_id}"}}
+  },
+  "task.list": {
+    "core": {"action": "task_list", "args": {}},
+    "cli": {"argv": ["task", "list"]},
+    "mcp": {"tool": "task_list", "args": {}}
+  },
+  "task.show": {
+    "core": {"action": "task_show", "args": {"id": "{task_id}"}},
+    "cli": {"argv": ["task", "show", "{task_id}"]},
+    "mcp": {"tool": "task_show", "args": {"id": "{task_id}"}}
+  },
+  "task.close": {
+    "core": {"action": "task_close", "args": {"id": "{task_id}", "result": "{task_result}", "reason": "{task_close_reason}"}},
+    "cli": {"argv": ["task", "close", "{task_id}", "--result", "{task_result}", "--reason", "{task_close_reason}"]},
+    "mcp": {"tool": "task_close", "args": {"id": "{task_id}", "result": "{task_result}", "reason": "{task_close_reason}"}}
   }
 }

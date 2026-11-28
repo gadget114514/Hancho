@@ -1,0 +1,55 @@
+{
+  "content": [
+    {
+      "json": {
+        "directionId": "dir_1",
+        "id": "regress-bt",
+        "nodeRuns": 1,
+        "ok": true,
+        "pendingEstimateSec": 0,
+        "plannedTasks": [],
+        "state": "succeeded",
+        "taskqueue": "bt-regress-bt",
+        "tree": {
+          "cwd": "<cwd>",
+          "directionId": "dir_1",
+          "id": "regress-bt",
+          "limits": {
+            "maxNodeRuns": 200,
+            "maxWallSec": 86400
+          },
+          "nodeRuns": 1,
+          "root": {
+            "command": "cmd /c echo hello",
+            "id": "step1",
+            "status": {
+              "jobs": [
+                "regress-bt-step1-1"
+              ],
+              "launchSeq": 1,
+              "runs": 1,
+              "state": "succeeded"
+            },
+            "summary": "echo hello",
+            "timeoutSec": 30,
+            "type": "exec"
+          },
+          "state": "succeeded",
+          "summary": "regression BT with one exec step",
+          "taskqueue": "bt-regress-bt",
+          "triage": false,
+          "vars": {
+            "step1.engine": "",
+            "step1.failureClass": "",
+            "step1.failureSummary": "",
+            "step1.likelyCauses": "",
+            "step1.model": "",
+            "step1.retryAt": "",
+            "step1.suggestedAction": ""
+          }
+        },
+        "version": 12
+      }
+    }
+  ]
+}
