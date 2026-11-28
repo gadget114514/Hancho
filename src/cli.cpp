@@ -2748,6 +2748,8 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
   taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]
        Finish a taken-over job. succeeded (default) lets dependent jobs advance; failed blocks them.
   taskqueue pause|resume <name>
+  taskqueue link --job <id> --depends-on <id> [--on succeeded|failed|any]
+  taskqueue unlink --job <id> --depends-on <id>
   taskqueue graph [<name>] [--root <id>]     (ready, waiting_for, resource_wait, retry_in_sec, blocked)
   taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]
   taskqueue purge <name> [--states succeeded,failed,cancelled]
@@ -3203,7 +3205,7 @@ void PrintCliUsageJson() {
     {
       "name": "taskqueue",
       "description": "Manage the persistent task queue: ordered jobs, dependencies, per-job timeouts, success checks and automatic retries.",
-      "usage": "hancho-cli taskqueue <add|list|get|why|retry|supersede|move|cancel|takeover|complete|pause|resume|pause-job|resume-job|graph|wait|purge|update> ...",
+      "usage": "hancho-cli taskqueue <add|list|get|why|retry|supersede|move|cancel|takeover|complete|pause|resume|pause-job|resume-job|link|unlink|graph|wait|purge|update> ...",
       "subcommands": [
         {"name": "add", "usage": "hancho-cli taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>] [--origin-label <text>] [--task <id>]", "description": "Register jobs. Each job needs id, command, summary and timeoutSec; dependsOn replaces shell chaining. The caller's session id, working folder and --origin-label are recorded as the job's origin. --task attaches the jobs to an open task record. suspendWhenDone/suspendDelaySec/suspendHibernate arm the PC to suspend, and shutdownWhenDone/shutdownDelaySec arm it to shut down, after that job and all other work is idle. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on."},
         {"name": "list", "usage": "hancho-cli taskqueue list [<name>] [--state <state>] [--since <period>] [--origin <self|label|session>] [--bt <id>] [--task <id>] [--no-planned] [--limit <n>] [--all] [--before <cursor>] [--query <text>]", "description": "List jobs with state, queue, summary and blockedBy. --since keeps only jobs updated within the period (e.g. 30m, 6h, 2d). --origin self keeps only the jobs this session added. --bt <id> lists every job of a behavior tree across its parallel branch queues. --task <id> keeps only jobs belonging to that task. --limit <n> caps finished jobs (default from config.json task_list_recent_count, 30); --all shows all; --before <cursor> paginates older finished jobs; --query <text> searches case-insensitively. Provisional 'planned' rows for idle BT leaves are included by default; --no-planned hides them and the direction row. The active BT direction is a virtual row with id 'direction:<id>' (legacy 'group:<btId>' accepted as an alias) and state running, waitingForLlm or paused. Neither row is a stored job. Each job also carries resource_wait and, once succeeded with estimateSec, timing_feedback (see audit)."},
@@ -3220,6 +3222,8 @@ void PrintCliUsageJson() {
         {"name": "resume", "usage": "hancho-cli taskqueue resume <name>", "description": "Resume starting jobs in the queue."},
         {"name": "pause-job", "usage": "hancho-cli taskqueue pause-job <id>", "description": "Pause one job. A queued job is not scheduled; a running local job is suspended and its timeout/idle clocks freeze."},
         {"name": "resume-job", "usage": "hancho-cli taskqueue resume-job <id>", "description": "Resume a paused job."},
+        {"name": "link", "usage": "hancho-cli taskqueue link --job <id> --depends-on <id> [--on succeeded|failed|any]", "description": "Add a dependency edge: job waits for depends-on. --on controls which outcomes unblock it (default: succeeded)."},
+        {"name": "unlink", "usage": "hancho-cli taskqueue unlink --job <id> --depends-on <id>", "description": "Remove a dependency edge between two jobs."},
         {"name": "graph", "usage": "hancho-cli taskqueue graph [<name>] [--root <id>]", "description": "Dependency graph with ready, waiting_for, resource_wait, retry_in_sec, blocked and dependents."},
         {"name": "wait", "usage": "hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]", "description": "Long-poll until the queue version changes."},
         {"name": "purge", "usage": "hancho-cli taskqueue purge <name> [--states succeeded,failed,cancelled]", "description": "Remove finished jobs."},
@@ -8908,6 +8912,26 @@ if (subcmd == "start" || subcmd == "run") {
             reqJson << "{\"action\":\"taskqueue_" << (pause ? "pause_job" : "resume_job")
                     << "\",\"id\":\"" << JsonEscape(id) << "\"}";
             subcmd = pause ? "taskqueue_pause_job" : "taskqueue_resume_job";
+        } else if (op == "link") {
+            std::string job = argVal("--job", "");
+            std::string dependsOn = argVal("--depends-on", "");
+            std::string on = argVal("--on", "");
+            if (job.empty()) return failWith("--job is required.");
+            if (dependsOn.empty()) return failWith("--depends-on is required.");
+            reqJson << "{\"action\":\"taskqueue_link\""
+                    << ",\"job\":\"" << JsonEscape(job) << "\""
+                    << ",\"depends_on\":\"" << JsonEscape(dependsOn) << "\""
+                    << ",\"on\":\"" << JsonEscape(on) << "\"}";
+            subcmd = "taskqueue_link";
+        } else if (op == "unlink") {
+            std::string job = argVal("--job", "");
+            std::string dependsOn = argVal("--depends-on", "");
+            if (job.empty()) return failWith("--job is required.");
+            if (dependsOn.empty()) return failWith("--depends-on is required.");
+            reqJson << "{\"action\":\"taskqueue_unlink\""
+                    << ",\"job\":\"" << JsonEscape(job) << "\""
+                    << ",\"depends_on\":\"" << JsonEscape(dependsOn) << "\"}";
+            subcmd = "taskqueue_unlink";
         } else if (op == "graph") {
             std::string tqName = firstPositional(3);
             std::string root = argVal("--root", "");
