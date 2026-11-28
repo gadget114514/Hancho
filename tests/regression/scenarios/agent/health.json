@@ -1,0 +1,18 @@
+{
+  "id": "agent.health",
+  "description": "Query agent and worker health status. With no agents running the lists should be empty or stable.",
+  "covers": {
+    "core": [],
+    "cli": [],
+    "mcp": ["agent_health", "worker_health"]
+  },
+  "layers": ["mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {},
+  "operations": [
+    {"op": "agent.health", "expect": "any", "keep": true},
+    {"op": "worker.health", "expect": "any", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session"]
+}

@@ -1,0 +1,26 @@
+{
+  "id": "process.start-output-remove",
+  "description": "Start a simple echo process (synchronous), retrieve its output, then remove it from tracking.",
+  "covers": {
+    "core": ["start", "output", "remove"],
+    "cli": [],
+    "mcp": ["start_process", "get_process_output"]
+  },
+  "layers": ["core", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "proc_name": "regress-echo",
+    "proc_cmd": "cmd /c echo regression_test_output"
+  },
+  "operations": [
+    {"op": "process.start", "expect": "ok", "keep": true, "capture": {"proc_id": "id"}},
+    {"op": "process.output", "expect": "ok", "keep": true},
+    {"op": "process.remove", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["id", "pid", "log_file", "done_file", "removed_id",
+                "startTime", "endTime", "startTick", "endTickMs", "exitCode",
+                "outputVersion", "streamFilePath", "logFilePath", "doneFilePath",
+                "elapsed_ms", "elapsed_str",
+                "rev", "process_id", "host_session", "session"]
+}

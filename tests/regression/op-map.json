@@ -229,5 +229,35 @@
     "core": {"action": "get_usage_daily", "args": {"since": "today"}},
     "cli": {"argv": ["usage", "stats", "--since", "today", "--json"]},
     "mcp": {"tool": "usage_stats", "args": {"since": "today"}}
+  },
+  "process.start": {
+    "core": {"action": "start", "args": {"name": "{proc_name}", "cmd": "{proc_cmd}", "wait": true}},
+    "cli": "not-applicable",
+    "mcp": {"tool": "start_process", "args": {"name": "{proc_name}", "cmd": "{proc_cmd}", "wait": true}}
+  },
+  "process.list": {
+    "core": {"action": "list", "args": {}},
+    "cli": "not-applicable",
+    "mcp": {"tool": "list_processes", "args": {}}
+  },
+  "process.output": {
+    "core": {"action": "output", "args": {"id": "{proc_id}", "tail": 50}},
+    "cli": "not-applicable",
+    "mcp": {"tool": "get_process_output", "args": {"id": "{proc_id}"}}
+  },
+  "process.remove": {
+    "core": {"action": "remove", "args": {"id": "{proc_id}"}},
+    "cli": "not-applicable",
+    "mcp": "not-applicable"
+  },
+  "agent.health": {
+    "core": "not-applicable",
+    "cli": "not-applicable",
+    "mcp": {"tool": "agent_health", "args": {}}
+  },
+  "worker.health": {
+    "core": "not-applicable",
+    "cli": "not-applicable",
+    "mcp": {"tool": "worker_health", "args": {}}
   }
 }

@@ -50,14 +50,12 @@ core/translate_get         out-of-scope: translation subsystem
 core/translate_status      out-of-scope: translation subsystem
 
 # Process management (start/kill/list/agent streams)
-core/start                 out-of-scope: raw process start; exercised by taskqueue/bt jobs indirectly
+# core/start, core/output, core/remove -- covered by process.start-output-remove scenario
 core/kill                  out-of-scope: raw process kill; out of scope for this suite
 core/kill_all              out-of-scope: raw process kill
 core/list                  out-of-scope: raw process list
-core/remove                out-of-scope: raw process remove
 core/wait                  out-of-scope: raw process wait
 core/get_done              out-of-scope: raw process done-notification
-core/output                out-of-scope: raw process output stream
 core/get_agent_state       out-of-scope: agent/worker stream APIs; out of scope for this suite
 core/get_agent_stream      out-of-scope: agent/worker stream APIs
 core/update_agent_info     out-of-scope: agent/worker state update
@@ -175,9 +173,10 @@ mcp/translate_get          out-of-scope: translation subsystem
 mcp/translate_status       out-of-scope: translation subsystem
 
 # Process management / agent / worker streams
+# mcp/start_process, mcp/get_process_output -- covered by process.start-output-remove scenario
+# mcp/agent_health, mcp/worker_health -- covered by agent.health scenario
 mcp/get_agent_state        out-of-scope: agent/worker stream APIs
 mcp/get_agent_stream       out-of-scope: agent/worker stream APIs
-mcp/get_process_output     out-of-scope: raw process output stream
 mcp/get_worker_state       out-of-scope: agent/worker stream APIs
 mcp/get_worker_stream      out-of-scope: agent/worker stream APIs
 mcp/kill_process           out-of-scope: raw process kill
@@ -185,15 +184,12 @@ mcp/list_processes         out-of-scope: raw process list
 mcp/run_agent              out-of-scope: raw agent start
 mcp/run_worker             out-of-scope: raw worker start
 mcp/send_process_input     out-of-scope: raw process stdin
-mcp/start_process          out-of-scope: raw process start
 mcp/update_agent_info      out-of-scope: agent state update
 mcp/update_worker_info     out-of-scope: worker state update
 mcp/wait_agent             out-of-scope: agent/worker wait
 mcp/wait_process           out-of-scope: raw process wait
 mcp/wait_worker            out-of-scope: agent/worker wait
-mcp/agent_health           out-of-scope: agent/worker health check
 mcp/agent_probe            out-of-scope: agent/worker probe
-mcp/worker_health          out-of-scope: agent/worker health check
 mcp/worker_probe           out-of-scope: agent/worker probe
 
 # LLM config
