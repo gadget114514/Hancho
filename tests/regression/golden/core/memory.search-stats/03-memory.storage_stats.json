@@ -1,0 +1,13 @@
+{
+  "exceeded": false,
+  "index_bytes": 137,
+  "l1_bytes": 0,
+  "l2_bytes": 0,
+  "l3_bytes": 0,
+  "limit_bytes": 0,
+  "near_limit": false,
+  "ok": true,
+  "other_bytes": 0,
+  "total_bytes": 137,
+  "warning": ""
+}

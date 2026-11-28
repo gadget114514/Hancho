@@ -1,0 +1,16 @@
+{
+  "content": [
+    {
+      "json": {
+        "count": 0,
+        "indexRebuilt": true,
+        "limit": 10,
+        "ok": true,
+        "query": "regression test",
+        "ranker": "builtin",
+        "results": [],
+        "totalMatched": 0
+      }
+    }
+  ]
+}

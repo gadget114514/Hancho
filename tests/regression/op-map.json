@@ -209,5 +209,25 @@
     "core": {"action": "routine_run", "args": {"name": "{routine_name}"}},
     "cli": {"argv": ["routine", "run", "{routine_name}", "--wait", "--timeout-ms", "{timeout_ms}"]},
     "mcp": {"tool": "routine_run", "args": {"name": "{routine_name}", "wait": true, "timeoutMs": "{timeout_ms}"}}
+  },
+  "memory.search": {
+    "core": {"action": "memory_search", "args": {"text": "{memory_query}", "limit": 10}},
+    "cli": {"argv": ["memory", "search", "{memory_query}", "--limit", "10"]},
+    "mcp": {"tool": "memory_search", "args": {"text": "{memory_query}", "limit": 10}}
+  },
+  "memory.stats": {
+    "core": {"action": "memory_stats", "args": {}},
+    "cli": {"argv": ["memory", "stats"]},
+    "mcp": {"tool": "memory_stats", "args": {}}
+  },
+  "memory.storage_stats": {
+    "core": {"action": "memory_storage_stats", "args": {}},
+    "cli": "not-applicable",
+    "mcp": "not-applicable"
+  },
+  "usage.stats": {
+    "core": {"action": "get_usage_daily", "args": {"since": "today"}},
+    "cli": {"argv": ["usage", "stats", "--since", "today", "--json"]},
+    "mcp": {"tool": "usage_stats", "args": {"since": "today"}}
   }
 }

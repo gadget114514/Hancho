@@ -1,0 +1,58 @@
+{
+  "content": [
+    {
+      "json": {
+        "ok": true,
+        "records": [
+          {
+            "cacheReadTokens": 7560,
+            "cacheWriteTokens": 3024,
+            "costUsd": 2.1,
+            "date": "2026-11-21",
+            "engine": "claude",
+            "firstEpochSec": 1795273200,
+            "inputTokens": 60480,
+            "lastEpochSec": 1795302000,
+            "model": "claude-sonnet-4",
+            "outputTokens": 15120,
+            "runs": 1,
+            "schema": "hancho.usage.day/1",
+            "thinkingTokens": 1890,
+            "totalTokens": 88074,
+            "tzOffsetMin": 540
+          },
+          {
+            "cacheReadTokens": 5040,
+            "cacheWriteTokens": 2016,
+            "costUsd": 1.4,
+            "date": "2026-11-21",
+            "engine": "opencode",
+            "firstEpochSec": 1795273200,
+            "inputTokens": 40320,
+            "lastEpochSec": 1795302000,
+            "model": "grok-code-fast-1",
+            "outputTokens": 10080,
+            "runs": 1,
+            "schema": "hancho.usage.day/1",
+            "thinkingTokens": 1260,
+            "totalTokens": 58716,
+            "tzOffsetMin": 540
+          }
+        ],
+        "since": "today",
+        "totals": {
+          "cacheReadTokens": 12600,
+          "cacheWriteTokens": 5040,
+          "costUsd": 3.5,
+          "firstEpochSec": 1795273200,
+          "inputTokens": 100800,
+          "lastEpochSec": 1795302000,
+          "outputTokens": 25200,
+          "runs": 2,
+          "thinkingTokens": 3150,
+          "totalTokens": 146790
+        }
+      }
+    }
+  ]
+}

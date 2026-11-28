@@ -1,0 +1,37 @@
+{
+  "avgTokensPerRun": 0.0,
+  "byEngine": [],
+  "byJobName": [],
+  "byModel": [],
+  "costUsd": 0.0,
+  "counts": {
+    "knowledge": 0,
+    "note": 0,
+    "run": 0
+  },
+  "durationSec": {
+    "median": 0.0,
+    "p90": 0.0
+  },
+  "failures": [],
+  "indexRebuilt": false,
+  "limitBytes": 0,
+  "ok": true,
+  "runs": 0,
+  "since": "",
+  "storage": {
+    "exceeded": false,
+    "indexBytes": 137,
+    "l1Bytes": 0,
+    "l2Bytes": 0,
+    "l3Bytes": 0,
+    "limitBytes": 0,
+    "nearLimit": false,
+    "otherBytes": 0,
+    "totalBytes": 137
+  },
+  "successRate": 0.0,
+  "successes": 0,
+  "totalBytes": 137,
+  "totalTokens": 0
+}
