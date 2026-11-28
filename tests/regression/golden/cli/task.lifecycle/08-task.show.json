@@ -1,0 +1,50 @@
+{
+  "cards": [],
+  "directions": [],
+  "jobs": [],
+  "log": [
+    {
+      "at": "2026-11-21 15:00:00",
+      "kind": "created",
+      "text": "regression lifecycle task"
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "kind": "task_updated",
+      "text": "regression lifecycle task"
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "kind": "note",
+      "text": "this is a regression test note"
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "kind": "closed",
+      "text": "succeeded: task completed in regression test"
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "kind": "reopened",
+      "text": "regression test reopening task"
+    }
+  ],
+  "ok": true,
+  "repeatedFailures": 0,
+  "status": {
+    "state": "open"
+  },
+  "task": {
+    "closed": null,
+    "id": "task_regress-lifecycle-1",
+    "intent": "",
+    "origin": {
+      "client": "hancho-cli-cli",
+      "cwd": "<cwd>",
+      "label": ""
+    },
+    "removedJobs": [],
+    "title": "regression lifecycle task"
+  },
+  "why": []
+}

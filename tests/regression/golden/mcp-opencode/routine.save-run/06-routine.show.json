@@ -1,0 +1,67 @@
+{
+  "content": [
+    {
+      "json": {
+        "absorbed": [],
+        "added": [],
+        "approved": true,
+        "changed": [],
+        "definition": {
+          "cwd": "<repo>",
+          "foreachSnapshot": [],
+          "inputs": [],
+          "inputsSnapshot": {},
+          "name": "regress-routine",
+          "notes": "",
+          "summary": "regression test routine"
+        },
+        "dryRun": {},
+        "hasProposal": true,
+        "name": "regress-routine",
+        "ok": true,
+        "path": "<repo>\\.hancho\\routines\\regress-routine.json",
+        "proposal": {
+          "by": "hancho-cli",
+          "definition": {
+            "cwd": "<repo>",
+            "foreachSnapshot": [],
+            "inputs": [],
+            "inputsSnapshot": {},
+            "name": "regress-routine",
+            "notes": "",
+            "proposal": {
+              "by": "hancho-cli",
+              "rationale": "regression test",
+              "request": "routine_save via MCP"
+            },
+            "status": "proposed",
+            "summary": "regression test routine"
+          },
+          "rationale": "regression test",
+          "request": "routine_save via MCP",
+          "scope": ""
+        },
+        "removed": [],
+        "runs": [
+          {
+            "inputDiff": {
+              "absorbed": [],
+              "added": [],
+              "changed": [],
+              "removed": [],
+              "state": "ok"
+            },
+            "name": "regress-routine",
+            "staleAtStart": false,
+            "state": "succeeded",
+            "taskId": "task_1",
+            "taskqueue": "routine-regress-routine"
+          }
+        ],
+        "scope": "project",
+        "state": "ok",
+        "status": "approved"
+      }
+    }
+  ]
+}

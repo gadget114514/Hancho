@@ -1,0 +1,40 @@
+{
+  "cards": [],
+  "directions": [],
+  "jobs": [],
+  "log": [
+    {
+      "at": "2026-11-21 15:00:00",
+      "kind": "created",
+      "text": "regression lifecycle task"
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "kind": "task_updated",
+      "text": "regression lifecycle task"
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "kind": "note",
+      "text": "this is a regression test note"
+    }
+  ],
+  "ok": true,
+  "repeatedFailures": 0,
+  "status": {
+    "state": "open"
+  },
+  "task": {
+    "closed": null,
+    "id": "task_regress-lifecycle-1",
+    "intent": "",
+    "origin": {
+      "client": "",
+      "cwd": "",
+      "label": ""
+    },
+    "removedJobs": [],
+    "title": "regression lifecycle task"
+  },
+  "why": []
+}

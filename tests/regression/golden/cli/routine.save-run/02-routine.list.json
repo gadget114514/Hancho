@@ -1,0 +1,18 @@
+{
+  "ok": true,
+  "routines": [
+    {
+      "absorbed": [],
+      "added": [],
+      "changed": [],
+      "hasProposal": false,
+      "name": "regress-routine",
+      "path": "<cwd>\\.hancho\\routines\\regress-routine.json",
+      "removed": [],
+      "scope": "project",
+      "state": "ok",
+      "status": "approved",
+      "summary": ""
+    }
+  ]
+}

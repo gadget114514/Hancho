@@ -164,5 +164,50 @@
     "core": {"action": "task_close", "args": {"id": "{task_id}", "result": "{task_result}", "reason": "{task_close_reason}"}},
     "cli": {"argv": ["task", "close", "{task_id}", "--result", "{task_result}", "--reason", "{task_close_reason}"]},
     "mcp": {"tool": "task_close", "args": {"id": "{task_id}", "result": "{task_result}", "reason": "{task_close_reason}"}}
+  },
+  "task.update": {
+    "core": {"action": "task_update", "args": {"id": "{task_id}", "title": "{task_title}"}},
+    "cli": {"argv": ["task", "update", "{task_id}", "--title", "{task_title}"]},
+    "mcp": {"tool": "task_update", "args": {"id": "{task_id}", "title": "{task_title}"}}
+  },
+  "task.note": {
+    "core": {"action": "task_note", "args": {"id": "{task_id}", "text": "{note_text}"}},
+    "cli": {"argv": ["task", "note", "{task_id}", "--text", "{note_text}"]},
+    "mcp": {"tool": "task_note", "args": {"id": "{task_id}", "text": "{note_text}"}}
+  },
+  "task.reopen": {
+    "core": {"action": "task_reopen", "args": {"id": "{task_id}", "reason": "{reopen_reason}"}},
+    "cli": {"argv": ["task", "reopen", "{task_id}", "--reason", "{reopen_reason}"]},
+    "mcp": {"tool": "task_reopen", "args": {"id": "{task_id}", "reason": "{reopen_reason}"}}
+  },
+  "task.purge": {
+    "core": {"action": "task_purge", "args": {"older_than_sec": "{older_than_sec}"}},
+    "cli": {"argv": ["task", "purge", "--older-than", "{older_than_sec}"]},
+    "mcp": {"tool": "task_purge", "args": {"olderThanSec": "{older_than_sec}"}}
+  },
+  "routine.list": {
+    "core": {"action": "routine_list", "args": {}},
+    "cli": {"argv": ["routine", "list"]},
+    "mcp": {"tool": "routine_list", "args": {}}
+  },
+  "routine.save": {
+    "core": {"action": "routine_save", "args": {"name": "{routine_name}", "bt": "{bt_def}", "summary": "{routine_summary}"}},
+    "cli": {"argv": ["routine", "save", "--name", "{routine_name}", "--file", "{bt_file}"]},
+    "mcp": {"tool": "routine_save", "args": {"name": "{routine_name}", "bt": "{bt_def}", "summary": "{routine_summary}", "reason": "regression test"}}
+  },
+  "routine.show": {
+    "core": {"action": "routine_show", "args": {"name": "{routine_name}"}},
+    "cli": {"argv": ["routine", "show", "{routine_name}"]},
+    "mcp": {"tool": "routine_show", "args": {"name": "{routine_name}"}}
+  },
+  "routine.check": {
+    "core": {"action": "routine_check", "args": {"name": "{routine_name}"}},
+    "cli": {"argv": ["routine", "check", "{routine_name}"]},
+    "mcp": {"tool": "routine_check", "args": {"name": "{routine_name}"}}
+  },
+  "routine.run": {
+    "core": {"action": "routine_run", "args": {"name": "{routine_name}"}},
+    "cli": {"argv": ["routine", "run", "{routine_name}", "--wait", "--timeout-ms", "{timeout_ms}"]},
+    "mcp": {"tool": "routine_run", "args": {"name": "{routine_name}", "wait": true, "timeoutMs": "{timeout_ms}"}}
   }
 }

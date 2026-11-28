@@ -1,0 +1,24 @@
+{
+  "absorbed": [],
+  "added": [],
+  "approved": true,
+  "changed": [],
+  "definition": {
+    "cwd": "<cwd>",
+    "foreachSnapshot": [],
+    "inputs": [],
+    "inputsSnapshot": {},
+    "name": "regress-routine",
+    "notes": "",
+    "summary": ""
+  },
+  "hasProposal": false,
+  "name": "regress-routine",
+  "ok": true,
+  "path": "<cwd>\\.hancho\\routines\\regress-routine.json",
+  "removed": [],
+  "runs": [],
+  "scope": "project",
+  "state": "ok",
+  "status": "approved"
+}

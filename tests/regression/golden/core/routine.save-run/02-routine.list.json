@@ -1,0 +1,71 @@
+{
+  "ok": true,
+  "routines": [
+    {
+      "absorbed": [],
+      "added": [],
+      "changed": [],
+      "hasProposal": false,
+      "name": "build-and-smoke",
+      "path": "<repo>\\.hancho\\routines\\build-and-smoke.json",
+      "removed": [],
+      "scope": "project",
+      "state": "ok",
+      "status": "approved",
+      "summary": "Build all Release targets and run the six smoke tests in sequence."
+    },
+    {
+      "absorbed": [],
+      "added": [],
+      "changed": [],
+      "hasProposal": true,
+      "name": "regress-routine",
+      "path": "<repo>\\.hancho\\routines\\regress-routine.json",
+      "removed": [],
+      "scope": "project",
+      "state": "ok",
+      "status": "approved",
+      "summary": "regression test routine"
+    },
+    {
+      "absorbed": [
+        "tests/demo_smoke.cpp",
+        "tests/ephemeral_smoke.cpp",
+        "tests/translation_smoke.cpp",
+        "tests/win_command_smoke.cpp"
+      ],
+      "added": [],
+      "changed": [
+        "CMakeLists.txt",
+        "tests/behavior_tree_smoke.cpp",
+        "tests/behavior_tree_smoke_part2.cpp",
+        "tests/bt_debug_view_smoke.cpp",
+        "tests/bt_integration_smoke.cpp",
+        "tests/bt_integration_smoke_part2.cpp",
+        "tests/bt_ipc_smoke.cpp",
+        "tests/cli_top_smoke.cpp",
+        "tests/event_pipe_smoke.cpp",
+        "tests/gui_platform.h",
+        "tests/headless_smoke.cpp",
+        "tests/llm_stream_smoke.cpp",
+        "tests/memory_record_smoke.cpp",
+        "tests/memory_search_smoke.cpp",
+        "tests/platform_abstraction_smoke.cpp",
+        "tests/posix_core_smoke.cpp",
+        "tests/routine_smoke.cpp",
+        "tests/taskqueue_smoke.cpp",
+        "tests/triage_smoke.cpp",
+        "tests/webui_smoke.cpp",
+        "tests/worker_engines_smoke.cpp"
+      ],
+      "hasProposal": false,
+      "name": "smoke-all",
+      "path": "<repo>\\.hancho\\routines\\smoke-all.json",
+      "removed": [],
+      "scope": "project",
+      "state": "stale",
+      "status": "approved",
+      "summary": "Build all targets and run every *_smoke test"
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "id": "task.lifecycle",
+  "description": "Create a task, update its title, add a note, show it, list it, close it, then reopen it.",
+  "covers": {
+    "core": ["task_create", "task_update", "task_note", "task_show", "task_list", "task_close", "task_reopen"],
+    "cli": ["task create", "task update", "task note", "task show", "task list", "task close", "task reopen"],
+    "mcp": ["task_create", "task_update", "task_note", "task_show", "task_list", "task_close", "task_reopen"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "task_id": "task_regress-lifecycle-1",
+    "task_title": "regression lifecycle task",
+    "note_text": "this is a regression test note",
+    "task_result": "succeeded",
+    "task_close_reason": "task completed in regression test",
+    "reopen_reason": "regression test reopening task"
+  },
+  "operations": [
+    {"op": "task.create", "expect": "ok", "keep": false},
+    {"op": "task.update", "expect": "ok", "keep": false},
+    {"op": "task.note", "expect": "ok", "keep": false},
+    {"op": "task.show", "expect": "ok", "keep": true},
+    {"op": "task.list", "expect": "ok", "keep": true},
+    {"op": "task.close", "expect": "ok", "keep": false},
+    {"op": "task.reopen", "expect": "ok", "keep": false},
+    {"op": "task.show", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "createdAt", "updatedAt", "closedAt", "reopenedAt", "cursor"]
+}
