@@ -7156,9 +7156,9 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
             // hung request, a context limit, or something else on the LLM side. The dialog
             // shows what was found and offers answer / retry / wait.
             AppendMenuW(hMenu, MF_STRING, 3210,
-                        Tr(L"回答して進める...（理由を確認）",
-                           L"Answer and resume... (check the cause)",
-                           L"Responder y continuar... (ver el motivo)"));
+                        Tr(L"手動で回答...（理由を確認）",
+                           L"Answer manually... (check the cause)",
+                           L"Responder manualmente... (ver el motivo)"));
             if (!btChoices.empty()) {
                 hAnswerMenu = CreatePopupMenu();
                 for (size_t i = 0; i < btChoices.size() && i < 32; ++i) {
