@@ -919,7 +919,7 @@ static json AskDryRun(const json& bt, const std::string& cwd, std::string& outEr
                        "' nodes (it has to run unattended without a worker or escalation)";
             return;
         }
-        if (type == "job") {
+        if (type == "job" || type == "exec") {
             std::string command = AskExpandForeachTokens(node.value("command", std::string()), cwd);
             std::string chainError;
             if (!CheckChainGuard(command, chainError)) {

@@ -22,4 +22,8 @@ bool ActivateIpmsgDialog();
 // If Chat is not running yet, launches it and waits briefly.
 bool SendDraftToIpmsgDialog(const std::wstring& text);
 
+// Selects and highlights the given received message in the Chat window,
+// showing its body and attachment list. Waits briefly for a newly opened window.
+bool FocusIpmsgMessage(uint64_t messageId);
+
 } // namespace pc

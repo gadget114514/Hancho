@@ -134,7 +134,6 @@ constexpr ULONGLONG kEndBlinkHalfPeriodMs = 400;  // on/off toggle period of the
 constexpr int kDefaultEndBlinkSec = 5;
 constexpr UINT TRAY_ICON_ID           = 1;
 constexpr int  APP_ICON_RESOURCE_ID   = 1;
-constexpr int  TRAY_ICON_RESOURCE_ID  = 3;
 
 static HICON LoadAppIcon() {
     HICON hIcon = static_cast<HICON>(LoadImageW(
@@ -151,13 +150,9 @@ static HICON LoadAppSmallIcon() {
     return hIcon ? hIcon : LoadIconW(nullptr, IDI_APPLICATION);
 }
 
-// The notification area keeps the classic icon; only the window/exe icon changes.
+// The notification area uses the same icon as the app (window/exe), at small size.
 static HICON LoadTrayIcon() {
-    HICON hIcon = static_cast<HICON>(LoadImageW(
-        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(TRAY_ICON_RESOURCE_ID),
-        IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
-        LR_SHARED));
-    return hIcon ? hIcon : LoadAppSmallIcon();
+    return LoadAppSmallIcon();
 }
 
 enum class UiLanguage { Japanese, English, Spanish };
@@ -985,6 +980,8 @@ struct DashboardState {
     uint64_t lastChatPollTickMs = 0;
     bool chatBaselineDone = false;   // older Chat messages are never announced
     uint64_t chatNotifiedMaxId = 0;  // newest incoming Chat message id already handled
+    bool lastBalloonWasChat = false; // clicking the tray balloon opens Chat
+    uint64_t chatBalloonMessageId = 0; // message to select when that balloon is clicked
     // Signatures already popped up. Automatic hints skip them so a second divergence, failure or
     // contention surfaces while the first one is still in the list. Capped; see EvaluateSupervisorHint.
     std::unordered_set<std::string> shownHintSignatures;
@@ -1510,6 +1507,8 @@ static void NotifyNewChatMessages(DashboardState* st) {
         }
         if (body.empty()) body = Tr(L"新着メッセージ", L"New message", L"Nuevo mensaje");
 
+        st->lastBalloonWasChat = true;
+        st->chatBalloonMessageId = id;
         gui_platform::GetGuiPlatform()->TrayShowBalloon(
             st->nid, L"Hancho Chat - " + peer.substr(0, 40), body.substr(0, 200), false);
     }
@@ -9158,6 +9157,7 @@ static void RefreshDashboardData(DashboardState* st) {
             st->memoryNearLimit = true;
             st->memoryWarningText = Utf8ToWide(mStats.warning);
             if (st->trayAdded && !st->memoryTrayWarned) {
+                st->lastBalloonWasChat = false;
                 gui_platform::GetGuiPlatform()->TrayShowBalloon(st->nid, L"Hancho Memory", st->memoryWarningText, true);
                 st->memoryTrayWarned = true;
             }
@@ -9224,6 +9224,7 @@ static void RefreshDashboardData(DashboardState* st) {
             st->memoryNearLimit = true;
             st->memoryWarningText = Utf8ToWide(mStats.warning);
             if (st->trayAdded && !st->memoryTrayWarned) {
+                st->lastBalloonWasChat = false;
                 gui_platform::GetGuiPlatform()->TrayShowBalloon(st->nid, L"Hancho Memory", st->memoryWarningText, true);
                 st->memoryTrayWarned = true;
             }
@@ -16217,6 +16218,7 @@ static void SyncTermSessionNotifications(DashboardState* st) {
         for (const auto& entry : current) {
             if (st->knownTermSessions.find(entry.first) != st->knownTermSessions.end()) continue;
             WriteAuditLog("TERM_SESSION_NOTIFY", std::string("connected: ") + WideToUtf8(entry.second));
+            st->lastBalloonWasChat = false;
             gui_platform::GetGuiPlatform()->TrayShowBalloon(
                 st->nid, TermSessionBalloonTitle(current.size()),
                 Tr(L"ターミナルが接続しました: ", L"Terminal connected: ", L"Terminal conectada: ") +
@@ -16226,6 +16228,7 @@ static void SyncTermSessionNotifications(DashboardState* st) {
         for (const auto& entry : st->knownTermSessions) {
             if (current.find(entry.first) != current.end()) continue;
             WriteAuditLog("TERM_SESSION_NOTIFY", std::string("disconnected: ") + WideToUtf8(entry.second));
+            st->lastBalloonWasChat = false;
             gui_platform::GetGuiPlatform()->TrayShowBalloon(
                 st->nid, TermSessionBalloonTitle(current.size()),
                 Tr(L"ターミナルが切断しました: ", L"Terminal disconnected: ", L"Terminal desconectada: ") +
@@ -25200,6 +25203,15 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
             } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
                 ShowTrayContextMenu(st);
+            } else if (ev == NIN_BALLOONUSERCLICK) {
+                const bool chatBalloon = st->lastBalloonWasChat;
+                const uint64_t messageId = st->chatBalloonMessageId;
+                st->lastBalloonWasChat = false;
+                st->chatBalloonMessageId = 0;
+                if (chatBalloon) {
+                    LaunchIpmsgDialog();
+                    FocusIpmsgMessage(messageId);
+                }
             }
             return 0;
         }

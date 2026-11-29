@@ -11,7 +11,9 @@
 
 #include <commctrl.h>
 #include <commdlg.h>
+#include <ole2.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <uxtheme.h>
 #include <windowsx.h>
 
@@ -281,6 +283,9 @@ enum ControlId : int {
     IDC_SET_STATUS = 2158,
     IDC_SET_WARNING = 2159,
     IDC_SET_SKIP_PERMISSIONS = 2162,
+    IDC_SET_DOWNLOAD_LABEL = 2163,
+    IDC_SET_DOWNLOAD = 2164,
+    IDC_BTN_BROWSE_DOWNLOAD = 2165,
 };
 
 struct DialogState {
@@ -331,6 +336,9 @@ struct DialogState {
     HWND setGroup = nullptr;
     HWND setHostsLabel = nullptr;
     HWND setHosts = nullptr;
+    HWND setDownloadLabel = nullptr;
+    HWND setDownload = nullptr;
+    HWND btnBrowseDownload = nullptr;
     HWND setHandlerEnabled = nullptr;
     HWND setEngineLabel = nullptr;
     HWND setEngine = nullptr;
@@ -354,6 +362,9 @@ struct DialogState {
     std::vector<nlohmann::json> messagesJson;
     nlohmann::json selectedMessage;
     std::vector<std::string> attachFiles;
+    bool fileDragPending = false;
+    POINT fileDragPt = {};
+    int fileDragRow = -1;
     uint64_t lastVersion = 0;
     bool haveVersion = false;
     bool running = false;
@@ -366,6 +377,7 @@ struct DialogState {
     bool replyActive = false;
     bool peerRefreshActive = false;    // suppress selection events while rebuilding the host list
     bool messageRefreshActive = false; // suppress reply mode while restoring the message selection
+    uint64_t focusMessageId = 0;       // select this message when the list is (re)loaded
     std::string replyPeerKey;
     std::wstring replyLabel;
     uint64_t replyToId = 0;
@@ -387,6 +399,7 @@ struct DialogState {
 
 DialogState* g_state = nullptr;
 UINT g_showMessage = 0;
+bool g_dragOleReady = false;
 
 int S(int value) {
     const UINT dpi = g_state ? g_state->dpi : 96;
@@ -991,6 +1004,12 @@ void LayoutSettings(DialogState* st, const RECT& pr) {
     y += S(30);
     Place(st->setHostsLabel, x, y + S(3), S(70), S(20));
     Place(st->setHosts, x + S(76), y, (std::max)(S(200), w - S(80)), S(24));
+    y += S(30);
+    Place(st->setDownloadLabel, x, y + S(3), S(70), S(20));
+    const int browseX = pr.right - S(96);
+    Place(st->setDownload, x + S(76), y,
+          (std::max)(S(120), browseX - x - S(84)), S(24));
+    Place(st->btnBrowseDownload, browseX, y, S(94), S(24));
     y += S(40);
 
     Place(st->setHandlerEnabled, x, y, S(360), S(24));
@@ -1252,6 +1271,23 @@ void SelectMessage(DialogState* st, int idx) {
     UpdateReplyDetailVisibility(st);
 }
 
+bool FocusMessageById(DialogState* st, uint64_t id) {
+    if (!st || !id || !st->messages) return false;
+    for (size_t i = 0; i < st->messagesJson.size(); ++i) {
+        if (st->messagesJson[i].value("id", 0ULL) != id) continue;
+        ListView_SetItemState(st->messages, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        st->messageRefreshActive = true;
+        SelectRowByData(st->messages, static_cast<LPARAM>(i));
+        SelectMessage(st, static_cast<int>(i));
+        st->messageRefreshActive = false;
+        ShowPage(st, 0);
+        ShowMainWindow(st);
+        SetFocus(st->messages);
+        return true;
+    }
+    return false;
+}
+
 void LoadMessages(DialogState* st) {
     if (!st) return;
     nlohmann::json req = {
@@ -1307,6 +1343,9 @@ void LoadMessages(DialogState* st) {
         st->messageRefreshActive = false;
     } else {
         ClearMessageDetail(st);
+    }
+    if (st->focusMessageId && FocusMessageById(st, st->focusMessageId)) {
+        st->focusMessageId = 0;
     }
 }
 
@@ -1579,6 +1618,268 @@ void DoOpenDownloadFolder(DialogState* st) {
 }
 
 // ---------------------------------------------------------------------------
+// Drag and drop
+// ---------------------------------------------------------------------------
+
+void AddAttachmentPaths(DialogState* st, const std::vector<std::wstring>& paths) {
+    if (!st || paths.empty()) return;
+    for (const auto& path : paths) {
+        std::string utf8 = WideToUtf8(path);
+        if (utf8.empty()) continue;
+        if (std::find(st->attachFiles.begin(), st->attachFiles.end(), utf8) ==
+            st->attachFiles.end()) {
+            st->attachFiles.push_back(utf8);
+        }
+    }
+    RefreshAttachList(st);
+}
+
+LRESULT CALLBACK AttachListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                UINT_PTR, DWORD_PTR) {
+    if (msg == WM_DROPFILES) {
+        HDROP drop = reinterpret_cast<HDROP>(wParam);
+        std::vector<std::wstring> paths;
+        UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count; ++i) {
+            UINT len = DragQueryFileW(drop, i, nullptr, 0);
+            if (!len) continue;
+            std::wstring path(len + 1, L'\0');
+            DragQueryFileW(drop, i, &path[0], len + 1);
+            path.resize(len);
+            DWORD attr = GetFileAttributesW(path.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            paths.push_back(path);
+        }
+        DragFinish(drop);
+        if (g_state) AddAttachmentPaths(g_state, paths);
+        return 0;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+class ChatFileEnumFormatEtc : public IEnumFORMATETC {
+public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IEnumFORMATETC) {
+            *ppv = static_cast<IEnumFORMATETC*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG remaining = --ref_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    STDMETHODIMP Next(ULONG celt, FORMATETC* rgelt, ULONG* pceltFetched) override {
+        if (pceltFetched) *pceltFetched = 0;
+        if (!rgelt || !celt || pos_) return S_FALSE;
+        rgelt[0] = {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        if (pceltFetched) *pceltFetched = 1;
+        pos_ = 1;
+        return S_OK;
+    }
+    STDMETHODIMP Skip(ULONG celt) override {
+        if (celt > 1 - pos_) {
+            pos_ = 1;
+            return S_FALSE;
+        }
+        pos_ += celt;
+        return S_OK;
+    }
+    STDMETHODIMP Reset() override {
+        pos_ = 0;
+        return S_OK;
+    }
+    STDMETHODIMP Clone(IEnumFORMATETC** ppEnum) override {
+        if (!ppEnum) return E_POINTER;
+        *ppEnum = new ChatFileEnumFormatEtc();
+        return S_OK;
+    }
+
+private:
+    ULONG ref_ = 1;
+    ULONG pos_ = 0;
+};
+
+class ChatFileDataObject : public IDataObject {
+public:
+    explicit ChatFileDataObject(HGLOBAL drop) : drop_(drop) {}
+    ~ChatFileDataObject() {
+        if (drop_) GlobalFree(drop_);
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDataObject) {
+            *ppv = static_cast<IDataObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG remaining = --ref_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+
+    STDMETHODIMP GetData(FORMATETC* pfe, STGMEDIUM* pmed) override {
+        if (!pfe || !pmed) return E_POINTER;
+        if (pfe->cfFormat != CF_HDROP || !(pfe->tymed & TYMED_HGLOBAL) ||
+            pfe->dwAspect != DVASPECT_CONTENT || pfe->lindex != -1) {
+            return DV_E_FORMATETC;
+        }
+        HGLOBAL copy = reinterpret_cast<HGLOBAL>(
+            OleDuplicateData(drop_, CF_HDROP, GMEM_MOVEABLE));
+        if (!copy) return E_OUTOFMEMORY;
+        pmed->tymed = TYMED_HGLOBAL;
+        pmed->hGlobal = copy;
+        pmed->pUnkForRelease = nullptr;
+        return S_OK;
+    }
+    STDMETHODIMP GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
+    STDMETHODIMP QueryGetData(FORMATETC* pfe) override {
+        if (!pfe) return E_POINTER;
+        if (pfe->cfFormat == CF_HDROP && (pfe->tymed & TYMED_HGLOBAL) &&
+            pfe->dwAspect == DVASPECT_CONTENT && pfe->lindex == -1) {
+            return S_OK;
+        }
+        return S_FALSE;
+    }
+    STDMETHODIMP GetCanonicalFormatEtc(FORMATETC* pfeIn, FORMATETC* pfeOut) override {
+        if (!pfeIn || !pfeOut) return E_POINTER;
+        *pfeOut = *pfeIn;
+        return DATA_S_SAMEFORMATETC;
+    }
+    STDMETHODIMP SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
+    STDMETHODIMP EnumFormatEtc(DWORD dir, IEnumFORMATETC** ppEnum) override {
+        if (!ppEnum) return E_POINTER;
+        *ppEnum = nullptr;
+        if (dir != DATADIR_GET) return E_NOTIMPL;
+        *ppEnum = new ChatFileEnumFormatEtc();
+        return S_OK;
+    }
+    STDMETHODIMP DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override {
+        return OLE_E_ADVISENOTSUPPORTED;
+    }
+    STDMETHODIMP DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+    STDMETHODIMP EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
+
+private:
+    ULONG ref_ = 1;
+    HGLOBAL drop_ = nullptr;
+};
+
+class ChatFileDropSource : public IDropSource {
+public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropSource) {
+            *ppv = static_cast<IDropSource*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG remaining = --ref_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    STDMETHODIMP QueryContinueDrag(BOOL fEscapePressed, DWORD grfKeyState) override {
+        if (fEscapePressed) return DRAGDROP_S_CANCEL;
+        if (!(grfKeyState & MK_LBUTTON)) return DRAGDROP_S_DROP;
+        return S_OK;
+    }
+    STDMETHODIMP GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+
+private:
+    ULONG ref_ = 1;
+};
+
+HGLOBAL MakeFileDrop(const std::wstring& path) {
+    SIZE_T bytes = (path.size() + 1) * sizeof(wchar_t);
+    HGLOBAL drop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT,
+                               sizeof(DROPFILES) + bytes + sizeof(wchar_t));
+    if (!drop) return nullptr;
+    auto* files = static_cast<DROPFILES*>(GlobalLock(drop));
+    if (!files) {
+        GlobalFree(drop);
+        return nullptr;
+    }
+    files->pFiles = sizeof(DROPFILES);
+    files->fWide = TRUE;
+    CopyMemory(reinterpret_cast<BYTE*>(files) + sizeof(DROPFILES), path.c_str(), bytes);
+    GlobalUnlock(drop);
+    return drop;
+}
+
+void StartReceivedFileDrag(DialogState* st, int row) {
+    if (!st || !g_dragOleReady || row < 0) return;
+    auto it = st->selectedMessage.find("files");
+    if (it == st->selectedMessage.end() || !it->is_array() ||
+        static_cast<size_t>(row) >= it->size()) {
+        return;
+    }
+    std::wstring path = Utf8ToWide(
+        (*it)[static_cast<size_t>(row)].value("path", std::string()));
+    if (path.empty()) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    HGLOBAL drop = MakeFileDrop(path);
+    if (!drop) return;
+    auto data = new ChatFileDataObject(drop);
+    auto source = new ChatFileDropSource();
+    DWORD effect = 0;
+    DoDragDrop(data, source, DROPEFFECT_COPY, &effect);
+    source->Release();
+    data->Release();
+}
+
+LRESULT CALLBACK ReceivedFilesProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                   UINT_PTR, DWORD_PTR) {
+    DialogState* st = g_state;
+    if (st) {
+        if (msg == WM_LBUTTONDOWN) {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            LVHITTESTINFO hit = {};
+            hit.pt = pt;
+            int row = ListView_HitTest(hwnd, &hit);
+            st->fileDragPt = pt;
+            st->fileDragRow = (row >= 0 && (hit.flags & LVHT_ONITEM)) ? row : -1;
+            st->fileDragPending = st->fileDragRow >= 0;
+        } else if (msg == WM_MOUSEMOVE && st->fileDragPending && (wParam & MK_LBUTTON)) {
+            int dx = GET_X_LPARAM(lParam) - st->fileDragPt.x;
+            int dy = GET_Y_LPARAM(lParam) - st->fileDragPt.y;
+            int threshold = (std::max)(1, GetSystemMetrics(SM_CXDRAG));
+            if (dx * dx + dy * dy >= threshold * threshold) {
+                st->fileDragPending = false;
+                StartReceivedFileDrag(st, st->fileDragRow);
+                return 0;
+            }
+        } else if (msg == WM_LBUTTONUP || msg == WM_CANCELMODE) {
+            st->fileDragPending = false;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+// ---------------------------------------------------------------------------
 // Log
 // ---------------------------------------------------------------------------
 
@@ -1714,6 +2015,7 @@ void LoadSettings(DialogState* st) {
         }
     }
     SetTextUtf8(st->setHosts, hosts);
+    SetTextUtf8(st->setDownload, chat.value("download_dir", std::string()));
 
     nlohmann::json handler = nlohmann::json::object();
     if (chat.contains("handler") && chat["handler"].is_object()) handler = chat["handler"];
@@ -1780,6 +2082,39 @@ std::vector<std::string> SplitCsv(const std::string& text) {
     return out;
 }
 
+int CALLBACK BrowseDownloadProc(HWND hwnd, UINT msg, LPARAM, LPARAM lpData) {
+    if (msg == BFFM_INITIALIZED) {
+        const wchar_t* initial = reinterpret_cast<const wchar_t*>(lpData);
+        if (initial && *initial) {
+            SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, reinterpret_cast<LPARAM>(initial));
+        }
+    }
+    return 0;
+}
+
+void DoBrowseDownloadFolder(DialogState* st) {
+    if (!st) return;
+    std::wstring initial = Utf8ToWide(GetTextUtf8(st->setDownload));
+    if (initial.empty()) initial = Utf8ToWide(st->downloadDir);
+    wchar_t display[MAX_PATH] = {};
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = st->hwnd;
+    bi.pszDisplayName = display;
+    bi.lpszTitle = T(L"受信ファイルの保存先フォルダーを選択",
+                     L"Choose the folder where received files are saved",
+                     L"Elige la carpeta donde se guardan los archivos recibidos");
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    bi.lpfn = BrowseDownloadProc;
+    bi.lParam = reinterpret_cast<LPARAM>(initial.c_str());
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t chosen[MAX_PATH] = {};
+    if (SHGetPathFromIDListW(pidl, chosen)) {
+        SetTextUtf8(st->setDownload, WideToUtf8(chosen));
+    }
+    CoTaskMemFree(pidl);
+}
+
 void DoApplySettings(DialogState* st) {
     if (!st) return;
     std::string portText = Trim(GetTextUtf8(st->setPort));
@@ -1814,6 +2149,7 @@ void DoApplySettings(DialogState* st) {
     for (const auto& host : SplitCsv(GetTextUtf8(st->setHosts))) {
         chat["hosts"].push_back(host);
     }
+    chat["download_dir"] = Trim(GetTextUtf8(st->setDownload));
     nlohmann::json handler = nlohmann::json::object();
     if (chat.contains("handler") && chat["handler"].is_object()) handler = chat["handler"];
     handler["enabled"] = GetCheck(st->setHandlerEnabled);
@@ -1956,11 +2292,16 @@ void CreateChatControls(DialogState* st) {
                                 T(L"受信添付ファイル", L"RECEIVED ATTACHMENTS", L"ADJUNTOS RECIBIDOS"));
     st->files = MakeList(hwnd, IDC_FILES);
     ListView_SetExtendedListViewStyle(st->files, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    SetWindowSubclass(st->files, ReceivedFilesProc, 1, 0);
     AddColumn(st->files, 0, T(L"名前", L"Name", L"Nombre"), S(200));
     AddColumn(st->files, 1, T(L"サイズ", L"Size", L"Tamaño"), S(90));
     AddColumn(st->files, 2, T(L"状態", L"Status", L"Estado"), S(90));
     AddColumn(st->files, 3, T(L"進捗", L"Progress", L"Progreso"), S(160));
     AddColumn(st->files, 4, T(L"パス", L"Path", L"Ruta"), S(240));
+    AddControlHelp(hwnd, st->files,
+        T(L"保存済みのファイルをここからドラッグして、他のアプリや送信添付一覧に渡せます。",
+          L"Drag a downloaded file from here to another app or to the outgoing attachment list.",
+          L"Arrastra un archivo descargado a otra aplicación o a la lista de adjuntos de envío."));
     st->btnDownload = MakeButton(hwnd, IDC_BTN_DOWNLOAD,
                                  T(L"ダウンロード", L"Download", L"Descargar"));
     AddControlHelp(hwnd, st->btnDownload,
@@ -1986,9 +2327,9 @@ void CreateChatControls(DialogState* st) {
     st->btnAttach = MakeButton(hwnd, IDC_BTN_ATTACH,
                                T(L"添付...", L"Attach...", L"Adjuntar..."));
     AddControlHelp(hwnd, st->btnAttach,
-        T(L"送信メッセージに添付するファイルを選びます。\n選択したファイルは下の添付一覧に追加されます。",
-          L"Chooses files to attach to the outgoing message.\nThey are added to the attachment list below.",
-          L"Elige archivos para adjuntar al mensaje.\nSe añaden a la lista de adjuntos inferior."));
+        T(L"送信メッセージに添付するファイルを選びます。\n下の添付一覧にファイルをドラッグ&ドロップしても追加できます。",
+          L"Chooses files to attach to the outgoing message.\nYou can also drop files onto the list below, or drag them from the received attachments.",
+          L"Elige archivos para adjuntar al mensaje.\nTambién puedes soltar archivos en la lista inferior o arrastrarlos desde los adjuntos recibidos."));
     st->btnRemoveAttach = MakeButton(hwnd, IDC_BTN_REMOVE_ATTACH,
                                      T(L"削除", L"Remove", L"Quitar"));
     AddControlHelp(hwnd, st->btnRemoveAttach,
@@ -2000,7 +2341,13 @@ void CreateChatControls(DialogState* st) {
                                      LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
                                      0, 0, 10, 10, hwnd,
                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ATTACH_LIST)),
-                                     GetModuleHandleW(nullptr), nullptr);
+                                      GetModuleHandleW(nullptr), nullptr);
+    SetWindowSubclass(st->attachList, AttachListProc, 1, 0);
+    DragAcceptFiles(st->attachList, TRUE);
+    AddControlHelp(hwnd, st->attachList,
+        T(L"エクスプローラーや受信添付一覧からファイルをドロップすると送信対象に追加されます。",
+          L"Drop files here from Explorer or the received attachments to add them to the outgoing message.",
+          L"Suelta aquí archivos del Explorador o de los adjuntos recibidos para añadirlos al mensaje."));
     st->composeText = MakeEdit(hwnd, IDC_COMPOSE_TEXT,
                                ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL);
     SetWindowSubclass(st->composeText, ComposeEditProc, 1, 0);
@@ -2085,6 +2432,19 @@ void CreateSettingsControls(DialogState* st) {
     st->setHostsLabel = MakeStatic(hwnd, IDC_SET_HOSTS_LABEL,
                                    T(L"ホスト (csv)", L"Hosts (csv)", L"Equipos (csv)"));
     st->setHosts = MakeEdit(hwnd, IDC_SET_HOSTS, ES_AUTOHSCROLL);
+    st->setDownloadLabel = MakeStatic(hwnd, IDC_SET_DOWNLOAD_LABEL,
+                                      T(L"保存先フォルダ", L"Download folder", L"Carpeta de descargas"));
+    st->setDownload = MakeEdit(hwnd, IDC_SET_DOWNLOAD, ES_AUTOHSCROLL);
+    SendMessageW(st->setDownload, EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(T(L"空欄なら <データディレクトリ>\\chat\\files",
+                                            L"Empty = <data dir>\\chat\\files",
+                                            L"Vacío = <directorio de datos>\\chat\\files")));
+    st->btnBrowseDownload = MakeButton(hwnd, IDC_BTN_BROWSE_DOWNLOAD,
+                                       T(L"参照...", L"Browse...", L"Examinar..."));
+    AddControlHelp(hwnd, st->setDownload,
+        T(L"受信ファイルを保存するフォルダー。\n空欄なら <データディレクトリ>\\chat\\files に保存します。",
+          L"Folder where received files are saved.\nLeave empty to use <data dir>\\chat\\files.",
+          L"Carpeta donde se guardan los archivos recibidos.\nDéjala vacía para usar <dir de datos>\\chat\\files."));
     st->setHandlerEnabled = MakeCheck(hwnd, IDC_SET_HANDLER_ENABLED,
                                       T(L"LLM ハンドラを有効にする",
                                         L"Enable LLM handler", L"Activar manejador LLM"));
@@ -2132,7 +2492,9 @@ void CreateSettingsControls(DialogState* st) {
 
     st->pageSettings = {st->setEnabled, st->setPortLabel, st->setPort,
                         st->setNickLabel, st->setNick, st->setGroupLabel, st->setGroup,
-                        st->setHostsLabel, st->setHosts, st->setHandlerEnabled,
+                        st->setHostsLabel, st->setHosts,
+                        st->setDownloadLabel, st->setDownload, st->btnBrowseDownload,
+                        st->setHandlerEnabled,
                         st->setEngineLabel, st->setEngine, st->setModelLabel, st->setModel,
                         st->setAgentLabel, st->setAgent, st->setAutoReply,
                         st->setSkipPermissions,
@@ -2471,6 +2833,9 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     OpenFolder(dir);
                     break;
                 }
+                case IDC_BTN_BROWSE_DOWNLOAD:
+                    DoBrowseDownloadFolder(st);
+                    break;
                 case IDC_BTN_APPLY:
                     DoApplySettings(st);
                     break;
@@ -2618,6 +2983,19 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
                 return TRUE;
             }
+            if (cds && cds->dwData == 2 && cds->lpData && cds->cbData >= sizeof(uint64_t)) {
+                uint64_t id = 0;
+                CopyMemory(&id, cds->lpData, sizeof(id));
+                st->focusMessageId = id;
+                if (!FocusMessageById(st, id)) {
+                    LoadMessages(st);
+                    if (FocusMessageById(st, id)) st->focusMessageId = 0;
+                } else {
+                    st->focusMessageId = 0;
+                }
+                ShowMainWindow(st);
+                return TRUE;
+            }
             return FALSE;
         }
         case WM_CLOSE:
@@ -2716,6 +3094,22 @@ bool SendDraftToIpmsgDialog(const std::wstring& text) {
     return true;
 }
 
+bool FocusIpmsgMessage(uint64_t messageId) {
+    if (!messageId) return false;
+    HWND h = FindExistingDialog();
+    for (int i = 0; i < 30 && !h; ++i) {
+        Sleep(100);
+        h = FindExistingDialog();
+    }
+    if (!h) return false;
+    COPYDATASTRUCT cds = {};
+    cds.dwData = 2;
+    cds.cbData = sizeof(messageId);
+    cds.lpData = &messageId;
+    SendMessageW(h, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds));
+    return true;
+}
+
 int RunIpmsgDialog() {
     SetProcessDPIAware();
 
@@ -2738,6 +3132,7 @@ int RunIpmsgDialog() {
         CloseHandle(mutex);
         return 0;
     }
+    g_dragOleReady = SUCCEEDED(OleInitialize(nullptr));
 
     DialogState st;
     st.mutex = mutex;
@@ -2764,6 +3159,8 @@ int RunIpmsgDialog() {
                                 nullptr, nullptr, st.inst, &st);
     if (!hwnd) {
         g_state = nullptr;
+        if (g_dragOleReady) OleUninitialize();
+        g_dragOleReady = false;
         if (mutex) CloseHandle(mutex);
         return 1;
     }
@@ -2793,6 +3190,8 @@ int RunIpmsgDialog() {
         }
     }
 
+    if (g_dragOleReady) OleUninitialize();
+    g_dragOleReady = false;
     g_state = nullptr;
     if (mutex) CloseHandle(mutex);
     return static_cast<int>(msg.wParam);
