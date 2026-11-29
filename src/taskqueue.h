@@ -42,6 +42,7 @@ enum class TaskQueueState {
     Closed = 6,
     TakenOver = 7,
     WaitingForPermit = 8, // 091-7: stopped until the user approves an auto-requested permit
+    WaitingForUser = 9,   // permit approve failed (tool error): a human must approve or answer
 };
 
 std::string TaskQueueStateToString(TaskQueueState state);
@@ -737,7 +738,7 @@ struct TaskQueueRunJob {
 
     bool Unfinished() const {
         return state.empty() || state == "pending" || state == "running" ||
-               state == "waitingForPermit";
+               state == "waitingForPermit" || state == "waitingForUser";
     }
     bool Cancelled() const {
         return state == "cancelled" || (interrupted && state != "failed" && state != "succeeded");

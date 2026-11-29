@@ -136,7 +136,7 @@ inline bool DefaultTaskExpanded(const std::string& taskState) {
 
 inline bool IsActiveTaskState(const std::string& state) {
     return state == "running" || state == "pending" || state == "waiting" ||
-           state == "planned" || state == "waitingForPermit" || (state == "waitingForLlm" || state == "waitingForUser") ||
+           state == "planned" || (state == "waitingForPermit" || state == "waitingForUser") || (state == "waitingForLlm" || state == "waitingForUser") ||
            state == "paused" || state == "idle" || state == "open" || state == "takenOver";
 }
 
@@ -212,7 +212,7 @@ inline std::string ComputeImplicitTaskState(const std::vector<nlohmann::json>& j
         if (!supBy.empty() && byIds.count(supBy)) continue;
         const std::string st = j.value("state", std::string());
         if (st == "pending" || st == "waiting" || st == "running" || st == "planned" ||
-            st == "waitingForPermit" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") {
+            (st == "waitingForPermit" || st == "waitingForUser") || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") {
             anyRunning = true;
         } else if (st == "takenOver") {
             std::string res;
@@ -821,7 +821,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             auto checkActiveJob = [&](const nlohmann::json& jobObj) {
                 if (!jobObj.is_object()) return;
                 const std::string st = jobObj.value("state", std::string());
-                if (st == "running" || st == "waitingForPermit" || (st == "waitingForLlm" || st == "waitingForUser")) {
+                if (st == "running" || (st == "waitingForPermit" || st == "waitingForUser") || (st == "waitingForLlm" || st == "waitingForUser")) {
                     std::string jid = jobObj.value("id", std::string());
                     std::string sum = jobObj.value("summary", std::string());
                     if (!sum.empty()) {

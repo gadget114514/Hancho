@@ -8069,7 +8069,8 @@ static std::wstring TaskStateLabelWide(const std::string& state) {
     if (state == "waiting") return Tr(L"依存待ち", L"Waiting", L"En espera");
     if (state == "open") return Tr(L"オープン", L"Open", L"Abierta");
     if (state == "running") return Tr(L"実行中", L"Running", L"En curso");
-    if ((state == "waitingForLlm" || state == "waitingForUser")) return Tr(L"LLM待ち", L"Waiting for LLM", L"Esperando LLM");
+    if (state == "waitingForLlm") return Tr(L"LLM待ち", L"Waiting for LLM", L"Esperando LLM");
+    if (state == "waitingForUser") return Tr(L"ユーザー待ち", L"Waiting for you", L"Esperando usuario");
     if (state == "paused") return Tr(L"一時停止", L"Paused", L"Pausada");
     if (state == "failed") return Tr(L"失敗", L"Failed", L"Fallida");
     if (state == "cancelled") return Tr(L"中断", L"Cancelled", L"Cancelada");
