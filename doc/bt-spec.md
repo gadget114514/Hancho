@@ -128,7 +128,13 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 
 ### 4.3 escalate
 
-`escalate` だけが supervisor の判断を待つ。デフォルトの `timeoutSec` は 1200 だが、テンプレートでは 600 を明示している。期限切れ時は `expect` に `stop` があれば自動で `stop` を回答し、無ければ `escalationTimeout` で失敗する。
+`escalate` だけが判断を待つ。待つ相手は `responder` で決まる。
+- `responder` 未指定、または `"llm"`: 状態は `waitingForLlm`。supervisor LLM が `bt resume` で回答する。
+- `responder: "user"`: 状態は `waitingForUser`。LLM が人の判断が必要と指定した枝だけがこの状態になる。人が承認または回答して再開する。
+- どちらの状態でも、人はダッシュボードの「手動で回答」からいつでも割り込める。
+- 不明な値は読み込みエラーになる。
+
+既定の `timeoutSec` は 1200 だが、テンプレートでは 600 を明示している。期限切れ時は `expect` に `stop` があれば自動で `stop` を回答し、無ければ `escalationTimeout` で失敗する。
 
 判断パケットには `intent` / `question` / `guidance` / `expect` / 実行経路 / `include` で指定したログ末尾・失敗診断・変数・ファイルが入る。`bt resume --answer <a> --rationale "..."` で回答する。`takeover` は常に合法。`include` は必要最小限にする。
 
@@ -150,7 +156,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 ## 5. 実行と状態
 
 - `bt start --file <json> | --bt <json> [--paused true] [--task <id>]` で登録・開始。
-- `bt wait --id <id>` は完了または `waitingForLlm`（escalate）で返る。
+- `bt wait --id <id>` は完了、または `waitingForLlm` / `waitingForUser`（escalate）で返る。
 - `bt get` は `pendingEstimateSec` と `plannedTasks` を返す。未開始ノードは provisional `planned` 行としてダッシュボード / CLI / Web UI に出る。
 - `bt retry --from <node>`、`bt resume`、`bt cancel`、`bt pause` で制御する。
 - 状態ファイル: `<data-dir>/behaviortrees/<btId>.json`。イベント: `<logs>/bt-<btId>.events.jsonl`。
@@ -168,3 +174,9 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 - BT 定義から `supersedes` を指定するフィールドは無い。direction 間の系譜は `direction redo` 等で表現する。
 - direction を `sequence` / `selector` のような composite として定義する機能は未実装。子 direction の状態集約と実行制御を追加する必要がある。
 - escalated の代理回答は `consult` リストに依存し、承認済み候補が無い場合は実装既定のエンジンを使う。
+
+### 4.4 permit 承認の待ち（waitingForPermit）
+
+権限拒否で自動申請された permit の承認を待つ job は `waitingForPermit`。LLM は `permit_approve` を必ず試す。承認ツールがエラーを返した時点で、その permit に `approveError` が記録され、対応する job は `waitingForUser` になる。人が承認すると、従来どおり job は再開する。`permit_approve` が成功すると `approveError` は消える。
+
+- 「失敗」はツールのエラーだけを指す。LLM が承認しないと判断しただけでは失敗にならない。

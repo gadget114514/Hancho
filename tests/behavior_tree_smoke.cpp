@@ -2132,6 +2132,29 @@ int main() {
         bt.OnTimer(3000);
         Check(bt.NodeState("gate") == "succeeded" && bt.GetVar("gate.answer") == "stop",
               "no-hang: escalation timeout defaults to stop instead of hanging/failing");
+        // escalate "responder": "user" waits for a human (waitingForUser); default and "llm" wait for the LLM.
+        {
+            const std::string userDef = R"({"id":"responder-user","root":{"type":"escalate","id":"gate","question":"Q?","responder":"user"}})";
+            const std::string llmDef = R"({"id":"responder-llm","root":{"type":"escalate","id":"gate","question":"Q?","responder":"llm"}})";
+            const std::string badDef = R"({"id":"responder-bad","root":{"type":"escalate","id":"gate","question":"Q?","responder":"robot"}})";
+            FakeJobRunner runnerU;
+            BehaviorTree btU;
+            std::string respErr;
+            Check(btU.LoadDefinition(userDef, &catalog, respErr), "responder: load user BT: " + respErr);
+            btU.SetJobRunner(&runnerU);
+            btU.Start(1000);
+            Check(btU.State() == "waitingForUser", "responder: user escalate waits for a human");
+            FakeJobRunner runnerL;
+            BehaviorTree btL;
+            Check(btL.LoadDefinition(llmDef, &catalog, respErr), "responder: load llm BT: " + respErr);
+            btL.SetJobRunner(&runnerL);
+            btL.Start(1000);
+            Check(btL.State() == "waitingForLlm", "responder: llm escalate waits for the LLM");
+            BehaviorTree btBad;
+            std::string badErr;
+            Check(!btBad.LoadDefinition(badDef, &catalog, badErr) && badErr.find("responder") != std::string::npos,
+                  "responder: unknown responder is rejected: " + badErr);
+        }
         Check(bt.State() == "succeeded", "no-hang: tree completes after default stop");
         bool sawTimeout = false;
         for (const auto& ev : bt.Events()) if (ev.type == "escalationTimeout") sawTimeout = true;

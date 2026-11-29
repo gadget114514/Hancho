@@ -341,14 +341,23 @@ int main() {
 
         r = permit::Approve(path, id, "", "chat");
         Check(!r.ok, "empty --user-said is rejected for permits");
+        r = permit::RecordApproveError(path, id, "--user-said must quote the user's words", "chat");
+        std::string errText;
+        permit::Config errCfg;
+        Check(r.ok && permit::Load(path, errCfg, errText) && errCfg.permits.size() == 1 &&
+                  errCfg.permits[0].approveError == "--user-said must quote the user's words",
+              "failed approve call is recorded on the permit row (approveError)");
         r = permit::Approve(path, id, "yes, allow reading test artifacts", "chat");
         Check(r.ok && r.data.value("entry", json()).value("approvedVia", "") == "chat",
               "chat approval records approvedVia and the quote");
+        permit::Load(path, errCfg, errText);
+        Check(errCfg.permits.size() == 1 && errCfg.permits[0].approveError.empty(),
+              "successful approve clears approveError");
 
         permit::Config cfg;
         std::string err;
         Check(permit::Load(path, cfg, err) && cfg.permits.size() == 1 &&
-                  cfg.permits[0].status == "approved" && cfg.history.size() == 2,
+                  cfg.permits[0].status == "approved" && cfg.history.size() == 3,
               "every permit mutation is recorded in history");
         Check(permit::IsApproved(cfg, "read_path", permit::ExpandTarget("%TEMP%/pc_1/a.txt"),
                                  "opencode", ""),
