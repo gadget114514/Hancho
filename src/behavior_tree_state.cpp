@@ -703,6 +703,7 @@ void CopyNodeDefinitionRecursive(BtNode& dst, const BtNode& src) {
     dst.expect = src.expect;
     dst.include = src.include;
     dst.escalateTimeoutSec = src.escalateTimeoutSec;
+    dst.responderUser = src.responderUser;
     dst.fallback = src.fallback;
 
     dst.condFile = src.condFile;

@@ -438,7 +438,7 @@ BtRemainingInfo BtManager::GetRemainingInfo() const {
         // A failed tree is not over yet: it waits for bt_retry or for the user to close it
         // (bt_cancel / bt_remove), so its group row stays reachable from the task list.
         // Only succeeded and cancelled (closed) trees drop out.
-        const bool active = state == "running" || state == "waitingForLlm" || state == "paused";
+        const bool active = state == "running" || (state == "waitingForLlm" || state == "waitingForUser") || state == "paused";
         if (!active && state != "failed") continue;
         TaskGroupInfo group;
         group.id = entry->tree->Id();
@@ -722,7 +722,7 @@ void BtManager::LoadPersistedTrees() {
 
         const std::string st = entryPtr->tree->State();
         if (entryPtr->tree->DirectionId().empty() &&
-            (st == "running" || st == "waitingForLlm" || st == "paused")) {
+            (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused")) {
             std::string dirId;
             std::string dirErr;
             const std::string btTitle =
@@ -732,7 +732,7 @@ void BtManager::LoadPersistedTrees() {
                 entryPtr->tree->SetDirectionId(dirId);
             }
         }
-        if (st == "running" || st == "waitingForLlm") {
+        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser")) {
             auto runningIds = entryPtr->tree->RunningJobIds();
             for (const auto& jobId : runningIds) {
                 TaskQueueJob snap;

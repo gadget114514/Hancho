@@ -9568,7 +9568,7 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
         bool allSucceeded = true;
         for (const auto& childId : childIds) {
             const std::string s = DirectionStateLocked(childId, visiting).value("state", "open");
-            if (s == "running" || s == "waitingForLlm" || s == "paused" || s == "open") {
+            if (s == "running" || (s == "waitingForLlm" || s == "waitingForUser") || s == "paused" || s == "open") {
                 anyRunning = true;
                 if (s == "paused") anyPaused = true;
                 allSucceeded = false;
@@ -10287,7 +10287,7 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
         const std::string s = ds.value("state", std::string("open"));
         const bool paused = ds.value("paused", false) || s == "paused";
         if (paused) anyPaused = true;
-        if (s == "running" || s == "paused" || s == "idle" || s == "waitingForLlm") {
+        if (s == "running" || s == "paused" || s == "idle" || (s == "waitingForLlm" || s == "waitingForUser")) {
             anyRunning = true;
         } else if (s == "planned" || s == "open") {
             anyPlanned = true;
@@ -10538,8 +10538,8 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
             nlohmann::json extra = {{"state", state}, {"directionKind", kind}};
             if (!btId.empty()) extra["btId"] = btId;
             addEntry(whyKind, dirId, detail, btId.empty() ? "direction" : "bt", extra);
-        } else if (state == "waitingForLlm" || state == "paused" || state == "idle") {
-            const std::string whyKind = (state == "waitingForLlm") ? "waiting_for_llm"
+        } else if ((state == "waitingForLlm" || state == "waitingForUser") || state == "paused" || state == "idle") {
+            const std::string whyKind = ((state == "waitingForLlm" || state == "waitingForUser")) ? "waiting_for_llm"
                                         : (state == "paused") ? "paused" : "idle";
             const std::string id = btId.empty() ? dirId : btId;
             addEntry(whyKind, id, "direction " + dirId + " is " + state,
@@ -10602,7 +10602,7 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
             if (job.state == "waitingForPermit") {
                 whyKind = "waiting_for_permit";
                 detail = "job " + job.id + " waits for a permit";
-            } else if (job.state == "waitingForLlm") {
+            } else if ((job.state == "waitingForLlm" || job.state == "waitingForUser")) {
                 whyKind = "waiting_for_llm";
                 detail = "job " + job.id + " waits for an LLM";
             } else if (job.paused || job.state == "paused") {

@@ -475,21 +475,31 @@ void BehaviorTree::Impl::CancelSubtreeJobs(BehaviorTree& bt, BtNode& node, bool 
     }
 }
 
-bool BehaviorTree::Impl::HasWaitingEscalation(const BtNode& node) const {
-    if (node.type == "escalate" && node.state == "running") return true;
+bool BehaviorTree::Impl::HasWaitingEscalation(const BtNode& node, bool* userOut) const {
+    bool found = false;
+    if (node.type == "escalate" && node.state == "running") {
+        found = true;
+        if (userOut && node.responderUser) *userOut = true;
+    }
     for (const auto& c : node.children) {
-        if (HasWaitingEscalation(*c)) return true;
+        if (HasWaitingEscalation(*c, userOut)) found = true;
     }
-    if (node.condChild && HasWaitingEscalation(*node.condChild)) return true;
-    if (node.thenChild && HasWaitingEscalation(*node.thenChild)) return true;
-    if (node.elseChild && HasWaitingEscalation(*node.elseChild)) return true;
-    if (node.singleChild && HasWaitingEscalation(*node.singleChild)) return true;
-    if (node.untilChild && HasWaitingEscalation(*node.untilChild)) return true;
-    if (node.otherwiseChild && HasWaitingEscalation(*node.otherwiseChild)) return true;
+    if (node.condChild && HasWaitingEscalation(*node.condChild, userOut)) found = true;
+    if (node.thenChild && HasWaitingEscalation(*node.thenChild, userOut)) found = true;
+    if (node.elseChild && HasWaitingEscalation(*node.elseChild, userOut)) found = true;
+    if (node.singleChild && HasWaitingEscalation(*node.singleChild, userOut)) found = true;
+    if (node.untilChild && HasWaitingEscalation(*node.untilChild, userOut)) found = true;
+    if (node.otherwiseChild && HasWaitingEscalation(*node.otherwiseChild, userOut)) found = true;
     for (const auto& h : node.catchHandlers) {
-        if (h.doNode && HasWaitingEscalation(*h.doNode)) return true;
+        if (h.doNode && HasWaitingEscalation(*h.doNode, userOut)) found = true;
     }
-    return false;
+    return found;
+}
+
+std::string BehaviorTree::Impl::WaitingTreeState() const {
+    bool user = false;
+    if (!HasWaitingEscalation(*root, &user)) return "running";
+    return user ? "waitingForUser" : "waitingForLlm";
 }
 
 namespace {

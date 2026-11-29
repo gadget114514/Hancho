@@ -359,7 +359,7 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
 
     node.currentPacket = std::move(pkt);
     bt.EmitEvent(nowMs, "nodeStarted", node.nodeKey, node.state, "", node.runs);
-    bt.EmitEvent(nowMs, "escalated", node.nodeKey, "waitingForLlm", expandedQuestion, node.runs);
+    bt.EmitEvent(nowMs, "escalated", node.nodeKey, node.responderUser ? "waitingForUser" : "waitingForLlm", expandedQuestion, node.runs);
 }
 
 void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
@@ -515,7 +515,7 @@ bool BehaviorTree::Resume(const std::string& nodeKey,
         return false;
     }
 
-    if (state_ == "waitingForLlm") state_ = "running";
+    if ((state_ == "waitingForLlm" || state_ == "waitingForUser")) state_ = "running";
     Tick(nowMs);
     return true;
 }
