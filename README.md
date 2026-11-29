@@ -171,6 +171,16 @@ The application icons are modeled on the character "Telephone Cat" (電話猫, D
 
 ## Release Notes
 
+### v0.10.6
+- **Drag and drop attachments in Chat**: drop files from Explorer onto the outgoing attachment list, or drag received attachments into it. Received files can also be dragged out to other apps.
+- **Tray icon and Chat balloon**: the tray uses the application icon, and clicking the chat balloon opens Chat.
+- **Card content viewer with tabs**: the card viewer has tabs, and behavior-tree windows show kind titles and markers.
+- **"LLM待ち" label**: the `waitingForLlm` state is now shown as "LLM待ち" (it was "回答待ち"). The right-click item for a waiting group is now "Answer manually... (check the cause)" (it was "Answer and resume...").
+- **Shorter escalation waits**: escalate templates wait 600 s (was 1800 s). The default `timeoutSec` is 1200 s (was 86400 s). The fallback example uses `afterSec: 900`.
+- **New "waitingForUser" state**: an escalate with `"responder": "user"` waits for a human instead of the LLM. A permit whose `permit_approve` call fails (tool error) also waits for a human. The dashboard shows it as "Waiting for you". Human interrupts still work as before.
+- **Review fixes**: the CLI `taskqueue link --on` help now lists `success|done` (the values the core accepts). A failed card-show response no longer leaves the multi-card viewer waiting. Opening Chat from the tray balloon no longer risks blocking the dashboard if Chat is hung.
+- **Regression coverage**: taskqueue link/unlink goldens and regression scenarios for taskqueue, behavior trees, task lifecycle, memory/usage and process health. These are for development and change nothing for users.
+
 ### v0.10.5
 - **Settings dialog layout fix**: corrected overlapping controls in the Performance tab (last two rows were 24 px apart instead of the standard 36 px) and in the LLM tab (label+field row pitch was 32 px, causing the edit box of one row to overlap the label of the next; now 48 px).
 
