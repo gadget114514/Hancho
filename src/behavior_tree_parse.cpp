@@ -798,6 +798,11 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
             }
         }
         if (j.contains("timeoutSec")) ReqPosInt(j, "timeoutSec", path, t, node->escalateTimeoutSec, ctx);
+        if (j.contains("responder")) {
+            const std::string r = j["responder"].is_string() ? j["responder"].get<std::string>() : std::string();
+            if (r == "user") node->responderUser = true;
+            else if (r != "llm") ctx.AddError(path + ".responder", "must be \"llm\" or \"user\"");
+        }
         if (j.contains("fallback")) {
             if (!j["fallback"].is_object()) ctx.AddError(path + ".fallback", "must be an object");
             else {

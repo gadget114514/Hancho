@@ -94,7 +94,7 @@ json Entry::ToJson() const {
     for (const auto& e : engines) engineArray.push_back(e);
     return json{{"id", id}, {"kind", kind}, {"target", target}, {"engines", engineArray},
                 {"scope", scope}, {"status", status}, {"approvedVia", approvedVia},
-                {"approvedAt", approvedAt}, {"userSaid", userSaid}, {"note", note}};
+                {"approvedAt", approvedAt}, {"userSaid", userSaid}, {"approveError", approveError}, {"note", note}};
 }
 
 Entry Entry::FromJson(const json& j) {
@@ -108,6 +108,7 @@ Entry Entry::FromJson(const json& j) {
     e.approvedVia = Field(j, "approvedVia");
     e.approvedAt = Field(j, "approvedAt");
     e.userSaid = Field(j, "userSaid");
+    e.approveError = Field(j, "approveError");
     e.note = Field(j, "note");
     if (e.id.empty()) e.id = MakeId(e.kind, e.target, e.scope);
     return e;
@@ -269,6 +270,18 @@ Result Approve(const std::wstring& path, const std::string& id,
         e->approvedVia = "chat";
         e->approvedAt = GetCurrentTimestampStr();
         e->userSaid = userSaid;
+        e->approveError.clear();
+        detail = e->ToJson();
+        return true;
+    });
+}
+
+Result RecordApproveError(const std::wstring& path, const std::string& id, const std::string& error,
+                          const std::string& by) {
+    return Mutate(path, "approveFailed", by, error, [&](Config& cfg, json& detail) {
+        Entry* e = FindId(cfg, id);
+        if (!e) return false;
+        e->approveError = error;
         detail = e->ToJson();
         return true;
     });

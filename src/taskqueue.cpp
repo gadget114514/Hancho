@@ -67,6 +67,7 @@ std::string TaskQueueStateToString(TaskQueueState state) {
         case TaskQueueState::Closed:    return "closed";
         case TaskQueueState::TakenOver: return "takenOver";
         case TaskQueueState::WaitingForPermit: return "waitingForPermit";
+        case TaskQueueState::WaitingForUser: return "waitingForUser";
     }
     return "pending";
 }
@@ -80,6 +81,7 @@ TaskQueueState TaskQueueStateFromString(const std::string& s) {
     if (s == "closed") return TaskQueueState::Closed;
     if (s == "takenOver") return TaskQueueState::TakenOver;
     if (s == "waitingForPermit") return TaskQueueState::WaitingForPermit;
+    if (s == "waitingForUser") return TaskQueueState::WaitingForUser;
     return TaskQueueState::Pending;
 }
 
@@ -2860,7 +2862,7 @@ TaskQueueCounts TaskQueueManager::GetJobCounts() const {
                 counts.closed++;
             } else if (job.state == "takenOver") {
                 counts.takenOver++;
-            } else if (job.state == "waitingForPermit") {
+            } else if ((job.state == "waitingForPermit" || job.state == "waitingForUser")) {
                 counts.waitingForPermit++;
             }
         }
@@ -8088,7 +8090,7 @@ void TaskQueueManager::ProcessSchedulerTick() {
             for (auto& [name, tq] : queues_) {
                 (void)name;
                 for (auto& j : tq.jobs) {
-                    if (j.state != "waitingForPermit") continue;
+                    if (j.state != "waitingForPermit" && j.state != "waitingForUser") continue;
                     if (!permitsLoaded || j.waitPermits.empty()) continue;
                     bool approvedAny = false;
                     bool rejectedAll = true;
@@ -8103,6 +8105,16 @@ void TaskQueueManager::ProcessSchedulerTick() {
                         }
                         if (!found) rejectedAll = false;
                     }
+                    bool approveFailed = false;
+                    std::string approveFailedReason;
+                    for (const auto& id : j.waitPermits) {
+                        for (const auto& row : permits.permits) {
+                            if (row.id == id && !row.approveError.empty()) {
+                                approveFailed = true;
+                                approveFailedReason = row.approveError;
+                            }
+                        }
+                    }
                     if (approvedAny) {
                         j.state = "pending";
                         j.retryAtMs = now;
@@ -8114,6 +8126,14 @@ void TaskQueueManager::ProcessSchedulerTick() {
                                         j.attempts.empty() ? 1 : j.attempts.back().n, diag);
                         if (diag) diag->nextSteps.push_back({"retry", nullptr, false,
                             "A permit was approved; the job is being re-run."});
+                        MarkJobChangedLocked(j);
+                        healthChanged = true;
+                        SaveAllLocked();
+                    } else if (approveFailed && j.state == "waitingForPermit") {
+                        // The approve tool returned an error: the permit now waits for a human.
+                        j.state = "waitingForUser";
+                        j.retryAtMs = 0;
+                        j.holdReason = "waiting for user approval (permit approve failed: " + approveFailedReason + ")";
                         MarkJobChangedLocked(j);
                         healthChanged = true;
                         SaveAllLocked();
@@ -9202,7 +9222,7 @@ std::string ReadBtStateFromFile(const std::string& btId) {
 
 bool IsJobUnfinishedForDirection(const TaskQueueJob& job) {
     if (job.state == "pending" || job.state == "waiting" || job.state == "running" ||
-        job.state == "planned" || job.state == "waitingForPermit") {
+        job.state == "planned" || (job.state == "waitingForPermit" || job.state == "waitingForUser")) {
         return true;
     }
     if (job.state == "takenOver" && job.takeover.completedAt.empty()) {
@@ -9568,7 +9588,7 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
         bool allSucceeded = true;
         for (const auto& childId : childIds) {
             const std::string s = DirectionStateLocked(childId, visiting).value("state", "open");
-            if (s == "running" || s == "waitingForLlm" || s == "paused" || s == "open") {
+            if (s == "running" || (s == "waitingForLlm" || s == "waitingForUser") || s == "paused" || s == "open") {
                 anyRunning = true;
                 if (s == "paused") anyPaused = true;
                 allSucceeded = false;
@@ -10287,7 +10307,7 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
         const std::string s = ds.value("state", std::string("open"));
         const bool paused = ds.value("paused", false) || s == "paused";
         if (paused) anyPaused = true;
-        if (s == "running" || s == "paused" || s == "idle" || s == "waitingForLlm") {
+        if (s == "running" || s == "paused" || s == "idle" || (s == "waitingForLlm" || s == "waitingForUser")) {
             anyRunning = true;
         } else if (s == "planned" || s == "open") {
             anyPlanned = true;
@@ -10538,8 +10558,8 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
             nlohmann::json extra = {{"state", state}, {"directionKind", kind}};
             if (!btId.empty()) extra["btId"] = btId;
             addEntry(whyKind, dirId, detail, btId.empty() ? "direction" : "bt", extra);
-        } else if (state == "waitingForLlm" || state == "paused" || state == "idle") {
-            const std::string whyKind = (state == "waitingForLlm") ? "waiting_for_llm"
+        } else if ((state == "waitingForLlm" || state == "waitingForUser") || state == "paused" || state == "idle") {
+            const std::string whyKind = ((state == "waitingForLlm" || state == "waitingForUser")) ? "waiting_for_llm"
                                         : (state == "paused") ? "paused" : "idle";
             const std::string id = btId.empty() ? dirId : btId;
             addEntry(whyKind, id, "direction " + dirId + " is " + state,
@@ -10599,10 +10619,10 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
             if (!resourceWait.empty()) extra["resource_wait"] = resourceWait;
             std::string whyKind;
             std::string detail;
-            if (job.state == "waitingForPermit") {
+            if ((job.state == "waitingForPermit" || job.state == "waitingForUser")) {
                 whyKind = "waiting_for_permit";
                 detail = "job " + job.id + " waits for a permit";
-            } else if (job.state == "waitingForLlm") {
+            } else if ((job.state == "waitingForLlm" || job.state == "waitingForUser")) {
                 whyKind = "waiting_for_llm";
                 detail = "job " + job.id + " waits for an LLM";
             } else if (job.paused || job.state == "paused") {
@@ -11018,7 +11038,7 @@ std::string TaskQueueManager::TaskWait(const std::string& id, int timeoutMs, int
                     if (job.taskId != id) continue;
                     if (job.state == "pending" || job.state == "waiting" ||
                         job.state == "running" || job.state == "planned" ||
-                        job.state == "waitingForPermit") {
+                        (job.state == "waitingForPermit" || job.state == "waitingForUser")) {
                         anyActive = true;
                         break;
                     }

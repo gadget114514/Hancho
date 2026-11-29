@@ -1668,6 +1668,11 @@ int RunMcpServer() {
                 } else if (toolName == "permit_approve") {
                     res = permit::Approve(permitPath, JsonGetString(argsJson, "id", ""),
                                           JsonGetString(argsJson, "userSaid", ""), by);
+                    if (!res.ok) {
+                        // A failed approve call hands the permit to the user (waitingForUser).
+                        permit::RecordApproveError(permitPath, JsonGetString(argsJson, "id", ""),
+                                                   res.error, by);
+                    }
                 } else if (toolName == "permit_revoke") {
                     res = permit::Revoke(permitPath, JsonGetString(argsJson, "id", ""),
                                          JsonGetString(argsJson, "reason", ""), by);

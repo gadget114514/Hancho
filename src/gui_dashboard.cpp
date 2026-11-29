@@ -4598,7 +4598,7 @@ static std::wstring TaskQueueStateLabel(const std::string& state, const std::str
     if (state == "planned") {
         return Tr(L"予定 (未登録)", L"planned", L"previsto");
     }
-    if (state == "waitingForLlm") {
+    if ((state == "waitingForLlm" || state == "waitingForUser")) {
         return Tr(L"LLM 応答待ち (右クリックで回答)", L"Waiting for LLM (right-click to answer)",
                   L"Esperando LLM (clic derecho para responder)");
     }
@@ -6527,7 +6527,7 @@ static BtWaitDetails FetchBtWaitDetails(DashboardState* st, const std::string& g
         }
     }
 
-    if (d.state == "waitingForLlm") {
+    if ((d.state == "waitingForLlm" || d.state == "waitingForUser")) {
         out << L"\r\n"
             << Tr(L"LLM が LLM 側の都合（利用上限・残高不足・認証切れ・提供元の障害・モデルの不調・"
                   L"応答停止・コンテキスト上限など）で進まないことがあります。\r\n"
@@ -8011,7 +8011,7 @@ static void UpdateTaskOriginCombo(DashboardState* st, const std::map<std::wstrin
 // hint). A waitingForLlm task group is exactly such a row, so it must keep the list refreshing
 // even when no real job is running.
 static bool TaskListHasLiveState(const std::string& json) {
-    static const char* kLiveStates[] = {"running", "waitingForLlm", "paused", "planned"};
+    static const char* kLiveStates[] = {"running", "waitingForLlm", "waitingForUser", "paused", "planned"};
     for (const char* state : kLiveStates) {
         if (json.find(std::string("\"state\":\"") + state + "\"") != std::string::npos) return true;
     }
@@ -8070,6 +8070,7 @@ static std::wstring TaskStateLabelWide(const std::string& state) {
     if (state == "open") return Tr(L"オープン", L"Open", L"Abierta");
     if (state == "running") return Tr(L"実行中", L"Running", L"En curso");
     if (state == "waitingForLlm") return Tr(L"LLM待ち", L"Waiting for LLM", L"Esperando LLM");
+    if (state == "waitingForUser") return Tr(L"ユーザー待ち", L"Waiting for you", L"Esperando usuario");
     if (state == "paused") return Tr(L"一時停止", L"Paused", L"Pausada");
     if (state == "failed") return Tr(L"失敗", L"Failed", L"Fallida");
     if (state == "cancelled") return Tr(L"中断", L"Cancelled", L"Cancelada");
@@ -8231,7 +8232,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     };
     auto jobRank = [&](const std::string& jobJson) {
         std::string st = JsonGetString(jobJson, "state", "");
-        if (st == "running" || st == "waitingForLlm" || st == "paused") return 0;
+        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") return 0;
         if (st == "planned") return 1;
         if (st == "pending") return depsSatisfied(jobJson) ? 2 : 3;
         return 4;
@@ -11358,7 +11359,7 @@ static COLORREF BtDebugStateColor(const std::string& state, bool& has) {
     if (state == "failed" || state == "cancelled") return g_theme.rowFailed;
     if (state == "succeeded") return g_theme.rowCompleted;
     if (state == "takenOver") return BlendColor(g_theme.rowIdle, g_theme.accent, 0.30f);
-    if (state == "waitingForLlm" || state == "paused") return g_theme.rowIdle;
+    if ((state == "waitingForLlm" || state == "waitingForUser") || state == "paused") return g_theme.rowIdle;
     has = false;
     return g_theme.panel;
 }

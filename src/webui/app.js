@@ -1288,7 +1288,7 @@
             }
             const dirKey = 'direction:' + d.id;
             const dExpDef = d.state === 'running' || d.state === 'failed' || d.state === 'open' ||
-                            d.state === 'waitingForLlm' || d.state === 'paused';
+                            (d.state === 'waitingForLlm' || d.state === 'waitingForUser') || d.state === 'paused';
             const dExpanded = state.expandedTasks[dirKey] !== undefined ? state.expandedTasks[dirKey] : dExpDef;
             const dArrow = dExpanded ? '▾' : '▸';
             const dCompact = formatTaskResultsCompact(d.realJobs);

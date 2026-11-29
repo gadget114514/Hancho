@@ -38,6 +38,7 @@ struct Entry {
     std::string approvedVia;
     std::string approvedAt;
     std::string userSaid;
+    std::string approveError;  // last failed approve call (tool error); cleared on approve
     std::string note;
 
     json ToJson() const;
@@ -90,6 +91,9 @@ Result Request(const std::wstring& path, const std::string& kind, const std::str
 Result Approve(const std::wstring& path, const std::string& id,
                const std::string& userSaid, const std::string& by);
 Result ApproveViaDashboard(const std::wstring& path, const std::string& id, const std::string& by);
+// Records a failed approve call on the row (the permit then waits for the user).
+Result RecordApproveError(const std::wstring& path, const std::string& id, const std::string& error,
+                          const std::string& by);
 Result Reject(const std::wstring& path, const std::string& id,
               const std::string& reason, const std::string& by);
 Result Revoke(const std::wstring& path, const std::string& id,

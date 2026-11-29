@@ -257,7 +257,7 @@ json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view) {
     out["pendingEstimateSec"] = tree.PendingEstimateSec();
     out["compact"] = FormatCompactTreeText(stateDoc);
 
-    if (tree.State() == "waitingForLlm") {
+    if ((tree.State() == "waitingForLlm" || tree.State() == "waitingForUser")) {
         std::string escNode;
         const auto& events = tree.Events();
         for (auto it = events.rbegin(); it != events.rend(); ++it) {
@@ -354,7 +354,7 @@ std::string BtManager::Start(const std::string& jsonTextIn, bool paused, bool tr
     auto existing = trees_.find(btId);
     if (existing != trees_.end() && existing->second && existing->second->tree) {
         const std::string st = existing->second->tree->State();
-        if (st == "running" || st == "waitingForLlm" || st == "paused") {
+        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") {
             return MakeErrorJson("behavior tree '" + btId + "' is already active");
         }
         if (st == "planned" && !existing->second->tree->DirectionId().empty()) {
@@ -454,7 +454,7 @@ std::string BtManager::Register(const std::string& jsonTextIn, const std::string
     auto existing = trees_.find(btId);
     if (existing != trees_.end() && existing->second && existing->second->tree) {
         const std::string st = existing->second->tree->State();
-        if (st == "running" || st == "waitingForLlm" || st == "paused") {
+        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") {
             return MakeErrorJson("behavior tree '" + btId + "' is already active");
         }
     }
@@ -557,7 +557,7 @@ std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int ti
         const uint64_t ver = tree.Version();
 
         const bool isTerminal = (st == "succeeded" || st == "failed" || st == "cancelled");
-        const bool isWaiting = (st == "waitingForLlm" || st == "paused");
+        const bool isWaiting = ((st == "waitingForLlm" || st == "waitingForUser") || st == "paused");
         if (isTerminal) break;
         if (isWaiting && ver != sinceVersion) break;
 
@@ -980,7 +980,7 @@ std::string BtManager::CardRun(const std::string& taskId,
     int activeCount = 0;
     for (const auto& c : cards) {
         const std::string st = c.value("state", std::string());
-        if (st == "running" || st == "waitingForLlm" || st == "paused") {
+        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") {
             ++activeCount;
         }
     }

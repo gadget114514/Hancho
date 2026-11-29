@@ -458,7 +458,7 @@ void BehaviorTree::Tick(int64_t nowMs) {
         detail_ = impl_->root->detail;
         EmitEvent(nowMs, "btFailed", id_, state_, detail_, nodeRuns_);
     } else {
-        state_ = impl_->HasWaitingEscalation(*impl_->root) ? "waitingForLlm" : "running";
+        state_ = impl_->WaitingTreeState();
         BumpVersion(nowMs);
     }
 }
@@ -591,7 +591,7 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
             node.escalateDeadlineMs = 0;
             EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
         }
-        if (state_ == "waitingForLlm") state_ = "running";
+        if ((state_ == "waitingForLlm" || state_ == "waitingForUser")) state_ = "running";
         Tick(nowMs);
         return;
     }
@@ -786,14 +786,14 @@ void BehaviorTree::OnTimer(int64_t nowMs) {
     bool anyFired = false;
     impl_->CheckTimers(*this, *impl_->root, nowMs, anyFired);
     if (anyFired) {
-        if (state_ == "waitingForLlm") state_ = "running";
+        if ((state_ == "waitingForLlm" || state_ == "waitingForUser")) state_ = "running";
         Tick(nowMs);
     }
 }
 
 int64_t BehaviorTree::NextWakeMs() const {
     if (!impl_ || !impl_->root) return 0;
-    if (state_ != "running" && state_ != "waitingForLlm") return 0;
+    if (state_ != "running" && state_ != "waitingForLlm" && state_ != "waitingForUser") return 0;
     int64_t minWake = 0;
     impl_->CollectNextWakeMs(*impl_->root, minWake);
     if (limits_.maxWallSec > 0 && startMs_ > 0) {
@@ -842,7 +842,7 @@ bool BehaviorTree::Retry(const std::string& fromNodeKey,
         err = "behavior tree is not loaded";
         return false;
     }
-    if (state_ == "running" || state_ == "waitingForLlm") {
+    if (state_ == "running" || (state_ == "waitingForLlm" || state_ == "waitingForUser")) {
         err = "cannot retry while behavior tree is running";
         return false;
     }
@@ -898,7 +898,7 @@ bool BehaviorTree::SetPaused(bool paused, int64_t nowMs, std::string& err) {
         }
     } else {
         if (state_ == "paused") {
-            state_ = impl_->HasWaitingEscalation(*impl_->root) ? "waitingForLlm" : "running";
+            state_ = impl_->WaitingTreeState();
             Tick(nowMs);
         }
     }

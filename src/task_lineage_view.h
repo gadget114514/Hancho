@@ -98,7 +98,7 @@ inline std::string ShortJobRef(const std::string& jobId) {
 inline std::string JobStateSymbol(const std::string& state) {
     if (state == "succeeded") return "\xE2\x9C\x93"; // ✓
     if (state == "failed" || state == "blocked") return "\xE2\x9C\x97"; // ✗
-    if (state == "running" || state == "waitingForLlm" || state == "paused") return "\xE2\x96\xB6"; // ▶
+    if (state == "running" || (state == "waitingForLlm" || state == "waitingForUser") || state == "paused") return "\xE2\x96\xB6"; // ▶
     if (state == "cancelled" || state == "closed" || state == "takenOver") return "\xE2\x88\x92"; // −
     return "\xC2\xB7"; // · (pending, waiting, planned, etc.)
 }
@@ -131,12 +131,12 @@ inline std::string FormatTaskResultsCompact(const std::vector<std::string>& jobS
 
 inline bool DefaultTaskExpanded(const std::string& taskState) {
     return taskState == "running" || taskState == "failed" || taskState == "open" ||
-           taskState == "waitingForLlm" || taskState == "paused";
+           (taskState == "waitingForLlm" || taskState == "waitingForUser") || taskState == "paused";
 }
 
 inline bool IsActiveTaskState(const std::string& state) {
     return state == "running" || state == "pending" || state == "waiting" ||
-           state == "planned" || state == "waitingForPermit" || state == "waitingForLlm" ||
+           state == "planned" || (state == "waitingForPermit" || state == "waitingForUser") || (state == "waitingForLlm" || state == "waitingForUser") ||
            state == "paused" || state == "idle" || state == "open" || state == "takenOver";
 }
 
@@ -212,7 +212,7 @@ inline std::string ComputeImplicitTaskState(const std::vector<nlohmann::json>& j
         if (!supBy.empty() && byIds.count(supBy)) continue;
         const std::string st = j.value("state", std::string());
         if (st == "pending" || st == "waiting" || st == "running" || st == "planned" ||
-            st == "waitingForPermit" || st == "waitingForLlm" || st == "paused") {
+            (st == "waitingForPermit" || st == "waitingForUser") || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") {
             anyRunning = true;
         } else if (st == "takenOver") {
             std::string res;
@@ -356,7 +356,7 @@ inline void InitializeTaskExpandedOverrides(
             if (expandedOverrides.find(dirKey) == expandedOverrides.end()) {
                 implicitDirJobs[dirKey].push_back(j);
                 const std::string st = j.value("state", std::string());
-                if (st == "running" || st == "failed" || st == "waitingForLlm" || st == "paused" || implicitDirState[dirKey].empty()) {
+                if (st == "running" || st == "failed" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused" || implicitDirState[dirKey].empty()) {
                     implicitDirState[dirKey] = st;
                 }
             }
@@ -371,7 +371,7 @@ inline void InitializeTaskExpandedOverrides(
                 st = j["task"].value("state", std::string());
             }
             if (st.empty()) st = j.value("state", std::string());
-            if (st == "running" || st == "failed" || st == "waitingForLlm" || st == "paused" || implicitTaskState[effTid].empty()) {
+            if (st == "running" || st == "failed" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused" || implicitTaskState[effTid].empty()) {
                 implicitTaskState[effTid] = st;
             }
         }
@@ -486,7 +486,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         if (!isVirtual) {
             ++outCounts.totalJobs;
             const std::string st = j.value("state", std::string());
-            if (st == "running" || st == "waitingForLlm" || st == "paused") ++outCounts.runningJobs;
+            if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") ++outCounts.runningJobs;
             else if (st == "pending" || st == "waiting") ++outCounts.waitingJobs;
             else if (st == "succeeded") ++outCounts.succeededJobs;
             else if (st == "failed" || st == "blocked") ++outCounts.failedJobs;
@@ -821,7 +821,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             auto checkActiveJob = [&](const nlohmann::json& jobObj) {
                 if (!jobObj.is_object()) return;
                 const std::string st = jobObj.value("state", std::string());
-                if (st == "running" || st == "waitingForPermit" || st == "waitingForLlm") {
+                if (st == "running" || (st == "waitingForPermit" || st == "waitingForUser") || (st == "waitingForLlm" || st == "waitingForUser")) {
                     std::string jid = jobObj.value("id", std::string());
                     std::string sum = jobObj.value("summary", std::string());
                     if (!sum.empty()) {
@@ -994,7 +994,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             std::vector<std::string> activeDirDescs;
             for (const auto& did : dirOrder) {
                 const DirMeta& d = dirMap[did];
-                if (d.state == "running" || d.state == "waitingForLlm" || d.state == "paused") {
+                if (d.state == "running" || (d.state == "waitingForLlm" || d.state == "waitingForUser") || d.state == "paused") {
                     std::string label = d.cardNumber.empty() ? (d.id.rfind("job:", 0) == 0 ? d.id.substr(4) : d.id) : d.cardNumber;
                     if (!d.title.empty()) label += ": " + d.title;
                     activeDirDescs.push_back(label);
