@@ -405,8 +405,8 @@ hancho-cli.exe routine save --name from-past --from-bt <btId>
   "guidance": "Prefer the smallest change that keeps public APIs stable.",
   "expect": ["pin-dependency", "revert-last-commit", "stop"],
   "include": { "logs": ["build"], "vars": ["attempt"], "lines": 80, "maxBytes": 8192 },
-  "timeoutSec": 86400,
-  "fallback": { "afterSec": 3600, "engine": "claude", "model": "sonnet" } }
+  "timeoutSec": 1200,
+  "fallback": { "afterSec": 900, "engine": "claude", "model": "sonnet" } }
 ```
 
 ```powershell

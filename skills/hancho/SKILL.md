@@ -405,8 +405,8 @@ It stops the branch, moves to `waitingForLlm`, and returns a self-contained deci
   "guidance": "Prefer the smallest change that keeps public APIs stable.",
   "expect": ["pin-dependency", "revert-last-commit", "stop"],
   "include": { "logs": ["build"], "vars": ["attempt"], "lines": 80, "maxBytes": 8192 },
-  "timeoutSec": 86400,
-  "fallback": { "afterSec": 3600, "engine": "claude", "model": "sonnet" } }
+  "timeoutSec": 1200,
+  "fallback": { "afterSec": 900, "engine": "claude", "model": "sonnet" } }
 ```
 
 ```powershell

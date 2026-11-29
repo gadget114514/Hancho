@@ -124,7 +124,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 
 - `engines`: `[{"engine":"agy","model":"..."}, ...]` の承認済み候補。
 - `switchEngineOn`: `startup_hang`, `auth_error`, `probe_failed`, または `{"class":"fix_no_progress","after":1}` のような閾値付きクラス。
-- `escalate.fallback`: `{"afterSec": 3600, "engine": "...", "model": "..."}`。consult リストの承認済み行を順番に代理回答させ、全員 down の場合は実装側で停止する。
+- `escalate.fallback`: `{"afterSec": 900, "engine": "...", "model": "..."}`。consult リストの承認済み行を順番に代理回答させ、全員 down の場合は実装側で停止する。
 
 ### 4.3 escalate
 
