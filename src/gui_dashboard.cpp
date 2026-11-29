@@ -4053,6 +4053,15 @@ static bool TickEndBlink(DashboardState* st) {
 
 static void RefreshDashboardData(DashboardState* st);
 static void ShowBtDebugDialog(DashboardState* st, const std::string& selectTreeId = "");
+
+// One card shown by the card content viewer (right-click on a card row).
+struct CardViewTarget {
+    std::string directionId;
+    std::string taskId;
+    std::string cardNumber;
+    std::string title;
+};
+static void ShowCardViewDialog(DashboardState* st, const std::vector<CardViewTarget>& targets);
 static void ShowRoutinesDialog(DashboardState* st);
 static void SyncTermSessionNotifications(DashboardState* st);
 static void SyncStreamPane(DashboardState* st);
@@ -7082,6 +7091,7 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
     if (virtualJob) {
         pc::TaskDisplayRow cardRow;
         bool isCardDir = false;
+        std::vector<CardViewTarget> cardTargets;  // every selected card row, shown as tabs
         if (directionRow) {
             const std::string targetDirId = jobId.substr(10);
             for (const auto& dr : st->taskDisplayRows) {
@@ -7106,6 +7116,31 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
                 AppendMenuW(hMenu, MF_STRING, 3232,
                             Tr(L"閉じる (Close)", L"Close direction", L"Cerrar direction"));
             }
+            // Card contents: the selected card rows (or just this one) in tabs.
+            for (const auto& sel : SelectedTaskRows(st)) {
+                if (sel.id.rfind("direction:", 0) != 0) continue;
+                const std::string selDirId = sel.id.substr(10);
+                for (const auto& dr : st->taskDisplayRows) {
+                    if (dr.kind == pc::TaskDisplayRowKind::DirectionHeading && dr.directionId == selDirId &&
+                        dr.isCard) {
+                        cardTargets.push_back({dr.directionId, dr.taskId, dr.cardNumber, dr.directionTitle});
+                        break;
+                    }
+                }
+            }
+            if (cardTargets.empty()) {
+                cardTargets.push_back({cardRow.directionId, cardRow.taskId, cardRow.cardNumber, cardRow.directionTitle});
+            }
+            wchar_t cardLabel[128] = {};
+            if (cardTargets.size() > 1) {
+                swprintf_s(cardLabel,
+                           Tr(L"選択したカードの内容をタブで表示（%zu 件）", L"Show selected card contents in tabs (%zu)",
+                              L"Mostrar contenido de tarjetas en pestañas (%zu)"),
+                           cardTargets.size());
+            } else {
+                wcscpy_s(cardLabel, 128, Tr(L"カードの内容を表示", L"Show card contents", L"Mostrar contenido de la tarjeta"));
+            }
+            AppendMenuW(hMenu, MF_STRING, 3240, cardLabel);
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         }
         HMENU hAnswerMenu = nullptr;
@@ -7391,6 +7426,8 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
             CopyTextToClipboard(st->hwndMain, cellText);
         } else if (cmd == 3111) {
             SendMessageW(st->hwndMain, WM_COMMAND, IDC_BT_DEBUG, 0);
+        } else if (cmd == 3240) {
+            ShowCardViewDialog(st, cardTargets);
         }
         RefreshDashboardData(st);
         return;
@@ -11079,6 +11116,7 @@ struct BtDebugDlgState {
     std::string selectedKey;
     std::string pendingSelectKey;           // node to select on the next rebuild
     std::string pendingSelectJob;           // job selected in the task list when opened
+    std::wstring kindLabel;                 // window title prefix: 指示 (direction) or ジョブ (job)
     bool rebuilding = false;
 };
 
@@ -11103,11 +11141,34 @@ static std::string BtDebugJobState(BtDebugDlgState* ds, const std::string& jobId
 }
 
 // The node's own label plus the current task-queue state of its last job.
+// The task id a job belongs to, or "" when the queue does not report one.
+static std::string BtDebugJobTaskId(BtDebugDlgState* ds, const std::string& jobId) {
+    if (!ds || !ds->dash) return "";
+    std::string err;
+    std::string resp = TaskQueueGetIpc(ds->dash, jobId, false, 0, err);
+    return JsonGetString(resp, "taskId", "");
+}
+
+// Kind markers so the mixed rows read apart:
+//   [指示]   a direction: the behavior tree itself (root row)
+//   [ジョブ] a node that started a queue job (its state is shown in brackets)
+//   [タスク] the task the last job belongs to (shown when the queue reports one)
 static std::wstring BtDebugLabel(BtDebugDlgState* ds, const BtDebugNode& n) {
-    std::wstring label = Utf8ToWide(n.label);
+    std::wstring label;
+    if (n.key == n.btId) {
+        label = L"[" + std::wstring(Tr(L"指示", L"Direction", L"Dirección")) + L"] " + Utf8ToWide(n.label);
+    } else if (!n.jobIds.empty()) {
+        label = L"[" + std::wstring(Tr(L"ジョブ", L"Job", L"Trabajo")) + L"] " + Utf8ToWide(n.label);
+    } else {
+        label = Utf8ToWide(n.label);
+    }
     if (!n.jobIds.empty()) {
         std::string js = BtDebugJobState(ds, n.jobIds.back());
         if (!js.empty()) label += L" (" + Utf8ToWide(js) + L")";
+        std::string taskId = BtDebugJobTaskId(ds, n.jobIds.back());
+        if (!taskId.empty()) {
+            label += L" [" + std::wstring(Tr(L"タスク", L"Task", L"Tarea")) + L": " + Utf8ToWide(taskId) + L"]";
+        }
     }
     return label;
 }
@@ -11329,6 +11390,26 @@ static void BtDebugLayout(HWND hwnd, BtDebugDlgState* ds) {
     MoveWindow(ds->hwndBtnClose, (std::max)(x + 150, w - pad - 100), btnY, 100, 30, TRUE);
 }
 
+// Window title: "<指示|ジョブ> - <full path of the selected tree's file>".
+static std::wstring BtDebugKindLabel(const std::string& jobId) {
+    if (jobId.empty() || jobId.rfind("direction:", 0) == 0 || jobId.rfind("group:", 0) == 0 ||
+        jobId.rfind("btplan:", 0) == 0) {
+        return Tr(L"指示", L"Direction", L"Dirección");
+    }
+    return Tr(L"ジョブ", L"Job", L"Trabajo");
+}
+
+static void BtDebugUpdateTitle(BtDebugDlgState* ds) {
+    if (!ds || !ds->hwndTree) return;
+    std::wstring title = ds->kindLabel;
+    const BtDebugNode* n = BtDebugItemNode(ds, TreeView_GetSelection(ds->hwndTree));
+    if (n && !n->btId.empty()) {
+        // The tree is persisted as <behaviortrees dir>\<btId>.json (see bt_debug_view.h).
+        title += L" - " + ds->dir + L"\\" + Utf8ToWide(n->btId) + L".json";
+    }
+    SetWindowTextW(GetParent(ds->hwndTree), title.c_str());
+}
+
 static LRESULT CALLBACK BtDebugWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* ds = reinterpret_cast<BtDebugDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
@@ -11400,12 +11481,16 @@ static LRESULT CALLBACK BtDebugWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
             BtDebugLayout(hwnd, ds);
             BtDebugReload(ds, true);
+            BtDebugUpdateTitle(ds);
             SetTimer(hwnd, kBtDebugTimerId, kBtDebugRefreshMs, nullptr);
             ApplyNativeThemeToWindow(hwnd);
             return 0;
         }
         case WM_TIMER:
-            if (ds && wParam == kBtDebugTimerId) BtDebugReload(ds, false);
+            if (ds && wParam == kBtDebugTimerId) {
+                BtDebugReload(ds, false);
+                BtDebugUpdateTitle(ds);
+            }
             return 0;
         case WM_NOTIFY: {
             auto* pnmh = reinterpret_cast<NMHDR*>(lParam);
@@ -11414,6 +11499,7 @@ static LRESULT CALLBACK BtDebugWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 const BtDebugNode* n = BtDebugItemNode(ds, TreeView_GetSelection(ds->hwndTree));
                 ds->selectedKey = n ? n->key : "";
                 BtDebugShowDetail(ds);
+                BtDebugUpdateTitle(ds);
                 return 0;
             }
             if (pnmh->code == NM_CUSTOMDRAW) {
@@ -11536,6 +11622,155 @@ static LRESULT CALLBACK BtDebugWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
 // Opens the debug view (or brings it forward). When a task-list row is selected, its job's node
 // is selected in the tree.
+// ---------------------------------------------------------------------------
+// Card content viewer: one tab per card, each tab a read-only text box with the card body.
+// ---------------------------------------------------------------------------
+
+struct CardViewPage {
+    std::wstring label;  // tab caption (card number)
+    std::wstring text;   // header + body, CRLF
+};
+
+struct CardViewDlgState {
+    HFONT hFontUi = nullptr;
+    HWND hwndTab = nullptr;
+    std::vector<CardViewPage> pages;
+    std::vector<HWND> edits;  // one per page, shown when its tab is selected
+};
+
+static void CardViewLayout(HWND hwnd, CardViewDlgState* ds) {
+    if (!ds || !ds->hwndTab) return;
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    MoveWindow(ds->hwndTab, 0, 0, rc.right, rc.bottom, TRUE);
+    RECT page = {};
+    GetClientRect(ds->hwndTab, &page);
+    TabCtrl_AdjustRect(ds->hwndTab, FALSE, &page);  // tab client area -> page area
+    for (HWND e : ds->edits) {
+        MoveWindow(e, page.left, page.top, page.right - page.left, page.bottom - page.top, TRUE);
+    }
+}
+
+static LRESULT CALLBACK CardViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* ds = reinterpret_cast<CardViewDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_CREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            ds = reinterpret_cast<CardViewDlgState*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ds));
+            ds->hwndTab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10,
+                                          hwnd, nullptr, nullptr, nullptr);
+            if (ds->hFontUi) SendMessageW(ds->hwndTab, WM_SETFONT, reinterpret_cast<WPARAM>(ds->hFontUi), TRUE);
+            for (size_t i = 0; i < ds->pages.size(); ++i) {
+                const CardViewPage& pg = ds->pages[i];
+                TCITEMW it = {};
+                it.mask = TCIF_TEXT;
+                it.pszText = const_cast<wchar_t*>(pg.label.c_str());
+                TabCtrl_InsertItem(ds->hwndTab, static_cast<int>(i), &it);
+                HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", pg.text.c_str(),
+                    WS_CHILD | (i == 0 ? WS_VISIBLE : 0) | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
+                    ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY,
+                    0, 0, 10, 10, hwnd, nullptr, nullptr, nullptr);
+                if (ds->hFontUi) SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(ds->hFontUi), TRUE);
+                ds->edits.push_back(edit);
+            }
+            CardViewLayout(hwnd, ds);
+            ApplyNativeThemeToWindow(hwnd);
+            return 0;
+        }
+        case WM_SIZE:
+            CardViewLayout(hwnd, ds);
+            return 0;
+        case WM_NOTIFY: {
+            auto* pnmh = reinterpret_cast<NMHDR*>(lParam);
+            if (ds && pnmh && pnmh->hwndFrom == ds->hwndTab && pnmh->code == TCN_SELCHANGE) {
+                const int sel = TabCtrl_GetCurSel(ds->hwndTab);
+                for (size_t i = 0; i < ds->edits.size(); ++i) {
+                    ShowWindow(ds->edits[i], static_cast<int>(i) == sel ? SW_SHOW : SW_HIDE);
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_NCDESTROY:
+            delete ds;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void ShowCardViewDialog(DashboardState* st, const std::vector<CardViewTarget>& targets) {
+    if (!st || targets.empty()) return;
+    static bool regDone = false;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    if (!regDone) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = CardViewWndProc;
+        wc.hInstance = hInst;
+        wc.hIcon = LoadIconW(nullptr, IDI_INFORMATION);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"HanchoCardViewWnd";
+        RegisterClassExW(&wc);
+        regDone = true;
+    }
+
+    auto* ds = new CardViewDlgState();
+    ds->hFontUi = st->hFontUi;
+    std::wstring windowTitle = Tr(L"カードの内容", L"Card contents", L"Contenido de tarjetas");
+    for (const auto& t : targets) {
+        std::string err;
+        const std::string resp = CardShowIpc(st, t.directionId, t.taskId, err);
+        const nlohmann::json parsed = nlohmann::json::parse(resp, nullptr, false);
+        std::string number = t.cardNumber;
+        std::string title = t.title;
+        std::string body;
+        std::string header;
+        if (parsed.is_object()) {
+            const nlohmann::json card = parsed.contains("card") && parsed["card"].is_object() ? parsed["card"] : parsed;
+            number = card.value("number", number);
+            title = card.value("title", title);
+            body = card.value("body", std::string());
+        } else {
+            body = err.empty() ? std::string("(no card data)") : err;
+        }
+        if (body.empty()) body = "(no body)";
+        header = "Card " + (number.empty() ? t.directionId : number) + ": " + title + "\n\n";
+        // Win32 edit controls want CRLF line endings.
+        std::string crlf;
+        for (char ch : header + body) {
+            if (ch == '\n' && (crlf.empty() || crlf.back() != '\r')) crlf += '\r';
+            crlf += ch;
+        }
+        CardViewPage page;
+        page.label = Utf8ToWide(number.empty() ? t.directionId : number);
+        page.text = Utf8ToWide(crlf);
+        ds->pages.push_back(std::move(page));
+    }
+    for (const auto& pg : ds->pages) {
+        windowTitle += L" - " + pg.label;
+    }
+
+    RECT rcParent = {};
+    GetWindowRect(st->hwndMain, &rcParent);
+    const int dlgW = 800;
+    const int dlgH = 600;
+    const int x = rcParent.left + ((rcParent.right - rcParent.left) - dlgW) / 2;
+    const int y = rcParent.top + ((rcParent.bottom - rcParent.top) - dlgH) / 2;
+    HWND hWnd = CreateWindowExW(0, L"HanchoCardViewWnd", windowTitle.c_str(),
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE, x, y, dlgW, dlgH, st->hwndMain, nullptr, hInst, ds);
+    if (hWnd) {
+        SetForegroundWindow(hWnd);
+    } else {
+        delete ds;
+    }
+}
+
 static void ShowBtDebugDialog(DashboardState* st, const std::string& selectTreeId) {
     if (!st) return;
     std::string jobId;
@@ -11544,9 +11779,13 @@ static void ShowBtDebugDialog(DashboardState* st, const std::string& selectTreeI
         if (idx >= 0 && idx < static_cast<int>(st->taskJobIds.size())) jobId = st->taskJobIds[idx];
     }
 
+    const std::wstring kindLabel = BtDebugKindLabel(jobId);
+
     if (g_btDebugWnd && IsWindow(g_btDebugWnd)) {
         auto* ds = reinterpret_cast<BtDebugDlgState*>(GetWindowLongPtrW(g_btDebugWnd, GWLP_USERDATA));
         if (ds) {
+            ds->kindLabel = kindLabel;
+            BtDebugUpdateTitle(ds);
             if (!selectTreeId.empty()) {
                 ds->pendingSelectKey = selectTreeId;
                 ds->pendingSelectJob.clear();
@@ -11583,15 +11822,16 @@ static void ShowBtDebugDialog(DashboardState* st, const std::string& selectTreeI
     ds->dir = GetBehaviorTreesDirWide();
     ds->pendingSelectJob = jobId;
     ds->pendingSelectKey = selectTreeId;
+    ds->kindLabel = kindLabel;
 
     RECT rcParent = {};
     GetWindowRect(st->hwndMain, &rcParent);
-    int dlgW = 1100;
-    int dlgH = 700;
+    int dlgW = 1650;  // 1.5x the original 1100
+    int dlgH = 1050;  // 1.5x the original 700
     int x = rcParent.left + ((rcParent.right - rcParent.left) - dlgW) / 2;
     int y = rcParent.top + ((rcParent.bottom - rcParent.top) - dlgH) / 2;
     HWND hDlg = CreateWindowExW(0, L"HanchoBtDebugWnd",
-        Tr(L"ビヘイビアツリー", L"Behavior Trees", L"Árboles de comportamiento"),
+        kindLabel.c_str(),
         WS_OVERLAPPEDWINDOW | WS_VISIBLE, x, y, dlgW, dlgH, st->hwndMain, nullptr, hInst, ds);
     if (hDlg) {
         g_btDebugWnd = hDlg;

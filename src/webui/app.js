@@ -341,7 +341,7 @@
 
     // Card show response
     if (data.ok && data.card && data.direction && !data.task) {
-      renderCardDetailsModal(data);
+      receiveCardDetails(data);
       return;
     }
 
@@ -1400,18 +1400,38 @@
       });
     });
 
+    // Ctrl/Cmd+click toggles a card row in the selection (used by the card context menu).
+    // Bound once on the tbody in the capture phase, so it runs before the row's own click.
+    if (!elTqTbody.dataset.cardSelBound) {
+      elTqTbody.dataset.cardSelBound = '1';
+      elTqTbody.addEventListener('click', function(e) {
+        const row = e.target.closest ? e.target.closest('.card-direction-row') : null;
+        if (!row || !(e.ctrlKey || e.metaKey)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const info = cardInfoOf(row);
+        const key = cardKey(info);
+        if (cardSelection.has(key)) cardSelection.delete(key);
+        else cardSelection.set(key, info);
+        refreshCardSelectionMarks();
+      }, true);
+    }
+
     elTqTbody.querySelectorAll('.card-direction-row').forEach(row => {
       row.addEventListener('contextmenu', function(e) {
         e.preventDefault();
         e.stopPropagation();
-        showCardContextMenu(e.clientX, e.clientY, {
-          id: this.getAttribute('data-card-id') || '',
-          taskId: this.getAttribute('data-task-id') || '',
-          number: this.getAttribute('data-card-number') || '',
-          state: this.getAttribute('data-card-state') || ''
-        });
+        const info = cardInfoOf(this);
+        if (!cardSelection.has(cardKey(info))) {
+          // Right-clicking an unselected card selects just that card.
+          cardSelection.clear();
+          cardSelection.set(cardKey(info), info);
+        }
+        refreshCardSelectionMarks();
+        showCardContextMenu(e.clientX, e.clientY, info, [...cardSelection.values()]);
       });
     });
+    refreshCardSelectionMarks();
 
     elTqTbody.querySelectorAll('.btn-job-details').forEach(btn => {
       btn.addEventListener('click', function(e) {
@@ -1453,22 +1473,113 @@
     sendWsRequest({ action: 'task_show', id: taskId, log_limit: 200 });
   }
 
-  function openCardDetails(dirId, taskId) {
-    if (!dirId) return;
-    elTaskModalTitle.textContent = `Card: ${dirId}`;
+  // Cards picked for the card viewer (Ctrl+click on card rows), keyed by task and direction id.
+  const cardSelection = new Map();
+  // Card viewer in progress: the cards still to request and the responses received so far.
+  let cardTabs = null;
+
+  function cardInfoOf(row) {
+    return {
+      id: row.getAttribute('data-card-id') || '',
+      taskId: row.getAttribute('data-task-id') || '',
+      number: row.getAttribute('data-card-number') || '',
+      state: row.getAttribute('data-card-state') || ''
+    };
+  }
+
+  function cardKey(info) {
+    return `${info.taskId}|${info.id}`;
+  }
+
+  function refreshCardSelectionMarks() {
+    if (!elTqTbody) return;
+    elTqTbody.querySelectorAll('.card-direction-row').forEach(row => {
+      const selected = cardSelection.has(cardKey(cardInfoOf(row)));
+      row.style.boxShadow = selected ? 'inset 0 0 0 2px var(--accent, #3b82f6)' : '';
+    });
+  }
+
+  // Opens the card viewer for one or more cards. Several cards become tabs.
+  function openCardTabs(cards) {
+    if (!cards || cards.length === 0) return;
+    cardTabs = { pending: cards.slice(1), results: [] };
+    elTaskModalTitle.textContent = cards.length > 1 ? `Cards (${cards.length})` : `Card: ${cards[0].id}`;
     elTaskModalBody.innerHTML = '<div class="empty-message">Loading card details...</div>';
     elModalTaskDetails.classList.remove('hidden');
-    sendWsRequest({ action: 'direction_show', id: dirId, taskId: taskId || '' });
+    sendWsRequest({ action: 'direction_show', id: cards[0].id, taskId: cards[0].taskId || '' });
+  }
+
+  function openCardDetails(dirId, taskId) {
+    if (!dirId) return;
+    openCardTabs([{ id: dirId, taskId: taskId || '' }]);
+  }
+
+  // Card show responses arrive one at a time; request the next card until all have come back.
+  function receiveCardDetails(data) {
+    if (!cardTabs) {
+      renderCardDetailsModal(data);
+      return;
+    }
+    cardTabs.results.push(data);
+    if (cardTabs.pending.length > 0) {
+      const next = cardTabs.pending.shift();
+      sendWsRequest({ action: 'direction_show', id: next.id, taskId: next.taskId || '' });
+      return;
+    }
+    const results = cardTabs.results;
+    cardTabs = null;
+    renderCardTabs(results);
+  }
+
+  function renderCardTabs(results) {
+    if (results.length === 1) {
+      renderCardDetailsModal(results[0]);
+      return;
+    }
+    const tabs = results.map((d, i) => {
+      const c = d.card || {};
+      const label = c.number || (d.direction && d.direction.id) || `#${i + 1}`;
+      return `<button type="button" class="btn btn-sm card-tab${i === 0 ? ' active' : ''}" data-card-tab="${i}">${escapeHtml(label)}</button>`;
+    }).join(' ');
+    const panes = results.map((d, i) =>
+      `<div class="card-tab-pane" data-card-pane="${i}"${i === 0 ? '' : ' hidden'}></div>`).join('');
+    elTaskModalTitle.textContent = `Cards (${results.length})`;
+    elTaskModalBody.innerHTML = `<div class="card-tab-bar mt-2 mb-2">${tabs}</div>${panes}`;
+    results.forEach((d, i) => {
+      const pane = elTaskModalBody.querySelector(`[data-card-pane="${i}"]`);
+      if (pane) pane.innerHTML = cardDetailHtml(d);
+    });
+    elTaskModalBody.querySelectorAll('.card-tab').forEach(btn => {
+      btn.addEventListener('click', function() {
+        const idx = this.getAttribute('data-card-tab');
+        elTaskModalBody.querySelectorAll('.card-tab').forEach(b => b.classList.toggle('active', b === this));
+        elTaskModalBody.querySelectorAll('.card-tab-pane').forEach(p => {
+          p.hidden = p.getAttribute('data-card-pane') !== idx;
+        });
+      });
+    });
+    elModalTaskDetails.classList.remove('hidden');
   }
 
   function renderCardDetailsModal(data) {
+    elTaskModalTitle.textContent = cardTitleOf(data);
+    elTaskModalBody.innerHTML = cardDetailHtml(data);
+    elModalTaskDetails.classList.remove('hidden');
+  }
+
+  function cardTitleOf(data) {
+    const dir = data.direction || {};
+    const card = data.card || {};
+    return `Card ${card.number || dir.id || '-'}: ${D(card.title || '', 'card.title')}`;
+  }
+
+  function cardDetailHtml(data) {
     const dir = data.direction || {};
     const card = data.card || {};
     const status = data.status || {};
     const waiting = Array.isArray(data.waitingFor) ? data.waitingFor : [];
     const st = status.state || 'planned';
     const dispState = (st === 'planned' && waiting.length > 0) ? 'waiting' : st;
-    elTaskModalTitle.textContent = `Card ${card.number || dir.id || '-'}: ${D(card.title || '', 'card.title')}`;
     let html = '';
     const fields = [
       ['Card Number', card.number || '-'],
@@ -1486,11 +1597,10 @@
     }
     html += `<div class="mt-3"><strong>Body</strong></div>
       <pre class="task-intent-box">${escapeHtml(card.body ? D(card.body, 'card.body') : '(no body)')}</pre>`;
-    elTaskModalBody.innerHTML = html;
-    elModalTaskDetails.classList.remove('hidden');
+    return html;
   }
 
-  function showCardContextMenu(x, y, card) {
+  function showCardContextMenu(x, y, card, selectedCards) {
     const existing = document.getElementById('card-context-menu');
     if (existing) existing.remove();
     const menu = document.createElement('div');
@@ -1521,7 +1631,9 @@
         setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
       });
     }
-    addItem('Show card body', () => openCardDetails(card.id, card.taskId));
+    const many = Array.isArray(selectedCards) && selectedCards.length > 1;
+    addItem(many ? `Show ${selectedCards.length} card bodies in tabs` : 'Show card body',
+      () => (many ? openCardTabs(selectedCards) : openCardDetails(card.id, card.taskId)));
     document.body.appendChild(menu);
     const closeMenu = () => { menu.remove(); document.removeEventListener('click', closeMenu); };
     setTimeout(() => document.addEventListener('click', closeMenu), 0);
