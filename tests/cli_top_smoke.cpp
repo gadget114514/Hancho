@@ -724,8 +724,8 @@ void TestQueueTaskColumnAndGrouping() {
     nlohmann::json qData;
     qData["ok"] = true;
     qData["jobs"] = nlohmann::json::array({
-        {{"id", "job-1"}, {"taskqueue", "main"}, {"state", "failed"}, {"task_id", "task_1"}, {"superseded_by", "job-2"}, {"summary", "First attempt"}},
-        {{"id", "job-2"}, {"taskqueue", "main"}, {"state", "running"}, {"task_id", "task_1"}, {"supersedes", "job-1"}, {"summary", "Retry attempt"}}
+        {{"id", "job-1"}, {"taskqueue", "main"}, {"state", "failed"}, {"task_id", "task_1"}, {"superseded_by", "job-2"}, {"summary", "First attempt"}, {"created_at", "2026-11-24T10:00:01Z"}},
+        {{"id", "job-2"}, {"taskqueue", "main"}, {"state", "running"}, {"task_id", "task_1"}, {"supersedes", "job-1"}, {"summary", "Retry attempt"}, {"created_at", "2026-11-24T10:00:02Z"}}
     });
     state.queueData = qData;
 

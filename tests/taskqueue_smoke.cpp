@@ -6093,11 +6093,13 @@ int main() {
         Check(target.value("ok", false), "job move: target task created");
         const std::string jobId = "jm-standalone-1";
         const std::string jobs = R"([{"id":")" + jobId +
-                                 R"(","command":"cmd /c exit 0","summary":"standalone","timeout_sec":30,"max_attempts":1}])";
+                                 R"(","command":"cmd /c exit 0","summary":"standalone","timeout_sec":30,"max_attempts":1,"hidden":true}])";
         Check(JsonGetBool(jobMoveTm.TaskQueueAdd("jmq", jobs, 1, "", err), "ok", false),
               "job move: standalone job added");
         const nlohmann::json before = ParseJobJson(jobMoveTm.TaskQueueGet(jobId, false, 0, err));
         Check(before.value("task_id", std::string()).empty(), "job move: standalone job has no task_id");
+        Check(before.value("direction_id", std::string()).empty(),
+              "job move: hidden standalone job has no direction_id");
         const std::string beforeState = before.value("state", std::string());
         const std::string beforeQueue = before.value("taskqueue", std::string());
         const size_t beforeAttempts = before.value("attempts", nlohmann::json::array()).size();
@@ -6150,6 +6152,14 @@ int main() {
         const nlohmann::json closed = nlohmann::json::parse(
             jobMoveTm.TaskQueueMoveToTask(jobId, "task_job_move_closed", err), nullptr, false);
         Check(!closed.value("ok", true), "job move: closed target task is rejected");
+        const std::string visibleJob = R"([{"id":"jm-visible-1","summary":"visible","command":"cmd /c exit 0","timeout_sec":30,"max_attempts":1}])";
+        const bool visibleAdded = JsonGetBool(jobMoveTm.TaskQueueAdd("jmq", visibleJob, 1, "", err, "",
+                                                                     "task_job_move_target"), "ok", false);
+        Check(visibleAdded, "job move: visible job added with an implicit direction");
+        const nlohmann::json visibleMove = nlohmann::json::parse(
+            jobMoveTm.TaskQueueMoveToTask("jm-visible-1", "task_job_move_target", err), nullptr, false);
+        Check(!visibleMove.value("ok", true) && err.find("direction move") != std::string::npos,
+              "job move: jobs with a direction are rejected with a direction move hint");
         const std::string btJob = R"({"id":"jm-bt-1","summary":"bt","command":"cmd /c exit 0","timeout_sec":30,"max_attempts":1})";
         Check(JsonGetBool(jobMoveTm.AddBtJob("jmq", btJob, TaskQueueBtRef{"jm-bt", "node", 1}, err), "ok", false),
               "job move: BT job added");

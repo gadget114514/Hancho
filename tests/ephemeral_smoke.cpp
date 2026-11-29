@@ -197,7 +197,7 @@ int main() {
         const std::wstring dataDir = rootDir + L"\\eph_ok";
         const std::wstring queueFile = rootDir + L"\\ok.json";
         WriteFileAtomicWide(queueFile,
-            "{\"jobs\":[{\"id\":\"eph_ok_1\",\"command\":\"cmd /c exit 0\",\"timeout_sec\":30}]}");
+            "{\"jobs\":[{\"id\":\"eph_ok_1\",\"command\":\"cmd /c exit 0\",\"summary\":\"ephemeral ok\",\"timeout_sec\":30}]}");
 
         std::string out;
         int rc = RunCliSync(cliExe,
@@ -218,7 +218,7 @@ int main() {
         const std::wstring failDir = rootDir + L"\\eph_fail";
         const std::wstring failFile = rootDir + L"\\fail.json";
         WriteFileAtomicWide(failFile,
-            "{\"jobs\":[{\"id\":\"eph_fail_1\",\"command\":\"cmd /c exit 1\",\"timeout_sec\":30}]}");
+            "{\"jobs\":[{\"id\":\"eph_fail_1\",\"command\":\"cmd /c exit 1\",\"summary\":\"ephemeral fail\",\"timeout_sec\":30}]}");
         int failRc = RunCliSync(cliExe,
             L"run --ephemeral --data-dir \"" + failDir + L"\" --file \"" + failFile + L"\"");
         Check(failRc == 1, "105-2: run --ephemeral returns 1 on job failure");
@@ -237,7 +237,7 @@ int main() {
 
         const std::wstring queueFile = rootDir + L"\\seed_jobs.json";
         WriteFileAtomicWide(queueFile,
-            "{\"jobs\":[{\"id\":\"seed_1\",\"command\":\"cmd /c exit 0\",\"timeout_sec\":30}]}");
+            "{\"jobs\":[{\"id\":\"seed_1\",\"command\":\"cmd /c exit 0\",\"summary\":\"ephemeral seeded\",\"timeout_sec\":30}]}");
 
         int rc = RunCliSync(cliExe,
             L"run --ephemeral --data-dir \"" + dataDir + L"\" --seed-from \"" + seedDir +
@@ -278,7 +278,7 @@ int main() {
             }
             const std::wstring queueFile = rootDir + L"\\busy.json";
             WriteFileAtomicWide(queueFile,
-                "{\"jobs\":[{\"id\":\"busy_1\",\"command\":\"cmd /c exit 0\",\"timeout_sec\":30}]}");
+                "{\"jobs\":[{\"id\":\"busy_1\",\"command\":\"cmd /c exit 0\",\"summary\":\"ephemeral busy\",\"timeout_sec\":30}]}");
             std::string errOut;
             int rc = RunCliSync(cliExe,
                 L"run --ephemeral --data-dir \"" + busyDir + L"\" --file \"" + queueFile + L"\"",
@@ -297,7 +297,7 @@ int main() {
         const std::wstring killDir = rootDir + L"\\kill_dir";
         const std::wstring queueFile = rootDir + L"\\kill_jobs.json";
         WriteFileAtomicWide(queueFile,
-            "{\"jobs\":[{\"id\":\"kill_1\",\"command\":\"ping -n 60 127.0.0.1 >nul\",\"timeout_sec\":120}]}");
+            "{\"jobs\":[{\"id\":\"kill_1\",\"command\":\"ping -n 60 127.0.0.1 >nul\",\"summary\":\"ephemeral long job\",\"timeout_sec\":120}]}");
 
         std::wstring cmd = L"\"" + cliExe + L"\" run --ephemeral --data-dir \"" + killDir +
                            L"\" --file \"" + queueFile + L"\"";
