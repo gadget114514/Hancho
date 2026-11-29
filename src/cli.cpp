@@ -2748,7 +2748,7 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
   taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]
        Finish a taken-over job. succeeded (default) lets dependent jobs advance; failed blocks them.
   taskqueue pause|resume <name>
-  taskqueue link --job <id> --depends-on <id> [--on succeeded|failed|any]
+  taskqueue link --job <id> --depends-on <id> [--on success|done]
   taskqueue unlink --job <id> --depends-on <id>
   taskqueue graph [<name>] [--root <id>]     (ready, waiting_for, resource_wait, retry_in_sec, blocked)
   taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]
@@ -3222,7 +3222,7 @@ void PrintCliUsageJson() {
         {"name": "resume", "usage": "hancho-cli taskqueue resume <name>", "description": "Resume starting jobs in the queue."},
         {"name": "pause-job", "usage": "hancho-cli taskqueue pause-job <id>", "description": "Pause one job. A queued job is not scheduled; a running local job is suspended and its timeout/idle clocks freeze."},
         {"name": "resume-job", "usage": "hancho-cli taskqueue resume-job <id>", "description": "Resume a paused job."},
-        {"name": "link", "usage": "hancho-cli taskqueue link --job <id> --depends-on <id> [--on succeeded|failed|any]", "description": "Add a dependency edge: job waits for depends-on. --on controls which outcomes unblock it (default: succeeded)."},
+        {"name": "link", "usage": "hancho-cli taskqueue link --job <id> --depends-on <id> [--on success|done]", "description": "Add a dependency edge: job waits for depends-on. --on controls which outcomes unblock it (default: succeeded)."},
         {"name": "unlink", "usage": "hancho-cli taskqueue unlink --job <id> --depends-on <id>", "description": "Remove a dependency edge between two jobs."},
         {"name": "graph", "usage": "hancho-cli taskqueue graph [<name>] [--root <id>]", "description": "Dependency graph with ready, waiting_for, resource_wait, retry_in_sec, blocked and dependents."},
         {"name": "wait", "usage": "hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]", "description": "Long-poll until the queue version changes."},

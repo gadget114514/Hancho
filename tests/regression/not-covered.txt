@@ -111,8 +111,6 @@ core/task_purge            future: task purge (older-than); requires aged tasks
 core/task_wait             future: task wait; blocked waiting for a running task to finish
 
 # Taskqueue extended operations
-core/taskqueue_link        future: taskqueue link/unlink (dynamic dependency); separate scenario planned
-core/taskqueue_unlink      future: taskqueue link/unlink
 core/taskqueue_update      future: taskqueue update (patch job before it runs)
 core/taskqueue_move        future: taskqueue move job to another task
 core/taskqueue_takeover    future: taskqueue takeover (take ownership of a running job)
@@ -247,11 +245,9 @@ mcp/task_wait              future: task wait; blocked waiting for a running task
 
 # Taskqueue extended operations
 mcp/taskqueue_complete     future: taskqueue complete (taken-over job done)
-mcp/taskqueue_link         future: taskqueue link/unlink; separate scenario planned
 mcp/taskqueue_move         future: taskqueue move job to another task
 mcp/taskqueue_resume_job   future: taskqueue resume-job (covered in core/CLI layer directly)
 mcp/taskqueue_takeover     future: taskqueue takeover
-mcp/taskqueue_unlink       future: taskqueue link/unlink
 mcp/taskqueue_update       future: taskqueue update (patch job)
 
 # Routine extended operations

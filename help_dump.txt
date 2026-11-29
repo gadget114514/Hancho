@@ -127,7 +127,7 @@ description: Manage the persistent task queue: ordered jobs, dependencies, per-j
   sub pause-job desc: Pause one job. A queued job is not scheduled; a running local job is suspended and its timeout/idle clocks freeze.
   sub resume-job usage: hancho-cli taskqueue resume-job <id>
   sub resume-job desc: Resume a paused job.
-  sub link usage: hancho-cli taskqueue link --job <id> --depends-on <id> [--on succeeded|failed|any]
+  sub link usage: hancho-cli taskqueue link --job <id> --depends-on <id> [--on success|done]
   sub link desc: Add a dependency edge: job waits for depends-on. --on controls which outcomes unblock it (default: succeeded).
   sub unlink usage: hancho-cli taskqueue unlink --job <id> --depends-on <id>
   sub unlink desc: Remove a dependency edge between two jobs.

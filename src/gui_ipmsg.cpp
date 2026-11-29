@@ -3106,7 +3106,9 @@ bool FocusIpmsgMessage(uint64_t messageId) {
     cds.dwData = 2;
     cds.cbData = sizeof(messageId);
     cds.lpData = &messageId;
-    SendMessageW(h, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds));
+    // A hung Chat window must not block the dashboard UI thread.
+    DWORD_PTR copyResult = 0;
+    SendMessageTimeoutW(h, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG, 2000, &copyResult);
     return true;
 }
 

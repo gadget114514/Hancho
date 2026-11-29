@@ -339,6 +339,12 @@
       return;
     }
 
+    // A failed card show must not leave the card viewer waiting for the rest of its requests.
+    if (cardTabs && data.ok === false) {
+      receiveCardDetails({ ok: false, error: data.error || 'Failed to load card.' });
+      return;
+    }
+
     // Card show response
     if (data.ok && data.card && data.direction && !data.task) {
       receiveCardDetails(data);
@@ -1532,6 +1538,12 @@
   }
 
   function renderCardTabs(results) {
+    if (results.length === 1 && results[0].ok === false) {
+      elTaskModalTitle.textContent = 'Card';
+      elTaskModalBody.innerHTML = '<div class="empty-message">' + escapeHtml(results[0].error) + '</div>';
+      elModalTaskDetails.classList.remove('hidden');
+      return;
+    }
     if (results.length === 1) {
       renderCardDetailsModal(results[0]);
       return;
@@ -1547,7 +1559,9 @@
     elTaskModalBody.innerHTML = `<div class="card-tab-bar mt-2 mb-2">${tabs}</div>${panes}`;
     results.forEach((d, i) => {
       const pane = elTaskModalBody.querySelector(`[data-card-pane="${i}"]`);
-      if (pane) pane.innerHTML = cardDetailHtml(d);
+      if (pane) pane.innerHTML = d.ok === false
+        ? '<div class="empty-message">' + escapeHtml(d.error) + '</div>'
+        : cardDetailHtml(d);
     });
     elTaskModalBody.querySelectorAll('.card-tab').forEach(btn => {
       btn.addEventListener('click', function() {

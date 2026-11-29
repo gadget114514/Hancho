@@ -409,7 +409,7 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
     wspec.prompt = node.currentPacket.markdown;
     wspec.summary = "Fallback escalation for " + node.nodeKey;
     wspec.cwd = bt.cwd_;
-    wspec.timeoutSec = node.escalateTimeoutSec > 0 ? node.escalateTimeoutSec : 1800;
+    wspec.timeoutSec = node.escalateTimeoutSec > 0 ? node.escalateTimeoutSec : 1200;
     wspec.outputSchema = R"({"type":"object","required":["answer","rationale"],"properties":{"answer":{"type":"string"},"rationale":{"type":"string"}}})";
     std::string jobId = bt.runner_->StartWorker(wspec);
 
