@@ -1,0 +1,65 @@
+{
+  "bt": {
+    "id": "regress-routine-bt",
+    "root": {
+      "command": "cmd /c echo hello from routine",
+      "id": "step1",
+      "summary": "echo hello from routine",
+      "timeoutSec": 30,
+      "type": "exec"
+    },
+    "summary": "regression routine BT",
+    "triage": false
+  },
+  "cwd": "D:\\wsgit\\Hancho",
+  "foreachSnapshot": [],
+  "history": [
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": "regression test",
+      "status": "proposed"
+    }
+  ],
+  "inputs": [],
+  "inputsSnapshot": {},
+  "name": "regress-routine",
+  "notes": "",
+  "proposal": {
+    "by": "hancho-cli",
+    "rationale": "regression test",
+    "request": "routine_save via MCP"
+  },
+  "status": "proposed",
+  "summary": "regression test routine"
+}

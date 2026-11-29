@@ -1,0 +1,46 @@
+{
+  "id": "taskqueue.link-unlink",
+  "description": "Add two independent jobs, link the second after the first, read the dependent job, unlink the dependency, and read it again.",
+  "covers": {
+    "core": ["taskqueue_add", "taskqueue_link", "taskqueue_unlink", "taskqueue_get"],
+    "cli": ["taskqueue add", "taskqueue link", "taskqueue unlink", "taskqueue get"],
+    "mcp": ["taskqueue_add", "taskqueue_link", "taskqueue_unlink", "taskqueue_get"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "queue": "regress-link",
+    "triage": false,
+    "id": "regress-link-b",
+    "job": "regress-link-b",
+    "depends_on": "regress-link-a",
+    "timeout_ms": 60000,
+    "jobs": [
+      {
+        "id": "regress-link-a",
+        "summary": "step A",
+        "command": "{dummy} --scenario usage --seed 8",
+        "cwd": "{data}",
+        "timeoutSec": 60,
+        "maxAttempts": 1
+      },
+      {
+        "id": "regress-link-b",
+        "summary": "step B depends on A",
+        "command": "{dummy} --scenario usage --seed 9",
+        "cwd": "{data}",
+        "timeoutSec": 60,
+        "maxAttempts": 1
+      }
+    ]
+  },
+  "operations": [
+    {"op": "taskqueue.add", "expect": "ok", "keep": false},
+    {"op": "taskqueue.link", "expect": "ok", "keep": false},
+    {"op": "taskqueue.get", "expect": "ok", "keep": true},
+    {"op": "taskqueue.unlink", "expect": "ok", "keep": false},
+    {"op": "taskqueue.get", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session"]
+}

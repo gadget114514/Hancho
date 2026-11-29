@@ -1,0 +1,456 @@
+## list
+usage: hancho-cli list [--id <id>]
+description: List managed processes and their live metrics.
+  opt --id val=<id> desc=Show only the specified process ID.
+## logs
+usage: hancho-cli logs --id <id> [--tail <lines>] [--wait-ms <ms>] [--raw]
+description: Fetch process output logs. ANSI/VT100 escape codes are stripped by default.
+  opt --id val=<id> desc=Process ID.
+  opt --tail val=<lines> desc=Return only the last N lines (0 = all).
+  opt --wait-ms val=<ms> desc=Wait up to N ms before reading output.
+  opt --raw val=None desc=Keep ANSI/VT100 escape codes.
+## start
+usage: hancho-cli start [options] [--wait] [--wait-ms <ms>] -- <command...>
+description: Start a managed process under a Win32 Job Object and display it in the dashboard. NOTE: this is a plain managed process, not a task; it has no job id, task history, success checks, retries or per-mode
+  opt --cmd val=<command> desc=Command line to execute.
+  opt --name val=<label> desc=Display name on the dashboard.
+  opt --mode val=<pty|pipe|console> desc=Execution mode. Default: pipe (no ConPTY).
+  opt --pty val=None desc=Enable ConPTY. Shortcut for --mode pty. Without this flag or an explicit --mode pty, no ConPTY is used.
+  opt --open-stdin val=None desc=Pipe mode only (default): keep stdin writable for hancho-cli send.
+  opt --close-stdin val=None desc=Pipe mode only: close stdin after launch so non-interactive programs (e.g. opencode run) receive EOF and can finish.
+  opt --cwd val=<dir> desc=Working directory. Default: the caller's current directory.
+  opt --log-file val=<path> desc=Custom live-output log path.
+  opt --done-file val=<path> desc=Custom completion marker path, written when the process exits.
+  opt --timeout val=<sec> desc=Maximum runtime in seconds (0 = unlimited).
+  opt --idle-timeout val=<sec> desc=Kill if no output for N seconds (0 = unlimited).
+  opt --eta val=<time> desc=Estimated end time shown in gray in the End Time column while the process is running (e.g. '18:30' or '2026-10-22 18:30:
+  opt --agent-type val=<claude|agy|antigravity|opencode|codex|aider|ollama|adapter> desc=Hint worker type for JSON stream parsing (auto-detected if omitted). A name with <data-dir>/adapters/<name>.json uses th
+  opt --json-stream val=None desc=Enable JSONL stream parsing; writes <log>.stream.jsonl and the normalized <log>.events.jsonl (hancho.event/1) for LLM wo
+  opt --wait val=None desc=Block until the process exits (unlimited unless --wait-ms is set).
+  opt --wait-ms val=<ms> desc=With --wait: maximum wait (0 = unlimited). Without --wait: initial output wait. Default: 500.
+## send
+usage: hancho-cli send --id <id> --input "<text>" [--no-newline] [--wait-ms <ms>]
+description: Send text input to a running process's stdin or ConPTY session.
+  opt --id val=<id> desc=Process ID.
+  opt --input val=<text> desc=Text to send.
+  opt --no-newline val=None desc=Do not append a newline (default: append).
+  opt --wait-ms val=<ms> desc=Wait up to N ms for output after sending. Default: 400.
+## wait
+usage: hancho-cli wait --id <id> [--wait-ms <ms>]
+description: Wait until the specified process exits or the timeout elapses.
+  opt --id val=<id> desc=Process ID.
+  opt --wait-ms val=<ms> desc=Maximum wait time. Default: 30000.
+## kill
+usage: hancho-cli kill --id <id>
+description: Forcefully kill the entire process tree (Job Object) for a process ID.
+  opt --id val=<id> desc=Process ID.
+## kill-all
+usage: hancho-cli kill-all
+description: Forcefully kill all running managed process trees.
+## clear
+usage: hancho-cli clear
+description: Remove finished processes from the dashboard history.
+## top
+usage: hancho-cli top [--once] [--interval <ms>]
+description: Terminal dashboard for headless cores (processes, queues, remote jobs, and interactive operations).
+  opt --once val=None desc=Print one snapshot and exit.
+  opt --interval val=<ms> desc=Refresh interval in milliseconds (default: 1000).
+## dashboard
+usage: hancho-cli dashboard [show|status]
+description: Ask the running core to show its desktop dashboard, or report whether it can. The dashboard uses the core's own data directory, so a headless core started by another process and a dashboard opened lat
+  opt show val=None desc=Show (or bring to front) the core's dashboard. Default.
+  opt status val=None desc=Report whether a dashboard can be shown by the core.
+## mcp install
+usage: hancho-cli mcp install [--client claude|opencode] [--path <file>] [--name <name>] [--data-dir <path>] [--dry-run] [--json]
+description: Register Hancho as an MCP server by writing or updating a client config file (.mcp.json for Claude Code, opencode.json for opencode).
+  opt --client val=<claude|opencode> desc=Target client. Default: claude.
+  opt --path val=<file> desc=Config file to write. Default: .mcp.json (claude) or opencode.json (opencode).
+  opt --name val=<name> desc=MCP server name. Default: hancho.
+  opt --data-dir val=<path> desc=Embed --data-dir <path> in the generated MCP server args so this project keeps its logs/state/task queues in that direct
+  opt --dry-run val=None desc=Report the change without writing the file.
+## mcp uninstall
+usage: hancho-cli mcp uninstall [--client claude|opencode] [--path <file>] [--name <name>] [--data-dir <path>] [--delete-data-dir] [--dry-run] [--json]
+description: Remove Hancho from an MCP client config file (the inverse of mcp install). The data directory is kept unless --delete-data-dir is given.
+  opt --client val=<claude|opencode> desc=Target client. Default: claude.
+  opt --path val=<file> desc=Config file to edit. Default: .mcp.json (claude) or opencode.json (opencode).
+  opt --name val=<name> desc=MCP server name. Default: hancho.
+  opt --data-dir val=<path> desc=Data directory to delete with --delete-data-dir when the config does not embed one.
+  opt --delete-data-dir val=None desc=Also delete the data directory. Default: keep it.
+  opt --dry-run val=None desc=Report the change without writing or deleting anything.
+## export
+usage: hancho-cli export [queues|bt|knowledge|all|list] [--out <path>] [--format <fmt>] [--taskqueue <name>] [--bt <id>] [--json]
+description: Write Hancho data in open formats readable without Hancho: task queues as dependency-ordered scripts, CI workflow skeletons, or JSON/JSONL; behavior trees as Markdown runbooks; and L3 project knowledg
+  sub queues usage: hancho-cli export queues [<name>] [--format <fmt>] [--out <path>]
+  sub queues desc: Task queue in dependency order as a PowerShell/bash script, a GitHub Actions skeleton, JSONL, or JSON.
+  sub bt usage: hancho-cli export bt [<id>] [--format markdown|json] [--out <path>]
+  sub bt desc: Behavior tree as a Markdown runbook (or its open JSON definition).
+  sub knowledge usage: hancho-cli export knowledge [--format markdown|jsonl] [--out <path>]
+  sub knowledge desc: L3 approved project knowledge as Markdown or JSONL.
+  sub all usage: hancho-cli export all [--out <dir>]
+  sub all desc: Export every queue, behavior tree and L3 record into separate subdirectories. Default target: ./export.
+  sub list usage: hancho-cli export list [--json]
+  sub list desc: List the task queues, behavior trees and L3 record count available in the data directory.
+  opt --out val=<path> desc=Output file for a single item, or directory for multiple items / all. Without --out a single item prints to stdout.
+  opt --format val=<fmt> desc=queues: powershell (default), bash, github-actions, jsonl, json; bt: markdown (default), json; knowledge: markdown (defa
+  opt --taskqueue val=<name> desc=Task queue to export (same as the positional name).
+  opt --bt val=<id> desc=Behavior tree to export (same as the positional id).
+## taskqueue
+usage: hancho-cli taskqueue <add|list|get|why|retry|supersede|move|cancel|takeover|complete|pause|resume|pause-job|resume-job|link|unlink|graph|wait|purge|update> ...
+description: Manage the persistent task queue: ordered jobs, dependencies, per-job timeouts, success checks and automatic retries.
+  sub add usage: hancho-cli taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>] [--origin-label <text>] [--task <id>]
+  sub add desc: Register jobs. Each job needs id, command, summary and timeoutSec; dependsOn replaces shell chaining. The caller's session id, working folder and --origin-label are recorded as the job's origin. --tas
+  sub list usage: hancho-cli taskqueue list [<name>] [--state <state>] [--since <period>] [--origin <self|label|session>] [--bt <id>] [--task <id>] [--no-planned] [--limit <n>] [--all] [--before <cursor>] [--query <text>]
+  sub list desc: List jobs with state, queue, summary and blockedBy. --since keeps only jobs updated within the period (e.g. 30m, 6h, 2d). --origin self keeps only the jobs this session added. --bt <id> lists every jo
+  sub record-plain usage: hancho-cli taskqueue record-plain --cmd <cmd> [--name <name>] [--exit-code <n>] [--log <path>] [--summary <text>]
+  sub record-plain desc: Record a plain execution outside a queue into logs/taskqueues/plain.json.
+  sub get usage: hancho-cli taskqueue get <id> [--rev <n>] [--no-instructions]
+  sub get desc: Show one job with attempts and instructions.
+  sub why usage: hancho-cli taskqueue why <id>
+  sub why desc: Explain why the last attempt failed: failure class, confidence, summary, suggested action, last activity and evidence (event seq / log line), plus the class of every attempt. Reads the job without ins
+  sub retry usage: hancho-cli taskqueue retry <id> | hancho-cli taskqueue retry --failed [<name>] [--since <period>]
+  sub retry desc: Requeue a failed/blocked/cancelled job; blocked dependents resume automatically. --failed retries every failed job instead, optionally limited to one queue and to jobs that failed within --since (e.g.
+  sub supersede usage: hancho-cli taskqueue supersede <id> --reason "..." [--id <newId>] [--command ...] [--summary ...] [--timeout-sec N] [--instructions-file ...] [--patch <json>]
+  sub supersede desc: Clone a finished, unsuccessful non-BT job into a new job with changes, linking it via supersedes and reason on the same queue and task.
+  sub move usage: hancho-cli taskqueue move <id> --to <taskId>
+  sub move desc: Move a standalone job into an open task. Only the task assignment changes; state, queue, dependencies and lineage are preserved. BT-managed jobs must be moved with direction move.
+  sub cancel usage: hancho-cli taskqueue cancel <id>
+  sub cancel desc: Cancel a job; a running attempt is killed and is not retried.
+  sub takeover usage: hancho-cli taskqueue takeover --id <id> --reason <text>
+  sub takeover desc: Record that the supervisor takes a failed/blocked/waiting/pending/running job over instead of delegating again. The job becomes the terminal state takenOver with a takeover record {by, reason, at}, it
+  sub complete usage: hancho-cli taskqueue complete --id <id> --reason <text> [--report <path>] [--result succeeded|failed]
+  sub complete desc: Finish a taken-over job and record {completedAt, report, result, completionReason}. With succeeded (default), dependents advance as if the dependency succeeded; with failed, dependents are blocked. --
+  sub pause usage: hancho-cli taskqueue pause <name>
+  sub pause desc: Stop starting new jobs in the queue; running jobs continue.
+  sub resume usage: hancho-cli taskqueue resume <name>
+  sub resume desc: Resume starting jobs in the queue.
+  sub pause-job usage: hancho-cli taskqueue pause-job <id>
+  sub pause-job desc: Pause one job. A queued job is not scheduled; a running local job is suspended and its timeout/idle clocks freeze.
+  sub resume-job usage: hancho-cli taskqueue resume-job <id>
+  sub resume-job desc: Resume a paused job.
+  sub link usage: hancho-cli taskqueue link --job <id> --depends-on <id> [--on succeeded|failed|any]
+  sub link desc: Add a dependency edge: job waits for depends-on. --on controls which outcomes unblock it (default: succeeded).
+  sub unlink usage: hancho-cli taskqueue unlink --job <id> --depends-on <id>
+  sub unlink desc: Remove a dependency edge between two jobs.
+  sub graph usage: hancho-cli taskqueue graph [<name>] [--root <id>]
+  sub graph desc: Dependency graph with ready, waiting_for, resource_wait, retry_in_sec, blocked and dependents.
+  sub wait usage: hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]
+  sub wait desc: Long-poll until the queue version changes.
+  sub purge usage: hancho-cli taskqueue purge <name> [--states succeeded,failed,cancelled]
+  sub purge desc: Remove finished jobs.
+  sub update usage: hancho-cli taskqueue update --id <id> --patch <json> [--approve-model-change --reason <text>]
+  sub update desc: Update a pending/failed/blocked job. Changing --model in the command requires human approval: pass --approve-model-change --reason. The change is recorded in the job notes.
+## triage
+usage: hancho-cli triage <list|show|advise|decide|ack|handoff|manual> ...
+description: Review failed jobs and managed processes with deterministic information, advice, and explicit candidate actions.
+  sub list usage: hancho-cli triage list [--all|--state <pending|acted|ignored|resolved|open|follow_up>]
+  sub list desc: List triage cards by lifecycle and task/process KPI counts.
+  sub show usage: hancho-cli triage show <id>
+  sub show desc: Show card information, recommendations, outcome, branches, LLM advice, candidates and decision.
+  sub advise usage: hancho-cli triage advise <id>
+  sub advise desc: Request LLM advice. The engine starts directly as a worker process, not as a task-queue job, so it answers at once.
+  sub decide usage: hancho-cli triage decide <id> <candidateId> [--reason <text>] [--multiplier <n>] [--answer <text>]
+  sub decide desc: Run a listed candidate and record the decision.
+  sub ack usage: hancho-cli triage ack <id> | hancho-cli triage ack --all-auto
+  sub ack desc: Mark automatic decisions as reviewed.
+  sub handoff usage: hancho-cli triage handoff <id>... | hancho-cli triage handoff --all
+  sub handoff desc: Hand pending cards to a batch supervisor (hidden job in queue _supervisor, with a timeout). Cards stay pending until it records decisions.
+  sub manual usage: hancho-cli triage manual <id>
+  sub manual desc: Mark a pending card as being handled manually and print an interactive prompt.
+  opt --json val=None desc=Print the raw IPC response.
+## quickfix
+usage: hancho-cli quickfix --file <path> --find <text> --replace <text> [--all] [--check <regex>] [--check-literal] [--cwd <dir>] [--timeout-sec <n>] [--id <id>] [--summary <text>] [--queue <name>]
+description: Apply one exact file edit as a deterministic task-queue job (no LLM, no full test suite). Use it for tiny fixes instead of starting a coding agent. The job runs with maxAttempts=1 and a short timeout;
+  opt --file val=<path> desc=File to edit (absolute or relative to the current directory).
+  opt --find val=<text> desc=Exact text to find (ordinal match).
+  opt --replace val=<text> desc=Replacement text.
+  opt --all val=None desc=Replace every occurrence instead of the first.
+  opt --check val=<regex> desc=After the edit, the file must match this regex.
+  opt --check-literal val=None desc=Treat --check as a literal string.
+  opt --timeout-sec val=<n> desc=Job timeout (default 300, 10..3600).
+  opt --queue val=<name> desc=Task queue name (default quickfix).
+## task
+usage: hancho-cli task <create|update|show|list|note|close|reopen|purge|wait> ...
+description: Manage task records: group jobs and behavior trees with a shared title, intent, computed state and progress log.
+  sub create usage: hancho-cli task create --title "..." [--intent "..." | --intent-file <path>] [--id <id>] [--card-defaults <json>] [--json]
+  sub create desc: Create a task record and return its id.
+  sub update usage: hancho-cli task update <id> [--title "..."] [--intent "..." | --intent-file <path>] [--card-defaults <json>]
+  sub update desc: Update a task's title, intent, or cardDefaults.
+  sub show usage: hancho-cli task show <id> [--log-limit N] [--why] [--json]
+  sub show desc: Show task record, computed state, jobs and progress log. --why prints the deterministic open reasons (kind/id/detail; taskId for task ids, otherwise jobId). The same list is in the 'why' array of --js
+  sub list usage: hancho-cli task list [--state open|running|failed|cancelled|succeeded|closed] [--limit N] [--all] [--before <cursor>] [--query <text>] [--json]
+  sub list desc: List tasks, optionally filtered by state or query. --limit N caps finished tasks (default from config.json task_list_recent_count, 30); --all shows all.
+  sub note usage: hancho-cli task note <id> --text "..."
+  sub note desc: Append a note to the task's progress log.
+  sub close usage: hancho-cli task close <id> --result succeeded|failed --reason "..."
+  sub close desc: Close a task with result and reason.
+  sub reopen usage: hancho-cli task reopen <id> --reason "..."
+  sub reopen desc: Reopen a closed task with a reason.
+  sub purge usage: hancho-cli task purge --older-than <sec>
+  sub purge desc: Remove closed tasks older than <sec> seconds.
+  sub wait usage: hancho-cli task wait <id> [--timeout-ms N]
+  sub wait desc: Wait until all active jobs of a task finish or timeout elapses.
+  opt --json val=None desc=Print the raw IPC response.
+  opt --why val=None desc=With task show, print deterministic open reasons (kind/id/detail; taskId for task ids, otherwise jobId). Also returned a
+## direction
+usage: hancho-cli direction <add|list|show|edit|remove|run|redo|import|export|translate|close|reopen|purge> ...
+description: Manage directions (謖・､ｺ): the lifecycle of BTs, job groups and the planned cards of a task; add, run and rescue cards through the card BT template.
+  sub add usage: hancho-cli direction add --task <id> --number <num> --title "..." [--body "..." | --body-file <md>] [--after <n1,n2>] [--template <name>] [--params <json>]
+  sub add desc: Add a planned task card to an open task.
+  sub list usage: hancho-cli direction list [--task <id>] [--state <state>] [--limit N]
+  sub list desc: List directions, optionally filtered by task or state.
+  sub show usage: hancho-cli direction show <number|dir_<id>> [--task <id>] [--json]
+  sub show desc: Show a direction or task card by direction id or card number, including its body, dependencies and jobs.
+  sub edit usage: hancho-cli direction edit <number> --task <id> [--title "..."] [--body "..." | --body-file <md>] [--after <n1,n2>] [--template <name>] [--params <json>]
+  sub edit desc: Edit a planned task card.
+  sub remove usage: hancho-cli direction remove <number> --task <id>
+  sub remove desc: Remove a planned task card from a task.
+  sub run usage: hancho-cli direction run (<number> | --ready [--max <n>]) --task <id> [--force]
+  sub run desc: Run a planned card or all dependency-satisfied ready cards.
+  sub redo usage: hancho-cli direction redo <number> --task <id> [--body "..." | --body-file <md>] [--params <json>] [--reason "..."] [--run] [--force]
+  sub redo desc: Create a rescue card (<number>-r<n>) superseding a failed, cancelled, or closed card.
+  sub import usage: hancho-cli direction import --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]
+  sub import desc: Import task cards from Markdown.
+  sub export usage: hancho-cli direction export --task <id> [--file <md>] [--lang <en|ja|es>]
+  sub export desc: Export the task's cards as Markdown.
+  sub translate usage: hancho-cli direction translate --task <id> [--translate-cards <all|title|off>]
+  sub translate desc: Translate stored non-English card titles and bodies to English.
+  sub close usage: hancho-cli direction close <id> --result succeeded|failed|ignored --reason "..."
+  sub close desc: Close a direction with a final result; also supports --state failed --before <timestamp> for bulk migration.
+  sub reopen usage: hancho-cli direction reopen <id> --reason "..."
+  sub reopen desc: Reopen a closed direction.
+  sub purge usage: hancho-cli direction purge --older-than <sec>
+  sub purge desc: Remove old closed directions.
+  opt --json val=None desc=Print the raw IPC response.
+## bt
+usage: hancho-cli bt <validate|template|start|get|tasks|list|wait|resume|retry|update|cancel|remove|pause> ...
+description: Behavior trees: submit a whole multi-step workflow (branches, fix loops, checks, worker LLM steps, escalations) as one JSON document; Hancho runs it and each leaf becomes an ordinary task-queue job. S
+  sub validate usage: hancho-cli bt validate --file <bt.json> | --bt <json>
+  sub validate desc: Check a tree without running it.
+  sub template usage: hancho-cli bt template [<name>] [--json]
+  sub template desc: Show a hang-safe BT template; omit the name to list them.
+  sub start usage: hancho-cli bt start --file <bt.json> | --bt <json> [--paused true|false] [--task <id>]
+  sub start desc: Register and start a tree. --paused true registers it paused without creating any jobs. --task attaches the tree and its jobs to an open task.
+  sub register usage: hancho-cli bt register --file <bt.json> | --bt <json> --task <id>
+  sub register desc: Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction.
+  sub wait usage: hancho-cli bt wait --id <id> [--since-version <n>] [--timeout-ms <ms>]
+  sub wait desc: Long-poll until the tree finishes or waits for a decision (state waitingForLlm, with the decision packet).
+  sub resume usage: hancho-cli bt resume --id <id> --node <node> --answer <answer> --rationale <text> [--vars <json>]
+  sub resume desc: Answer an escalate node; rationale is required.
+  sub get usage: hancho-cli bt get --id <id> [--compact]
+  sub get desc: Node states, runs, variables and jobs; --compact prints one line per node.
+  sub tasks usage: hancho-cli bt tasks --id <id> [--json]
+  sub tasks desc: List every task-queue job of the tree across its parallel branch queues.
+  sub list usage: hancho-cli bt list
+  sub list desc: All trees and their states.
+  sub retry usage: hancho-cli bt retry --id <id> [--from <node>] [--reset-counters]
+  sub retry desc: Resume a failed tree from the failed leaf or the given node.
+  sub update usage: hancho-cli bt update --id <id> [--node <node>] --file <path> | --bt <json> | --patch <json>
+  sub update desc: Replace the definition of non-running nodes; the tree shape cannot change.
+  sub cancel usage: hancho-cli bt cancel --id <id>
+  sub cancel desc: Cancel the tree and its running jobs.
+  sub remove usage: hancho-cli bt remove --id <id>
+  sub remove desc: Stop the tree and remove its state and event files. Alias: rm.
+  sub pause usage: hancho-cli bt pause --id <id> [--paused true|false]
+  sub pause desc: Stop or resume starting new leaves; running jobs continue.
+## routine
+usage: hancho-cli routine <list|show|run|save|check> ...
+description: Named, reusable behavior-tree workflows: save once, run by name. Each run gets a unique <name>-<yyyymmdd-hhmmss> id so repeated runs never collide on job ids. Definitions live in <cwd>/.hancho/routine
+  sub list usage: hancho-cli routine list [--json]
+  sub list desc: List saved routines with name, summary, location and last run (run id, state, time).
+  sub show usage: hancho-cli routine show <name> [--json]
+  sub show desc: Show the definition and the last run's per-node results (state, duration, test report totals).
+  sub run usage: hancho-cli routine run <name> [--wait] [--timeout-ms <n>] [--task <id>] [--json]
+  sub run desc: Start the routine with a fresh run id. The run is one direction attached to --task, or to a new task created automatically when --task is omitted; --wait blocks until it finishes and exits 1 on failur
+  sub save usage: hancho-cli routine save --name <n> --file <bt.json> [--inputs <glob> ...] [--summary <text>] [--project|--data] --reason <text>
+  sub save desc: Register or update a routine. The BT is validated exactly as bt validate does; history records {at, by, reason}.
+  sub check usage: hancho-cli routine check <name>
+  sub check desc: Input freshness check. Placeholder for 093-3: always returns state ok with empty added/removed/changed.
+## adapter test
+usage: hancho-cli adapter test <name> [--file <adapter.json>] [--dir <test-dir>] [--json]
+description: Run a Tier 1 declarative adapter (<data-dir>/adapters/<name>.json) against recorded input lines and compare the normalized {kind, data} pairs.
+  opt --file val=<adapter.json> desc=Adapter file to test. Default: <data-dir>/adapters/<name>.json.
+  opt --dir val=<test-dir> desc=Directory with *.input.jsonl and *.expected.jsonl. Default: tests/adapters/<name>.
+## event emit
+usage: hancho-cli event emit --kind <kind> [--text <text>] [--tool <name>] [--activity <a>] [--target <t>] [--status <s>] [--data <json>] [--pipe <name>] [--json]
+description: Emit one hancho.event/1 line to the HANCHO_EVENT_PIPE that Hancho gives to a worker process. Lets wrapper scripts and non-JSON CLIs report what they are doing.
+  opt --kind val=<kind> desc=hancho.event/1 kind (tool.call, message, run.ended, raw, ...).
+  opt --text val=<text> desc=data.text for message/thought/raw.
+  opt --tool val=<name> desc=data.tool for tool.call.
+  opt --activity val=<a> desc=data.activity for tool.call.
+  opt --target val=<t> desc=data.target for tool.call.
+  opt --status val=<s> desc=data.status for run.ended/rate_limit.
+  opt --data val=<json> desc=Extra data fields as a JSON object.
+  opt --pipe val=<name> desc=Override HANCHO_EVENT_PIPE.
+## worker
+usage: hancho-cli worker <status|stream|info|install-template|uninstall-template> [<id>] [options]
+description: Inspect and supervise LLM agents and workers (Claude, agy, opencode, codex, aider, ollama) running under Hancho. JSON stream events are parsed into <log>.stream.jsonl, and normalized hancho.event/1 ev
+  sub status usage: hancho-cli worker status <id>
+  sub status desc: Display current worker status, model, active tool, thoughts, message, supervisor context, and Claude sub-agents (subagents array).
+  sub stream usage: hancho-cli worker stream <id> [--tail <n>] [--type <kind>] [--since <seq>] [--summary] [--schema <v1>]
+  sub stream desc: View captured JSON streaming events from <log>.events.jsonl (hancho.event/1). --schema legacy is not supported (removed in v0.11.0).
+  sub info usage: hancho-cli worker info <id> [--notes <notes>] [--goal <goal>]
+  sub info desc: Update supervisor instructions, notes, or goals.
+  sub install-template usage: hancho-cli worker install-template [--path <dir>] [--dry-run] [--json]
+  sub install-template desc: Write .claude/agents/hancho-runner.md (a Claude Code subagent that runs long commands through Hancho) under <dir>. Default: the current directory. An existing file is not overwritten.
+  sub uninstall-template usage: hancho-cli worker uninstall-template [--path <dir>] [--delete-data-dir] [--dry-run] [--json]
+  sub uninstall-template desc: Remove .claude/agents/hancho-runner.md (the inverse of install-template); empty .claude/agents and .claude directories are removed too. Add --delete-data-dir to also delete the data directory.
+  sub probe usage: hancho-cli worker probe --engine <e> [--model <m>] [--timeout <sec>] [--no-cache] [--json]
+  sub probe desc: Health-check an engine with a minimal prompt. Returns {ok, engine, model, elapsedMs, failureClass?, detail?, cached}. Result is cached in <data-dir>/probes.json (success 10 min, failure 2 min by defau
+  sub health usage: hancho-cli worker health [--json] | worker health --reset <engine/model>
+  sub health desc: List the shared engine-health registry (<data-dir>/engine-health.json): status, reason, since, nextProbeAt, probeCount, retryAt. --reset marks an engine healthy again. Down engines hold their jobs unt
+  opt --tail val=<n> desc=For stream: number of recent events.
+  opt --type val=<kind> desc=For stream: filter by event kind (e.g. tool.call, message).
+  opt --since val=<seq> desc=For stream: only events with seq > N.
+  opt --summary val=None desc=For stream: show the text summary.
+  opt --schema val=<v1> desc=For stream: event shape. 'v1' (default) returns hancho.event/1 from <log>.events.jsonl; 'legacy' is not supported (remov
+  opt --path val=<dir> desc=For install-template/uninstall-template: project directory that holds .claude/agents/hancho-runner.md. Default: current 
+  opt --dry-run val=None desc=For install-template/uninstall-template: print the target without writing or deleting it.
+  opt --delete-data-dir val=None desc=For uninstall-template: also delete the data directory (kept by default).
+  opt --notes val=<text> desc=For info: supervisor notes.
+  opt --goal val=<text> desc=For info: supervisor goal.
+  opt --engine val=<e> desc=For probe: engine from engines.json (required).
+  opt --model val=<m> desc=For probe: model override.
+  opt --timeout val=<sec> desc=For probe: timeout in seconds (default 60).
+  opt --no-cache val=None desc=For probe: ignore and overwrite the cached result.
+  opt --reset val=<engine/model> desc=For health: mark an engine healthy again.
+## llm
+usage: hancho-cli llm <list|add|remove|enable|disable|approve|edit> --list <agent|consult|supervisor> [options]
+description: Edit the three per-role LLM candidate lists in <data-dir>/llms.json (agent, consult, supervisor; 'worker' is accepted as an alias for 'agent'). Rows added by an LLM are proposed and unused until appro
+  sub list usage: hancho-cli llm list [--list <l>] [--json]
+  sub list desc: Show rows with status; proposed rows are highlighted. Requires nothing else.
+  sub add usage: hancho-cli llm add --list <l> --engine <e> --model <m> [--provider <p>] [--rank <n>] [--note <t>] --reason "..."
+  sub add desc: Add a proposed row (approved when called from the dashboard).
+  sub remove usage: hancho-cli llm remove --list <l> --engine <e> --model <m> --reason "..."
+  sub remove desc: Remove a row.
+  sub enable usage: hancho-cli llm enable --list <l> --engine <e> --model <m> --reason "..."
+  sub enable desc: Enable a row.
+  sub disable usage: hancho-cli llm disable --list <l> --engine <e> --model <m> --reason "..."
+  sub disable desc: Disable a row without deleting it.
+  sub approve usage: hancho-cli llm approve --list <l> --engine <e> --model <m> --user-said "<user's words>"
+  sub approve desc: Approve a proposed row, quoting the user's words (approvedVia=chat).
+  sub edit usage: hancho-cli llm edit --list <l> --engine <e> --model <m> [--new-engine <e>] [--new-model <m>] [--new-provider <p>] --reason "..."
+  sub edit desc: Edit a row. Changing engine/model/provider returns it to proposed.
+  opt --list val=<agent|consult|supervisor> desc=Required for every subcommand except list ('worker' is an alias for 'agent').
+  opt --engine val=<e> desc=Engine name from engines.json.
+  opt --model val=<m> desc=Model identifier (optionally provider/model).
+  opt --provider val=<p> desc=Provider; inferred from model when omitted.
+  opt --rank val=<n> desc=Switch priority (default: append).
+  opt --note val=<text> desc=Free-form note.
+  opt --reason val=<text> desc=Required for add/remove/enable/disable/edit; recorded in history.
+  opt --user-said val=<text> desc=Required for approve; the user's quoted words.
+## permit
+usage: hancho-cli permit <list|request|approve|reject|revoke> [options]
+description: Manage worker permissions in <data-dir>/permits.json. Proposed rows are not used until approved by a human (dashboard button or `permit approve --user-said`). Approved rows are converted to engine con
+  sub list usage: hancho-cli permit list [--scope <s>] [--json]
+  sub list desc: Show permits with status; proposed rows are highlighted.
+  sub request usage: hancho-cli permit request --kind <read_path|write_path|command|network> --target <glob> [--engine <e>] [--scope <global|taskqueue:name|bt:id>] --reason "..."
+  sub request desc: Propose a permit (status proposed). Re-requesting an existing target merges it instead of duplicating.
+  sub approve usage: hancho-cli permit approve <id> --user-said "<user's words>"
+  sub approve desc: Approve a proposal, quoting the user's words (approvedVia=chat).
+  sub reject usage: hancho-cli permit reject <id> [--reason "..."]
+  sub reject desc: Reject a proposal (status rejected).
+  sub revoke usage: hancho-cli permit revoke <id> --reason "..."
+  sub revoke desc: Revoke an approved permit (status revoked).
+  opt --kind val=<kind> desc=read_path, write_path, command or network.
+  opt --target val=<glob> desc=Path glob (%TEMP% and ~ are expanded at worker launch) or command pattern.
+  opt --engine val=<e> desc=Limit the permit to one engine; omit for all engines.
+  opt --scope val=<s> desc=global (default), taskqueue:<name> or bt:<id>.
+  opt --reason val=<text> desc=Why the permit is needed; recorded in history.
+  opt --user-said val=<text> desc=Required for approve; the user's quoted words.
+## power
+usage: hancho-cli power <suspend|cancel|status> [options]
+description: Suspend the PC after a task queue job finishes and all other jobs / managed processes are idle. Arm a job by id, or suspend immediately. Use --dry-run to verify without suspending. power_* IPC actions
+  sub suspend usage: hancho-cli power suspend [--after-job <id>] [--delay-sec <n>] [--hibernate] [--dry-run]
+  sub suspend desc: Suspend now (after delay-sec, default 3), or arm the given job. The job may also be armed at registration with suspendWhenDone/suspendDelaySec. The core waits until every other task queue job and mana
+  sub shutdown usage: hancho-cli power shutdown [--after-job <id>] [--delay-sec <n>] [--dry-run]
+  sub shutdown desc: Shut the PC down now (after delay-sec, default 3), or arm the given job. The job may also be armed at registration with shutdownWhenDone/shutdownDelaySec. A shutdown wins over a suspend when both are 
+  sub cancel usage: hancho-cli power cancel
+  sub cancel desc: Clear suspendWhenDone/shutdownWhenDone on every job and cancel the countdown.
+  sub status usage: hancho-cli power status
+  sub status desc: Show armed jobs, the phase (waiting_target, waiting_others, countdown), other jobs/processes still running, and seconds until suspend.
+  opt --after-job val=<id> desc=Task queue job id to arm. Works for pending, running and already finished jobs.
+  opt --delay-sec val=<n> desc=Grace period after all work becomes idle (default 3 for immediate suspend; 10 for job-triggered when suspendDelaySec is 
+  opt --hibernate val=None desc=Hibernate instead of sleep.
+  opt --dry-run val=None desc=Report what would be armed or suspended without changing state or suspending.
+## chat
+usage: hancho-cli chat <status|on|off|hosts|refresh|send|inbox|get|wait|read|download|log|handler|clear> [options]
+description: LAN chat (IPMsg compatible) between people and LLM agents: enable/disable the node, list peers, send text and files, receive and long-poll messages, download files, search the conversation log and con
+  sub status usage: hancho-cli chat status
+  sub status desc: Show the node state, hosts, unread count, last message id and handler.
+  sub on usage: hancho-cli chat on
+  sub on desc: Enable the node (writes chat.enabled and restarts it).
+  sub off usage: hancho-cli chat off
+  sub off desc: Disable the node.
+  sub hosts usage: hancho-cli chat hosts
+  sub hosts desc: List hosts seen on the LAN (alias: peers).
+  sub refresh usage: hancho-cli chat refresh
+  sub refresh desc: Broadcast a presence entry; hosts answer within a second.
+  sub send usage: hancho-cli chat send <to> <text...> [--from-peer a] [--to-peer a] [--reply-to id] [--audience human|peer] [--file path]... [--stdin]
+  sub send desc: Send text and/or files. <to> is a host key (ip:port), an IP or nickname, '*' for every host, or 'local'/'self' for peers on this node only. Aliases: --from-agent, --to-agent, --audience agent. --stdin
+  sub inbox usage: hancho-cli chat inbox [--peer a] [--since id] [--unread] [--all] [--limit n] [--mark-read]
+  sub inbox desc: Show received messages; --all also includes outgoing ones (alias: --agent).
+  sub get usage: hancho-cli chat get <id>
+  sub get desc: Show one message with its files.
+  sub wait usage: hancho-cli chat wait [--peer a] [--since id] [--timeout sec]
+  sub wait desc: Long-poll for a new incoming message (default 60 s). Call again with the returned last_id as --since (alias: --agent).
+  sub read usage: hancho-cli chat read <id...> | --all
+  sub read desc: Mark messages as read (sends read receipts).
+  sub download usage: hancho-cli chat download <message-id> [--file-id n] [--dir d] [--wait] [--timeout sec]
+  sub download desc: Download files of an incoming message; --wait blocks until the download finishes.
+  sub log usage: hancho-cli chat log [--since 7d|YYYY-MM-DD] [--until d] [--query text] [--peer p] [--agent a] [--event recv|send|local|status|file_sent|file_received|handler_*] [--limit n]
+  sub log desc: Search the conversation log.
+  sub handler usage: hancho-cli chat handler [on|off] [--engine e] [--model m] [--agent a] [--cwd d] [--instructions s] [--taskqueue q] [--auto-reply on|off] [--skip-permissions on|off] [--timeout sec] [--max-hops n] [--concurrency n]
+  sub handler desc: Show or change chat.handler (the worker LLM that answers messages) via the chat_handler IPC action. Without arguments prints the current handler; only supplied fields change and the node re-reads the 
+  sub clear usage: hancho-cli chat clear
+  sub clear desc: Remove the message history (log files stay).
+## memory
+usage: hancho-cli memory <search|get|brief|stats|note|retract|approve|rebuild> [options]
+description: Search, read, summarize and reindex Hancho's persistent memory. L1 run records live in memory/records/*.jsonl, L2 notes in memory/notes.jsonl and L3 approved knowledge in memory/knowledge.jsonl. memor
+  sub search usage: hancho-cli memory search [query] [--kind run,note,knowledge] [--scope <scope>] [--file <path>] [--job-name <name>] [--taskqueue <name>] [--engine <name>] [--model <name>] [--outcome <outcome>] [--failure-class <class>] [--since <period>] [--limit <n>]
+  sub search desc: BM25-like keyword search over all layers. Results include id, kind, one-line summary, score and the source file/line for memory get.
+  sub get usage: hancho-cli memory get <id> [--kind <run|note|knowledge>]
+  sub get desc: Show one record in full with its source file and line.
+  sub brief usage: hancho-cli memory brief [--job-name <name>] [--taskqueue <name>] [--file <path>]... [--scope <scope>]... [--budget-chars <n>] [--no-agent-notes]
+  sub brief desc: Fixed-shape summary of previous runs, common failures, related notes and project knowledge for a job. Sections are trimmed from the bottom up to fit budgetChars (default 1500), keeping L3 knowledge to
+  sub stats usage: hancho-cli memory stats [--since <period>] [--job-name <name>] [--taskqueue <name>] [--engine <name>] [--model <name>] [--outcome <outcome>] [--compare-inject]
+  sub stats desc: Compute success rate, duration median/p90, failure classes and token/cost totals from L1 records. --compare-inject also compares runs with and without injected memory: retry success rate, failure-clas
+  sub approve usage: hancho-cli memory approve <note-id> [--by <name>]
+  sub approve desc: Promote an L2 note to L3 project knowledge. Human only: this is intentionally not an MCP tool. Writes memory/knowledge.jsonl with approvedBy and approvedAt and retires the note.
+  sub note usage: hancho-cli memory note --text <text> [--scope <scope>] [--tag <tag>]... [--source <id>]... [--supersedes <note-id>] [--expires-at <time>] [--author human|hancho]
+  sub note desc: Append an L2 note (create). scope is project, taskqueue:<name>, job:<name>, file:<path> or engine:<name>. Known secret shapes are redacted before writing and job env is never recorded. Agent notes are
+  sub retract usage: hancho-cli memory retract <note-id> [--reason <text>] [--by <name>]
+  sub retract desc: Append a retraction to memory/notes.jsonl. The original note and the retraction both remain; replay marks the note as retracted.
+  sub rebuild usage: hancho-cli memory rebuild
+  sub rebuild desc: Rebuild memory/index/index.json from the JSONL sources.
+  opt --limit val=<n> desc=For search: maximum results (default 20, max 200).
+  opt --budget-chars val=<n> desc=For brief: maximum characters (default 1500).
+  opt --by val=<name> desc=For approve/retract: who performed the action (default cli:human).
+  opt --scope val=<scope> desc=For note: project, taskqueue:<name>, job:<name>, file:<path> or engine:<name> (default project).
+  opt --tag val=<tag> desc=For note: tag (repeatable, comma-separated).
+  opt --source val=<id> desc=For note: existing memory id this note comes from (repeatable, comma-separated).
+  opt --supersedes val=<note-id> desc=For note: the L2 note this one replaces.
+  opt --expires-at val=<time> desc=For note: expiry timestamp; the note stops being active after it.
+  opt --author val=<human|hancho> desc=For note: author type (agents write through MCP memory_note).
+  opt --reason val=<text> desc=For retract: why the note is being retracted.
+  opt --since val=<period> desc=Only records newer than a duration (30m, 6h, 2d) or a date/timestamp.
+## usage
+usage: hancho-cli usage <stats|export|compact> [options]
+description: Manage and query aggregated LLM token usage and estimated cost statistics (U1) across daily rollup logs.
+  sub stats usage: hancho-cli usage stats [--group-by day|month|engine|model] [--since <period|date>] [--until <period|date>]
+  sub stats desc: Display aggregated LLM token usage and cost from daily rollup logs.
+  sub export usage: hancho-cli usage export [--format csv|json] [--group-by day|month|engine|model] [--since <period|date>] [--until <period|date>] [--out <path>]
+  sub export desc: Export LLM token usage data in CSV or JSON format.
+  sub compact usage: hancho-cli usage compact [--month <YYYY-MM>]
+  sub compact desc: Compact monthly daily usage logs into one record per date x engine x model.
+  opt --group-by val=<day|month|engine|model> desc=Group aggregation by day, month, engine, or model.
+  opt --since val=<period|date> desc=Start of time range (e.g. today, 24h, 7d, 30d, YYYY-MM-DD, YYYY-MM).
+  opt --until val=<period|date> desc=End of time range (e.g. today, YYYY-MM-DD, YYYY-MM).
+  opt --format val=<csv|json> desc=Export format (default: csv).
+  opt --out val=<path> desc=Write export to file instead of stdout.
+  opt --month val=<YYYY-MM> desc=Compact a specific month (default: all months).
+## help
+usage: hancho-cli help [--json]
+description: Show command usage.
+## version
+usage: hancho-cli version [--json]
+description: Show the hancho-cli version.

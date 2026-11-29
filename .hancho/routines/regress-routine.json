@@ -1,0 +1,53 @@
+{
+  "bt": {
+    "id": "regress-routine-bt",
+    "root": {
+      "command": "cmd /c echo hello from routine",
+      "id": "step1",
+      "summary": "echo hello from routine",
+      "timeoutSec": 30,
+      "type": "exec"
+    },
+    "summary": "regression routine BT",
+    "triage": false
+  },
+  "cwd": "D:\\wsgit\\Hancho",
+  "foreachSnapshot": [],
+  "history": [
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    }
+  ],
+  "inputs": [],
+  "inputsSnapshot": {},
+  "name": "regress-routine",
+  "notes": "",
+  "summary": "regression test routine"
+}
