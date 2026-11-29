@@ -150,7 +150,7 @@ struct BtNode {
     std::string guidance;
     std::vector<std::string> expect;
     BtEscalateInclude include;
-    int escalateTimeoutSec = 86400;
+    int escalateTimeoutSec = 1200;
     BtEscalateFallback fallback;
 
     // Condition leaf parameters

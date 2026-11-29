@@ -128,7 +128,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 
 ### 4.3 escalate
 
-`escalate` だけが supervisor の判断を待つ。デフォルトの `timeoutSec` は 86400 だが、テンプレートでは 1800 を明示している。期限切れ時は `expect` に `stop` があれば自動で `stop` を回答し、無ければ `escalationTimeout` で失敗する。
+`escalate` だけが supervisor の判断を待つ。デフォルトの `timeoutSec` は 1200 だが、テンプレートでは 600 を明示している。期限切れ時は `expect` に `stop` があれば自動で `stop` を回答し、無ければ `escalationTimeout` で失敗する。
 
 判断パケットには `intent` / `question` / `guidance` / `expect` / 実行経路 / `include` で指定したログ末尾・失敗診断・変数・ファイルが入る。`bt resume --answer <a> --rationale "..."` で回答する。`takeover` は常に合法。`include` は必要最小限にする。
 

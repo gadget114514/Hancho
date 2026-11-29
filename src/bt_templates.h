@@ -93,7 +93,7 @@ inline const char* const kResilientAgentTemplate = R"JSON({
     "otherwise": {
       "type": "escalate",
       "id": "gate",
-      "timeoutSec": 1800,
+      "timeoutSec": 600,
       "question": "Step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
       "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
       "expect": ["continue", "stop", "takeover"],
@@ -157,7 +157,7 @@ inline const char* const kCardSequenceTemplate = R"JSON({
         "otherwise": {
           "type": "escalate",
           "id": "gate_1",
-          "timeoutSec": 1800,
+          "timeoutSec": 600,
           "question": "Card <card-id-1>: step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
           "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
           "expect": ["continue", "stop", "takeover"],
@@ -213,7 +213,7 @@ inline const char* const kCardSequenceTemplate = R"JSON({
         "otherwise": {
           "type": "escalate",
           "id": "gate_2",
-          "timeoutSec": 1800,
+          "timeoutSec": 600,
           "question": "Card <card-id-2>: step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
           "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
           "expect": ["continue", "stop", "takeover"],
@@ -342,7 +342,7 @@ inline const char* const kCardTemplate = R"JSON({
     "otherwise": {
       "type": "escalate",
       "id": "gate",
-      "timeoutSec": 1800,
+      "timeoutSec": 600,
       "question": "Step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
       "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
       "expect": ["continue", "stop", "takeover"],

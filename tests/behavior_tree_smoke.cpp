@@ -2100,14 +2100,14 @@ int main() {
             Check(!escs.empty(), std::string("no-hang: ") + name + " has an escalation node");
             bool bound = true, concrete = true;
             for (const auto& e : escs) {
-                if (e.value("timeoutSec", 0) != 1800) bound = false;
+                if (e.value("timeoutSec", 0) != 600) bound = false;
                 const std::string q = e.value("question", "");
                 if (q.find("<what should") != std::string::npos ||
                     q.find("${bt.failedStep}") == std::string::npos ||
                     q.find("${bt.failedExitCode}") == std::string::npos ||
                     q.find("${bt.failedLogTail}") == std::string::npos) concrete = false;
             }
-            Check(bound, std::string("no-hang: ") + name + " escalation has timeoutSec 1800");
+            Check(bound, std::string("no-hang: ") + name + " escalation has timeoutSec 600");
             Check(concrete, std::string("no-hang: ") + name + " escalation question uses failure fields");
             const std::string text = def.dump();
             Check(text.find("\"cause\":\"fast_exit\"") != std::string::npos &&
