@@ -1590,7 +1590,14 @@ int RunMcpServer() {
                 list.erase(std::remove_if(list.begin(), list.end(),
                                           [](unsigned char c) { return std::isspace(c) != 0; }),
                            list.end());
-                if (!list.empty() && list != ",,"  && list.find(",*,") == std::string::npos) {
+                // An empty or blank value means "not set": keep the default core set rather than
+                // falling through to the unfiltered list (all tools).
+                if (list == ",,") {
+                    list = std::string(",") + "start_process,wait_process,get_process_output,kill_process,list_processes,"
+                           "taskqueue_add,taskqueue_list,taskqueue_wait,task_create,task_list,task_show,"
+                           "memory_search,memory_brief,chat_send,chat_inbox,agent_health,run_agent" + std::string(",");
+                }
+                if (!list.empty() && list.find(",*,") == std::string::npos) {
                     nlohmann::json doc = nlohmann::json::parse(listJson, nullptr, false);
                     if (!doc.is_discarded() && doc.contains("result") && doc["result"].contains("tools")) {
                         auto& tools = doc["result"]["tools"];

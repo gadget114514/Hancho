@@ -110,6 +110,80 @@ std::string SnapshotToJson(const ProcessSnapshot& s, bool full) {
     return out;
 }
 
+// --- list revisions --------------------------------------------------------------
+// The dashboard asks `list` with since_revision. Fields that change while a process runs
+// (times, CPU, memory, counters) are sent as a field delta per process. Any other change
+// (process added or removed, state, name, paths, ...) makes the answer a full list.
+// Values only: the core sends numbers and states, and clients format them for display. Keys
+// ending in "_str" are display text, so they are never recorded or sent as deltas.
+static const std::set<std::string>& ListVolatileFields() {
+    static const std::set<std::string> fields = {
+        "elapsed_ms", "cpu_time_ms", "idle_ms", "memory_bytes", "total_bytes_read",
+        "stream_event_count", "step_count", "tree_procs"};
+    return fields;
+}
+
+static bool IsDisplayTextKey(const std::string& key) {
+    return key.size() > 4 && key.compare(key.size() - 4, 4, "_str") == 0;
+}
+
+struct ListRecord {
+    nlohmann::json stable;  // every field except the volatile ones
+    nlohmann::json vol;     // the volatile fields
+    uint64_t volRev = 0;    // revision at which vol last changed
+};
+
+static std::mutex g_listMutex;                    // guards the three values below
+static std::map<int, ListRecord> g_listRecords;
+static uint64_t g_listRev = 0;                    // bumped on every change
+static uint64_t g_listStructRev = 0;              // last change that was not volatile
+
+// Compares the current processes with the stored records and bumps the revisions.
+// Caller holds g_listMutex.
+static void ListRecordsUpdate(const std::vector<ProcessSnapshot>& snaps) {
+    std::set<int> present;
+    for (const auto& s : snaps) {
+        present.insert(s.id);
+        nlohmann::json full = nlohmann::json::parse(SnapshotToJson(s, true), nullptr, false);
+        if (!full.is_object()) continue;
+        nlohmann::json stable = nlohmann::json::object();
+        nlohmann::json vol = nlohmann::json::object();
+        for (auto it = full.begin(); it != full.end(); ++it) {
+            if (IsDisplayTextKey(it.key())) continue;
+            if (ListVolatileFields().count(it.key())) vol[it.key()] = it.value();
+            else stable[it.key()] = it.value();
+        }
+        auto found = g_listRecords.find(s.id);
+        if (found == g_listRecords.end()) {
+            ListRecord rec;
+            rec.stable = stable;
+            rec.vol = vol;
+            rec.volRev = ++g_listRev;
+            g_listStructRev = g_listRev;
+            g_listRecords[s.id] = rec;
+            continue;
+        }
+        ListRecord& rec = found->second;
+        if (rec.stable != stable) {
+            rec.stable = stable;
+            rec.vol = vol;
+            rec.volRev = ++g_listRev;
+            g_listStructRev = g_listRev;
+        } else if (rec.vol != vol) {
+            rec.vol = vol;
+            rec.volRev = ++g_listRev;
+        }
+    }
+    for (auto it = g_listRecords.begin(); it != g_listRecords.end();) {
+        if (present.count(it->first) == 0) {
+            it = g_listRecords.erase(it);
+            g_listStructRev = ++g_listRev;
+        } else {
+            ++it;
+        }
+    }
+}
+
 
 // Task-group / direction rows in the task list have ids "direction:<dirId>" or legacy "group:<treeId>";
 // the behavior tree manager keys trees by the bare btId, so strip prefixes or resolve direction->btId.
@@ -1871,7 +1945,29 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 rev *= 1099511628211ull;
             }
         }
-        oss << "{\"ok\":true,\"rev\":" << rev << ",\"processes\":[";
+        // Revision-based answer for the dashboard: when nothing but volatile values changed since
+        // since_revision, send only those values per process; otherwise send the full list.
+        const uint64_t sinceRev = reqDoc.is_object() && reqDoc.contains("since_revision") &&
+                                          reqDoc["since_revision"].is_number_unsigned()
+                                      ? reqDoc["since_revision"].get<uint64_t>()
+                                      : 0;
+        uint64_t listRevNow = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_listMutex);
+            ListRecordsUpdate(snaps);
+            listRevNow = g_listRev;
+            if (full && sinceRev > 0 && filterId == 0 && wanted.empty() && sinceRev >= g_listStructRev &&
+                sinceRev <= listRevNow) {
+                nlohmann::json changed = nlohmann::json::array();
+                for (const auto& [id, rec] : g_listRecords) {
+                    if (rec.volRev > sinceRev) changed.push_back({{"id", id}, {"fields", rec.vol}});
+                }
+                return nlohmann::json{{"ok", true}, {"rev", rev}, {"revision", listRevNow},
+                                      {"delta", true}, {"changed", changed}}.dump();
+            }
+        }
+        oss << "{\"ok\":true,\"rev\":" << rev << ",\"revision\":" << listRevNow << ",\"full\":" << (full ? "true" : "false")
+            << ",\"processes\":[";
         bool first = true;
         for (const auto& s : snaps) {
             if (filterId > 0 && s.id != filterId) continue;

@@ -2,7 +2,9 @@
 #include "common.h"
 #include <wincrypt.h>
 #include <atomic>
+#include <deque>
 #include <fstream>
+#include <mutex>
 #include <cstdlib>
 #include <cctype>
 
@@ -345,6 +347,20 @@ static bool ConnectOrAutoStart(HANDLE& hPipe, std::string& outError, DWORD openF
 
 static std::atomic<unsigned long long> g_ipcTrafficBytes{0};
 
+// Extracts the string value of "action" from a request body. Returns "?" when it is missing or
+// malformed. Every find() result is checked before it is used as a position (npos + 1 wraps to 0).
+static std::string IpcActionNameOf(const std::string& reqJson) {
+    const size_t key = reqJson.find("\"action\"");
+    if (key == std::string::npos) return "?";
+    const size_t colon = reqJson.find(':', key + 8);
+    if (colon == std::string::npos) return "?";
+    const size_t q1 = reqJson.find('"', colon + 1);
+    if (q1 == std::string::npos) return "?";
+    const size_t q2 = reqJson.find('"', q1 + 1);
+    if (q2 == std::string::npos) return "?";
+    return reqJson.substr(q1 + 1, q2 - q1 - 1);
+}
+
 // Measurement aid: when HANCHO_IPC_TRAFFIC_LOG names a file, each request appends one line
 // "<action> sent=<bytes> received=<bytes>" to it. Unset = no file is touched.
 static void AppendIpcTrafficLog(const std::string& reqJson, size_t sent, size_t received) {
@@ -354,13 +370,7 @@ static void AppendIpcTrafficLog(const std::string& reqJson, size_t sent, size_t 
     std::string file(path);
     free(path);
     if (file.empty()) return;
-    std::string action = "?";
-    const size_t key = reqJson.find("\"action\"");
-    if (key != std::string::npos) {
-        const size_t q1 = reqJson.find('"', reqJson.find(':', key) + 1);
-        const size_t q2 = (q1 == std::string::npos) ? std::string::npos : reqJson.find('"', q1 + 1);
-        if (q2 != std::string::npos) action = reqJson.substr(q1 + 1, q2 - q1 - 1);
-    }
+    const std::string action = IpcActionNameOf(reqJson);
     std::ofstream out(file, std::ios::app);
     out << action << " sent=" << sent << " received=" << received << "\n";
 }
@@ -369,9 +379,73 @@ unsigned long long IpcTrafficBytes() {
     return g_ipcTrafficBytes.load();
 }
 
+// ---------------------------------------------------------------------------
+// Debug traffic record (see IpcLogEntry in ipc_client.h). Kept in memory only.
+namespace {
+constexpr size_t kIpcLogCapacity = 300;
+std::mutex g_ipcLogMutex;
+std::deque<IpcLogEntry> g_ipcLog;
+unsigned long long g_ipcLogSeq = 0;
+
+std::string IpcLogCut(const std::string& s) {
+    if (s.size() <= kIpcLogBodyMax) return s;
+    return s.substr(0, kIpcLogBodyMax) + "\n...[truncated " + std::to_string(s.size() - kIpcLogBodyMax) + " bytes]";
+}
+
+std::string IpcLogActionOf(const std::string& reqJson) {
+    return IpcActionNameOf(reqJson);
+}
+
+// Records one finished call. Called from the destructor of IpcLogGuard, so every return path logs.
+void IpcLogRecord(const std::string& request, const std::string& response, size_t wireSent, size_t wireRecv,
+                  bool ok, unsigned long long startMs) {
+    IpcLogEntry e;
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    char timeBuf[32] = {};
+    snprintf(timeBuf, sizeof(timeBuf), "%02u:%02u:%02u.%03u", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    e.time = timeBuf;
+    e.action = IpcLogActionOf(request);
+    e.wireSent = wireSent;
+    e.wireRecv = wireRecv;
+    const unsigned long long now = GetTickCount64();
+    e.elapsedMs = now >= startMs ? now - startMs : 0;
+    e.ok = ok;
+    e.request = IpcLogCut(request);
+    e.response = IpcLogCut(response);
+    std::lock_guard<std::mutex> lock(g_ipcLogMutex);
+    e.seq = ++g_ipcLogSeq;
+    g_ipcLog.push_back(std::move(e));
+    while (g_ipcLog.size() > kIpcLogCapacity) g_ipcLog.pop_front();
+}
+
+// Records the call when the enclosing SendIpcRequest returns, whichever path it takes.
+struct IpcLogGuard {
+    const std::string& request;
+    const std::string& response;
+    unsigned long long startMs = GetTickCount64();
+    size_t wireSent = 0;
+    size_t wireRecv = 0;
+    bool ok = false;
+    IpcLogGuard(const std::string& req, const std::string& resp) : request(req), response(resp) {}
+    ~IpcLogGuard() { IpcLogRecord(request, response, wireSent, wireRecv, ok, startMs); }
+};
+} // namespace
+
+std::vector<IpcLogEntry> IpcLogSnapshot() {
+    std::lock_guard<std::mutex> lock(g_ipcLogMutex);
+    return std::vector<IpcLogEntry>(g_ipcLog.begin(), g_ipcLog.end());
+}
+
+void IpcLogClear() {
+    std::lock_guard<std::mutex> lock(g_ipcLogMutex);
+    g_ipcLog.clear();
+}
+
 bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::string& outError,
                     bool autoStartGui, int timeoutMs, bool* outTimedOut) {
     if (outTimedOut) *outTimedOut = false;
+    IpcLogGuard logGuard(reqJson, outRespJson);
     // Bounded calls open the pipe in overlapped mode so the answer is awaited on
     // an event instead of polling PeekNamedPipe with Sleep(10).
     const DWORD openFlags = (timeoutMs > 0) ? FILE_FLAG_OVERLAPPED : 0;
@@ -415,6 +489,7 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
     }
 
     g_ipcTrafficBytes += wireReq.size();
+    logGuard.wireSent = wireReq.size();
 
     OVERLAPPED readOv = {};
     readOv.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -473,6 +548,7 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
     CloseHandle(readOv.hEvent);
     CloseHandle(hPipe);
     g_ipcTrafficBytes += outRespJson.size();
+    logGuard.wireRecv = outRespJson.size();
     AppendIpcTrafficLog(reqJson, wireReq.size(), outRespJson.size());
 
     if (outRespJson.empty()) {
@@ -483,6 +559,7 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
         outError = "IPC response could not be decoded.";
         return false;
     }
+    logGuard.ok = true;
     return true;
 }
 

@@ -819,6 +819,7 @@ enum ControlId {
     IDM_TRAY_GRID_VIEW = 4002,
     IDM_TRAY_HIDE = 4003,
     IDM_TRAY_EXIT = 4004,
+IDM_TRAY_IPC_LOG = 4010,  // debug: core traffic log dialog
     IDM_TRAY_USAGE = 4005,
     IDM_TRAY_MEMORY = 4006,
     IDM_TRAY_QUIT = 4007,
@@ -1030,14 +1031,15 @@ struct DashboardState {
     bool memoryNearLimit = false;
     bool memoryTrayWarned = false;
     std::wstring memoryWarningText;
-    int refreshIntervalMs = kDefaultRefreshIntervalMs; // dashboard + terminal grid refresh period (ms)
-    int idleRefreshIntervalMs = kDefaultIdleRefreshIntervalMs; // refresh period while nothing is running (ms)
+    // Read by the UI thread and DashboardDataFetchThread alike, so atomic (no lock needed).
+    std::atomic<int> refreshIntervalMs{kDefaultRefreshIntervalMs}; // dashboard + terminal grid refresh period (ms)
+    std::atomic<int> idleRefreshIntervalMs{kDefaultIdleRefreshIntervalMs}; // refresh period while nothing is running (ms)
     int usageRefreshIntervalMs = kDefaultUsageRefreshIntervalMs;       // usage graph repaint period
     int streamRefreshIntervalMs = kDefaultStreamRefreshIntervalMs;     // monitor/stream pane poll period
     int processMetricsIntervalMs = kDefaultProcessMetricsIntervalMs;   // core CPU/memory sampling period
     TaskQueueCounts taskQueueCountsCache;
     uint64_t taskQueueCountsCacheTickMs = 0;
-    int runningTotalCount = 0;  // processes in Running state + running queue jobs, from the last refresh
+    std::atomic<int> runningTotalCount{0};  // processes in Running state + running queue jobs, from the last refresh
     int appliedRefreshMs = 0;   // period currently set on TIMER_REFRESH_ID
     RECT rcUsagePanel = {};
     RECT rcUsageSplitter = {};
@@ -1344,6 +1346,7 @@ static bool GuiIpcCall(DashboardState* st, const nlohmann::json& req, nlohmann::
 static void WakeDashboardDataFetch(DashboardState* st);
 static void ResetDashboardIncrementalFetch(DashboardState* st);
 static bool TaskListHasLiveState(const std::string& json);
+static void ShowIpcLogDialog(DashboardState* st);
 
 // 106-3: translated display text. The dashboard is a separate process, so translations come from the
 // core over IPC (translate_get / translate_status). Drawing reads only the table in
@@ -1639,17 +1642,56 @@ static ProcessSnapshot ProcessSnapshotFromJson(const nlohmann::json& j) {
     return s;
 }
 
+// Process list as last received from the core, keyed by process id. The core answers with only
+// the changed values (since_revision) while the set of processes is unchanged; the dashboard
+// merges them here and formats the display text itself.
+static std::mutex g_procCacheMutex;
+static std::map<int, nlohmann::json> g_procCache;
+static uint64_t g_procRevSeen = 0;
+
 static std::vector<ProcessSnapshot> FetchProcessSnapshotsIpc(DashboardState* st) {
+    std::lock_guard<std::mutex> lock(g_procCacheMutex);
     nlohmann::json req = {{"action", "list"}, {"full", true}};
+    if (g_procRevSeen > 0 && !g_procCache.empty()) req["since_revision"] = g_procRevSeen;
     nlohmann::json resp;
-    if (GuiIpcCall(st, req, resp) && resp.value("ok", false) &&
-        resp.contains("processes") && resp["processes"].is_array()) {
-        std::vector<ProcessSnapshot> list;
-        list.reserve(resp["processes"].size());
-        for (const auto& item : resp["processes"]) {
-            list.push_back(ProcessSnapshotFromJson(item));
+    if (GuiIpcCall(st, req, resp) && resp.value("ok", false)) {
+        bool applied = false;
+        if (resp.value("delta", false) && resp.contains("changed") && resp["changed"].is_array()) {
+            bool complete = true;
+            for (const auto& c : resp["changed"]) {
+                const int id = c.value("id", 0);
+                auto it = g_procCache.find(id);
+                if (it == g_procCache.end() || !c.contains("fields") || !c["fields"].is_object()) {
+                    complete = false;
+                    break;
+                }
+                for (auto f = c["fields"].begin(); f != c["fields"].end(); ++f) {
+                    it->second[f.key()] = f.value();
+                }
+            }
+            if (complete) {
+                g_procRevSeen = resp.value("revision", uint64_t(0));
+                applied = true;
+            }
+        } else if (resp.contains("processes") && resp["processes"].is_array()) {
+            g_procCache.clear();
+            for (const auto& item : resp["processes"]) {
+                g_procCache[item.value("id", 0)] = item;
+            }
+            g_procRevSeen = resp.value("revision", uint64_t(0));
+            applied = true;
         }
-        return list;
+        if (applied) {
+            std::vector<ProcessSnapshot> list;
+            list.reserve(g_procCache.size());
+            for (const auto& entry : g_procCache) {
+                list.push_back(ProcessSnapshotFromJson(entry.second));
+            }
+            return list;
+        }
+        // A delta that does not match the cache: forget it and ask for the full list next time.
+        g_procRevSeen = 0;
+        g_procCache.clear();
     }
     if (st && st->pm) {
         return st->pm->GetAllSnapshots();
@@ -1925,14 +1967,11 @@ static void WakeDashboardDataFetch(DashboardState* st) {
 
 static void ResetDashboardIncrementalFetch(DashboardState* st) {
     if (!st) return;
+    // Only request the reset. The worker thread clears its own incremental state (changesRev,
+    // fetchedJobs, virtualRows, ...) at the top of its next iteration, so no other thread touches it.
     {
         std::lock_guard<std::mutex> lock(st->dataFetchMutex);
         st->resetFetchState = true;
-        st->changesRev = 0;
-        st->virtualRevSeen = 0;
-        st->fetchedJobs.clear();
-        st->fetchedJobIndex.clear();
-        st->virtualRows.clear();
     }
     WakeDashboardDataFetch(st);
 }
@@ -2077,11 +2116,11 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
 
     while (!st->cancelDataFetch.load(std::memory_order_relaxed)) {
         // Dynamic wait interval: read effective refresh interval each iteration
-        const int baseMs = (std::max)(100, st->refreshIntervalMs);
-        int idleMs = st->idleRefreshIntervalMs > 0 ? st->idleRefreshIntervalMs : baseMs * kIdleRefreshMultiplier;
-        if (idleMs < baseMs * kIdleRefreshMultiplier) {
-            idleMs = baseMs * kIdleRefreshMultiplier;
-        }
+        // The idle interval is the user's setting (already clamped to 1000..600000 ms) and is used as is.
+        // Only a missing value (<= 0) falls back to the multiple of the active interval.
+        const int baseMs = (std::max)(100, st->refreshIntervalMs.load());
+        const int configuredIdleMs = st->idleRefreshIntervalMs.load();
+        const int idleMs = configuredIdleMs > 0 ? (std::max)(100, configuredIdleMs) : baseMs * kIdleRefreshMultiplier;
         const int waitMs = lastWasLive ? baseMs : idleMs;
 
         bool showHidden = false;
@@ -3339,6 +3378,8 @@ static void DrawDashboardCanvas(DashboardState* st, HDC hdcWindow, const RECT* u
     st->activeRunningCount = activeRunning + tqCounts.running;
     // Any process still in the Running state (including idle-waiting ones) or any running queue job.
     st->runningTotalCount = activeRunning + idleWaiting + tqCounts.running;
+    // Diagnostic: when the count is non-zero, log its three parts and where the snapshots came from
+    // (once per distinct combination, so the log does not grow every refresh).
 
     int64_t minRemainingSec = -1;
     for (const auto& s : kpiSnaps) {
@@ -8317,9 +8358,12 @@ static void UpdateTaskOriginCombo(DashboardState* st, const std::map<std::wstrin
 // hint). A waitingForLlm task group is exactly such a row, so it must keep the list refreshing
 // even when no real job is running.
 static bool TaskListHasLiveState(const std::string& json) {
-    static const char* kLiveStates[] = {"running", "waitingForLlm", "waitingForUser", "paused", "planned"};
+    // "planned" is deliberately not live: a planned row is a BT node that has not started, so it
+    // must not keep the fast refresh on. Only rows that can change without a JSON change count.
+    static const char* kLiveStates[] = {"running", "waitingForLlm", "waitingForUser", "paused"};
     for (const char* state : kLiveStates) {
-        if (json.find(std::string("\"state\":\"") + state + "\"") != std::string::npos) return true;
+        const std::string needle = std::string("\"state\":\"") + state + "\"";
+        if (json.find(needle) != std::string::npos) return true;
     }
     return false;
 }
@@ -12178,8 +12222,24 @@ struct MonitorEvent {
     double costUsd = 0.0;
 };
 
+// Per-dialog gate for periodic core queries. While something is running (or a row is live) every
+// call goes through; while idle, a dialog asks the core at most once per idle refresh interval.
+static bool IdleFetchDue(DashboardState* st, uint64_t& lastMs) {
+    const uint64_t now = GetNowTickMs();
+    if (!st || st->runningTotalCount > 0 || TaskListHasLiveState(st->lastTaskListJson)) {
+        lastMs = now;
+        return true;
+    }
+    const int idleSetting = st->idleRefreshIntervalMs.load();
+    const uint64_t gap = static_cast<uint64_t>(idleSetting > 0 ? idleSetting : 60000);
+    if (lastMs != 0 && now - lastMs < gap) return false;
+    lastMs = now;
+    return true;
+}
+
 struct LlmStreamDlgState {
     DashboardState* dash = nullptr;
+    uint64_t idleFetchMs = 0;
     int procId = 0;
     ProcessSnapshot snap;
     std::vector<MonitorEvent> events;
@@ -13502,6 +13562,7 @@ static void ReloadMonitorPane(HWND hwnd, LlmStreamDlgState* ds) {
 static void ReloadStreamDialogData(HWND hwnd, LlmStreamDlgState* ds) {
     if (ds && ds->btnCardOriginal) ShowWindow(ds->btnCardOriginal, SW_HIDE);
     if (!ds || !ds->dash) return;
+    if (!IdleFetchDue(ds->dash, ds->idleFetchMs)) return;
     bool hasLocalSnap = (ds->procId > 0 && FetchProcessSnapshotIpc(ds->dash, ds->procId, ds->snap));
     if (hasLocalSnap) {
         if (ds->wsClient) {
@@ -15791,6 +15852,7 @@ static void ShowTrayContextMenu(DashboardState* st) {
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_USAGE, Tr(L"トークン使用量グラフ", L"Token Usage Graph", L"Gráfico de uso de tokens"));
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_MEMORY, Tr(L"メモリ一覧...", L"Memory List...", L"Lista de memoria..."));
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_SNAPSHOT, Tr(L"スクリーンショットを保存", L"Save Screenshot", L"Guardar captura"));
+    AppendMenuW(hMenu, MF_STRING, IDM_TRAY_IPC_LOG, Tr(L"通信ログ（デバッグ）", L"Core traffic log (debug)", L"Registro de tráfico (depuración)"));
     if (IsWindowVisible(st->hwndMain)) {
         AppendMenuW(hMenu, MF_STRING, IDM_TRAY_HIDE, Tr(L"タスクトレイに格納", L"Hide to Tray", L"Ocultar en bandeja"));
     }
@@ -15832,6 +15894,8 @@ static void ShowTrayContextMenu(DashboardState* st) {
     } else if (cmd == IDM_TRAY_MEMORY) {
         RestoreFromTray(st);
         ShowMemoryListDialog(st);
+    } else if (cmd == IDM_TRAY_IPC_LOG) {
+        ShowIpcLogDialog(st);
     } else if (cmd == IDM_TRAY_HIDE) {
         HideToTray(st);
     } else if (cmd == IDM_TRAY_EXIT) {
@@ -16571,6 +16635,7 @@ constexpr UINT_PTR kTermSessionsDlgTimerId = 101;
 
 struct TermSessionsDlgState {
     DashboardState* dash = nullptr;
+    uint64_t idleFetchMs = 0;
     HWND lblTitle = nullptr;
     HWND lblStatus = nullptr;
     HWND list = nullptr;
@@ -16677,7 +16742,7 @@ static void RefreshTermSessionsDialog(TermSessionsDlgState* ds) {
     SendMessageW(ds->list, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(ds->list, nullptr, TRUE);
 
-    if (ds->listRetained) {
+    if (ds->listRetained && IdleFetchDue(ds->dash, ds->idleFetchMs)) {
         std::vector<ProcessSnapshot> snaps = FetchProcessSnapshotsIpc(ds->dash);
         std::map<uint32_t, int> attached;
         for (const auto& row : sessions) {
@@ -16949,6 +17014,237 @@ static LRESULT CALLBACK TermSessionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         break;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ---------------------------------------------------------------------------
+// Debug: core traffic log. Lists the requests this dashboard sent to the core (JSON before the
+// msgpack/deflate wrapper) and the decoded answers, from IpcLogSnapshot().
+constexpr wchar_t kIpcLogWndClass[] = L"HanchoIpcLogWnd";
+constexpr UINT_PTR kIpcLogTimerId = 301;
+constexpr int IDC_IPCLOG_LIST = 3301;
+constexpr int IDC_IPCLOG_REQ = 3302;
+constexpr int IDC_IPCLOG_RESP = 3303;
+constexpr int IDC_IPCLOG_CLEAR = 3304;
+static HWND g_hwndIpcLog = nullptr;
+
+struct IpcLogDlgState {
+    HWND list = nullptr;
+    HWND reqEdit = nullptr;
+    HWND respEdit = nullptr;
+    HWND clearBtn = nullptr;
+    unsigned long long lastSeq = 0;
+    size_t lastCount = 0;
+    std::vector<pc::IpcLogEntry> rows;  // newest first, same order as the list
+};
+
+// Edit controls want CRLF line ends.
+static std::wstring IpcLogEditText(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (char c : s) {
+        if (c == '\n') out += "\r\n";
+        else if (c != '\r') out += c;
+    }
+    return Utf8ToWide(out);
+}
+
+static void IpcLogShowDetail(IpcLogDlgState* ds, int index) {
+    if (!ds) return;
+    if (index < 0 || index >= static_cast<int>(ds->rows.size())) {
+        SetWindowTextW(ds->reqEdit, L"");
+        SetWindowTextW(ds->respEdit, L"");
+        return;
+    }
+    const pc::IpcLogEntry& e = ds->rows[index];
+    SetWindowTextW(ds->reqEdit, IpcLogEditText(e.request).c_str());
+    SetWindowTextW(ds->respEdit, IpcLogEditText(e.response).c_str());
+}
+
+static void IpcLogRefresh(IpcLogDlgState* ds) {
+    if (!ds || !ds->list) return;
+    std::vector<pc::IpcLogEntry> entries = pc::IpcLogSnapshot();
+    const unsigned long long lastSeq = entries.empty() ? 0 : entries.back().seq;
+    if (lastSeq == ds->lastSeq && entries.size() == ds->lastCount) return;
+
+    // Keep the selected entry selected across the rebuild.
+    unsigned long long selectedSeq = 0;
+    const int sel = ListView_GetNextItem(ds->list, -1, LVNI_SELECTED);
+    if (sel >= 0 && sel < static_cast<int>(ds->rows.size())) selectedSeq = ds->rows[sel].seq;
+
+    ds->rows.assign(entries.rbegin(), entries.rend());  // newest first
+    ds->lastSeq = lastSeq;
+    ds->lastCount = entries.size();
+
+    SendMessageW(ds->list, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(ds->list);
+    for (size_t i = 0; i < ds->rows.size(); ++i) {
+        const pc::IpcLogEntry& e = ds->rows[i];
+        const int row = static_cast<int>(i);
+        const std::wstring seq = std::to_wstring(e.seq);
+        const std::wstring time = Utf8ToWide(e.time);
+        const std::wstring action = Utf8ToWide(e.action);
+        const std::wstring sent = std::to_wstring(e.wireSent);
+        const std::wstring recv = std::to_wstring(e.wireRecv);
+        const std::wstring ms = std::to_wstring(e.elapsedMs);
+        const std::wstring ok = e.ok ? L"ok" : L"NG";
+        LVITEMW item = {};
+        item.mask = LVIF_TEXT;
+        item.iItem = row;
+        item.pszText = const_cast<wchar_t*>(seq.c_str());
+        ListView_InsertItem(ds->list, &item);
+        ListView_SetItemText(ds->list, row, 1, const_cast<wchar_t*>(time.c_str()));
+        ListView_SetItemText(ds->list, row, 2, const_cast<wchar_t*>(action.c_str()));
+        ListView_SetItemText(ds->list, row, 3, const_cast<wchar_t*>(sent.c_str()));
+        ListView_SetItemText(ds->list, row, 4, const_cast<wchar_t*>(recv.c_str()));
+        ListView_SetItemText(ds->list, row, 5, const_cast<wchar_t*>(ms.c_str()));
+        ListView_SetItemText(ds->list, row, 6, const_cast<wchar_t*>(ok.c_str()));
+    }
+    SendMessageW(ds->list, WM_SETREDRAW, TRUE, 0);
+
+    // Re-select the same entry, or the newest one when it is gone.
+    int newSel = ds->rows.empty() ? -1 : 0;
+    for (size_t i = 0; selectedSeq != 0 && i < ds->rows.size(); ++i) {
+        if (ds->rows[i].seq == selectedSeq) { newSel = static_cast<int>(i); break; }
+    }
+    if (newSel >= 0) {
+        ListView_SetItemState(ds->list, newSel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(ds->list, newSel, FALSE);
+    }
+    IpcLogShowDetail(ds, newSel);
+}
+
+static void IpcLogLayout(IpcLogDlgState* ds, int width, int height) {
+    if (!ds || !ds->list) return;
+    const int top = 36;
+    const int margin = 8;
+    const int bodyH = (std::max)(60, height - top - margin);
+    const int listH = bodyH * 2 / 5;
+    const int editH = (bodyH - listH - margin) / 2;
+    MoveWindow(ds->clearBtn, margin, margin, 120, 24, TRUE);
+    MoveWindow(ds->list, margin, top, width - margin * 2, listH, TRUE);
+    MoveWindow(ds->reqEdit, margin, top + listH + margin, width - margin * 2, editH, TRUE);
+    MoveWindow(ds->respEdit, margin, top + listH + margin + editH + margin, width - margin * 2, editH, TRUE);
+}
+
+static LRESULT CALLBACK IpcLogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* ds = reinterpret_cast<IpcLogDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        ds = reinterpret_cast<IpcLogDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ds));
+        HINSTANCE hInst = cs->hInstance;
+        HFONT mono = static_cast<HFONT>(GetStockObject(ANSI_FIXED_FONT));
+        ds->clearBtn = CreateWindowExW(0, L"BUTTON", L"クリア", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                       0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(IDC_IPCLOG_CLEAR), hInst, nullptr);
+        ds->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                   WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                                   0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(IDC_IPCLOG_LIST), hInst, nullptr);
+        ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+        const wchar_t* cols[] = {L"#", L"時刻", L"action", L"送信", L"受信", L"ms", L"結果"};
+        const int widths[] = {60, 110, 220, 70, 70, 60, 60};
+        for (int i = 0; i < 7; ++i) {
+            LVCOLUMNW col = {};
+            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            col.pszText = const_cast<wchar_t*>(cols[i]);
+            col.cx = widths[i];
+            col.iSubItem = i;
+            ListView_InsertColumn(ds->list, i, &col);
+        }
+        const DWORD editStyle = WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE |
+                                ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL;
+        ds->reqEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", editStyle, 0, 0, 0, 0, hwnd,
+                                      reinterpret_cast<HMENU>(IDC_IPCLOG_REQ), hInst, nullptr);
+        ds->respEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", editStyle, 0, 0, 0, 0, hwnd,
+                                       reinterpret_cast<HMENU>(IDC_IPCLOG_RESP), hInst, nullptr);
+        SendMessageW(ds->reqEdit, WM_SETFONT, reinterpret_cast<WPARAM>(mono), TRUE);
+        SendMessageW(ds->respEdit, WM_SETFONT, reinterpret_cast<WPARAM>(mono), TRUE);
+        SetTimer(hwnd, kIpcLogTimerId, 1000, nullptr);
+        IpcLogRefresh(ds);
+        return 0;
+    }
+    case WM_SIZE: {
+        if (ds) IpcLogLayout(ds, LOWORD(lParam), HIWORD(lParam));
+        return 0;
+    }
+    case WM_TIMER: {
+        if (ds && wParam == kIpcLogTimerId) IpcLogRefresh(ds);
+        return 0;
+    }
+    case WM_NOTIFY: {
+        auto* nm = reinterpret_cast<NMHDR*>(lParam);
+        if (ds && nm->idFrom == IDC_IPCLOG_LIST && nm->code == LVN_ITEMCHANGED) {
+            auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lParam);
+            if ((nmlv->uChanged & LVIF_STATE) && (nmlv->uNewState & LVIS_SELECTED)) {
+                IpcLogShowDetail(ds, nmlv->iItem);
+            }
+        }
+        return 0;
+    }
+    case WM_COMMAND: {
+        if (ds && LOWORD(wParam) == IDC_IPCLOG_CLEAR) {
+            pc::IpcLogClear();
+            ds->lastSeq = 0;
+            ds->lastCount = 0;
+            IpcLogRefresh(ds);
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, kIpcLogTimerId);
+        if (g_hwndIpcLog == hwnd) g_hwndIpcLog = nullptr;
+        return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        delete ds;
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void ShowIpcLogDialog(DashboardState* st) {
+    if (g_hwndIpcLog && IsWindow(g_hwndIpcLog)) {
+        if (IsIconic(g_hwndIpcLog)) ShowWindow(g_hwndIpcLog, SW_RESTORE);
+        else ShowWindow(g_hwndIpcLog, SW_SHOW);
+        SetForegroundWindow(g_hwndIpcLog);
+        return;
+    }
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = IpcLogWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    wc.lpszClassName = kIpcLogWndClass;
+    RegisterClassExW(&wc);
+
+    auto* ds = new IpcLogDlgState();
+    RECT rc = {};
+    if (st && st->hwndMain && IsWindow(st->hwndMain)) {
+        GetWindowRect(st->hwndMain, &rc);
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
+    }
+    const int width = 900;
+    const int height = 680;
+    const int x = rc.left + ((rc.right - rc.left) - width) / 2;
+    const int y = rc.top + ((rc.bottom - rc.top) - height) / 2;
+    HWND hwnd = CreateWindowExW(0, kIpcLogWndClass, L"Core 通信ログ（デバッグ）",
+                                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+                                x, y, width, height, nullptr, nullptr, GetModuleHandleW(nullptr), ds);
+    if (!hwnd) {
+        delete ds;
+        return;
+    }
+    g_hwndIpcLog = hwnd;
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
 }
 
 static void ShowTermSessionsDialog(DashboardState* st) {
@@ -20737,12 +21033,16 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
 
         // Ranges longer than the memory window: the newest part comes from memory, the older part from the file.
         constexpr int64_t kUsageMemoryWindowSec = 12 * 3600;
-        constexpr int64_t kUsageCoreRefreshMs = 2000;
+        // While nothing runs, ask for the history no more often than one graph bucket (the 表示
+        // setting, e.g. 1 minute for the 1h range); while a process runs, every 2 seconds.
+        const bool anyRunning = st->runningTotalCount > 0;
+        const int64_t bucketMs = static_cast<int64_t>(st->usageBucketSec[rangeIdx]) * 1000;
+        const int64_t cacheMs = anyRunning ? 2000 : (bucketMs > 0 ? bucketMs : 60000);
         std::vector<LlmUsagePoint> points;
         // Prefer the core's live history, refreshed at most every 2 seconds per range.
         const uint64_t nowMs = GetNowEpochMs();
         const bool cacheFresh = st->usageCacheRange == rangeIdx && st->usageCacheMs != 0 &&
-                                nowMs - st->usageCacheMs < static_cast<uint64_t>(kUsageCoreRefreshMs);
+                                nowMs - st->usageCacheMs < static_cast<uint64_t>(cacheMs);
         if (cacheFresh) {
             points = st->usageCachePoints;
         } else if (FetchUsagePointsIpc(st, kUsageRangeSec[rangeIdx], points)) {
