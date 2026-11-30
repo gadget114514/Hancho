@@ -19,6 +19,7 @@
 #include <io.h>
 #include <fcntl.h>
 #include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -1570,7 +1571,38 @@ int RunMcpServer() {
                   << ","
                   << "{\"name\":\"worker_health\",\"description\":\"Alias for agent_health. Read the shared engine-health registry (<data-dir>/engine-health.json).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"engine\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"reset\":{\"type\":\"boolean\"}}}}"
                   << "]}}";
-            EmitLine(oss.str());
+            // HANCHO_MCP_TOOLS=name1,name2,... limits what tools/list advertises, to cut the
+            // tool-definition tokens the client loads at startup. Default: a small core set.
+            // HANCHO_MCP_TOOLS=* lists every tool; a comma list lists only those names.
+            // Hidden tools can still be called; this only trims the listing.
+            std::string listJson = oss.str();
+            std::string spec = "start_process,wait_process,get_process_output,kill_process,list_processes,"
+                               "taskqueue_add,taskqueue_list,taskqueue_wait,task_create,task_list,task_show,"
+                               "memory_search,memory_brief,chat_send,chat_inbox,agent_health,run_agent";
+            char* filterEnv = nullptr;
+            size_t filterLen = 0;
+            if (_dupenv_s(&filterEnv, &filterLen, "HANCHO_MCP_TOOLS") == 0 && filterEnv) {
+                spec = filterEnv;
+                free(filterEnv);
+            }
+            {
+                std::string list = std::string(",") + spec + ",";
+                list.erase(std::remove(list.begin(), list.end(), ' '), list.end());
+                if (!list.empty() && list != ",,"  && list.find(",*,") == std::string::npos) {
+                    nlohmann::json doc = nlohmann::json::parse(listJson, nullptr, false);
+                    if (!doc.is_discarded() && doc.contains("result") && doc["result"].contains("tools")) {
+                        auto& tools = doc["result"]["tools"];
+                        nlohmann::json kept = nlohmann::json::array();
+                        for (const auto& t : tools) {
+                            std::string n = t.value("name", std::string());
+                            if (list.find("," + n + ",") != std::string::npos) kept.push_back(t);
+                        }
+                        doc["result"]["tools"] = kept;
+                        listJson = doc.dump();
+                    }
+                }
+            }
+            EmitLine(listJson);
         }
         else if (method == "tools/call") {
             std::string toolName = req.toolName;
