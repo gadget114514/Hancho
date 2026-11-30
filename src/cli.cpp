@@ -2792,6 +2792,7 @@ AUDIT (feedback on the supervisor's plan; preview, rule-based, no LLM call yet):
   task note <id> --text "..."
   task close <id> --result succeeded|failed --reason "..."
   task reopen <id> --reason "..."
+  task delete <id>
   task purge --older-than <sec>
    task wait <id> [--timeout-ms N]
 
@@ -4735,6 +4736,10 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
         if (action == "task_reopen") {
             std::cout << "Reopened task " << r.value("id", std::string())
                       << " [" << r.value("state", std::string()) << "].\n";
+            return 0;
+        }
+        if (action == "task_delete") {
+            std::cout << "Deleted task " << r.value("id", std::string()) << ".\n";
             return 0;
         }
         if (action == "task_purge") {
@@ -8241,6 +8246,13 @@ if (subcmd == "start" || subcmd == "run") {
             req["id"] = id;
             req["reason"] = reason;
             subcmd = "task_reopen";
+        } else if (op == "delete") {
+            std::string id = argVal("--id", "");
+            if (id.empty()) id = positionalSkippingValues(3);
+            if (id.empty()) return failWith("task delete requires <id>.");
+            req["action"] = "task_delete";
+            req["id"] = id;
+            subcmd = "task_delete";
         } else if (op == "purge") {
             const std::string olderStr = argVal("--older-than", "");
             if (olderStr.empty()) return failWith("task purge requires --older-than <sec>.");

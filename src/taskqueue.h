@@ -1093,6 +1093,10 @@ public:
                           std::string& outError);
     std::string TaskReopen(const std::string& id, const std::string& reason, std::string& outError);
     std::string TaskPurgeOlderThan(int64_t olderThanSec, std::string& outError);
+    // Removes one task record by id (any state). Refused while the task still has
+    // active jobs (pending/waiting/running/planned/waitingForPermit/waitingForUser)
+    // so running work is never orphaned.
+    std::string TaskDelete(const std::string& id, std::string& outError);
     std::string TaskWait(const std::string& id, int timeoutMs, int64_t logLimit, std::string& outError);
     // Returns true if task id exists and is not closed; otherwise sets outError.
     bool ValidateTaskActive(const std::string& id, std::string& outError) const;

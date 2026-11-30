@@ -11004,6 +11004,39 @@ std::string TaskQueueManager::TaskPurgeOlderThan(int64_t olderThanSec, std::stri
     return nlohmann::json{{"ok", true}, {"purged", purged}}.dump();
 }
 
+std::string TaskQueueManager::TaskDelete(const std::string& id, std::string& outError) {
+    outError.clear();
+    if (id.empty()) {
+        outError = "task id is required";
+        return BuildError(outError);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    nlohmann::json record;
+    if (!taskStore_.Get(id, record)) {
+        outError = "task not found: " + id;
+        return BuildError(outError);
+    }
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& job : tq.jobs) {
+            if (job.taskId != id) continue;
+            if (job.state == "pending" || job.state == "waiting" || job.state == "running" ||
+                job.state == "planned" || job.state == "waitingForPermit" ||
+                job.state == "waitingForUser") {
+                outError = "task '" + id + "' has active jobs; cancel them first";
+                return BuildError(outError);
+            }
+        }
+    }
+    std::string err;
+    if (!taskStore_.Remove(id, err)) {
+        outError = err.empty() ? "failed to remove task: " + id : err;
+        return BuildError(outError);
+    }
+    BumpRevLocked();
+    return nlohmann::json{{"ok", true}, {"id", id}, {"deleted", true}}.dump();
+}
+
 bool TaskQueueManager::ValidateTaskActive(const std::string& id, std::string& outError) const {
     outError.clear();
     nlohmann::json record;

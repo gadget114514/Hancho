@@ -2301,6 +2301,8 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         } else if (action == "task_reopen") {
             resp = tqm_.TaskReopen(JsonGetString(reqJson, "id", ""),
                                    JsonGetString(reqJson, "reason", ""), err);
+        } else if (action == "task_delete") {
+            resp = tqm_.TaskDelete(JsonGetString(reqJson, "id", ""), err);
         } else if (action == "task_purge") {
             const int64_t olderThanSec = req.contains("older_than_sec")
                 ? req.value("older_than_sec", int64_t(-1))
