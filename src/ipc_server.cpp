@@ -138,13 +138,63 @@ static std::map<int, ListRecord> g_listRecords;
 static uint64_t g_listRev = 0;                    // bumped on every change
 static uint64_t g_listStructRev = 0;              // last change that was not volatile
 
+// Same fields and values as SnapshotToJson(s, true), built as a json object directly. The list
+// revision check runs on every `list`, so it avoids the string-then-parse round trip.
+// Keep this field list in step with SnapshotToJson.
+static nlohmann::json SnapshotFullValue(const ProcessSnapshot& s) {
+    nlohmann::json j = nlohmann::json::object();
+    j["id"] = s.id;
+    j["name"] = s.name;
+    j["command"] = s.commandLine;
+    j["cwd"] = s.workingDir;
+    j["mode"] = ExecModeToString(s.mode);
+    j["state"] = ProcStateToString(s.state);
+    j["pid"] = s.rootPid;
+    j["exit_code"] = s.exitCode;
+    j["start_time"] = s.startTimeStr;
+    j["end_time"] = s.endTimeStr;
+    j["estimated_end_time"] = s.estimatedEndTimeStr;
+    j["elapsed_ms"] = s.elapsedMs;
+    j["elapsed_str"] = FormatDurationSec(s.elapsedMs);
+    j["cpu_time_ms"] = s.cpuTimeMs;
+    j["cpu_time_str"] = FormatUptimeHMS(s.cpuTimeMs);
+    j["uptime_str"] = FormatUptimeHMS(s.elapsedMs);
+    j["idle_ms"] = s.idleMs;
+    j["timeout_sec"] = s.timeoutSec;
+    j["idle_timeout_sec"] = s.idleTimeoutSec;
+    j["idle_first_event_sec"] = s.idleFirstEventSec;
+    j["tree_procs"] = s.treeProcessCount;
+    j["memory_bytes"] = s.treeMemoryBytes;
+    j["memory_str"] = FormatBytes(s.treeMemoryBytes);
+    j["total_bytes_read"] = s.totalBytesRead;
+    j["log_file"] = s.logFilePath;
+    j["done_file"] = s.doneFilePath;
+    j["last_line"] = s.lastLinePreview;
+    j["job_key"] = s.jobKey;
+    j["job_id"] = s.jobId;
+    j["attempt"] = s.attemptN;
+    j["engine"] = s.agentType;
+    j["agent_type"] = s.agentType;
+    j["agent_status"] = s.agentStatus;
+    j["current_tool"] = s.currentTool;
+    j["current_tool_action"] = s.currentToolAction;
+    j["last_thought"] = s.lastThought;
+    j["last_message"] = s.lastMessage;
+    j["step_count"] = s.stepCount;
+    j["stream_event_count"] = s.streamEventCount;
+    j["stream_file"] = s.streamFilePath;
+    j["supervisor_notes"] = s.supervisorNotes;
+    j["supervisor_goal"] = s.supervisorGoal;
+    return j;
+}
+
 // Compares the current processes with the stored records and bumps the revisions.
 // Caller holds g_listMutex.
 static void ListRecordsUpdate(const std::vector<ProcessSnapshot>& snaps) {
     std::set<int> present;
     for (const auto& s : snaps) {
         present.insert(s.id);
-        nlohmann::json full = nlohmann::json::parse(SnapshotToJson(s, true), nullptr, false);
+        nlohmann::json full = SnapshotFullValue(s);
         if (!full.is_object()) continue;
         nlohmann::json stable = nlohmann::json::object();
         nlohmann::json vol = nlohmann::json::object();

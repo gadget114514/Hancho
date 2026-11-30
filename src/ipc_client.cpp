@@ -364,11 +364,15 @@ static std::string IpcActionNameOf(const std::string& reqJson) {
 // Measurement aid: when HANCHO_IPC_TRAFFIC_LOG names a file, each request appends one line
 // "<action> sent=<bytes> received=<bytes>" to it. Unset = no file is touched.
 static void AppendIpcTrafficLog(const std::string& reqJson, size_t sent, size_t received) {
-    char* path = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&path, &len, "HANCHO_IPC_TRAFFIC_LOG") != 0 || path == nullptr) return;
-    std::string file(path);
-    free(path);
+    // The variable is read once per process: it is a launch-time setting, and this runs per request.
+    static const std::string file = [] {
+        char* path = nullptr;
+        size_t len = 0;
+        std::string value;
+        if (_dupenv_s(&path, &len, "HANCHO_IPC_TRAFFIC_LOG") == 0 && path != nullptr) value = path;
+        free(path);
+        return value;
+    }();
     if (file.empty()) return;
     const std::string action = IpcActionNameOf(reqJson);
     std::ofstream out(file, std::ios::app);
@@ -384,6 +388,7 @@ unsigned long long IpcTrafficBytes() {
 namespace {
 constexpr size_t kIpcLogCapacity = 300;
 std::mutex g_ipcLogMutex;
+std::atomic<bool> g_ipcLogRecording{false};  // see IpcLogSetRecording
 std::deque<IpcLogEntry> g_ipcLog;
 unsigned long long g_ipcLogSeq = 0;
 
@@ -423,14 +428,24 @@ void IpcLogRecord(const std::string& request, const std::string& response, size_
 struct IpcLogGuard {
     const std::string& request;
     const std::string& response;
-    unsigned long long startMs = GetTickCount64();
+    const bool recording;  // decided once at the start of the call
+    unsigned long long startMs = 0;
     size_t wireSent = 0;
     size_t wireRecv = 0;
     bool ok = false;
-    IpcLogGuard(const std::string& req, const std::string& resp) : request(req), response(resp) {}
-    ~IpcLogGuard() { IpcLogRecord(request, response, wireSent, wireRecv, ok, startMs); }
+    IpcLogGuard(const std::string& req, const std::string& resp)
+        : request(req), response(resp), recording(g_ipcLogRecording.load()) {
+        if (recording) startMs = GetTickCount64();
+    }
+    ~IpcLogGuard() {
+        if (recording) IpcLogRecord(request, response, wireSent, wireRecv, ok, startMs);
+    }
 };
 } // namespace
+
+void IpcLogSetRecording(bool on) {
+    g_ipcLogRecording.store(on);
+}
 
 std::vector<IpcLogEntry> IpcLogSnapshot() {
     std::lock_guard<std::mutex> lock(g_ipcLogMutex);
@@ -521,6 +536,7 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
                 GetOverlappedResult(hPipe, &ov, &bytesRead, TRUE);
                 CloseHandle(readOv.hEvent);
                 CloseHandle(hPipe);
+                g_ipcTrafficBytes += outRespJson.size();  // partial reply still crossed the pipe
                 outError = "The core did not answer within " + std::to_string(timeoutMs) + " ms.";
                 if (outTimedOut) *outTimedOut = true;
                 return false;
@@ -536,6 +552,7 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
         } else if (!ok && err != ERROR_BROKEN_PIPE) {
             CloseHandle(readOv.hEvent);
             CloseHandle(hPipe);
+            g_ipcTrafficBytes += outRespJson.size();  // partial reply still crossed the pipe
             outError = "ReadFile from Named Pipe failed (GetLastError=" + std::to_string(err) + ")";
             return false;
         }

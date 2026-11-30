@@ -17196,6 +17196,7 @@ static LRESULT CALLBACK IpcLogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_DESTROY:
         KillTimer(hwnd, kIpcLogTimerId);
         if (g_hwndIpcLog == hwnd) g_hwndIpcLog = nullptr;
+        pc::IpcLogSetRecording(false);  // stop recording once nobody is looking at the log
         return 0;
     case WM_NCDESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -17243,6 +17244,7 @@ static void ShowIpcLogDialog(DashboardState* st) {
         return;
     }
     g_hwndIpcLog = hwnd;
+    pc::IpcLogSetRecording(true);  // record only while the dialog is open
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
 }
@@ -24075,23 +24077,13 @@ static LRESULT CALLBACK HintWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     auto* hs = reinterpret_cast<HintWndState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
         case WM_RBUTTONUP: {
-            // The toast is opaque to the mouse (a top-level window cannot pass clicks through to
-            // the dashboard), so a right-click on its blank area is re-sent to the dashboard control
-            // beneath the point. That control then runs its normal context menu.
+            // A right-click on the toast does not re-send mouse messages to the dashboard controls
+            // beneath it (synthetic clicks into list views do not reliably open their menus).
+            // It only brings the dashboard forward, so the user right-clicks the row directly.
             if (!hs || !hs->dash || !hs->dash->hwndMain) return 0;
-            POINT pt = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-            ClientToScreen(hwnd, &pt);
-            // WS_EX_TRANSPARENT makes WindowFromPoint skip the toast itself while we look.
-            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TRANSPARENT);
-            HWND target = WindowFromPoint(pt);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
-            if (target && target != hwnd && IsChild(hs->dash->hwndMain, target)) {
-                ScreenToClient(target, &pt);
-                const LPARAM where = MAKELPARAM(pt.x, pt.y);
-                SendMessageW(target, WM_RBUTTONDOWN, MK_RBUTTON, where);
-                SendMessageW(target, WM_RBUTTONUP, 0, where);
-            }
+            HWND main = hs->dash->hwndMain;
+            if (IsIconic(main)) ShowWindow(main, SW_RESTORE);
+            SetForegroundWindow(main);
             return 0;
         }
         case WM_CREATE: {

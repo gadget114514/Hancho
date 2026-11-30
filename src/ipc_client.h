@@ -52,5 +52,8 @@ struct IpcLogEntry {
 constexpr size_t kIpcLogBodyMax = 32 * 1024;
 std::vector<IpcLogEntry> IpcLogSnapshot();  // oldest first
 void IpcLogClear();
+// Recording is off by default and costs nothing while off. The dashboard's log dialog turns it
+// on while it is open; calls that start while it is off are not recorded.
+void IpcLogSetRecording(bool on);
 
 } // namespace pc
