@@ -90,6 +90,9 @@ constexpr uint64_t kInitialUsageTimeoutMs = 15000;
 
 constexpr UINT_PTR TIMER_REFRESH_ID   = 1;
 // Periodic dashboard / terminal-grid refresh interval (ms). User-configurable in the Settings dialog.
+// Incremental taskqueue_changes is paused: it never carries the BT-derived planned rows,
+// so the list flickered between the two sources. Every refresh fetches the full list instead.
+constexpr bool kUseIncrementalTaskChanges = false;
 constexpr int kDefaultRefreshIntervalMs = 5000;
 constexpr int kMinRefreshIntervalMs = 100;
 constexpr int kMaxRefreshIntervalMs = 60000;
@@ -1984,7 +1987,7 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
         if (st->cancelDataFetch.load(std::memory_order_relaxed)) break;
 
         bool usedChanges = false;
-        if (st->changesSupported) {
+        if (kUseIncrementalTaskChanges && st->changesSupported) {
             nlohmann::json req = {{"action", "taskqueue_changes"}, {"since", st->changesRev}};
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
@@ -2095,6 +2098,26 @@ static std::string CardShowIpc(DashboardState* st, const std::string& idOrNumber
         return st->tqm->CardShow(idOrNumber, taskId, outErr);
     }
     return "";
+}
+
+static void ShowMonitorRowDetail(HWND owner, HFONT fontUi, const std::wstring& title, const std::wstring& text);
+
+// Direction (ディレクション) details as pretty-printed JSON, in the detail window.
+static void ShowDirectionJsonDialog(DashboardState* st, const std::string& dirId, const std::string& taskId) {
+    if (!st || dirId.empty()) return;
+    std::string err;
+    const std::string resp = CardShowIpc(st, dirId, taskId, err);
+    const nlohmann::json parsed = nlohmann::json::parse(resp, nullptr, false);
+    std::string text = parsed.is_discarded() ? (err.empty() ? resp : err) : parsed.dump(2);
+    // Win32 edit controls want CRLF line endings.
+    std::string crlf;
+    for (char ch : text) {
+        if (ch == '\n' && (crlf.empty() || crlf.back() != '\r')) crlf += '\r';
+        crlf += ch;
+    }
+    ShowMonitorRowDetail(st->hwndMain, st->hFontUi,
+                         Tr(L"ディレクションの詳細 (JSON)", L"Direction Details (JSON)", L"Detalles de la direction (JSON)"),
+                         Utf8ToWide(crlf));
 }
 
 static std::string TaskShowIpc(DashboardState* st, const std::string& taskId, int64_t logLimit, std::string& outErr) {
@@ -7102,6 +7125,10 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
                 }
             }
         }
+        if (directionRow) {
+            AppendMenuW(hMenu, MF_STRING, 3241, Tr(L"詳細表示 (JSON)", L"Show details (JSON)", L"Ver detalles (JSON)"));
+            AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        }
         if (isCardDir) {
             if (cardRow.directionState == "planned") {
                 AppendMenuW(hMenu, MF_STRING, 3230, Tr(L"流す (Run)", L"Run card", L"Ejecutar tarjeta"));
@@ -7225,7 +7252,7 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
         }
         // Virtual direction / planned rows are not queue jobs; retry/cancel have nothing to act on.
         if (!jobsDirectionRow) {
-            AppendMenuW(hMenu, MF_STRING, 3111, Tr(L"指示で表示", L"Show direction", L"Ver direction"));
+            AppendMenuW(hMenu, MF_STRING, 3111, Tr(L"詳細表示", L"Show details", L"Ver detalles"));
         }
         if (selectedReal.size() > 1) {
             wchar_t batchLabel[128] = {};
@@ -7423,8 +7450,12 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
             }
         } else if (cmd == 3110) {
             CopyTextToClipboard(st->hwndMain, cellText);
+        } else if (cmd == 3241) {
+            ShowDirectionJsonDialog(st, jobId.substr(10), taskId);
         } else if (cmd == 3111) {
-            SendMessageW(st->hwndMain, WM_COMMAND, IDC_BT_DEBUG, 0);
+            // 予定の行の「詳細表示」: show the card's details; fall back to the BT view only when there is no card.
+            if (isCardDir && !cardTargets.empty()) ShowCardViewDialog(st, cardTargets);
+            else SendMessageW(st->hwndMain, WM_COMMAND, IDC_BT_DEBUG, 0);
         } else if (cmd == 3240) {
             ShowCardViewDialog(st, cardTargets);
         }
@@ -7473,7 +7504,7 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
     if (triageIt != st->triageJobs.end() && !triageIt->second.value("cardId", std::string()).empty())
         AppendMenuW(hMenu, MF_STRING, 3115, Tr(L"トリアージで開く", L"Open in Triage", L"Abrir en Triaje"));
     if (resp.find("\"bt\":{") != std::string::npos) {
-        AppendMenuW(hMenu, MF_STRING, 3111, Tr(L"指示で表示", L"Show direction", L"Ver direction"));
+        AppendMenuW(hMenu, MF_STRING, 3111, Tr(L"詳細表示", L"Show details", L"Ver detalles"));
     }
     // With an origin filter on, the clicked job's origin gets bulk actions over every job it shows.
     if (!st->taskOriginFilter.empty()) {
@@ -23433,6 +23464,12 @@ struct HintWndState {
 static LRESULT CALLBACK HintWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* hs = reinterpret_cast<HintWndState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
+        case WM_NCHITTEST: {
+            // Only the buttons and the prompt box take mouse input. Elsewhere the toast is
+            // see-through, so right-clicks (context menus) and clicks reach the window beneath.
+            const LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
+            return hit == HTCLIENT ? HTTRANSPARENT : hit;
+        }
         case WM_CREATE: {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
             hs = reinterpret_cast<HintWndState*>(cs->lpCreateParams);
