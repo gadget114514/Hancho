@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.7).
+Check the version with `hancho-cli.exe --version` (current: 0.10.8).
 
 ### Who is this for?
 
@@ -172,6 +172,15 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 The application icons are modeled on the character "Telephone Cat" (電話猫, Denwa Neko) by Kumamine. The face portion uses Kumamine's character "Telephone Cat".
 
 ## Release Notes
+
+### v0.10.8
+- **Delete one task**: `hancho-cli task delete <id>` removes a single task record. It refuses a task that still has active jobs.
+- **Toast right-click**: a right-click on a toast's blank area reaches the list beneath it, so the list's context menu opens while a toast is shown.
+- **Dashboard refresh after core restart**: incremental task updates recover when the core restarts, so planned rows no longer stop appearing.
+- **Idle refresh interval**: the dashboard's idle refresh interval is configurable (default 60 seconds).
+- **Clock**: shows the date and core traffic (K/s).
+- **Details menu**: a planned row offers one "details" item, so it no longer shows duplicates.
+- **MCP filter**: `HANCHO_MCP_TOOLS` ignores all whitespace, including tabs.
 
 ### v0.10.7
 - **Lighter MCP startup**: `tools/list` now advertises a core set of 17 tools by default (it used to send all 124), which cuts the tool-definition tokens loaded when the MCP client initializes. Set `HANCHO_MCP_TOOLS=*` to list every tool, or a comma-separated list to choose the tools. Tools left out of the list can still be called by name.
