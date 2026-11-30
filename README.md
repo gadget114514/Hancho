@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.0).
+Check the version with `hancho-cli.exe --version` (current: 0.10.7).
 
 ### Who is this for?
 

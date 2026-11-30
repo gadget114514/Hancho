@@ -36,6 +36,7 @@
 #include "screenshot.h"
 #include <mmsystem.h>
 #include <map>
+#include <deque>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -124,6 +125,9 @@ constexpr UINT_PTR TIMER_TRIAGE_LAYOUT_ID = 6; // coalesces expensive triage lay
 constexpr UINT_PTR TIMER_TRIAGE_SETTLE_ID = 7; // repaints children once after a resize/drag settles
 constexpr UINT_PTR TIMER_DASH_LAYOUT_ID = 8;   // coalesces expensive dashboard layout during splitter drag / resize
 constexpr UINT_PTR TIMER_TASK_SEARCH_ID = 9;   // 102-6: debounces the task-list search box
+constexpr UINT_PTR TIMER_CLOCK_ID = 10;        // clock and IPC traffic rate, independent of the data refresh period
+constexpr int kClockTimerMs = 1000;
+constexpr int64_t kIpcRateWindowSec = 15;
 constexpr int kTaskSearchDebounceMs = 300;
 constexpr int kDefaultVisibleFinishedCount = 30;
 constexpr int kMinVisibleFinishedCount = 5;
@@ -926,8 +930,12 @@ static std::wstring UsageBucketChoiceText(int sec) {
 struct DashboardFetchSnapshot {
     uint64_t seq = 0;
     std::string taskListJson;
-    std::string tasksJson;
-    std::string directionsJson;
+    std::vector<nlohmann::json> tasks;
+    int64_t tasksVersion = -1;
+    bool tasksChanged = false;
+    std::vector<nlohmann::json> directions;
+    int64_t directionsVersion = -1;
+    bool directionsChanged = false;
     bool usedChanges = false;
 };
 
@@ -1069,9 +1077,13 @@ struct DashboardState {
     std::mutex dataFetchMutex;
     std::condition_variable dataFetchCv;
     bool dataFetchWake = false;
+    bool resetFetchState = false;
     uint64_t dataFetchSeq = 0;
     uint64_t dataFetchConsumedSeq = 0;
     uint64_t changesRev = 0;
+    // Clock traffic-rate state (UpdateClock), kept per dashboard instead of function-local statics.
+    int64_t clockLastSec = 0;
+    std::deque<std::pair<int64_t, unsigned long long>> clockSamples;
     bool changesSupported = true;
     std::vector<nlohmann::json> fetchedJobs;
     // Virtual rows (planned, group, direction) delivered by taskqueue_changes, keyed by id, and the
@@ -1330,6 +1342,8 @@ static bool GuiIpcCall(DashboardState* st, const nlohmann::json& req, nlohmann::
 
 // 102-4: callers in the settings/config code run before the worker definition below.
 static void WakeDashboardDataFetch(DashboardState* st);
+static void ResetDashboardIncrementalFetch(DashboardState* st);
+static bool TaskListHasLiveState(const std::string& json);
 
 // 106-3: translated display text. The dashboard is a separate process, so translations come from the
 // core over IPC (translate_get / translate_status). Drawing reads only the table in
@@ -1909,12 +1923,48 @@ static void WakeDashboardDataFetch(DashboardState* st) {
     st->dataFetchCv.notify_one();
 }
 
-static bool DashboardIpcJson(const nlohmann::json& req, nlohmann::json& out) {
+static void ResetDashboardIncrementalFetch(DashboardState* st) {
+    if (!st) return;
+    {
+        std::lock_guard<std::mutex> lock(st->dataFetchMutex);
+        st->resetFetchState = true;
+        st->changesRev = 0;
+        st->virtualRevSeen = 0;
+        st->fetchedJobs.clear();
+        st->fetchedJobIndex.clear();
+        st->virtualRows.clear();
+    }
+    WakeDashboardDataFetch(st);
+}
+
+static bool DashboardIpcJson(const nlohmann::json& req, nlohmann::json& out, bool* isUnsupported = nullptr) {
+    if (isUnsupported) *isUnsupported = false;
     std::string response;
     std::string error;
     if (!SendIpcRequest(req.dump(), response, error, false, 2000)) return false;
     out = nlohmann::json::parse(response, nullptr, false);
-    return out.is_object() && out.value("ok", false);
+    if (!out.is_object()) return false;
+    if (!out.value("ok", false)) {
+        if (isUnsupported) {
+            std::string errStr = out.value("error", "");
+            std::string errLower = errStr;
+            for (char& c : errLower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            if (errLower.find("unknown") != std::string::npos ||
+                errLower.find("unsupported") != std::string::npos ||
+                errLower.find("not implemented") != std::string::npos) {
+                *isUnsupported = true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool IsVirtualRow(const nlohmann::json& job) {
+    if (!job.is_object()) return false;
+    if (job.value("virtual", false)) return true;
+    const std::string id = job.value("id", "");
+    return (id.rfind("group:", 0) == 0 || id.rfind("direction:", 0) == 0 || id.rfind("btplan:", 0) == 0);
 }
 
 static void DashboardUpsertJson(std::vector<nlohmann::json>& table,
@@ -1973,7 +2023,13 @@ static void DashboardApplyVirtualChanges(DashboardState* st, const nlohmann::jso
 static void DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp) {
     if (resp.contains("virtual")) DashboardApplyVirtualChanges(st, resp["virtual"]);
     if (resp.value("reset", false)) {
-        DashboardSetTable(st->fetchedJobs, st->fetchedJobIndex, resp.value("jobs", nlohmann::json::array()), "id");
+        std::vector<nlohmann::json> realJobs;
+        if (resp.contains("jobs") && resp["jobs"].is_array()) {
+            for (const auto& job : resp["jobs"]) {
+                if (!IsVirtualRow(job)) realJobs.push_back(job);
+            }
+        }
+        DashboardSetTable(st->fetchedJobs, st->fetchedJobIndex, realJobs, "id");
     } else {
         if (resp.contains("removed") && resp["removed"].is_array()) {
             std::unordered_set<std::string> removed;
@@ -1997,97 +2053,172 @@ static void DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp
         }
         if (resp.contains("jobs") && resp["jobs"].is_array()) {
             for (const auto& job : resp["jobs"]) {
-                DashboardUpsertJson(st->fetchedJobs, st->fetchedJobIndex, job, "id");
+                if (!IsVirtualRow(job)) {
+                    DashboardUpsertJson(st->fetchedJobs, st->fetchedJobIndex, job, "id");
+                }
             }
         }
     }
     st->changesRev = resp.value("rev", st->changesRev);
 }
 
+constexpr int kIdleRefreshMultiplier = 4;
+
 static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
     if (!st) return;
-    const int waitMs = (std::max)(100, st->refreshIntervalMs);
+
+    int64_t workerTasksVersion = -1;
+    int64_t workerDirectionsVersion = -1;
+    std::string lastPublishedTaskListJson;
+    int64_t lastPublishedTasksVer = -1;
+    int64_t lastPublishedDirsVer = -1;
+    uint64_t lastPublishedSeq = 0;
+    bool lastWasLive = false;
+
     while (!st->cancelDataFetch.load(std::memory_order_relaxed)) {
+        // Dynamic wait interval: read effective refresh interval each iteration
+        const int baseMs = (std::max)(100, st->refreshIntervalMs);
+        int idleMs = st->idleRefreshIntervalMs > 0 ? st->idleRefreshIntervalMs : baseMs * kIdleRefreshMultiplier;
+        if (idleMs < baseMs * kIdleRefreshMultiplier) {
+            idleMs = baseMs * kIdleRefreshMultiplier;
+        }
+        const int waitMs = lastWasLive ? baseMs : idleMs;
+
+        bool showHidden = false;
         {
             std::unique_lock<std::mutex> lock(st->dataFetchMutex);
             st->dataFetchCv.wait_for(lock, std::chrono::milliseconds(waitMs), [st] {
                 return st->dataFetchWake || st->cancelDataFetch.load(std::memory_order_relaxed);
             });
             st->dataFetchWake = false;
+            if (st->resetFetchState) {
+                st->resetFetchState = false;
+                st->changesRev = 0;
+                st->virtualRevSeen = 0;
+                st->fetchedJobs.clear();
+                st->fetchedJobIndex.clear();
+                st->virtualRows.clear();
+            }
+            showHidden = st->showHiddenTasks;
         }
         if (st->cancelDataFetch.load(std::memory_order_relaxed)) break;
 
         bool usedChanges = false;
+        bool changesUnsupported = false;
         if (kUseIncrementalTaskChanges && st->changesSupported) {
-            nlohmann::json req = {{"action", "taskqueue_changes"}, {"since", st->changesRev},
-                                  {"virtual_since", st->virtualRevSeen}};
+            nlohmann::json req = {
+                {"action", "taskqueue_changes"},
+                {"since", st->changesRev},
+                {"virtual_since", st->virtualRevSeen},
+                {"include_hidden", showHidden}
+            };
             nlohmann::json resp;
-            if (DashboardIpcJson(req, resp)) {
+            if (DashboardIpcJson(req, resp, &changesUnsupported)) {
                 DashboardApplyChanges(st, resp);
                 usedChanges = true;
-            } else {
-                st->changesSupported = false;  // older core: fall back to full lists
+            } else if (changesUnsupported) {
+                st->changesSupported = false;  // older core explicitly reported unknown action
             }
         }
-        if (!usedChanges) {
-            nlohmann::json req = {{"action", "taskqueue_list"}, {"finished_limit", 0},
-                                  {"include_planned", true},
-                                  {"include_hidden", st->showHiddenTasks}};
+        if (!usedChanges && !st->changesSupported) {
+            nlohmann::json req = {
+                {"action", "taskqueue_list"},
+                {"finished_limit", 0},
+                {"include_planned", true},
+                {"include_hidden", showHidden}
+            };
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
-                // The full list already carries the virtual rows; keep them out of the separate map.
                 st->virtualRows.clear();
                 st->virtualRevSeen = 0;
-                DashboardSetTable(st->fetchedJobs, st->fetchedJobIndex,
-                                  resp.value("jobs", nlohmann::json::array()), "id");
+                std::vector<nlohmann::json> realJobs;
+                for (const auto& job : resp.value("jobs", nlohmann::json::array())) {
+                    if (IsVirtualRow(job)) {
+                        const std::string id = job.value("id", "");
+                        if (!id.empty()) st->virtualRows[id] = job;
+                    } else {
+                        realJobs.push_back(job);
+                    }
+                }
+                DashboardSetTable(st->fetchedJobs, st->fetchedJobIndex, realJobs, "id");
             }
         }
 
-        std::string tasksJson;
-        std::string directionsJson;
+        // If reset was requested while IPC was in flight, re-run without publishing stale data
         {
-            nlohmann::json req = {{"action", "task_list"}, {"since_version", st->lastTasksVersion}, {"finished_limit", 0}};
+            std::lock_guard<std::mutex> lock(st->dataFetchMutex);
+            if (st->resetFetchState) continue;
+        }
+
+        bool tasksChanged = false;
+        {
+            nlohmann::json req = {{"action", "task_list"}, {"since_version", workerTasksVersion}, {"finished_limit", 0}};
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
                 if (!resp.value("unchanged", false) && resp.contains("tasks") && resp["tasks"].is_array()) {
                     DashboardSetTable(st->fetchedTasks, st->fetchedTasksIndex,
                                       resp["tasks"], "id");
-                    st->lastTasksVersion = resp.value("version", st->lastTasksVersion);
+                    workerTasksVersion = resp.value("version", workerTasksVersion);
+                    tasksChanged = true;
                 }
-                tasksJson = resp.dump();
             }
         }
+        bool dirsChanged = false;
         {
-            nlohmann::json req = {{"action", "direction_list"}, {"since_version", st->lastDirectionsVersion}};
+            nlohmann::json req = {{"action", "direction_list"}, {"since_version", workerDirectionsVersion}};
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
                 if (!resp.value("unchanged", false) && resp.contains("directions") && resp["directions"].is_array()) {
                     DashboardSetTable(st->fetchedDirections, st->fetchedDirectionsIndex,
                                       resp["directions"], "id");
-                    st->lastDirectionsVersion = resp.value("version", st->lastDirectionsVersion);
+                    workerDirectionsVersion = resp.value("version", workerDirectionsVersion);
+                    dirsChanged = true;
                 }
-                directionsJson = resp.dump();
             }
         }
 
         DashboardFetchSnapshot snapshot;
         {
-            std::vector<nlohmann::json> merged = st->fetchedJobs;
-            for (const auto& kv : st->virtualRows) merged.push_back(kv.second);
+            std::vector<nlohmann::json> merged;
+            merged.reserve(st->fetchedJobs.size() + st->virtualRows.size());
+            merged.insert(merged.end(), st->fetchedJobs.begin(), st->fetchedJobs.end());
+            for (const auto& kv : st->virtualRows) {
+                merged.push_back(kv.second);
+            }
             snapshot.taskListJson = DashboardTableJson(merged, "jobs", 0);
         }
-        snapshot.tasksJson = tasksJson.empty()
-            ? DashboardTableJson(st->fetchedTasks, "tasks", st->lastTasksVersion)
-            : tasksJson;
-        snapshot.directionsJson = directionsJson.empty()
-            ? DashboardTableJson(st->fetchedDirections, "directions", st->lastDirectionsVersion)
-            : directionsJson;
+        snapshot.tasks = st->fetchedTasks;
+        snapshot.tasksVersion = workerTasksVersion;
+        snapshot.tasksChanged = tasksChanged;
+        snapshot.directions = st->fetchedDirections;
+        snapshot.directionsVersion = workerDirectionsVersion;
+        snapshot.directionsChanged = dirsChanged;
         snapshot.usedChanges = usedChanges;
+
+        const bool isLive = (st->runningTotalCount > 0) || TaskListHasLiveState(snapshot.taskListJson);
+        lastWasLive = isLive;
+
+        const bool listChanged = (snapshot.taskListJson != lastPublishedTaskListJson);
+        const bool tasksVerChanged = tasksChanged || (snapshot.tasksVersion != lastPublishedTasksVer);
+        const bool dirsVerChanged = dirsChanged || (snapshot.directionsVersion != lastPublishedDirsVer);
+        const bool hasChanges = listChanged || tasksVerChanged || dirsVerChanged;
+        const bool isFirst = (lastPublishedSeq == 0);
+
+        if (!isFirst && !hasChanges && !isLive) {
+            // Nothing changed and nothing is live: avoid posting redundant redraws
+            continue;
+        }
+
         {
             std::lock_guard<std::mutex> lock(st->dataFetchMutex);
             snapshot.seq = ++st->dataFetchSeq;
             st->fetchedSnapshot = snapshot;
         }
+        lastPublishedTaskListJson = snapshot.taskListJson;
+        lastPublishedTasksVer = snapshot.tasksVersion;
+        lastPublishedDirsVer = snapshot.directionsVersion;
+        lastPublishedSeq = snapshot.seq;
+
         PostMessageW(hwnd, WM_PC_DASH_SNAPSHOT, 0, 0);
     }
 }
@@ -2105,17 +2236,12 @@ static void StopDashboardDataFetch(DashboardState* st) {
     if (st->dataFetchThread.joinable()) st->dataFetchThread.join();
 }
 
-static bool ConsumeDashboardSnapshot(DashboardState* st,
-                                     std::string& outList,
-                                     std::string& outTasks,
-                                     std::string& outDirections) {
+static bool ConsumeDashboardSnapshot(DashboardState* st, DashboardFetchSnapshot& outSnapshot) {
     if (!st) return false;
     std::lock_guard<std::mutex> lock(st->dataFetchMutex);
     if (st->fetchedSnapshot.seq == 0 || st->fetchedSnapshot.seq == st->dataFetchConsumedSeq) return false;
     st->dataFetchConsumedSeq = st->fetchedSnapshot.seq;
-    outList = st->fetchedSnapshot.taskListJson;
-    outTasks = st->fetchedSnapshot.tasksJson;
-    outDirections = st->fetchedSnapshot.directionsJson;
+    outSnapshot = st->fetchedSnapshot;
     return true;
 }
 
@@ -2200,10 +2326,13 @@ static std::string TaskQueueCancelIpc(DashboardState* st, const std::string& id,
     nlohmann::json req = {{"action", "taskqueue_cancel"}, {"id", id}};
     nlohmann::json resp;
     if (GuiIpcCall(st, req, resp, &outErr)) {
+        if (resp.value("ok", false)) WakeDashboardDataFetch(st);
         return resp.dump();
     }
     if (st && st->tqm) {
-        return st->tqm->TaskQueueCancel(id, outErr);
+        std::string ret = st->tqm->TaskQueueCancel(id, outErr);
+        if (outErr.empty()) WakeDashboardDataFetch(st);
+        return ret;
     }
     return "";
 }
@@ -2217,10 +2346,13 @@ static std::string TaskQueueRetryIpc(DashboardState* st, const std::string& id, 
     };
     nlohmann::json resp;
     if (GuiIpcCall(st, req, resp, &outErr)) {
+        if (resp.value("ok", false)) WakeDashboardDataFetch(st);
         return resp.dump();
     }
     if (st && st->tqm) {
-        return st->tqm->TaskQueueRetry(id, resetAttempts, refreshInstr, TaskQueueCaller::External, outErr);
+        std::string ret = st->tqm->TaskQueueRetry(id, resetAttempts, refreshInstr, TaskQueueCaller::External, outErr);
+        if (outErr.empty()) WakeDashboardDataFetch(st);
+        return ret;
     }
     return "";
 }
@@ -2232,10 +2364,13 @@ static std::string TaskQueuePauseIpc(DashboardState* st, const std::string& queu
     };
     nlohmann::json resp;
     if (GuiIpcCall(st, req, resp, &outErr)) {
+        if (resp.value("ok", false)) WakeDashboardDataFetch(st);
         return resp.dump();
     }
     if (st && st->tqm) {
-        return st->tqm->TaskQueuePause(queue, pause, outErr);
+        std::string ret = st->tqm->TaskQueuePause(queue, pause, outErr);
+        if (outErr.empty()) WakeDashboardDataFetch(st);
+        return ret;
     }
     return "";
 }
@@ -2248,10 +2383,13 @@ static std::string TaskQueuePauseJobIpc(DashboardState* st, const std::string& i
     };
     nlohmann::json resp;
     if (GuiIpcCall(st, req, resp, &outErr)) {
+        if (resp.value("ok", false)) WakeDashboardDataFetch(st);
         return resp.dump();
     }
     if (st && st->tqm) {
-        return st->tqm->TaskQueuePauseJob(id, pause, outErr);
+        std::string ret = st->tqm->TaskQueuePauseJob(id, pause, outErr);
+        if (outErr.empty()) WakeDashboardDataFetch(st);
+        return ret;
     }
     return "";
 }
@@ -2267,10 +2405,13 @@ static std::string TaskQueuePurgeIpc(DashboardState* st, const std::string& queu
     }
     nlohmann::json resp;
     if (GuiIpcCall(st, req, resp, &outErr)) {
+        if (resp.value("ok", false)) WakeDashboardDataFetch(st);
         return resp.dump();
     }
     if (st && st->tqm) {
-        return st->tqm->TaskQueuePurge(queue, statesJson, outErr);
+        std::string ret = st->tqm->TaskQueuePurge(queue, statesJson, outErr);
+        if (outErr.empty()) WakeDashboardDataFetch(st);
+        return ret;
     }
     return "";
 }
@@ -2279,10 +2420,13 @@ static std::string TaskQueueRemoveIpc(DashboardState* st, const std::string& id,
     nlohmann::json req = {{"action", "taskqueue_remove"}, {"id", id}, {"force", force}};
     nlohmann::json resp;
     if (GuiIpcCall(st, req, resp, &outErr)) {
+        if (resp.value("ok", false)) WakeDashboardDataFetch(st);
         return resp.dump();
     }
     if (st && st->tqm) {
-        return st->tqm->TaskQueueRemove(id, force, outErr);
+        std::string ret = st->tqm->TaskQueueRemove(id, force, outErr);
+        if (outErr.empty()) WakeDashboardDataFetch(st);
+        return ret;
     }
     return "";
 }
@@ -2291,10 +2435,13 @@ static std::string TaskQueueCloseIpc(DashboardState* st, const std::string& id, 
     nlohmann::json req = {{"action", "taskqueue_close"}, {"id", id}};
     nlohmann::json resp;
     if (GuiIpcCall(st, req, resp, &outErr)) {
+        if (resp.value("ok", false)) WakeDashboardDataFetch(st);
         return resp.dump();
     }
     if (st && st->tqm) {
-        return st->tqm->TaskQueueClose(id, outErr);
+        std::string ret = st->tqm->TaskQueueClose(id, outErr);
+        if (outErr.empty()) WakeDashboardDataFetch(st);
+        return ret;
     }
     return "";
 }
@@ -6645,6 +6792,7 @@ static bool SubmitBtAnswer(DashboardState* st, const std::string& groupId, const
         outError = Utf8ToWide(resp.value("error", std::string("bt_resume failed")));
         return false;
     }
+    WakeDashboardDataFetch(st);
     return true;
 }
 
@@ -6663,6 +6811,7 @@ static bool SubmitBtRetry(DashboardState* st, const std::string& btId, const std
         outError = Utf8ToWide(resp.value("error", std::string("bt_retry failed")));
         return false;
     }
+    WakeDashboardDataFetch(st);
     return true;
 }
 
@@ -6679,6 +6828,7 @@ static bool SubmitBtPause(DashboardState* st, const std::string& btId, bool paus
         outError = Utf8ToWide(resp.value("error", std::string("bt_pause failed")));
         return false;
     }
+    WakeDashboardDataFetch(st);
     return true;
 }
 
@@ -6694,6 +6844,7 @@ static bool SubmitBtCancel(DashboardState* st, const std::string& btId, std::wst
         outError = Utf8ToWide(resp.value("error", std::string("bt_cancel failed")));
         return false;
     }
+    WakeDashboardDataFetch(st);
     return true;
 }
 
@@ -6709,6 +6860,7 @@ static bool SubmitBtRemove(DashboardState* st, const std::string& btId, std::wst
         outError = Utf8ToWide(resp.value("error", std::string("bt_remove failed")));
         return false;
     }
+    WakeDashboardDataFetch(st);
     return true;
 }
 
@@ -7114,6 +7266,89 @@ static void RunOriginJobsAction(DashboardState* st, int cmd) {
         text, failCount == 0);
 }
 
+static void ShowTaskHeadingContextMenu(DashboardState* st, const pc::TaskDisplayRow& row,
+                                       POINT ptScreen, const std::wstring& cellText) {
+    if (!st || row.taskId.empty()) return;
+    HMENU hMenu = CreatePopupMenu();
+    AppendMenuW(hMenu, MF_STRING | (cellText.empty() ? MF_GRAYED : 0), 3301,
+                Tr(L"セルをコピー", L"Copy cell", L"Copiar celda"));
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hMenu, MF_STRING, 3302,
+                row.expanded ? Tr(L"折りたたむ", L"Collapse", L"Contraer")
+                             : Tr(L"展開する", L"Expand", L"Expandir"));
+    if (row.taskState != "running" && row.taskState != "closed") {
+        AppendMenuW(hMenu, MF_STRING, 3303, Tr(L"流す (Run)", L"Run", L"Ejecutar"));
+    }
+    if (row.hasTaskRecord) {
+        AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(hMenu, MF_STRING, 3304, Tr(L"詳細を表示", L"Show details", L"Ver detalles"));
+        if (row.taskState == "closed") {
+            AppendMenuW(hMenu, MF_STRING, 3306, Tr(L"再オープン (Reopen)", L"Reopen task", L"Reabrir tarea"));
+        } else {
+            AppendMenuW(hMenu, MF_STRING, 3305, Tr(L"閉じる (Close)", L"Close task", L"Cerrar tarea"));
+        }
+    }
+    const int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                   ptScreen.x, ptScreen.y, 0, st->hwndMain, nullptr);
+    DestroyMenu(hMenu);
+    if (cmd == 3301) {
+        CopyTextToClipboard(st->hwndMain, cellText);
+    } else if (cmd == 3302) {
+        st->taskExpandedOverrides[row.taskId] = !row.expanded;
+        RefreshTaskQueueData(st, true, false);
+    } else if (cmd == 3303) {
+        nlohmann::json req = {{"action", "direction_run"}, {"taskId", row.taskId}, {"ready", true}};
+        nlohmann::json rdoc;
+        std::string ipcErr;
+        if (!GuiIpcCall(st, req, rdoc, &ipcErr) && st->ipc) {
+            std::string direct = st->ipc->HandleRequestJson(req.dump());
+            rdoc = nlohmann::json::parse(direct, nullptr, false);
+            if (rdoc.is_object()) ipcErr.clear();
+        }
+        const bool ok = ipcErr.empty() && rdoc.is_object() && rdoc.value("ok", false);
+        ShowTaskQueueResult(
+            st, Tr(L"タスクを実行", L"Run task", L"Ejecutar tarea"),
+            ok ? Tr(L"実行可能なカードを流しました。", L"Started ready cards in this task.",
+                    L"Se iniciaron las tarjetas listas de esta tarea.")
+               : Utf8ToWide(ipcErr.empty() ? rdoc.value("error", std::string("error")) : ipcErr),
+            ok);
+        RefreshDashboardData(st);
+    } else if (cmd == 3304) {
+        std::string err;
+        const std::string resp = TaskShowIpc(st, row.taskId, 0, err);
+        const nlohmann::json parsed = nlohmann::json::parse(resp, nullptr, false);
+        std::string text = parsed.is_discarded() ? (err.empty() ? resp : err) : parsed.dump(2);
+        std::string crlf;
+        for (char ch : text) {
+            if (ch == '\n' && (crlf.empty() || crlf.back() != '\r')) crlf += '\r';
+            crlf += ch;
+        }
+        ShowMonitorRowDetail(st->hwndMain, st->hFontUi,
+                             Tr(L"タスクの詳細", L"Task Details", L"Detalles de la tarea"),
+                             Utf8ToWide(crlf));
+    } else if (cmd == 3305 || cmd == 3306) {
+        nlohmann::json req = {
+            {"action", cmd == 3305 ? "task_close" : "task_reopen"},
+            {"id", row.taskId},
+            {"reason", cmd == 3305 ? "closed from dashboard" : "reopened from dashboard"}
+        };
+        nlohmann::json rdoc;
+        std::string ipcErr;
+        if (!GuiIpcCall(st, req, rdoc, &ipcErr) && st->ipc) {
+            std::string direct = st->ipc->HandleRequestJson(req.dump());
+            rdoc = nlohmann::json::parse(direct, nullptr, false);
+            if (rdoc.is_object()) ipcErr.clear();
+        }
+        const bool ok = ipcErr.empty() && rdoc.is_object() && rdoc.value("ok", false);
+        ShowTaskQueueResult(
+            st, Tr(L"タスク", L"Task", L"Tarea"),
+            ok ? Tr(L"タスクを更新しました。", L"Updated task.", L"Tarea actualizada.")
+               : Utf8ToWide(ipcErr.empty() ? rdoc.value("error", std::string("error")) : ipcErr),
+            ok);
+        RefreshDashboardData(st);
+    }
+}
+
 static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobId, POINT ptScreen, const std::wstring& cellText) {
     if (!st || jobId.empty()) return;
     std::string taskId;
@@ -7290,7 +7525,8 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
                            L"Forzar estado a cerrado (detener la direction)"));
         }
         // Virtual direction / planned rows are not queue jobs; retry/cancel have nothing to act on.
-        if (!jobsDirectionRow) {
+        // A card row already has "カードの内容を表示" (3240), so 3111 is only for non-card rows.
+        if (!jobsDirectionRow && !isCardDir) {
             AppendMenuW(hMenu, MF_STRING, 3111, Tr(L"詳細表示", L"Show details", L"Ver detalles"));
         }
         if (selectedReal.size() > 1) {
@@ -8215,52 +8451,30 @@ static int64_t DaysStartEpoch(int days) {
 static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool useCachedList = false) {
     if (!st || !st->hwndTaskList) return;
     if (st->listDisplayMode == ListDisplayMode::ProcessOnly) return;
-    std::string err;
-    // The triage refresh does not change jobs, so re-render from the list already fetched
-    // this tick instead of asking the core for the same JSON a second time.
-    std::string snapshotList, snapshotTasks, snapshotDirs;
-    const bool haveSnapshot = !useCachedList && ConsumeDashboardSnapshot(st, snapshotList, snapshotTasks, snapshotDirs);
-    // Without a fresh snapshot, redraw from the last list and let the fetch worker get the next
-    // one. A direct full fetch here duplicated the worker's request on most refreshes.
-    if (!useCachedList && !haveSnapshot && !st->lastTaskListJson.empty()) WakeDashboardDataFetch(st);
+    DashboardFetchSnapshot snapshot;
+    const bool haveSnapshot = !useCachedList && ConsumeDashboardSnapshot(st, snapshot);
+    if (!useCachedList && !haveSnapshot && !st->lastTaskListJson.empty()) {
+        WakeDashboardDataFetch(st);
+    }
     std::string resp = useCachedList ? st->lastTaskListJson
-                     : haveSnapshot ? snapshotList
-                     : st->lastTaskListJson.empty() ? TaskQueueListIpc(st, "", "", 0, err)
-                                                    : st->lastTaskListJson;
+                     : haveSnapshot ? snapshot.taskListJson
+                     : st->lastTaskListJson;
+    if (resp.empty()) {
+        WakeDashboardDataFetch(st);
+        return;
+    }
     bool tasksChanged = false;
     bool dirsChanged = false;
-    if (!useCachedList) {
-        std::string taskErr;
-        std::string taskResp = haveSnapshot ? snapshotTasks : TaskListIpc(st, st->lastTasksVersion, taskErr);
-        if (!taskResp.empty()) {
-            nlohmann::json tj = nlohmann::json::parse(taskResp, nullptr, false);
-            if (tj.is_object() && tj.value("ok", false)) {
-                const int64_t newVer = tj.value("version", st->lastTasksVersion);
-                if (!tj.value("unchanged", false) && tj.contains("tasks") && tj["tasks"].is_array()) {
-                    st->cachedTasks.clear();
-                    for (const auto& item : tj["tasks"]) {
-                        if (item.is_object()) st->cachedTasks.push_back(item);
-                    }
-                    st->lastTasksVersion = newVer;
-                    tasksChanged = true;
-                }
-            }
+    if (haveSnapshot) {
+        if (snapshot.tasksChanged || snapshot.tasksVersion != st->lastTasksVersion) {
+            st->cachedTasks = std::move(snapshot.tasks);
+            st->lastTasksVersion = snapshot.tasksVersion;
+            tasksChanged = true;
         }
-        std::string dirErr;
-        std::string dirResp = haveSnapshot ? snapshotDirs : DirectionListIpc(st, st->lastDirectionsVersion, dirErr);
-        if (!dirResp.empty()) {
-            nlohmann::json dj = nlohmann::json::parse(dirResp, nullptr, false);
-            if (dj.is_object() && dj.value("ok", false)) {
-                const int64_t newVer = dj.value("version", st->lastDirectionsVersion);
-                if (!dj.value("unchanged", false) && dj.contains("directions") && dj["directions"].is_array()) {
-                    st->cachedDirections.clear();
-                    for (const auto& item : dj["directions"]) {
-                        if (item.is_object()) st->cachedDirections.push_back(item);
-                    }
-                    st->lastDirectionsVersion = newVer;
-                    dirsChanged = true;
-                }
-            }
+        if (snapshot.directionsChanged || snapshot.directionsVersion != st->lastDirectionsVersion) {
+            st->cachedDirections = std::move(snapshot.directions);
+            st->lastDirectionsVersion = snapshot.directionsVersion;
+            dirsChanged = true;
         }
     }
     // Nothing to do when the queue is unchanged and no job is running (only running rows show a
@@ -9198,6 +9412,7 @@ static void UpdateTriageFromCore(DashboardState* st);
 
 static void RefreshDashboardData(DashboardState* st) {
     if (!st) return;
+    WakeDashboardDataFetch(st);
     DashPollTranslationRevision(st);
     if (st->initialTaskUsagePending && st->initialUsageThreadStarted &&
         st->initialUsageStartTickMs > 0 &&
@@ -9827,7 +10042,7 @@ static void LayoutControls(DashboardState* st, int width, int height) {
         {st->hwndBtnHint, S(28)},
         {st->hwndBtnHistory, S(28)},
         {st->hwndBtnIpmsg, S(28)},
-        {st->hwndClock, S(230)}
+        {st->hwndClock, S(150)}
     };
     const int gap = S(7);
     int xCur = margin;
@@ -14753,7 +14968,11 @@ static void LoadShellConfig(DashboardState* st) {
     st->llmMaxEvents = ClampLlmMaxEvents(JsonGetInt(content, "llm_max_events", kDefaultLlmMaxEvents));
     SetLlmMaxEvents(st->llmMaxEvents);
     st->resourceLocks = JsonGetBool(content, "resource_locks", true);
+    const bool oldShowHidden = st->showHiddenTasks;
     st->showHiddenTasks = JsonGetBool(content, "show_hidden_tasks", false);
+    if (st->showHiddenTasks != oldShowHidden) {
+        ResetDashboardIncrementalFetch(st);
+    }
     SetResourceLocksEnabledIpc(st, st->resourceLocks);
     st->memoryMaxBytes = JsonGetInt(content, "memory_max_bytes", 0);
     if (st->memoryMaxBytes == 0) {
@@ -15032,17 +15251,25 @@ static void UpdateClock(DashboardState* st) {
     time_t nowT = static_cast<time_t>(GetNowEpochSec());
     std::tm t = {};
     if (!LocalTimeFromSec(&nowT, &t)) return;
-    // Called 4x a second; sample and repaint only when the second changes.
+    // Driven by its own 1 s timer; compute a 15 s sliding-window moving average.
     const int64_t secNow = static_cast<int64_t>(nowT);
-    static int64_t lastSec = 0;
-    static unsigned long long lastBytes = 0;
+    auto& lastSec = st->clockLastSec;
+    auto& samples = st->clockSamples;
     if (secNow == lastSec) return;
     const unsigned long long totalBytes = IpcTrafficBytes();
-    double kbPerSec = 0.0;  // average over the last interval, in KB/s
-    if (lastSec > 0 && secNow > lastSec) {
-        kbPerSec = static_cast<double>(totalBytes - lastBytes) / static_cast<double>(secNow - lastSec) / 1024.0;
+    if (!samples.empty() && secNow < samples.back().first) {
+        samples.clear();
     }
-    lastBytes = totalBytes;
+    samples.push_back({secNow, totalBytes});
+    while (samples.size() > 1 && secNow - samples[1].first >= kIpcRateWindowSec) {
+        samples.pop_front();
+    }
+    double kbPerSec = 0.0;
+    const int64_t dt = secNow - samples.front().first;
+    if (dt > 0 && totalBytes >= samples.front().second) {
+        kbPerSec = static_cast<double>(totalBytes - samples.front().second) /
+                   static_cast<double>(dt) / 1024.0;
+    }
     lastSec = secNow;
     wchar_t buf[64] = {};
     swprintf_s(buf, L"%02d/%02d %02d:%02d:%02d  %.1f K/s", t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, kbPerSec);
@@ -19665,8 +19892,12 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 return 0;
             }
             if (id == IDC_SET_SHOW_HIDDEN_TASKS) {
-                ds->dash->showHiddenTasks =
+                const bool newVal =
                     (SendMessageW(ds->chkShowHiddenTasks, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                if (ds->dash->showHiddenTasks != newVal) {
+                    ds->dash->showHiddenTasks = newVal;
+                    ResetDashboardIncrementalFetch(ds->dash);
+                }
                 SaveShellConfig(ds->dash);
                 RefreshDashboardData(ds->dash);
                 return 0;
@@ -23543,11 +23774,25 @@ struct HintWndState {
 static LRESULT CALLBACK HintWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* hs = reinterpret_cast<HintWndState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
-        case WM_NCHITTEST: {
-            // Only the buttons and the prompt box take mouse input. Elsewhere the toast is
-            // see-through, so right-clicks (context menus) and clicks reach the window beneath.
-            const LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
-            return hit == HTCLIENT ? HTTRANSPARENT : hit;
+        case WM_RBUTTONUP: {
+            // The toast is opaque to the mouse (a top-level window cannot pass clicks through to
+            // the dashboard), so a right-click on its blank area is re-sent to the dashboard control
+            // beneath the point. That control then runs its normal context menu.
+            if (!hs || !hs->dash || !hs->dash->hwndMain) return 0;
+            POINT pt = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            ClientToScreen(hwnd, &pt);
+            // WS_EX_TRANSPARENT makes WindowFromPoint skip the toast itself while we look.
+            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TRANSPARENT);
+            HWND target = WindowFromPoint(pt);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
+            if (target && target != hwnd && IsChild(hs->dash->hwndMain, target)) {
+                ScreenToClient(target, &pt);
+                const LPARAM where = MAKELPARAM(pt.x, pt.y);
+                SendMessageW(target, WM_RBUTTONDOWN, MK_RBUTTON, where);
+                SendMessageW(target, WM_RBUTTONUP, 0, where);
+            }
+            return 0;
         }
         case WM_CREATE: {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -24212,6 +24457,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             UpdateClock(st);
             ApplyNativeThemeToWindow(hwnd);
 
+            SetTimer(hwnd, TIMER_CLOCK_ID, kClockTimerMs, nullptr);
             SetTimer(hwnd, TIMER_KPI_ANIM_ID, 60, nullptr);
             st->initialTaskUsagePending = true;
             StartDashboardDataFetch(st, hwnd);
@@ -24317,9 +24563,11 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 st->lastSplitterLayoutTickMs = GetTickCount64();
                 ApplySplitterDragLayout(hwnd, st, st->pendingSplitterPt);
                 return 0;
+            } else if (wParam == TIMER_CLOCK_ID && st) {
+                UpdateClock(st);
+                return 0;
             } else if (wParam == TIMER_REFRESH_ID && st) {
                 PerfOutScope perf("tick", "refresh");
-                UpdateClock(st);
                 // The core is shutting down after "Quit Hancho"; polling it
                 // now would only produce failed IPC calls.
                 if (!st->waitingForCoreExit) {
@@ -24406,7 +24654,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_PC_DASH_SNAPSHOT: {
             if (st) {
                 // Only the UI thread touches the controls; the worker picked up the data.
-                RefreshTaskQueueData(st, /*force=*/true);
+                RefreshTaskQueueData(st, /*force=*/false);
             }
             return 0;
         }
@@ -25051,7 +25299,18 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 } else if (nmhdr->code == NM_RCLICK) {
                     auto* nmia = reinterpret_cast<NMITEMACTIVATE*>(lParam);
                     int idx = nmia->iItem;
-                    if (idx >= 0 && idx < static_cast<int>(st->taskJobIds.size())) {
+                    if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size()) &&
+                        st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::TaskHeading) {
+                        if (!(ListView_GetItemState(st->hwndTaskList, idx, LVIS_SELECTED) & LVIS_SELECTED)) {
+                            ListView_SetItemState(st->hwndTaskList, -1, 0, LVIS_SELECTED);
+                            ListView_SetItemState(st->hwndTaskList, idx, LVIS_SELECTED | LVIS_FOCUSED,
+                                                  LVIS_SELECTED | LVIS_FOCUSED);
+                        }
+                        POINT ptScreen = {};
+                        GetCursorPos(&ptScreen);
+                        std::wstring cell = TaskListCellText(st->hwndTaskList, idx, nmia->iSubItem, st);
+                        ShowTaskHeadingContextMenu(st, st->taskDisplayRows[idx], ptScreen, cell);
+                    } else if (idx >= 0 && idx < static_cast<int>(st->taskJobIds.size())) {
                         const bool isActionable = (idx >= static_cast<int>(st->taskDisplayRows.size())) ||
                                                   (st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::Job) ||
                                                   (st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::DirectionHeading);
@@ -25393,6 +25652,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case WM_DESTROY: {
             KillTimer(hwnd, TIMER_REFRESH_ID);
+            KillTimer(hwnd, TIMER_CLOCK_ID);
             KillTimer(hwnd, TIMER_KPI_ANIM_ID);
             KillTimer(hwnd, TIMER_QUIT_WAIT_ID);
     if (st) {

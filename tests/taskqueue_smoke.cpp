@@ -492,6 +492,368 @@ static void TestCardMarkdownTranslation() {
           "106-5: direction translate writes the English title with card_edit");
 }
 
+#define HANCHO_TEST_VIRTUAL_CHANGES_ONLY
+#include "../src/ipc_server.cpp"
+#undef HANCHO_TEST_VIRTUAL_CHANGES_ONLY
+
+static void TestVirtualRowDeltaTracking() {
+    ResetVirtualRowsForTest();
+
+    // 1. Initial query with virtual_since: 0 returns reset: true and current virtual rows
+    {
+        ResetVirtualRowsForTest();
+        nlohmann::json r1 = {
+            {"id", "group:bt_alpha"},
+            {"summary", "BT Alpha Group"},
+            {"state", "running"},
+            {"virtual", true},
+            {"taskqueue", "default"}
+        };
+        nlohmann::json r2 = {
+            {"id", "direction:dir_alpha"},
+            {"summary", "Direction Alpha"},
+            {"state", "running"},
+            {"virtual", true},
+            {"taskqueue", "default"},
+            {"direction_id", "dir_alpha"}
+        };
+        nlohmann::json r3 = {
+            {"id", "btplan:plan_job_1"},
+            {"summary", "Planned Build"},
+            {"state", "planned"},
+            {"virtual", true},
+            {"taskqueue", "default"},
+            {"estimate_sec", 30}
+        };
+        nlohmann::json rows0 = {r1, r2, r3};
+        std::string base = "{\"ok\":true,\"rev\":10,\"jobs\":[],\"removed\":[],\"tasks\":[],\"directions\":[]}";
+        std::string out0 = AttachVirtualChanges(base, 0, rows0);
+        nlohmann::json j0 = nlohmann::json::parse(out0, nullptr, false);
+
+        Check(j0.is_object() && j0.contains("virtual"), "virtual_since: response contains virtual block");
+        Check(j0["virtual"].value("reset", false) == true, "virtual_since: initial virtual_since: 0 returns reset: true");
+        const uint64_t rev0 = j0["virtual"].value("rev", uint64_t(0));
+        Check(rev0 == 3, "virtual_since: initial rev increments for each initial virtual row");
+        Check(j0["virtual"]["rows"].size() == 3, "virtual_since: initial virtual rows array has all 3 rows");
+        Check(j0["virtual"]["removed"].empty(), "virtual_since: initial removed array is empty");
+
+        // 2. Unchanged consecutive query returns empty rows and removed with the same rev
+        std::string outUnchanged = AttachVirtualChanges(base, rev0, rows0);
+        nlohmann::json jUnchanged = nlohmann::json::parse(outUnchanged, nullptr, false);
+        Check(jUnchanged["virtual"].value("reset", true) == false, "virtual_since: unchanged query reset is false");
+        Check(jUnchanged["virtual"].value("rev", uint64_t(0)) == rev0, "virtual_since: unchanged query rev does not increment");
+        Check(jUnchanged["virtual"]["rows"].empty(), "virtual_since: unchanged query rows array is empty");
+        Check(jUnchanged["virtual"]["removed"].empty(), "virtual_since: unchanged query removed array is empty");
+
+        // 3. Virtual row state/content change emits an upsert in rows with incremented rev
+        r3["state"] = "running";
+        r3["summary"] = "Planned Build (Running)";
+        nlohmann::json rowsUpdated = {r1, r2, r3};
+        std::string outUpdate = AttachVirtualChanges(base, rev0, rowsUpdated);
+        nlohmann::json jUpdate = nlohmann::json::parse(outUpdate, nullptr, false);
+        const uint64_t rev1 = jUpdate["virtual"].value("rev", uint64_t(0));
+        Check(rev1 > rev0, "virtual_since: state change increments rev");
+        Check(jUpdate["virtual"]["rows"].size() == 1, "virtual_since: updated row appears in rows upsert");
+        Check(jUpdate["virtual"]["rows"][0].value("id", "") == "btplan:plan_job_1", "virtual_since: upsert row has correct id");
+        Check(jUpdate["virtual"]["rows"][0].value("state", "") == "running", "virtual_since: upsert row has updated state");
+        Check(jUpdate["virtual"]["removed"].empty(), "virtual_since: state change leaves removed empty");
+
+        // 4. Virtual row disappearance (e.g. BT completion/removal) emits its id in removed
+        nlohmann::json rowsPruned = nlohmann::json::array({r2});
+        std::string outPruned = AttachVirtualChanges(base, rev1, rowsPruned);
+        nlohmann::json jPruned = nlohmann::json::parse(outPruned, nullptr, false);
+        const uint64_t rev2 = jPruned["virtual"].value("rev", uint64_t(0));
+        Check(rev2 > rev1, "virtual_since: row removal increments rev");
+        Check(jPruned["virtual"]["rows"].empty(), "virtual_since: no rows upserted on pure removal");
+        Check(jPruned["virtual"]["removed"].size() == 2, "virtual_since: removed rows appear in removed array");
+        std::set<std::string> remSet;
+        for (const auto& id : jPruned["virtual"]["removed"]) remSet.insert(id.get<std::string>());
+        Check(remSet.count("btplan:plan_job_1") == 1 && remSet.count("group:bt_alpha") == 1,
+              "virtual_since: removed array contains both disappeared ids");
+
+        // 5. virtual_since > current rev (simulating core restart) returns reset: true and all active virtual rows
+        ResetVirtualRowsForTest();
+        nlohmann::json r4 = {
+            {"id", "group:bt_beta"},
+            {"summary", "BT Beta Group"},
+            {"state", "running"},
+            {"virtual", true},
+            {"taskqueue", "default"}
+        };
+        nlohmann::json rowsAfterRestart = {r2, r4};
+        // Client sends virtual_since = 42 (from before core restart)
+        std::string outRestart = AttachVirtualChanges(base, 42, rowsAfterRestart);
+        nlohmann::json jRestart = nlohmann::json::parse(outRestart, nullptr, false);
+        Check(jRestart["virtual"].value("reset", false) == true,
+              "virtual_since: virtual_since > rev (core restart) returns reset: true");
+        Check(jRestart["virtual"]["rows"].size() == 2,
+              "virtual_since: core restart reset returns all current active virtual rows");
+        Check(jRestart["virtual"]["removed"].empty(),
+              "virtual_since: core restart reset returns empty removed array");
+        const uint64_t restartRev = jRestart["virtual"].value("rev", uint64_t(0));
+        Check(restartRev == 2, "virtual_since: post-restart rev reflects current active rows");
+
+        // Consecutive query with restartRev confirms delta resumes cleanly
+        std::string outPostRestart = AttachVirtualChanges(base, restartRev, rowsAfterRestart);
+        nlohmann::json jPostRestart = nlohmann::json::parse(outPostRestart, nullptr, false);
+        Check(jPostRestart["virtual"].value("reset", true) == false,
+              "virtual_since: delta tracking resumes cleanly after core restart reset");
+        Check(jPostRestart["virtual"]["rows"].empty() && jPostRestart["virtual"]["removed"].empty(),
+              "virtual_since: delta is empty after catching up to restarted core");
+    }
+
+    // 6. Tombstone limit pruning triggers reset: true when since < floor
+    {
+        ResetVirtualRowsForTest();
+        SetVirtualTombstoneLimitForTest(2);
+        std::string base = "{\"ok\":true,\"rev\":1,\"jobs\":[],\"removed\":[],\"tasks\":[],\"directions\":[]}";
+
+        nlohmann::json t1 = {{"id", "group:t1"}, {"virtual", true}};
+        nlohmann::json t2 = {{"id", "group:t2"}, {"virtual", true}};
+        nlohmann::json t3 = {{"id", "group:t3"}, {"virtual", true}};
+        nlohmann::json t4 = {{"id", "group:t4"}, {"virtual", true}};
+
+        AttachVirtualChanges(base, 0, {t1, t2, t3, t4}); // rev = 4
+        AttachVirtualChanges(base, 4, {t2, t3, t4});     // remove t1 -> tombstones: [t1: 5]
+        AttachVirtualChanges(base, 5, {t3, t4});         // remove t2 -> tombstones: [t1: 5, t2: 6] (limit 2)
+        AttachVirtualChanges(base, 6, nlohmann::json::array({t4})); // remove t3 -> exceeds limit 2: t1 dropped, floor = 5
+
+        // Query with since = 4 (which is < floor 5)
+        std::string outPruned = AttachVirtualChanges(base, 4, nlohmann::json::array({t4}));
+        nlohmann::json jPruned = nlohmann::json::parse(outPruned, nullptr, false);
+        Check(jPruned["virtual"].value("reset", false) == true,
+              "virtual_since: since < floor after tombstone pruning returns reset: true");
+        Check(jPruned["virtual"]["rows"].size() == 1 && jPruned["virtual"]["rows"][0].value("id", "") == "group:t4",
+              "virtual_since: reset returns active rows");
+
+        // Query with since = 6 (which is >= floor 5) returns normal delta
+        std::string outDelta = AttachVirtualChanges(base, 6, nlohmann::json::array({t4}));
+        nlohmann::json jDelta = nlohmann::json::parse(outDelta, nullptr, false);
+        Check(jDelta["virtual"].value("reset", true) == false,
+              "virtual_since: since >= floor returns delta rather than reset");
+        Check(jDelta["virtual"]["removed"].size() == 1 && jDelta["virtual"]["removed"][0] == "group:t3",
+              "virtual_since: delta contains recent tombstone");
+
+        ResetVirtualRowsForTest(); // restores default limit
+    }
+
+    // 7. taskqueue_changes request handling compatibility (with and without virtual_since)
+    {
+        ResetVirtualRowsForTest();
+        TaskQueueManager tm;
+        std::string err;
+
+        // When virtual_since is omitted, response has NO "virtual" block
+        std::string cNoVirtStr = tm.TaskQueueChanges(0, false, err);
+        nlohmann::json cNoVirt = nlohmann::json::parse(cNoVirtStr, nullptr, false);
+        Check(cNoVirt.is_object() && cNoVirt.value("ok", false), "taskqueue_changes without virtual_since succeeds");
+        Check(!cNoVirt.contains("virtual"), "taskqueue_changes without virtual_since has no virtual block");
+
+        // When virtual_since is present, response has "virtual" block with reset: true for 0
+        nlohmann::json virtRows = {
+            {{"id", "group:g1"}, {"summary", "G1"}, {"state", "running"}, {"virtual", true}},
+            {{"id", "btplan:p1"}, {"summary", "P1"}, {"state", "planned"}, {"virtual", true}}
+        };
+        std::string cWithVirtStr = AttachVirtualChanges(cNoVirtStr, 0, virtRows);
+        nlohmann::json cWithVirt = nlohmann::json::parse(cWithVirtStr, nullptr, false);
+        Check(cWithVirt.contains("virtual"), "taskqueue_changes with virtual_since attaches virtual block");
+        Check(cWithVirt["virtual"].value("reset", false) == true, "taskqueue_changes with virtual_since: 0 returns reset: true");
+        Check(cWithVirt["virtual"]["rows"].size() == 2, "taskqueue_changes with virtual_since: 0 returns 2 virtual rows");
+
+        // Compatibility when taskqueue response itself is an error
+        std::string errResp = "{\"ok\":false,\"error\":\"invalid since\"}";
+        std::string errAttached = AttachVirtualChanges(errResp, 0, virtRows);
+        Check(errAttached == errResp, "AttachVirtualChanges preserves error response untouched");
+
+        ResetVirtualRowsForTest();
+    }
+}
+
+static bool TestIsVirtualRow(const nlohmann::json& job) {
+    if (!job.is_object()) return false;
+    if (job.value("virtual", false)) return true;
+    const std::string id = job.value("id", "");
+    return (id.rfind("group:", 0) == 0 || id.rfind("direction:", 0) == 0 || id.rfind("btplan:", 0) == 0);
+}
+
+static void TestDashboardVirtualRowMergingAndIncrementalRefresh() {
+    // 1. IsVirtualRow classification
+    {
+        nlohmann::json r1 = {{"id", "group:bt_alpha"}};
+        nlohmann::json r2 = {{"id", "direction:dir_alpha"}};
+        nlohmann::json r3 = {{"id", "btplan:plan_1"}};
+        nlohmann::json r4 = {{"id", "custom_virt"}, {"virtual", true}};
+        nlohmann::json r5 = {{"id", "job_101"}, {"state", "running"}};
+        nlohmann::json r6 = {{"id", "task_heading"}, {"state", "pending"}};
+
+        Check(TestIsVirtualRow(r1), "IsVirtualRow: group row identified as virtual");
+        Check(TestIsVirtualRow(r2), "IsVirtualRow: direction row identified as virtual");
+        Check(TestIsVirtualRow(r3), "IsVirtualRow: btplan row identified as virtual");
+        Check(TestIsVirtualRow(r4), "IsVirtualRow: virtual:true identified as virtual");
+        Check(!TestIsVirtualRow(r5), "IsVirtualRow: normal job is not virtual");
+        Check(!TestIsVirtualRow(r6), "IsVirtualRow: normal task is not virtual");
+    }
+
+    // 2. Full list fallback correctly partitions real jobs from virtual rows
+    {
+        nlohmann::json fullListJobs = nlohmann::json::array({
+            {{"id", "job_1"}, {"summary", "Real Job 1"}},
+            {{"id", "group:bt1"}, {"virtual", true}},
+            {{"id", "direction:dir1"}, {"virtual", true}},
+            {{"id", "job_2"}, {"summary", "Real Job 2"}},
+            {{"id", "btplan:p1"}, {"virtual", true}}
+        });
+
+        std::vector<nlohmann::json> fetchedJobs;
+        std::unordered_map<std::string, size_t> fetchedJobIndex;
+        std::map<std::string, nlohmann::json> virtualRows;
+
+        virtualRows.clear();
+        std::vector<nlohmann::json> realJobs;
+        for (const auto& job : fullListJobs) {
+            if (TestIsVirtualRow(job)) {
+                virtualRows[job.value("id", "")] = job;
+            } else {
+                realJobs.push_back(job);
+            }
+        }
+        for (size_t i = 0; i < realJobs.size(); ++i) {
+            fetchedJobIndex[realJobs[i].value("id", "")] = i;
+            fetchedJobs.push_back(realJobs[i]);
+        }
+
+        Check(fetchedJobs.size() == 2, "Full list partition: fetchedJobs has only real jobs (2)");
+        Check(virtualRows.size() == 3, "Full list partition: virtualRows has all virtual rows (3)");
+
+        // Merging produces exactly 5 distinct items with real jobs first
+        std::vector<nlohmann::json> merged;
+        merged.insert(merged.end(), fetchedJobs.begin(), fetchedJobs.end());
+        for (const auto& kv : virtualRows) merged.push_back(kv.second);
+        Check(merged.size() == 5, "Merged list: exactly 5 rows without duplication");
+        Check(merged[0]["id"] == "job_1", "Merged list: real job 1 is first");
+        Check(merged[1]["id"] == "job_2", "Merged list: real job 2 is second");
+
+        // 3. Incremental changes update real jobs and virtual rows without leaking or duplicating
+        nlohmann::json changes = {
+            {"ok", true},
+            {"rev", 5},
+            {"jobs", {{{"id", "job_2"}, {"summary", "Real Job 2 (Updated)"}}, {{"id", "job_3"}, {"summary", "New Job 3"}}}},
+            {"removed", {"job_1"}},
+            {"virtual", {
+                {"rev", 8},
+                {"reset", false},
+                {"rows", {{{"id", "btplan:p1"}, {"summary", "P1 Updated"}, {"virtual", true}}}},
+                {"removed", {"direction:dir1"}}
+            }}
+        };
+
+        // Apply changes:
+        // Update virtual
+        const auto& virt = changes["virtual"];
+        for (const auto& r : virt["removed"]) virtualRows.erase(r.get<std::string>());
+        for (const auto& r : virt["rows"]) virtualRows[r.value("id", "")] = r;
+
+        // Update jobs
+        for (const auto& id : changes["removed"]) {
+            auto it = fetchedJobIndex.find(id.get<std::string>());
+            if (it != fetchedJobIndex.end()) {
+                fetchedJobs[it->second] = nullptr;
+            }
+        }
+        fetchedJobs.erase(std::remove_if(fetchedJobs.begin(), fetchedJobs.end(),
+                                         [](const nlohmann::json& j) { return !j.is_object(); }),
+                          fetchedJobs.end());
+        fetchedJobIndex.clear();
+        for (size_t i = 0; i < fetchedJobs.size(); ++i) {
+            fetchedJobIndex[fetchedJobs[i].value("id", "")] = i;
+        }
+        for (const auto& j : changes["jobs"]) {
+            if (TestIsVirtualRow(j)) continue;
+            const std::string id = j.value("id", "");
+            auto it = fetchedJobIndex.find(id);
+            if (it != fetchedJobIndex.end()) {
+                fetchedJobs[it->second] = j;
+            } else {
+                fetchedJobIndex[id] = fetchedJobs.size();
+                fetchedJobs.push_back(j);
+            }
+        }
+
+        Check(fetchedJobs.size() == 2, "Incremental update: fetchedJobs size is 2 after remove 1 and add 1");
+        Check(fetchedJobs[0]["id"] == "job_2" && fetchedJobs[0]["summary"] == "Real Job 2 (Updated)",
+              "Incremental update: job_2 updated in-place");
+        Check(fetchedJobs[1]["id"] == "job_3", "Incremental update: job_3 appended");
+        Check(virtualRows.size() == 2, "Incremental update: virtualRows size is 2 after dir1 removed");
+        Check(virtualRows.count("direction:dir1") == 0, "Incremental update: direction:dir1 removed");
+        Check(virtualRows["btplan:p1"]["summary"] == "P1 Updated", "Incremental update: btplan:p1 updated");
+
+        // Merge again
+        merged.clear();
+        merged.insert(merged.end(), fetchedJobs.begin(), fetchedJobs.end());
+        for (const auto& kv : virtualRows) merged.push_back(kv.second);
+        Check(merged.size() == 4, "Merged list: exactly 4 rows (2 real + 2 virtual) without duplication");
+    }
+
+    // 4. taskqueue_changes include_hidden parameter test
+    {
+        TaskQueueManager tm;
+        std::string err;
+        // Add a normal job and a hidden job
+        nlohmann::json normalJobs = nlohmann::json::array({
+            {{"id", "test_normal"}, {"command", "echo normal"}, {"summary", "Normal Job"}, {"timeout_sec", 30}, {"hidden", false}}
+        });
+        nlohmann::json hiddenJobs = nlohmann::json::array({
+            {{"id", "test_hidden"}, {"command", "echo hidden"}, {"summary", "Hidden Job"}, {"timeout_sec", 30}, {"hidden", true}}
+        });
+        std::string add1 = tm.TaskQueueAdd("testq", normalJobs.dump(), 0, "", err);
+        Check(JsonGetBool(add1, "ok", false), "TaskQueueAdd test_normal succeeded");
+        std::string add2 = tm.TaskQueueAdd("testq", hiddenJobs.dump(), 0, "", err);
+        Check(JsonGetBool(add2, "ok", false), "TaskQueueAdd test_hidden succeeded");
+
+        // include_hidden: false should omit hidden job
+        std::string noHiddenStr = tm.TaskQueueChanges(0, false, err);
+        nlohmann::json noHiddenDoc = nlohmann::json::parse(noHiddenStr, nullptr, false);
+        bool foundHiddenInNoHidden = false;
+        for (const auto& j : noHiddenDoc.value("jobs", nlohmann::json::array())) {
+            if (j.value("id", "") == "test_hidden") foundHiddenInNoHidden = true;
+        }
+        Check(!foundHiddenInNoHidden, "include_hidden: false omits hidden job in taskqueue_changes");
+
+        // include_hidden: true should include hidden job
+        std::string withHiddenStr = tm.TaskQueueChanges(0, true, err);
+        nlohmann::json withHiddenDoc = nlohmann::json::parse(withHiddenStr, nullptr, false);
+        bool foundHiddenInWithHidden = false;
+        for (const auto& j : withHiddenDoc.value("jobs", nlohmann::json::array())) {
+            if (j.value("id", "") == "test_hidden") foundHiddenInWithHidden = true;
+        }
+        Check(foundHiddenInWithHidden, "include_hidden: true includes hidden job in taskqueue_changes");
+    }
+
+    // 5. Unsupported action error detection
+    {
+        auto isUnsupportedError = [](const std::string& err) {
+            std::string errLower = err;
+            for (char& c : errLower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            return errLower.find("unknown") != std::string::npos ||
+                   errLower.find("unsupported") != std::string::npos ||
+                   errLower.find("not implemented") != std::string::npos;
+        };
+
+        Check(isUnsupportedError("Unknown IPC action: taskqueue_changes"),
+              "isUnsupportedError recognizes unknown action");
+        Check(isUnsupportedError("unknown taskqueue action"),
+              "isUnsupportedError recognizes unknown taskqueue action");
+        Check(isUnsupportedError("unsupported operation"),
+              "isUnsupportedError recognizes unsupported operation");
+        Check(!isUnsupportedError("timeout waiting for pipe"),
+              "isUnsupportedError does not treat timeout as unsupported");
+        Check(!isUnsupportedError("connection closed"),
+              "isUnsupportedError does not treat connection closed as unsupported");
+        Check(!isUnsupportedError("database locked"),
+              "isUnsupportedError does not treat transient database error as unsupported");
+    }
+}
+
 int main() {
     SetConsoleOutputCP(CP_UTF8);
     wchar_t tmp[MAX_PATH] = {};
@@ -6175,6 +6537,8 @@ int main() {
     TestCardMarkdown();
     TestCardMarkdownForms();
     TestCardMarkdownTranslation();
+    TestVirtualRowDeltaTracking();
+    TestDashboardVirtualRowMergingAndIncrementalRefresh();
 
     std::printf("%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILURES", g_failures);
     return g_failures == 0 ? 0 : 1;

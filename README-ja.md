@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.0）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.7）。
 
 ### 対象ユーザー
 

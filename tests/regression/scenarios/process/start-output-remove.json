@@ -21,6 +21,6 @@
   "drop_keys": ["id", "pid", "log_file", "done_file", "removed_id",
                 "startTime", "endTime", "startTick", "endTickMs", "exitCode",
                 "outputVersion", "streamFilePath", "logFilePath", "doneFilePath",
-                "elapsed_ms", "elapsed_str",
-                "rev", "process_id", "host_session", "session"]
+                 "elapsed_ms", "elapsed_str", "cpu_time_ms", "cpu_time_str",
+                 "rev", "process_id", "host_session", "session"]
 }

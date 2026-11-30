@@ -16,6 +16,7 @@ Rule: plans and task cards are written in English, and the English version is th
 | [fix-failure-engine-switch-plan.md](fix-failure-engine-switch-plan.md) | Japanese | Plan: switching the model after a failed fix (implemented) |
 | [fix-engine-switch-cards.md](fix-engine-switch-cards.md) | Japanese | Task cards 101-1 to 101-6 for the model switch after a failed fix |
 | [i18n-cards.md](i18n-cards.md) | Japanese | Store data in English and translate it when displayed: task cards 106-1 to 106-6 |
+| [mcp-tools.md](mcp-tools.md) | Japanese | Full MCP tool list (124 tools), the 17 advertised by default, and how to change it with `HANCHO_MCP_TOOLS` |
 | [task-card-store-cards.md](task-card-store-cards.md) | Japanese | Saving task cards in Hancho: task cards 104-1 to 104-6 |
 | [task-lineage-plan.md](task-lineage-plan.md) | Japanese | Plan: task and lineage (implemented) |
 | [task-lineage-cards.md](task-lineage-cards.md) | Japanese | Task cards 100-2 to 100-10 for task and lineage |

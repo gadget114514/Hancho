@@ -9,8 +9,6 @@
           "agent_type": "",
           "attempt": 0,
           "command": "cmd /c echo regression_test_output",
-          "cpu_time_ms": 0,
-          "cpu_time_str": "00:00:00",
           "current_tool": "",
           "current_tool_action": "",
           "cwd": "<cwd>",

@@ -1,3 +1,4 @@
+#ifndef HANCHO_TEST_VIRTUAL_CHANGES_ONLY
 #include "ipc_server.h"
 #include "bt_manager.h"
 #include "bt_templates.h"
@@ -204,6 +205,19 @@ static nlohmann::json BuildVirtualRowsJson(BtManager* btm, TaskQueueManager& tqm
     }
     return rows;
 }
+#endif // !HANCHO_TEST_VIRTUAL_CHANGES_ONLY
+
+#ifdef HANCHO_TEST_VIRTUAL_CHANGES_ONLY
+#include "nlohmann/json.hpp"
+#include <mutex>
+#include <map>
+#include <vector>
+#include <set>
+#include <string>
+#include <cstdint>
+#include <cstddef>
+namespace pc {
+#endif
 
 // Revision tracking for virtual rows, shared by every taskqueue_changes caller. A row carries the
 // revision it last changed at; a row that disappears leaves a tombstone at the revision it went.
@@ -217,7 +231,22 @@ struct VirtualRowTracker {
 };
 VirtualRowTracker g_virtualRows;
 constexpr size_t kVirtualTombstoneLimit = 512;
+static size_t g_virtualTombstoneLimit = kVirtualTombstoneLimit;
 }  // namespace
+
+[[maybe_unused]] static void ResetVirtualRowsForTest() {
+    std::lock_guard<std::mutex> lock(g_virtualRows.mutex);
+    g_virtualRows.rev = 0;
+    g_virtualRows.floor = 0;
+    g_virtualRows.rows.clear();
+    g_virtualRows.tombstones.clear();
+    g_virtualTombstoneLimit = kVirtualTombstoneLimit;
+}
+
+[[maybe_unused]] static void SetVirtualTombstoneLimitForTest(size_t limit) {
+    std::lock_guard<std::mutex> lock(g_virtualRows.mutex);
+    g_virtualTombstoneLimit = limit;
+}
 
 // Adds a "virtual" block to a taskqueue_changes response: the rows changed since `since`, the ids
 // removed since `since`, and the revision to send back next time. since == 0 (or older than the
@@ -226,10 +255,12 @@ static std::string AttachVirtualChanges(const std::string& changesJson, uint64_t
                                         const nlohmann::json& currentRows) {
     nlohmann::json doc = nlohmann::json::parse(changesJson, nullptr, false);
     if (!doc.is_object() || !doc.value("ok", false)) return changesJson;
+    if (!currentRows.is_array()) return changesJson;
     std::lock_guard<std::mutex> lock(g_virtualRows.mutex);
     VirtualRowTracker& t = g_virtualRows;
     std::set<std::string> present;
     for (const auto& row : currentRows) {
+        if (!row.is_object()) continue;
         const std::string id = row.value("id", std::string());
         if (id.empty()) continue;
         present.insert(id);
@@ -247,12 +278,13 @@ static std::string AttachVirtualChanges(const std::string& changesJson, uint64_t
         t.tombstones.push_back({it->first, ++t.rev});
         it = t.rows.erase(it);
     }
-    if (t.tombstones.size() > kVirtualTombstoneLimit) {
-        const size_t drop = t.tombstones.size() - kVirtualTombstoneLimit;
+    const size_t tombstoneLimit = g_virtualTombstoneLimit > 0 ? g_virtualTombstoneLimit : kVirtualTombstoneLimit;
+    if (t.tombstones.size() > tombstoneLimit) {
+        const size_t drop = t.tombstones.size() - tombstoneLimit;
         t.floor = t.tombstones[drop - 1].second;
         t.tombstones.erase(t.tombstones.begin(), t.tombstones.begin() + static_cast<std::ptrdiff_t>(drop));
     }
-    const bool reset = since == 0 || since < t.floor;
+    const bool reset = (since == 0 || since < t.floor || since > t.rev);
     nlohmann::json upserts = nlohmann::json::array();
     nlohmann::json removed = nlohmann::json::array();
     for (const auto& [id, entry] : t.rows) {
@@ -267,6 +299,12 @@ static std::string AttachVirtualChanges(const std::string& changesJson, uint64_t
     doc["virtual"] = {{"rev", t.rev}, {"reset", reset}, {"rows", upserts}, {"removed", removed}};
     return doc.dump();
 }
+
+#ifdef HANCHO_TEST_VIRTUAL_CHANGES_ONLY
+} // namespace pc
+#endif
+
+#ifndef HANCHO_TEST_VIRTUAL_CHANGES_ONLY
 
 static std::string ExtractRawJsonValue(const std::string& json, const std::string& key) {
     std::string pattern = "\"" + key + "\"";
@@ -2764,9 +2802,17 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 nlohmann::json changesReq = nlohmann::json::parse(reqJson, nullptr, false);
                 if (err.empty() && changesReq.is_object() && changesReq.contains("virtual_since")) {
                     uint64_t virtualSince = 0;
-                    if (changesReq["virtual_since"].is_number_integer()) {
+                    if (changesReq["virtual_since"].is_number_unsigned()) {
+                        virtualSince = changesReq["virtual_since"].get<uint64_t>();
+                    } else if (changesReq["virtual_since"].is_number_integer()) {
                         const int64_t v = changesReq["virtual_since"].get<int64_t>();
                         virtualSince = v > 0 ? static_cast<uint64_t>(v) : 0;
+                    } else if (changesReq["virtual_since"].is_string()) {
+                        try {
+                            virtualSince = std::stoull(changesReq["virtual_since"].get<std::string>());
+                        } catch (...) {
+                            virtualSince = 0;
+                        }
                     }
                     const nlohmann::json rows = BuildVirtualRowsJson(btm_, tqm_, "", "", "");
                     resp = AttachVirtualChanges(resp, virtualSince, rows);
@@ -3913,3 +3959,4 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
 }
 
 } // namespace pc
+#endif // !HANCHO_TEST_VIRTUAL_CHANGES_ONLY

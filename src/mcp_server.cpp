@@ -1587,7 +1587,9 @@ int RunMcpServer() {
             }
             {
                 std::string list = std::string(",") + spec + ",";
-                list.erase(std::remove(list.begin(), list.end(), ' '), list.end());
+                list.erase(std::remove_if(list.begin(), list.end(),
+                                          [](unsigned char c) { return std::isspace(c) != 0; }),
+                           list.end());
                 if (!list.empty() && list != ",,"  && list.find(",*,") == std::string::npos) {
                     nlohmann::json doc = nlohmann::json::parse(listJson, nullptr, false);
                     if (!doc.is_discarded() && doc.contains("result") && doc["result"].contains("tools")) {
