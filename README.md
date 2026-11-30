@@ -6,6 +6,8 @@
 
 Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with dependencies, timeouts and retries, behavior trees for multi-step plans, and control from both **MCP** and the **CLI**. It treats `claude`, `opencode`, `codex`, build scripts and interactive shells alike.
 
+The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
+
 Check the version with `hancho-cli.exe --version` (current: 0.10.0).
 
 ### Who is this for?
@@ -170,6 +172,9 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 The application icons are modeled on the character "Telephone Cat" (電話猫, Denwa Neko) by Kumamine. The face portion uses Kumamine's character "Telephone Cat".
 
 ## Release Notes
+
+### v0.10.7
+- **Lighter MCP startup**: `tools/list` now advertises a core set of 17 tools by default (it used to send all 124), which cuts the tool-definition tokens loaded when the MCP client initializes. Set `HANCHO_MCP_TOOLS=*` to list every tool, or a comma-separated list to choose the tools. Tools left out of the list can still be called by name.
 
 ### v0.10.6
 - **Drag and drop attachments in Chat**: drop files from Explorer onto the outgoing attachment list, or drag received attachments into it. Received files can also be dragged out to other apps.
