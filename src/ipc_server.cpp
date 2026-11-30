@@ -27,7 +27,10 @@
 #include <fstream>
 #include <sstream>
 #include <cctype>
+#include <map>
 #include <set>
+#include <unordered_map>
+#include <cstddef>
 
 namespace pc {
 
@@ -138,6 +141,131 @@ static bool TaskGroupStateMatches(const std::string& filter, const std::string& 
         return s == "waitingforllm" || s == "paused";
     }
     return false;
+}
+
+// Virtual rows: behavior-tree group/direction rows and provisional planned rows. They are derived
+// from the live trees on each query and are not stored queue jobs, so taskqueue_list builds them
+// here, and taskqueue_changes ships them as versioned upserts plus tombstones (see below).
+static nlohmann::json BuildVirtualRowsJson(BtManager* btm, TaskQueueManager& tqm,
+                                           const std::string& tqFilter, const std::string& stateFilter,
+                                           const std::string& btFilter) {
+    nlohmann::json rows = nlohmann::json::array();
+    if (!btm) return rows;
+    BtRemainingInfo info = btm->GetRemainingInfo();
+    std::unordered_map<std::string, const TaskGroupInfo*> groupByBt;
+    for (const auto& g : info.groups) {
+        groupByBt[g.id] = &g;
+        if (!tqFilter.empty() && g.taskqueue != tqFilter) continue;
+        if (!btFilter.empty() && g.id != btFilter) continue;
+        if (!TaskGroupStateMatches(stateFilter, g.state)) continue;
+        nlohmann::json job;
+        job["id"] = g.directionId.empty() ? ("group:" + g.id) : ("direction:" + g.directionId);
+        job["summary"] = g.summary.empty() ? g.id : g.summary;
+        job["state"] = g.state;
+        job["virtual"] = true;
+        job["taskqueue"] = g.taskqueue;
+        job["created_at"] = "";
+        job["start_time"] = g.startTime;
+        if (!g.directionId.empty()) {
+            job["direction_id"] = g.directionId;
+            job["direction"] = {{"id", g.directionId}, {"kind", "bt"}, {"bt_id", g.id}, {"detail", g.detail}};
+        }
+        if (!g.taskId.empty()) job["task_id"] = g.taskId;
+        job["group"] = {{"id", g.id}, {"detail", g.detail}};
+        // Group rows show the origin of the tree, like the jobs it adds.
+        const std::string groupOrigin = tqm.BtOriginJson(g.id);
+        if (!groupOrigin.empty()) {
+            nlohmann::json origin = nlohmann::json::parse(groupOrigin, nullptr, false);
+            if (origin.is_object()) job["origin"] = std::move(origin);
+        }
+        rows.push_back(std::move(job));
+    }
+    if (stateFilter.empty() || stateFilter == "pending" || stateFilter == "planned") {
+        for (const auto& t : info.planned) {
+            if (!tqFilter.empty() && t.queueName != tqFilter) continue;
+            if (!btFilter.empty() && t.btId != btFilter) continue;
+            nlohmann::json job;
+            job["id"] = "btplan:" + t.proposedJobId;
+            job["summary"] = t.summary.empty() ? t.nodeKey : t.summary;
+            job["state"] = "planned";
+            job["virtual"] = true;
+            job["taskqueue"] = t.queueName;
+            job["timeout_sec"] = t.estimateSec;
+            job["estimate_sec"] = t.estimateSec;
+            job["created_at"] = "";
+            job["bt"] = {{"id", t.btId}, {"node", t.nodeKey}, {"planned", true}};
+            auto git = groupByBt.find(t.btId);
+            if (git != groupByBt.end() && git->second) {
+                if (!git->second->directionId.empty()) job["direction_id"] = git->second->directionId;
+                if (!git->second->taskId.empty()) job["task_id"] = git->second->taskId;
+            }
+            rows.push_back(std::move(job));
+        }
+    }
+    return rows;
+}
+
+// Revision tracking for virtual rows, shared by every taskqueue_changes caller. A row carries the
+// revision it last changed at; a row that disappears leaves a tombstone at the revision it went.
+namespace {
+struct VirtualRowTracker {
+    std::mutex mutex;
+    uint64_t rev = 0;
+    uint64_t floor = 0;  // a since below this can no longer be answered as a delta
+    std::map<std::string, std::pair<uint64_t, std::string>> rows;  // id -> (rev, row JSON)
+    std::vector<std::pair<std::string, uint64_t>> tombstones;     // id -> rev removed at
+};
+VirtualRowTracker g_virtualRows;
+constexpr size_t kVirtualTombstoneLimit = 512;
+}  // namespace
+
+// Adds a "virtual" block to a taskqueue_changes response: the rows changed since `since`, the ids
+// removed since `since`, and the revision to send back next time. since == 0 (or older than the
+// pruned tombstones) asks for every row.
+static std::string AttachVirtualChanges(const std::string& changesJson, uint64_t since,
+                                        const nlohmann::json& currentRows) {
+    nlohmann::json doc = nlohmann::json::parse(changesJson, nullptr, false);
+    if (!doc.is_object() || !doc.value("ok", false)) return changesJson;
+    std::lock_guard<std::mutex> lock(g_virtualRows.mutex);
+    VirtualRowTracker& t = g_virtualRows;
+    std::set<std::string> present;
+    for (const auto& row : currentRows) {
+        const std::string id = row.value("id", std::string());
+        if (id.empty()) continue;
+        present.insert(id);
+        const std::string dumped = row.dump();
+        auto it = t.rows.find(id);
+        if (it == t.rows.end() || it->second.second != dumped) {
+            t.rows[id] = {++t.rev, dumped};
+        }
+    }
+    for (auto it = t.rows.begin(); it != t.rows.end();) {
+        if (present.count(it->first) > 0) {
+            ++it;
+            continue;
+        }
+        t.tombstones.push_back({it->first, ++t.rev});
+        it = t.rows.erase(it);
+    }
+    if (t.tombstones.size() > kVirtualTombstoneLimit) {
+        const size_t drop = t.tombstones.size() - kVirtualTombstoneLimit;
+        t.floor = t.tombstones[drop - 1].second;
+        t.tombstones.erase(t.tombstones.begin(), t.tombstones.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    const bool reset = since == 0 || since < t.floor;
+    nlohmann::json upserts = nlohmann::json::array();
+    nlohmann::json removed = nlohmann::json::array();
+    for (const auto& [id, entry] : t.rows) {
+        (void)id;
+        if (reset || entry.first > since) upserts.push_back(nlohmann::json::parse(entry.second, nullptr, false));
+    }
+    if (!reset) {
+        for (const auto& [id, r] : t.tombstones) {
+            if (r > since) removed.push_back(id);
+        }
+    }
+    doc["virtual"] = {{"rev", t.rev}, {"reset", reset}, {"rows", upserts}, {"removed", removed}};
+    return doc.dump();
 }
 
 static std::string ExtractRawJsonValue(const std::string& json, const std::string& key) {
@@ -2601,56 +2729,8 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                     JsonGetBool(reqJson, "include_planned", false)) {
                     nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
                     if (doc.is_object() && doc.contains("jobs") && doc["jobs"].is_array()) {
-                        BtRemainingInfo info = btm_->GetRemainingInfo();
-                        std::unordered_map<std::string, const TaskGroupInfo*> groupByBt;
-                        for (const auto& g : info.groups) {
-                            groupByBt[g.id] = &g;
-                            if (!tqFilter.empty() && g.taskqueue != tqFilter) continue;
-                            if (!btFilter.empty() && g.id != btFilter) continue;
-                            if (!TaskGroupStateMatches(stateFilter, g.state)) continue;
-                            nlohmann::json job;
-                            job["id"] = g.directionId.empty() ? ("group:" + g.id) : ("direction:" + g.directionId);
-                            job["summary"] = g.summary.empty() ? g.id : g.summary;
-                            job["state"] = g.state;
-                            job["virtual"] = true;
-                            job["taskqueue"] = g.taskqueue;
-                            job["created_at"] = "";
-                            job["start_time"] = g.startTime;
-                            if (!g.directionId.empty()) {
-                                job["direction_id"] = g.directionId;
-                                job["direction"] = {{"id", g.directionId}, {"kind", "bt"}, {"bt_id", g.id}, {"detail", g.detail}};
-                            }
-                            if (!g.taskId.empty()) job["task_id"] = g.taskId;
-                            job["group"] = {{"id", g.id}, {"detail", g.detail}};
-                            // Group rows show the origin of the tree, like the jobs it adds.
-                            const std::string groupOrigin = tqm_.BtOriginJson(g.id);
-                            if (!groupOrigin.empty()) {
-                                nlohmann::json origin = nlohmann::json::parse(groupOrigin, nullptr, false);
-                                if (origin.is_object()) job["origin"] = std::move(origin);
-                            }
-                            doc["jobs"].push_back(std::move(job));
-                        }
-                        if (stateFilter.empty() || stateFilter == "pending" || stateFilter == "planned") {
-                            for (const auto& t : info.planned) {
-                                if (!tqFilter.empty() && t.queueName != tqFilter) continue;
-                                if (!btFilter.empty() && t.btId != btFilter) continue;
-                                nlohmann::json job;
-                                job["id"] = "btplan:" + t.proposedJobId;
-                                job["summary"] = t.summary.empty() ? t.nodeKey : t.summary;
-                                job["state"] = "planned";
-                                job["virtual"] = true;
-                                job["taskqueue"] = t.queueName;
-                                job["timeout_sec"] = t.estimateSec;
-                                job["estimate_sec"] = t.estimateSec;
-                                job["created_at"] = "";
-                                job["bt"] = {{"id", t.btId}, {"node", t.nodeKey}, {"planned", true}};
-                                auto git = groupByBt.find(t.btId);
-                                if (git != groupByBt.end() && git->second) {
-                                    if (!git->second->directionId.empty()) job["direction_id"] = git->second->directionId;
-                                    if (!git->second->taskId.empty()) job["task_id"] = git->second->taskId;
-                                }
-                                doc["jobs"].push_back(std::move(job));
-                            }
+                        for (auto& row : BuildVirtualRowsJson(btm_, tqm_, tqFilter, stateFilter, btFilter)) {
+                            doc["jobs"].push_back(std::move(row));
                         }
                         resp = doc.dump();
                     }
@@ -2677,6 +2757,18 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             }
             if (err.empty()) {
                 resp = tqm_.TaskQueueChanges(since, JsonGetBool(reqJson, "include_hidden", false), err);
+                // Callers that send virtual_since also get the virtual rows (planned, group and
+                // direction rows) as changes against that revision.
+                nlohmann::json changesReq = nlohmann::json::parse(reqJson, nullptr, false);
+                if (err.empty() && changesReq.is_object() && changesReq.contains("virtual_since")) {
+                    uint64_t virtualSince = 0;
+                    if (changesReq["virtual_since"].is_number_integer()) {
+                        const int64_t v = changesReq["virtual_since"].get<int64_t>();
+                        virtualSince = v > 0 ? static_cast<uint64_t>(v) : 0;
+                    }
+                    const nlohmann::json rows = BuildVirtualRowsJson(btm_, tqm_, "", "", "");
+                    resp = AttachVirtualChanges(resp, virtualSince, rows);
+                }
             }
         } else if (action == "taskqueue_get") {
             const std::string id = JsonGetString(reqJson, "id", "");

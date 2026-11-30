@@ -90,9 +90,11 @@ constexpr uint64_t kInitialUsageTimeoutMs = 15000;
 
 constexpr UINT_PTR TIMER_REFRESH_ID   = 1;
 // Periodic dashboard / terminal-grid refresh interval (ms). User-configurable in the Settings dialog.
-// Incremental taskqueue_changes is paused: it never carries the BT-derived planned rows,
-// so the list flickered between the two sources. Every refresh fetches the full list instead.
-constexpr bool kUseIncrementalTaskChanges = false;
+// Refreshes use taskqueue_changes (only what changed). Virtual rows (planned, group, direction)
+// come through its "virtual" block, so they no longer depend on a full list.
+constexpr bool kUseIncrementalTaskChanges = true;
+// The refresh period is multiplied by this while nothing is running (was 2: 5 s -> 10 s).
+constexpr int kIdleRefreshMultiplier = 4;
 constexpr int kDefaultRefreshIntervalMs = 5000;
 constexpr int kMinRefreshIntervalMs = 100;
 constexpr int kMaxRefreshIntervalMs = 60000;
@@ -1065,6 +1067,10 @@ struct DashboardState {
     uint64_t changesRev = 0;
     bool changesSupported = true;
     std::vector<nlohmann::json> fetchedJobs;
+    // Virtual rows (planned, group, direction) delivered by taskqueue_changes, keyed by id, and the
+    // virtual revision they are current as of (sent back as virtual_since).
+    std::map<std::string, nlohmann::json> virtualRows;
+    uint64_t virtualRevSeen = 0;
     std::vector<nlohmann::json> fetchedTasks;
     std::vector<nlohmann::json> fetchedDirections;
     std::unordered_map<std::string, size_t> fetchedJobIndex;  // job id -> index (tombstone-friendly)
@@ -1940,7 +1946,25 @@ static std::string DashboardTableJson(const std::vector<nlohmann::json>& table,
     return out.dump();
 }
 
+static void DashboardApplyVirtualChanges(DashboardState* st, const nlohmann::json& virt) {
+    if (!virt.is_object()) return;
+    if (virt.value("reset", false)) st->virtualRows.clear();
+    if (virt.contains("removed") && virt["removed"].is_array()) {
+        for (const auto& id : virt["removed"]) {
+            if (id.is_string()) st->virtualRows.erase(id.get<std::string>());
+        }
+    }
+    if (virt.contains("rows") && virt["rows"].is_array()) {
+        for (const auto& row : virt["rows"]) {
+            const std::string id = row.is_object() ? row.value("id", std::string()) : std::string();
+            if (!id.empty()) st->virtualRows[id] = row;
+        }
+    }
+    st->virtualRevSeen = virt.value("rev", st->virtualRevSeen);
+}
+
 static void DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp) {
+    if (resp.contains("virtual")) DashboardApplyVirtualChanges(st, resp["virtual"]);
     if (resp.value("reset", false)) {
         DashboardSetTable(st->fetchedJobs, st->fetchedJobIndex, resp.value("jobs", nlohmann::json::array()), "id");
     } else {
@@ -1988,7 +2012,8 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
 
         bool usedChanges = false;
         if (kUseIncrementalTaskChanges && st->changesSupported) {
-            nlohmann::json req = {{"action", "taskqueue_changes"}, {"since", st->changesRev}};
+            nlohmann::json req = {{"action", "taskqueue_changes"}, {"since", st->changesRev},
+                                  {"virtual_since", st->virtualRevSeen}};
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
                 DashboardApplyChanges(st, resp);
@@ -2003,6 +2028,9 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
                                   {"include_hidden", st->showHiddenTasks}};
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
+                // The full list already carries the virtual rows; keep them out of the separate map.
+                st->virtualRows.clear();
+                st->virtualRevSeen = 0;
                 DashboardSetTable(st->fetchedJobs, st->fetchedJobIndex,
                                   resp.value("jobs", nlohmann::json::array()), "id");
             }
@@ -2036,7 +2064,11 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
         }
 
         DashboardFetchSnapshot snapshot;
-        snapshot.taskListJson = DashboardTableJson(st->fetchedJobs, "jobs", 0);
+        {
+            std::vector<nlohmann::json> merged = st->fetchedJobs;
+            for (const auto& kv : st->virtualRows) merged.push_back(kv.second);
+            snapshot.taskListJson = DashboardTableJson(merged, "jobs", 0);
+        }
         snapshot.tasksJson = tasksJson.empty()
             ? DashboardTableJson(st->fetchedTasks, "tasks", st->lastTasksVersion)
             : tasksJson;
@@ -8181,9 +8213,13 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     // this tick instead of asking the core for the same JSON a second time.
     std::string snapshotList, snapshotTasks, snapshotDirs;
     const bool haveSnapshot = !useCachedList && ConsumeDashboardSnapshot(st, snapshotList, snapshotTasks, snapshotDirs);
+    // Without a fresh snapshot, redraw from the last list and let the fetch worker get the next
+    // one. A direct full fetch here duplicated the worker's request on most refreshes.
+    if (!useCachedList && !haveSnapshot && !st->lastTaskListJson.empty()) WakeDashboardDataFetch(st);
     std::string resp = useCachedList ? st->lastTaskListJson
                      : haveSnapshot ? snapshotList
-                                    : TaskQueueListIpc(st, "", "", 0, err);
+                     : st->lastTaskListJson.empty() ? TaskQueueListIpc(st, "", "", 0, err)
+                                                    : st->lastTaskListJson;
     bool tasksChanged = false;
     bool dirsChanged = false;
     if (!useCachedList) {
@@ -14526,7 +14562,7 @@ static void ApplyDashboardRefreshTimer(DashboardState* st) {
     // A waitingForLlm task group is interactive even with no running process: keep the full
     // refresh rate so its row (and the answer prompt) appears without a doubled delay.
     const bool needFast = st->runningTotalCount > 0 || TaskListHasLiveState(st->lastTaskListJson);
-    const int ms = st->refreshIntervalMs * (needFast ? 1 : 2);
+    const int ms = st->refreshIntervalMs * (needFast ? 1 : kIdleRefreshMultiplier);
     if (ms == st->appliedRefreshMs) return;
     st->appliedRefreshMs = ms;
     SetTimer(st->hwndMain, TIMER_REFRESH_ID, static_cast<UINT>(ms), nullptr);

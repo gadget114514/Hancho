@@ -2,6 +2,8 @@
 #include "common.h"
 #include <wincrypt.h>
 #include <atomic>
+#include <fstream>
+#include <cstdlib>
 #include <cctype>
 
 namespace pc {
@@ -343,6 +345,26 @@ static bool ConnectOrAutoStart(HANDLE& hPipe, std::string& outError, DWORD openF
 
 static std::atomic<unsigned long long> g_ipcTrafficBytes{0};
 
+// Measurement aid: when HANCHO_IPC_TRAFFIC_LOG names a file, each request appends one line
+// "<action> sent=<bytes> received=<bytes>" to it. Unset = no file is touched.
+static void AppendIpcTrafficLog(const std::string& reqJson, size_t sent, size_t received) {
+    char* path = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&path, &len, "HANCHO_IPC_TRAFFIC_LOG") != 0 || path == nullptr) return;
+    std::string file(path);
+    free(path);
+    if (file.empty()) return;
+    std::string action = "?";
+    const size_t key = reqJson.find("\"action\"");
+    if (key != std::string::npos) {
+        const size_t q1 = reqJson.find('"', reqJson.find(':', key) + 1);
+        const size_t q2 = (q1 == std::string::npos) ? std::string::npos : reqJson.find('"', q1 + 1);
+        if (q2 != std::string::npos) action = reqJson.substr(q1 + 1, q2 - q1 - 1);
+    }
+    std::ofstream out(file, std::ios::app);
+    out << action << " sent=" << sent << " received=" << received << "\n";
+}
+
 unsigned long long IpcTrafficBytes() {
     return g_ipcTrafficBytes.load();
 }
@@ -451,6 +473,7 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
     CloseHandle(readOv.hEvent);
     CloseHandle(hPipe);
     g_ipcTrafficBytes += outRespJson.size();
+    AppendIpcTrafficLog(reqJson, wireReq.size(), outRespJson.size());
 
     if (outRespJson.empty()) {
         outError = "Named Pipe read returned empty response (GetLastError=" + std::to_string(GetLastError()) + ")";
