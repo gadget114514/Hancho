@@ -93,8 +93,13 @@ constexpr UINT_PTR TIMER_REFRESH_ID   = 1;
 // Refreshes use taskqueue_changes (only what changed). Virtual rows (planned, group, direction)
 // come through its "virtual" block, so they no longer depend on a full list.
 constexpr bool kUseIncrementalTaskChanges = true;
-// The refresh period is multiplied by this while nothing is running (was 2: 5 s -> 10 s).
-constexpr int kIdleRefreshMultiplier = 4;
+// Refresh period while nothing is running (settings: idle_refresh_interval_ms).
+constexpr int kDefaultIdleRefreshIntervalMs = 60000;
+constexpr int kMinIdleRefreshIntervalMs = 1000;
+constexpr int kMaxIdleRefreshIntervalMs = 600000;
+static int ClampIdleRefreshIntervalMs(int ms) {
+    return (std::clamp)(ms, kMinIdleRefreshIntervalMs, kMaxIdleRefreshIntervalMs);
+}
 constexpr int kDefaultRefreshIntervalMs = 5000;
 constexpr int kMinRefreshIntervalMs = 100;
 constexpr int kMaxRefreshIntervalMs = 60000;
@@ -805,6 +810,7 @@ enum ControlId {
     IDC_SET_PROCESS_METRICS_INTERVAL = 6075,
     IDC_SET_TASK_LIST_RECENT_COUNT = 6079,
     IDC_SET_TASK_LIST_DISPLAY_DAYS = 6080,
+    IDC_SET_IDLE_REFRESH_INTERVAL = 6110,
     IDM_TRAY_RESTORE = 4001,
     IDM_TRAY_GRID_VIEW = 4002,
     IDM_TRAY_HIDE = 4003,
@@ -1017,6 +1023,7 @@ struct DashboardState {
     bool memoryTrayWarned = false;
     std::wstring memoryWarningText;
     int refreshIntervalMs = kDefaultRefreshIntervalMs; // dashboard + terminal grid refresh period (ms)
+    int idleRefreshIntervalMs = kDefaultIdleRefreshIntervalMs; // refresh period while nothing is running (ms)
     int usageRefreshIntervalMs = kDefaultUsageRefreshIntervalMs;       // usage graph repaint period
     int streamRefreshIntervalMs = kDefaultStreamRefreshIntervalMs;     // monitor/stream pane poll period
     int processMetricsIntervalMs = kDefaultProcessMetricsIntervalMs;   // core CPU/memory sampling period
@@ -14562,7 +14569,7 @@ static void ApplyDashboardRefreshTimer(DashboardState* st) {
     // A waitingForLlm task group is interactive even with no running process: keep the full
     // refresh rate so its row (and the answer prompt) appears without a doubled delay.
     const bool needFast = st->runningTotalCount > 0 || TaskListHasLiveState(st->lastTaskListJson);
-    const int ms = st->refreshIntervalMs * (needFast ? 1 : kIdleRefreshMultiplier);
+    const int ms = needFast ? st->refreshIntervalMs : st->idleRefreshIntervalMs;
     if (ms == st->appliedRefreshMs) return;
     st->appliedRefreshMs = ms;
     SetTimer(st->hwndMain, TIMER_REFRESH_ID, static_cast<UINT>(ms), nullptr);
@@ -14773,6 +14780,8 @@ static void LoadShellConfig(DashboardState* st) {
     ApplyUiFonts(st);
     st->refreshIntervalMs = ClampRefreshIntervalMs(
         static_cast<int>(JsonGetInt(content, "refresh_interval_ms", kDefaultRefreshIntervalMs)));
+    st->idleRefreshIntervalMs = ClampIdleRefreshIntervalMs(static_cast<int>(
+        JsonGetInt(content, "idle_refresh_interval_ms", kDefaultIdleRefreshIntervalMs)));
     SettingsManager::Instance().SetTabGridRefreshIntervalMs(st->refreshIntervalMs);
     st->usageRefreshIntervalMs = ClampPerformanceIntervalMs(static_cast<int>(
         JsonGetInt(content, "usage_refresh_interval_ms", kDefaultUsageRefreshIntervalMs)));
@@ -14934,6 +14943,7 @@ static void SaveShellConfig(const DashboardState* st) {
        << "  \"triage_supervisor_engine\": \"" << JsonEscape(st->supervisorCommand) << "\",\n"
         << listBg.str()
         << "  \"refresh_interval_ms\": " << st->refreshIntervalMs << ",\n"
+        << "  \"idle_refresh_interval_ms\": " << st->idleRefreshIntervalMs << ",\n"
         << "  \"usage_refresh_interval_ms\": " << st->usageRefreshIntervalMs << ",\n"
         << "  \"stream_refresh_interval_ms\": " << st->streamRefreshIntervalMs << ",\n"
         << "  \"process_metrics_interval_ms\": " << st->processMetricsIntervalMs << ",\n"
@@ -15800,6 +15810,8 @@ struct SettingsDlgState {
       HWND editUsageRefreshInterval = nullptr;
       HWND lblStreamRefreshInterval = nullptr;
       HWND editStreamRefreshInterval = nullptr;
+      HWND lblIdleRefreshInterval = nullptr;
+      HWND editIdleRefreshInterval = nullptr;
       HWND lblProcessMetricsInterval = nullptr;
       HWND editProcessMetricsInterval = nullptr;
       HWND lblTaskListRecentCount = nullptr;
@@ -16072,6 +16084,12 @@ static void CommitPerformanceSettings(SettingsDlgState* ds, bool persist = true)
         SettingsManager::Instance().SetTabGridRefreshIntervalMs(applied);
         ApplyDashboardRefreshTimer(st);
         SetWindowTextW(ds->editRefreshInterval, std::to_wstring(applied).c_str());
+    }
+    if (ds->editIdleRefreshInterval) {
+        const int applied = ClampIdleRefreshIntervalMs(readValue(ds->editIdleRefreshInterval));
+        st->idleRefreshIntervalMs = applied;
+        ApplyDashboardRefreshTimer(st);
+        SetWindowTextW(ds->editIdleRefreshInterval, std::to_wstring(applied).c_str());
     }
     if (ds->editUsageRefreshInterval) {
         const int applied = ClampPerformanceIntervalMs(readValue(ds->editUsageRefreshInterval));
@@ -18200,6 +18218,12 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
             L"Days of finished items kept in task list (1-365, default 2):",
             L"Días de elementos terminados en la lista (1-365, predeterminado 2):"));
     }
+    if (ds->lblIdleRefreshInterval) {
+        SetWindowTextW(ds->lblIdleRefreshInterval, Tr(
+            L"アイドル時の更新間隔 (ms, 1000〜600000, 既定 60000):",
+            L"Idle refresh interval (ms, 1000-600000, default 60000):",
+            L"Intervalo de actualización en reposo (ms, 1000-600000, predeterminado 60000):"));
+    }
     if (ds->lblPerformanceHint) {
         SetWindowTextW(ds->lblPerformanceHint, Tr(
             L"値を大きくするとCPUとディスクI/Oを抑えられます。実行中のジョブが多いときは既定値のままを推奨します。\n"
@@ -18535,8 +18559,15 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             SetWindowTextW(ds->editTaskListDisplayDays,
                            std::to_wstring(ds->dash->taskListDisplayDays).c_str());
 
+            ds->lblIdleRefreshInterval = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 264, 530, 20, hwnd, nullptr, hInst, nullptr);
+            ds->editIdleRefreshInterval = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
+                560, 261, 110, 24, hwnd, (HMENU)IDC_SET_IDLE_REFRESH_INTERVAL, hInst, nullptr);
+            SetWindowTextW(ds->editIdleRefreshInterval, std::to_wstring(ds->dash->idleRefreshIntervalMs).c_str());
+
             ds->lblPerformanceHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 264, 700, 70, hwnd, nullptr, hInst, nullptr);
+                18, 300, 700, 70, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblPerformanceHint, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
 
             // Row colors live on their own 色 tab, so these start at the top of the page.
@@ -19054,6 +19085,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                               ds->lblProcessMetricsInterval, ds->editProcessMetricsInterval,
                                ds->lblTaskListRecentCount, ds->editTaskListRecentCount,
                                ds->lblTaskListDisplayDays, ds->editTaskListDisplayDays,
+                               ds->lblIdleRefreshInterval, ds->editIdleRefreshInterval,
                                ds->lblPerformanceHint, ds->btnListBgReset,
                               ds->chkEndBlink, ds->lblEndBlinkSec, ds->editEndBlinkSec,
                               ds->chkSupervisorHints, ds->lblHintAutoDismissSec, ds->editHintAutoDismissSec,
@@ -19258,6 +19290,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->lblProcessMetricsInterval, ds->editProcessMetricsInterval,
                     ds->lblTaskListRecentCount, ds->editTaskListRecentCount,
                     ds->lblTaskListDisplayDays, ds->editTaskListDisplayDays,
+                    ds->lblIdleRefreshInterval, ds->editIdleRefreshInterval,
                     ds->lblPerformanceHint });
                 terminal.insert(terminal.end(), {
                     ds->lblTermTitle, ds->chkTermLocal, ds->chkTermRemote,
@@ -19506,7 +19539,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 if (HIWORD(wParam) == EN_KILLFOCUS) CommitEndBlinkSettings(ds);
                 return 0;
             }
-            if (id == IDC_SET_REFRESH_INTERVAL || id == IDC_SET_USAGE_REFRESH_INTERVAL ||
+            if (id == IDC_SET_REFRESH_INTERVAL || id == IDC_SET_IDLE_REFRESH_INTERVAL ||
+                id == IDC_SET_USAGE_REFRESH_INTERVAL ||
                 id == IDC_SET_STREAM_REFRESH_INTERVAL || id == IDC_SET_PROCESS_METRICS_INTERVAL ||
                 id == IDC_SET_TASK_LIST_RECENT_COUNT || id == IDC_SET_TASK_LIST_DISPLAY_DAYS) {
                 if (HIWORD(wParam) == EN_KILLFOCUS) CommitPerformanceSettings(ds);
