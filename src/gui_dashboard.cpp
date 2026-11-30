@@ -9784,7 +9784,7 @@ static void LayoutControls(DashboardState* st, int width, int height) {
         {st->hwndBtnHint, S(28)},
         {st->hwndBtnHistory, S(28)},
         {st->hwndBtnIpmsg, S(28)},
-        {st->hwndClock, S(80)}
+        {st->hwndClock, S(230)}
     };
     const int gap = S(7);
     int xCur = margin;
@@ -14986,11 +14986,20 @@ static void UpdateClock(DashboardState* st) {
     time_t nowT = static_cast<time_t>(GetNowEpochSec());
     std::tm t = {};
     if (!LocalTimeFromSec(&nowT, &t)) return;
-    wchar_t buf[16] = {};
-    swprintf_s(buf, L"%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
-    wchar_t shown[16] = {};
-    GetWindowTextW(st->hwndClock, shown, 16);
-    if (wcscmp(shown, buf) == 0) return;  // called 4x a second; repaint only when the second changes
+    // Called 4x a second; sample and repaint only when the second changes.
+    const int64_t secNow = static_cast<int64_t>(nowT);
+    static int64_t lastSec = 0;
+    static unsigned long long lastBytes = 0;
+    if (secNow == lastSec) return;
+    const unsigned long long totalBytes = IpcTrafficBytes();
+    double kbPerSec = 0.0;  // average over the last interval, in KB/s
+    if (lastSec > 0 && secNow > lastSec) {
+        kbPerSec = static_cast<double>(totalBytes - lastBytes) / static_cast<double>(secNow - lastSec) / 1024.0;
+    }
+    lastBytes = totalBytes;
+    lastSec = secNow;
+    wchar_t buf[64] = {};
+    swprintf_s(buf, L"%02d/%02d %02d:%02d:%02d  %.1f K/s", t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, kbPerSec);
     SetWindowTextW(st->hwndClock, buf);
     InvalidateRect(st->hwndClock, nullptr, TRUE);
 }
@@ -23935,7 +23944,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             st->hwndBtnIpmsg = CreateWindowExW(0, L"BUTTON", L"💬",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 28, 24, hwnd, (HMENU)IDC_BTN_IPMSG, nullptr, nullptr);
             st->hwndClock = CreateWindowExW(0, L"BUTTON", L"",
-                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 80, 24, hwnd, (HMENU)IDC_CLOCK, nullptr, nullptr);
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 230, 24, hwnd, (HMENU)IDC_CLOCK, nullptr, nullptr);
             st->hwndBtnUsage = CreateWindowExW(0, L"BUTTON", L"📊",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 28, 24, hwnd, (HMENU)IDC_BTN_USAGE, nullptr, nullptr);
             st->hwndBtnStreamPane = CreateWindowExW(0, L"BUTTON", L"{}",

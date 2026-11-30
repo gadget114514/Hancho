@@ -341,6 +341,12 @@ static bool ConnectOrAutoStart(HANDLE& hPipe, std::string& outError, DWORD openF
     return connected;
 }
 
+static std::atomic<unsigned long long> g_ipcTrafficBytes{0};
+
+unsigned long long IpcTrafficBytes() {
+    return g_ipcTrafficBytes.load();
+}
+
 bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::string& outError,
                     bool autoStartGui, int timeoutMs, bool* outTimedOut) {
     if (outTimedOut) *outTimedOut = false;
@@ -385,6 +391,8 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
         outError = "WriteFile to Named Pipe failed.";
         return false;
     }
+
+    g_ipcTrafficBytes += wireReq.size();
 
     OVERLAPPED readOv = {};
     readOv.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -442,6 +450,7 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
     }
     CloseHandle(readOv.hEvent);
     CloseHandle(hPipe);
+    g_ipcTrafficBytes += outRespJson.size();
 
     if (outRespJson.empty()) {
         outError = "Named Pipe read returned empty response (GetLastError=" + std::to_string(GetLastError()) + ")";

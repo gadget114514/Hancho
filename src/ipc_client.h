@@ -30,4 +30,8 @@ bool ShouldSuppressDialogs();
 bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::string& outError,
                      bool autoStartGui = true, int timeoutMs = 0, bool* outTimedOut = nullptr);
 
+// Total bytes exchanged with the core over the named pipe since startup (request + response,
+// as sent on the wire). The dashboard samples it to show the traffic rate.
+unsigned long long IpcTrafficBytes();
+
 } // namespace pc
