@@ -790,6 +790,7 @@ enum ControlId {
     IDC_SET_LLM_TOGGLE = 6099,
     IDC_SET_LLM_APPROVE = 6100,
     IDC_SET_LLM_REFRESH = 6101,
+    IDC_SET_LLM_AUTO = 6102,
     // 091-7: permits page
     IDC_SET_PERMIT_ROWS = 6110,
     IDC_SET_PERMIT_KIND = 6111,
@@ -16390,6 +16391,7 @@ struct SettingsDlgState {
         HWND btnLlmToggle = nullptr;
         HWND btnLlmApprove = nullptr;
         HWND btnLlmRefresh = nullptr;
+        HWND btnLlmAuto = nullptr;
         std::vector<llm::Entry> llmVisibleRows;
         // 091-7 permits page
         HWND lstPermitRows = nullptr;
@@ -16463,6 +16465,67 @@ static void LlmFillSelectedRow(SettingsDlgState* ds) {
     SetWindowTextW(ds->editLlmProvider, Utf8ToWide(e.provider).c_str());
     SetWindowTextW(ds->editLlmRank, std::to_wstring(e.rank).c_str());
     SetWindowTextW(ds->editLlmNote, Utf8ToWide(e.note).c_str());
+}
+
+// 「自動」: pick the most recently used candidate for this list from the saved history
+// (llms.json "history"; no new recording) and move it to the top rank.
+static void LlmAutoPickFromHistory(SettingsDlgState* ds) {
+    if (!ds || !ds->lstLlmRows) return;
+    const std::string list = LlmSelectedList(ds);
+    llm::Config cfg;
+    std::string err;
+    if (!llm::Load(llm::DefaultPath(), cfg, err)) return;
+    const std::wstring path = llm::DefaultPath();
+    RefreshLlmRows(ds);
+    int minRank = 0;
+    bool first = true;
+    for (const auto& e : ds->llmVisibleRows) {
+        if (first || e.rank < minRank) minRank = e.rank;
+        first = false;
+    }
+    // Candidates from two saved sources, newest first:
+    //  - llms.json history (list changes; mostly the agent/consult lists)
+    //  - daily usage logs of the last 30 days (mostly worker runs, not per role)
+    struct Recent { int64_t epoch; std::string engine; std::string model; };
+    std::vector<Recent> recents;
+    for (const auto& h : cfg.history) {
+        if (h.list != list || !h.entry.is_object()) continue;
+        const int64_t epoch = ParseTimestampStrToEpoch(h.at);
+        if (epoch <= 0) continue;
+        recents.push_back({epoch, h.entry.value("engine", std::string()), h.entry.value("model", std::string())});
+    }
+    // Same window as the usage panel's selected range (1h/4h/12h/24h/7d/30d). Read the widest
+    // daily summary once and cut both sources at the same cutoff.
+    static const int64_t kWindowSec[] = {3600, 4 * 3600, 12 * 3600, 86400, 7 * 86400, 30 * 86400};
+    int rangeIdx = ds->dash ? ds->dash->usageRangeIndex : 3;
+    if (rangeIdx < 0 || rangeIdx >= static_cast<int>(sizeof(kWindowSec) / sizeof(kWindowSec[0]))) rangeIdx = 3;
+    const int64_t cutoff = static_cast<int64_t>(GetNowEpochSec()) - kWindowSec[rangeIdx];
+    recents.erase(std::remove_if(recents.begin(), recents.end(),
+                                 [cutoff](const Recent& r) { return r.epoch < cutoff; }),
+                  recents.end());
+    for (const auto& d : ReadDailyUsageSummary("30d", "")) {
+        if (d.lastEpochSec <= 0 || d.lastEpochSec < cutoff) continue;
+        recents.push_back({d.lastEpochSec, d.engine, d.model});
+    }
+    std::stable_sort(recents.begin(), recents.end(),
+                     [](const Recent& a, const Recent& b) { return a.epoch > b.epoch; });
+    for (const auto& r : recents) {
+        for (size_t i = 0; i < ds->llmVisibleRows.size(); ++i) {
+            const llm::Entry& e = ds->llmVisibleRows[i];
+            if (e.engine != r.engine || e.model != r.model || !e.Usable()) continue;
+            llm::SetRank(path, list, e.engine, e.model, minRank - 1, "dashboard", "auto from recent use");
+            RefreshLlmRows(ds);
+            // Select the chosen row again after the refresh.
+            for (size_t j = 0; j < ds->llmVisibleRows.size(); ++j) {
+                if (ds->llmVisibleRows[j].engine == r.engine && ds->llmVisibleRows[j].model == r.model) {
+                    SendMessageW(ds->lstLlmRows, LB_SETCURSEL, static_cast<WPARAM>(j), 0);
+                    LlmFillSelectedRow(ds);
+                    break;
+                }
+            }
+            return;
+        }
+    }
 }
 
 static void RefreshPermitRows(SettingsDlgState* ds) {
@@ -18772,6 +18835,7 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
     SetWindowTextW(ds->btnLlmToggle, Tr(L"有効/無効", L"Enable/Disable", L"Activar/Desactivar"));
     SetWindowTextW(ds->btnLlmApprove, Tr(L"承認", L"Approve", L"Aprobar"));
     SetWindowTextW(ds->btnLlmRefresh, Tr(L"再読み込み", L"Refresh", L"Actualizar"));
+    SetWindowTextW(ds->btnLlmAuto, Tr(L"自動", L"Auto", L"Auto"));
     SetWindowTextW(ds->btnPermitRequest, Tr(L"申請", L"Request", L"Solicitar"));
     SetWindowTextW(ds->btnPermitApprove, Tr(L"承認", L"Approve", L"Aprobar"));
     SetWindowTextW(ds->btnPermitReject, Tr(L"却下", L"Reject", L"Rechazar"));
@@ -20079,8 +20143,9 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 { &ds->btnLlmToggle, IDC_SET_LLM_TOGGLE, 532 },
                 { &ds->btnLlmApprove, IDC_SET_LLM_APPROVE, 638 },
                 { &ds->btnLlmRefresh, IDC_SET_LLM_REFRESH, 532 },
+                { &ds->btnLlmAuto, IDC_SET_LLM_AUTO, 638 },
             };
-            int llmBtnY[] = { 330, 330, 366, 366, 402 };
+            int llmBtnY[] = { 330, 330, 366, 366, 402, 402 };
             for (size_t i = 0; i < sizeof(llmBtns) / sizeof(llmBtns[0]); ++i) {
                 *llmBtns[i].slot = CreateWindowExW(0, L"BUTTON", L"",
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
@@ -20234,7 +20299,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->editLlmEngine, ds->editLlmModel, ds->editLlmProvider,
                     ds->editLlmRank, ds->editLlmNote,
                     ds->btnLlmAdd, ds->btnLlmRemove, ds->btnLlmToggle,
-                    ds->btnLlmApprove, ds->btnLlmRefresh });
+                    ds->btnLlmApprove, ds->btnLlmRefresh, ds->btnLlmAuto });
                 auto& permitPage = ds->tabPages[10];
                 permitPage.insert(permitPage.end(), {
                     ds->lstPermitRows, ds->editPermitKind, ds->editPermitTarget,
@@ -20317,6 +20382,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             if (id == IDC_SET_LLM_ROWS && HIWORD(wParam) == LBN_SELCHANGE) {
                 LlmFillSelectedRow(ds);
+                return 0;
+            }
+            if (id == IDC_SET_LLM_AUTO && HIWORD(wParam) == BN_CLICKED) {
+                LlmAutoPickFromHistory(ds);
                 return 0;
             }
             if (id >= IDC_SET_LLM_ADD && id <= IDC_SET_LLM_REFRESH && HIWORD(wParam) == BN_CLICKED) {
