@@ -742,6 +742,9 @@ std::vector<DirectionFailure> CollectDirections(const TriageInputs& in) {
     if (!in.jobs.is_array()) return dirs;
     for (const auto& job : in.jobs) {
         if (!job.is_object() || Bool(job, "virtual")) continue;
+        // The triage run's own jobs (_triage queue, triage-llm) never create direction cards: a failed
+        // advice run would otherwise start another advice run, which can fail the same way.
+        if (String(job, "taskqueue") == "_triage" || Lower(String(job, "name")).rfind("triage-llm", 0) == 0) continue;
         const std::string id = JobDirectionId(job);
         if (id.empty()) continue;
         auto it = byId.find(id);
@@ -913,12 +916,23 @@ std::string TriageTimeoutPattern(const nlohmann::json& job) {
 nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
     json fresh = json::array();
     if (Lower(String(in.config, "triage_mode", "semi")) == "off") return fresh;
-    const json jobs = in.jobs.is_array() ? in.jobs : json::array();
+    // The triage run's own jobs (_triage queue, triage-llm) never produce cards, in any builder below.
+    // A failed advice run that produced a card would start another advice run, and each new attempt
+    // gets a new card key, so the card reopens again and again.
+    json jobs = json::array();
+    if (in.jobs.is_array()) {
+        for (const auto& job : in.jobs) {
+            if (job.is_object() && (String(job, "taskqueue") == "_triage" ||
+                                    Lower(String(job, "name")).rfind("triage-llm", 0) == 0)) continue;
+            jobs.push_back(job);
+        }
+    }
     const json btFailures = in.btFailures.is_array() ? in.btFailures : json::array();
     const json btStates = in.btStates.is_object() ? in.btStates : json::object();
 
     for (const auto& job : jobs) {
-        if (!job.is_object() || Bool(job, "virtual") || String(job, "taskqueue") == "_triage") continue;
+        if (!job.is_object() || Bool(job, "virtual") || String(job, "taskqueue") == "_triage" ||
+            String(job, "taskqueue") == "quickfix") continue;
         const std::string jobId = String(job, "id");
         if (jobId.empty()) continue;
         // The advice engine's own jobs (triage-llm) must not create cards: a failed advice run
@@ -1191,6 +1205,9 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
         DirectionFailure ready = dir;
         for (const json* job : dir.jobs) {
             if (String(*job, "state") != "failed" || SupersededJob(String(*job, "id"), jobs)) continue;
+            // quickfix jobs are the triage LLM's own one-line fixes. Their failure is reported back to that
+            // LLM through its run; a card per failed quickfix starts another run, which issues another quickfix.
+            if (String(*job, "taskqueue") == "quickfix") continue;
             ready.failedJobs.push_back(job);
         }
         if (ready.failedJobs.empty()) continue;
