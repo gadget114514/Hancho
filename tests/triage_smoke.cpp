@@ -847,5 +847,38 @@ int main() {
               "102-7: a failed direction offers both closing and non-closing decisions");
     }
 
+    // Loop guard: the triage run's own jobs and quickfix jobs never create cards. A failed advice run
+    // that created a card would start another advice run, and each attempt gets a new card key.
+    {
+        json advice = TimeoutJob(3);
+        advice["id"] = "j_plain_triage-llm_1_1";
+        advice["name"] = "triage-llm";
+        advice["taskqueue"] = "plain";
+        json advice2 = advice;
+        advice2["id"] = "j_plain_triage-llm_2_2";
+        json quick = TimeoutJob(3);
+        quick["id"] = "quickfix-1";
+        quick["name"] = "quickfix: src/a.cpp";
+        quick["taskqueue"] = "quickfix";
+        TriageInputs in;
+        in.jobs = json::array({advice, advice2, quick});
+        in.now = now;
+        const json cards = BuildTriageCandidates(in);
+        bool noLoopCards = true;
+        for (const auto& card : cards) {
+            const std::string key = card.value("key", std::string());
+            noLoopCards = noLoopCards && key.find("triage-llm") == std::string::npos &&
+                          key.find("quickfix") == std::string::npos;
+        }
+        Check(noLoopCards, "triage-llm and quickfix failures never create triage cards");
+
+        // Control: an ordinary failed job still gets a card, so the guard above is not just dropping everything.
+        TriageInputs control;
+        control.jobs = json::array({TimeoutJob(3)});
+        control.now = now;
+        Check(!FindCard(BuildTriageCandidates(control), "job:job-timeout#1").empty(),
+              "control: an ordinary failed job still creates a card");
+    }
+
     return g_failures == 0 ? 0 : 1;
 }
