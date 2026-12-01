@@ -5792,7 +5792,7 @@ static void ShowTaskQueueJobDetails(DashboardState* st, const std::string& jobId
         gui_platform::GetGuiPlatform()->ShowMessageBox(
             st->hwndMain,
             Tr(L"予定タスク", L"Planned Task", L"Tarea prevista"),
-            Tr(L"このタスクはまだ起動していません。BT がこの分岐に進むとキューに登録されます。",
+            Tr(L"このタスクはまだ起動していません。手続がこの分岐に進むとキューに登録されます。",
                L"This task has not started yet. It is registered in the queue when the BT reaches this branch.",
                L"Esta tarea aún no ha comenzado. Se registrará cuando el BT llegue a esta rama."),
             gui_platform::MessageBoxType::Info,
@@ -9099,7 +9099,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             summaryStr = L"[direction] " + summaryStr;
             kindStr = Tr(L"指示", L"Direction", L"Dirección");
         } else if (jobId.rfind("btplan:", 0) == 0) {
-            summaryStr = Tr(L"[BT 予定] ", L"[BT Plan] ", L"[Plan BT] ") + summaryStr;
+            summaryStr = Tr(L"[手続 予定] ", L"[BT Plan] ", L"[Plan BT] ") + summaryStr;
             kindStr = Tr(L"予定", L"Planned (BT)", L"Previsto (BT)");
         } else {
             kindStr = Tr(L"ジョブ", L"Job", L"Trabajo");
@@ -18195,7 +18195,7 @@ static LRESULT CALLBACK RoutinesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROUTINE_DLG_DETAIL)), hInst, nullptr);
 
         ds->lblJson = CreateWindowExW(0, L"STATIC",
-            Tr(L"BT JSON", L"BT JSON", L"BT JSON"),
+            Tr(L"手続 JSON", L"BT JSON", L"BT JSON"),
             WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, nullptr, hInst, nullptr);
 
         ds->editJson = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
@@ -19001,7 +19001,7 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
     {
         const wchar_t* labels[] = {
             Tr(L"ジョブの失敗", L"Job failure", L"Fallo de tarea"),
-            Tr(L"BT エスカレーションの失敗", L"BT escalation failure", L"Fallo de escalación BT"),
+            Tr(L"手続エスカレーションの失敗", L"BT escalation failure", L"Fallo de escalación BT"),
             Tr(L"プロセスの失敗", L"Process failure", L"Fallo de proceso"),
             Tr(L"見積もりの乖離", L"Timing divergence", L"Desviación de tiempo"),
             Tr(L"リソース待ち", L"Resource wait", L"Espera de recurso")};
@@ -19671,7 +19671,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     18, 120, 640, 20, hwnd, nullptr, hInst, nullptr);
                 const wchar_t* kindLabels[] = {
                     Tr(L"ジョブの失敗", L"Job failure", L"Fallo de tarea"),
-                    Tr(L"BT エスカレーションの失敗", L"BT escalation failure", L"Fallo de escalación BT"),
+                    Tr(L"手続エスカレーションの失敗", L"BT escalation failure", L"Fallo de escalación BT"),
                     Tr(L"プロセスの失敗", L"Process failure", L"Fallo de proceso"),
                     Tr(L"見積もりの乖離", L"Timing divergence", L"Desviación de tiempo"),
                     Tr(L"リソース待ち", L"Resource wait", L"Espera de recurso")};
@@ -20117,7 +20117,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 {L"ジョブが失敗・タイムアウト・ハングしたときのカードを作ります。\n外すと、ジョブの失敗は自動でカード化されません。",
                  L"Creates cards when a job fails, times out or hangs.\nWhen unchecked, job failures are not turned into cards automatically.",
                  L"Crea tarjetas cuando un trabajo falla, agota el tiempo o se bloquea.\nSi se desactiva, no se crean tarjetas automáticamente."},
-                {L"BT（行動ツリー）のエスカレーションが失敗したときのカードを作ります。\n外すと、この失敗は自動でカード化されません。",
+                {L"手続（行動ツリー）のエスカレーションが失敗したときのカードを作ります。\n外すと、この失敗は自動でカード化されません。",
                  L"Creates cards when a behavior-tree escalation fails.\nWhen unchecked, these failures are not turned into cards automatically.",
                  L"Crea tarjetas cuando falla una escalación del árbol de comportamiento.\nSi se desactiva, no se crean tarjetas automáticamente."},
                 {L"プロセス自体が失敗したときのカードを作ります。\n外すと、プロセスの失敗は自動でカード化されません。",
@@ -24473,7 +24473,7 @@ static SupervisorHintInfo AnalyzeStateForHint(DashboardState* st, bool skipShown
         std::string sig = "escfail:";
         for (const auto& f : failures) sig += f.key + ";";
         if (claim(sig)) {
-            info.category = Tr(L"\U0001f6a8 \u5224\u65ad\u8981\u8acb\u306e\u5931\u6557 (BT \u30a8\u30b9\u30ab\u30ec\u30fc\u30b7\u30e7\u30f3)",
+            info.category = Tr(L"\U0001f6a8 \u5224\u65ad\u8981\u8acb\u306e\u5931\u6557 (\u624b\u7d9a \u30a8\u30b9\u30ab\u30ec\u30fc\u30b7\u30e7\u30f3)",
                                L"Decision Request Failed (BT escalation)",
                                L"Solicitud de decision fallida (BT)");
             std::wstring listed;

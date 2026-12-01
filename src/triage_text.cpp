@@ -221,7 +221,7 @@ std::string InfoPrefix(Lang lang, const std::string& key) {
     if (key == "actualDurationSec") return Pick(lang, "実際の所要時間: ", "Actual duration: ", "Duración real: ");
     if (key == "durationSec") return Pick(lang, "経過時間: ", "Elapsed: ", "Transcurrido: ");
     if (key == "escalationTimeoutSec") return Pick(lang, "エスカレーションのタイムアウト: ", "Escalation timeout: ", "Tiempo límite de escalación: ");
-    if (key == "escalationFailure") return Pick(lang, "BT エスカレーション失敗: ", "Behavior tree escalation failed: ", "Falló la escalación del árbol: ");
+    if (key == "escalationFailure") return Pick(lang, "手続エスカレーション失敗: ", "Behavior tree escalation failed: ", "Falló la escalación del árbol: ");
     if (key == "treeId") return "BT: ";
     if (key == "treeName") return Pick(lang, "ツリー: ", "Tree: ", "Árbol: ");
     if (key == "treeState") return Pick(lang, "ツリーの状態: ", "Tree state: ", "Estado del árbol: ");
@@ -338,8 +338,8 @@ std::string TriageCandidateEffect(const std::string& language, const std::string
     if (id == "cancel" || id == "bt_cancel") return Pick(lang, "対象をキャンセルします。", "Cancels the target.", "Cancela el objetivo.");
     if (id == "ignore") return Pick(lang, "理由を記録して対応不要にします。", "Records that no action is needed, with a reason.", "Registra que no se requiere acción, con un motivo.");
     if (id == "investigate") return Pick(lang, "ログを開いて原因を調べます。", "Opens the logs for investigation.", "Abre los registros para investigar.");
-    if (id == "bt_retry") return Pick(lang, "失敗した BT を再試行します。", "Retries the failed behavior tree.", "Reintenta el árbol de comportamiento fallido.");
-    if (id == "bt_resume") return Pick(lang, "回答を指定して BT を再開します。", "Resumes the behavior tree with an answer.", "Reanuda el árbol con una respuesta.");
+    if (id == "bt_retry") return Pick(lang, "失敗した手続を再試行します。", "Retries the failed behavior tree.", "Reintenta el árbol de comportamiento fallido.");
+    if (id == "bt_resume") return Pick(lang, "回答を指定して手続を再開します。", "Resumes the behavior tree with an answer.", "Reanuda el árbol con una respuesta.");
     if (id == "restart") return Pick(lang, "同じコマンドでプロセスを再起動します。", "Restarts the process with the same command.", "Reinicia el proceso con el mismo comando.");
     if (id == "ack") return Pick(lang, "確認済みとして記録します。", "Marks the process as acknowledged.", "Marca el proceso como confirmado.");
     if (id == "recalibrate") return Pick(lang, "同種の未完了ジョブの見積もりを調整します。", "Adjusts estimates for unfinished jobs of the same kind.", "Ajusta las estimaciones de tareas similares sin terminar.");
