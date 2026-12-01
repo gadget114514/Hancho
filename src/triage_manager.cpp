@@ -1186,7 +1186,9 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
             if (!actionError.empty() || !ResponseOk(updated, actionError)) return Error(actionError).dump();
             result = "Raised timeout to " + std::to_string(newTimeout) + " seconds.";
         }
-        const std::string response = tqm_.TaskQueueRetry(jobId, false, false, TaskQueueCaller::External, actionError);
+        // The user chose retry on the card, so a behavior-tree job is retried through its tree (bt_retry)
+        // instead of being refused as an external taskqueue_retry.
+        const std::string response = tqm_.TaskQueueRetry(jobId, false, false, TaskQueueCaller::Gui, actionError);
         if (!actionError.empty() || !ResponseOk(response, actionError)) return Error(actionError).dump();
         result += " Retried job " + jobId + ".";
     } else if (candidateId == "cancel") {

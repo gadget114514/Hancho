@@ -1891,7 +1891,7 @@ std::string BuildTriageHandoffInstructions(const nlohmann::json& cards, const st
 }
 
 const char* TriageAdviceOutputSchema() {
-    return R"({"type":"object","required":["summary","candidateId","confidence","rationale"],"properties":{"summary":{"type":"string"},"candidateId":{"type":"string"},"confidence":{"type":"string"},"rationale":{"type":"string"},"caution":{"type":"string"},"infoNeeded":{"type":"string"}}})";
+    return R"({"type":"object","required":["candidateId","confidence","rationale"],"properties":{"summary":{"type":"string"},"candidateId":{"type":"string"},"confidence":{"type":"string"},"rationale":{"type":"string"},"caution":{"type":"string"},"infoNeeded":{"type":"string"}}})";
 }
 
 bool ParseTriageAdvice(const std::string& resultJson, const nlohmann::json& card,
@@ -1906,9 +1906,19 @@ bool ParseTriageAdvice(const std::string& resultJson, const nlohmann::json& card
     if (confidence != "high" && confidence != "medium" && confidence != "low") {
         err = "confidence must be high, medium, or low"; return false;
     }
-    outAdvice = {{"source", "llm"}, {"summary", String(parsed, "summary")},
+    // summary is only a display label, so a reply without it still counts: use the rationale instead.
+    std::string summary = String(parsed, "summary");
+    const std::string rationale = String(parsed, "rationale");
+    if (summary.empty() && rationale.size() > 120) {
+        size_t cut = 120;  // do not split a UTF-8 sequence
+        while (cut > 0 && (static_cast<unsigned char>(rationale[cut]) & 0xC0) == 0x80) --cut;
+        summary = rationale.substr(0, cut);
+    } else if (summary.empty()) {
+        summary = rationale;
+    }
+    outAdvice = {{"source", "llm"}, {"summary", summary},
                  {"candidateId", candidateId}, {"confidence", confidence},
-                 {"rationale", String(parsed, "rationale")}, {"caution", String(parsed, "caution")},
+                 {"rationale", rationale}, {"caution", String(parsed, "caution")},
                  {"infoNeeded", String(parsed, "infoNeeded")}, {"jobId", ""}, {"at", ""}};
     return true;
 }
