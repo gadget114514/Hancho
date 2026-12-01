@@ -174,6 +174,7 @@ The application icons are modeled on the character "Telephone Cat" (電話猫, D
 ## Release Notes
 
 ### v0.10.9
+- **Job list refresh**: while jobs run, the dashboard gets only the changed values (last line, agent thought/message, current tool, status) instead of the full process list every refresh. This cuts the traffic and CPU use during runs.
 - **Triage loop fix**: a failed triage advice run (`triage-llm`) and failed `quickfix` jobs no longer create triage cards, so a failing advice run no longer reopens cards in a loop. Advice responses no longer need a `summary` field; the rationale is used when it is missing.
 - **Retry from triage**: the triage retry action retries a behavior-tree job through its tree instead of being refused.
 - **Wording**: "BT" in the dashboard and triage UI (Japanese text) is shown as 「手続」.

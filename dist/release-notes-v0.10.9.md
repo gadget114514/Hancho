@@ -1,6 +1,7 @@
 ## Hancho v0.10.9
 
 ### Changes
+- **Job list refresh**: while jobs run, the dashboard gets only the changed values (last line, agent thought/message, current tool, status) instead of the full process list every refresh. This cuts the traffic and CPU use during runs.
 - **Triage loop fix**: a failed triage advice run (`triage-llm`) and failed `quickfix` jobs no longer create triage cards, so a failing advice run no longer reopens cards in a loop. An advice reply without a `summary` field is no longer a failure; the rationale is shown instead.
 - **Triage retry**: retrying from the triage dialog retries a behavior-tree job through its tree instead of being refused.
 - **Wording**: the Japanese UI shows "手続" instead of "BT" in the dashboard and triage views.
@@ -11,6 +12,7 @@
 - **Killed jobs**: a job stopped from outside is treated as cancelled, with no retry and no failure card.
 
 ### 変更（日本語）
+- **ジョブ一覧の更新**: ジョブ実行中、ダッシュボードはリフレッシュのたびに全件を受け取らず、変わった値（最終行、エージェントの思考・メッセージ、現在のツール、状態）だけを受け取るようにしました。実行中の通信量と CPU 使用量が減ります。
 - **トリアージのループ修正**: 相談ジョブ（`triage-llm`）と `quickfix` ジョブの失敗からトリアージカードを作らないようにしました。相談の失敗でカードが開き直すループが止まります。相談応答に `summary` が無くても失敗にならず、`rationale` を表示します。
 - **トリアージからの再実行**: トリアージの再実行で、BT が管理するジョブは BT 経由で再試行されます（拒否されなくなりました）。
 - **表記**: ダッシュボードとトリアージの日本語表示で、「BT」を「手続」に統一しました。
