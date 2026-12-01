@@ -7594,6 +7594,20 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
         return;
     }
 
+    // A kill from outside (dashboard kill, `kill` command, a forced WinConsoleServer disconnect)
+    // stops the job on purpose. It is not a failure: no retry and no failure card. The job ends
+    // in the same stopped state as a cancel, and the attempt keeps the reason "killed".
+    if (!success && reason == "killed") {
+        job.state = "cancelled";
+        job.retryAtMs = 0;
+        EmitEventLocked(tq, "jobCancelled", job.id, a.n);
+        ReevaluateAll();
+        SaveAllLocked();
+        CheckQueueNotices(tq);
+        cv_.notify_all();
+        return;
+    }
+
     if (success) {
         std::string eng, mod;
         if (JobEngineModel(job, eng, mod)) {

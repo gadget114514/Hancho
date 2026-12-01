@@ -203,7 +203,7 @@ void WorkerEngineRegistry::ResetToBuiltins() {
 
     WorkerEngineDef agy;
     agy.command = "agy.exe -p {prompt} --output-format stream-json --model {model} {permissionArgs} --print-timeout {timeoutMin}m";
-    agy.defaultModel = "gemini-3.8-flash-medium";
+    agy.defaultModel = "Gemini 4 Neon (Medium)";
     agy.stream = "agy";
     agy.permissionArgs = "--dangerously-skip-permissions";
     agy.advicePermissionArgs = "--mode plan";

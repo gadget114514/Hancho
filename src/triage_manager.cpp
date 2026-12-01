@@ -22,6 +22,11 @@ namespace {
 
 using json = nlohmann::json;
 
+// Burst guard for triage advice runs: more than kAdviceBurstMax starts within
+// kAdviceBurstWindowSec means the advice LLM is looping, so the card waits for the user.
+constexpr int64_t kAdviceBurstWindowSec = 600;
+constexpr int kAdviceBurstMax = 5;
+
 std::string GetString(const json& value, const char* key, const std::string& fallback = "") {
     auto it = value.find(key);
     return it != value.end() && it->is_string() ? it->get<std::string>() : fallback;
@@ -669,6 +674,30 @@ void TriageManager::PumpAdvice() {
                 return GetString(card, "state") == "pending" && GetString(card, "adviceState") == "requested";
             });
             if (requested == store_["cards"].end()) return;
+
+            // Burst guard: if advice runs start too often, the triage LLM is looping (for example,
+            // its own failures keep creating cards). Stop spending tokens and leave the decision
+            // to the user instead.
+            const int64_t nowSec = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            if (!store_.contains("adviceStarts") || !store_["adviceStarts"].is_array()) store_["adviceStarts"] = json::array();
+            json recent = json::array();
+            for (const auto& t : store_["adviceStarts"]) {
+                if (t.is_number_integer() && nowSec - t.get<int64_t>() < kAdviceBurstWindowSec) recent.push_back(t);
+            }
+            if (static_cast<int>(recent.size()) >= kAdviceBurstMax) {
+                store_["adviceStarts"] = recent;
+                (*requested)["adviceState"] = "waitingForUser";
+                (*requested)["updatedAt"] = GetCurrentTimestampStr();
+                WriteAuditLog("TRIAGE_ADVICE_BURST", "card " + GetString(*requested, "id") + ": " +
+                    std::to_string(recent.size()) + " advice runs in " + std::to_string(kAdviceBurstWindowSec) +
+                    "s; switched to waitingForUser");
+                SaveLocked();
+                continue;
+            }
+            recent.push_back(nowSec);
+            store_["adviceStarts"] = recent;
+
             cardToStart = *requested;
             const int sequence = static_cast<int>(GetNumber(store_, "nextAdvice", 0)) + 1;
             store_["nextAdvice"] = sequence;

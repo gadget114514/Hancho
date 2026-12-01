@@ -921,6 +921,12 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
         if (!job.is_object() || Bool(job, "virtual") || String(job, "taskqueue") == "_triage") continue;
         const std::string jobId = String(job, "id");
         if (jobId.empty()) continue;
+        // The advice engine's own jobs (triage-llm) must not create cards: a failed advice run
+        // would otherwise start another advice run, looping forever.
+        if (jobId.find("triage-llm") != std::string::npos || Lower(String(job, "name")).rfind("triage-llm", 0) == 0) continue;
+        // A job whose last attempt was killed (by a person, a dashboard button or a dropped
+        // WinConsoleServer session) is not a failure to triage. Same rule as the process check.
+        if (AttemptReason(LastAttempt(job)) == "killed") continue;
         const json bt = Object(job, "bt");
         const std::string btId = String(bt, "id");
         bool btFailed = true;

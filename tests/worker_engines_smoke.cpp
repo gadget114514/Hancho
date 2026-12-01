@@ -44,7 +44,7 @@ int main() {
         // agy with default model and timeout
         Check(reg.BuildCommand("agy", "", "Read task.md", 1800, cmd, stream, err), "build agy default model");
         Check(stream == "agy", "agy stream type");
-        Check(cmd == "agy.exe -p \"Read task.md\" --output-format stream-json --model gemini-3.8-flash-medium --dangerously-skip-permissions --print-timeout 30m",
+        Check(cmd == "agy.exe -p \"Read task.md\" --output-format stream-json --model \"Gemini 4 Neon (Medium)\" --dangerously-skip-permissions --print-timeout 30m",
               "agy default command: " + cmd);
 
         // agy with explicit model
@@ -93,7 +93,7 @@ int main() {
             Check(reg.BuildCommand("agy", "", "Read task.md", 1800, cmd, stream, err, nullptr,
                                    &agy->advicePermissionArgs),
                   "build agy advice command");
-            Check(cmd == "agy.exe -p \"Read task.md\" --output-format stream-json --model gemini-3.8-flash-medium --mode plan --print-timeout 30m",
+            Check(cmd == "agy.exe -p \"Read task.md\" --output-format stream-json --model \"Gemini 4 Neon (Medium)\" --mode plan --print-timeout 30m",
                   "agy advice command uses --mode plan: " + cmd);
         }
         std::string overrideArgs = "";
