@@ -119,7 +119,12 @@ std::string SnapshotToJson(const ProcessSnapshot& s, bool full) {
 static const std::set<std::string>& ListVolatileFields() {
     static const std::set<std::string> fields = {
         "elapsed_ms", "cpu_time_ms", "idle_ms", "memory_bytes", "total_bytes_read",
-        "stream_event_count", "step_count", "tree_procs"};
+        "stream_event_count", "step_count", "tree_procs",
+        // Changes on almost every output line / agent event. Left as "stable" they bumped the
+        // structural revision each tick, which disabled the delta and sent the full list (with
+        // command lines and notes) every refresh.
+        "last_line", "last_thought", "last_message", "current_tool", "current_tool_action",
+        "agent_status"};
     return fields;
 }
 
