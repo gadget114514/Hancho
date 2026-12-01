@@ -175,6 +175,7 @@ static UiTheme g_uiTheme = UiTheme::System;
 static float g_kpiSaturation = 1.0f;
 // Colour the execution monitor rows by activity type and show icons in activity labels.
 static bool g_activityStyle = true;
+static void SeedJobDefaults(int mode);
 static bool g_darkThemeActive = false;  // cached by ApplyTheme for cheap per-row colour picks
 static ThemeColors g_theme = {};
 static HBRUSH g_dialogBgBrush = nullptr;
@@ -198,6 +199,7 @@ static UiLanguage DetectDefaultLanguage() {
 static void ApplyTheme() {
     g_theme = ThemeFor(g_uiTheme);
     g_darkThemeActive = IsDarkUiTheme(g_uiTheme);
+    SeedJobDefaults(g_darkThemeActive ? 0 : 1);  // ListRowMode(): seeds the job colors not saved yet
     ++g_themeGeneration;
     if (g_dialogBgBrush) {
         DeleteObject(g_dialogBgBrush);
@@ -742,11 +744,13 @@ enum ControlId {
     IDC_SET_ACTIVITY_STYLE = 6042,
     IDC_SET_LLM_MAX_EVENTS = 6043,
     IDC_SET_REFRESH_INTERVAL = 6044,
-    IDC_SET_LIST_BG_RUNNING = 6045,   // 6045..6049: running, idle, completed, timeout, failed
-    IDC_SET_LIST_BG_IDLE = 6046,
-    IDC_SET_LIST_BG_COMPLETED = 6047,
-    IDC_SET_LIST_BG_TIMEOUT = 6048,
-    IDC_SET_LIST_BG_FAILED = 6049,
+    IDC_SET_LIST_BG_RUNNING = 6300,   // 6300..6318: one button per ListRowKey (process states, then job states)
+    IDC_SET_SAT_TASK = 6320,          // 6320..6322: saturation of task headings, direction headings, jobs
+    IDC_SET_SAT_DIRECTION = 6321,
+    IDC_SET_SAT_JOB = 6322,
+    IDC_SET_SAT_EDIT_TASK = 6323,     // 6323..6325: typed saturation percent for the same three kinds
+    IDC_SET_SAT_EDIT_DIRECTION = 6324,
+    IDC_SET_SAT_EDIT_JOB = 6325,
     IDC_SET_USAGE_BUCKET_1H = 6200,   // 6200..6203: usage graph bucket size per range
     IDC_SET_USAGE_BUCKET_4H = 6201,
     IDC_SET_USAGE_BUCKET_12H = 6202,
@@ -2703,19 +2707,78 @@ static COLORREF GetStateBadgeColor(const ProcessSnapshot& s) {
 // User-chosen text background colors for the process and task lists, keyed by state.
 // Kept separately for dark and light themes (index 0 = dark, 1 = light). An unset key keeps the
 // built-in theme color. Stored in the config as "row_bg_<dark|light>_<key>": "#RRGGBB".
-enum class ListRowKey : int { Running = 0, Idle, Completed, Timeout, Failed, Count };
+// Every process state (ProcState, with Running split into running / idle) and every task-queue
+// job state (TaskQueueState, with failed split into failed / timeout, and "planned" = pending)
+// has its own slot, so each one can be colored independently.
+enum class ListRowKey : int {
+    ProcRunning = 0, ProcIdle, ProcCompleted, ProcFailed, ProcKilled,
+    ProcTimeout, ProcIdleTimeout, ProcStartupTimeout,
+    JobPlanned, JobRunning, JobSucceeded, JobFailed, JobTimeout, JobBlocked,
+    JobCancelled, JobClosed, JobTakenOver, JobWaitingPermit, JobWaitingUser,
+    TaskHeading,
+    Count
+};
 static const int kListRowKeyCount = static_cast<int>(ListRowKey::Count);
 static const int kListRowModeCount = 2;
 static const char* const kListRowKeyNames[kListRowKeyCount] = {
-    "running", "idle", "completed", "timeout", "failed"
+    "proc_running", "proc_idle", "proc_completed", "proc_failed", "proc_killed",
+    "proc_timeout", "proc_idle_timeout", "proc_startup_timeout",
+    "job_planned", "job_running", "job_succeeded", "job_failed", "job_timeout", "job_blocked",
+    "job_cancelled", "job_closed", "job_taken_over", "job_waiting_permit", "job_waiting_user",
+    "task_heading"
 };
 static COLORREF g_listRowBg[kListRowModeCount][kListRowKeyCount] = {};
 static bool g_listRowBgSet[kListRowModeCount][kListRowKeyCount] = {};
+// Job keys that still need their initial value (not in the config yet, or after 既定に戻す).
+static bool g_listRowNeedSeed[kListRowModeCount][kListRowKeyCount] = {};
+static const int kJobKeyFirst = static_cast<int>(ListRowKey::JobPlanned);
+static void SeedJobDefaults(int mode);
+
+// Saturation (percent, 100 = unchanged) for the three row kinds that share the job list.
+enum class RowSatKind : int { Task = 0, Direction, Job, Count };
+static const int kRowSatKindCount = static_cast<int>(RowSatKind::Count);
+static const char* const kRowSatKindNames[kRowSatKindCount] = {"task", "direction", "job"};
+static int g_rowSatPercent[kRowSatKindCount] = {100, 100, 100};
+static const int kRowSatStep = 25;
+static const int kRowSatMax = 200;
 
 static int ListRowMode() { return g_darkThemeActive ? 0 : 1; }
 
 static std::string ListRowConfigKey(int mode, int key) {
     return std::string("row_bg_") + (mode == 0 ? "dark_" : "light_") + kListRowKeyNames[key];
+}
+
+static std::string RowSatConfigKey(int kind) {
+    return std::string("row_sat_") + kRowSatKindNames[kind];
+}
+
+// Scales the HSL saturation of a color by percent/100 (hue and lightness are kept).
+static COLORREF ApplyRowSaturation(COLORREF c, int percent) {
+    if (percent == 100) return c;
+    const double r = GetRValue(c) / 255.0, g = GetGValue(c) / 255.0, b = GetBValue(c) / 255.0;
+    const double mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+    const double l = (mx + mn) / 2.0;
+    const double d = mx - mn;
+    if (d < 1e-9) return c;  // grey: no saturation to scale
+    const double s = (l > 0.5) ? d / (2.0 - mx - mn) : d / (mx + mn);
+    double h = 0.0;
+    if (mx == r) h = (g - b) / d + (g < b ? 6.0 : 0.0);
+    else if (mx == g) h = (b - r) / d + 2.0;
+    else h = (r - g) / d + 4.0;
+    h /= 6.0;
+    const double ns = std::clamp(s * percent / 100.0, 0.0, 1.0);
+    const double q = (l < 0.5) ? l * (1.0 + ns) : l + ns - l * ns;
+    const double p = 2.0 * l - q;
+    auto hue = [&](double t) {
+        if (t < 0.0) t += 1.0;
+        if (t > 1.0) t -= 1.0;
+        if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+        if (t < 0.5) return q;
+        if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        return p;
+    };
+    auto to8 = [](double v) { return static_cast<int>(std::lround(std::clamp(v, 0.0, 1.0) * 255.0)); };
+    return RGB(to8(hue(h + 1.0 / 3.0)), to8(hue(h)), to8(hue(h - 1.0 / 3.0)));
 }
 
 // The user's color for this state in the active theme, if one is set.
@@ -2760,23 +2823,120 @@ static COLORREF ListRowBgOrDefault(ListRowKey key, COLORREF fallback) {
     return GetListRowBgOverride(key, c) ? c : fallback;
 }
 
+// The job-state kinds shown in the task list, in ListRowKey order (JobPlanned .. JobWaitingUser).
+static const char* const kJobStateKinds[] = {
+    "planned", "running", "succeeded", "failed", "timeout", "blocked",
+    "cancelled", "closed", "takenOver", "waitingForPermit", "waitingForUser"};
+static const int kJobStateKindCount = static_cast<int>(sizeof(kJobStateKinds) / sizeof(kJobStateKinds[0]));
+
+// Base row color for a job-state kind before saturation: the user's color when set (isCustom = true),
+// otherwise the built-in theme color. Shared by the task list and the 色詳細 sample grid.
+// The built-in tint for a job-state kind under the active theme. It is only used to seed the
+// initial value of each job key (see SeedJobDefaults); after that the stored color is the value.
+static COLORREF ComputeJobKindDefault(const std::string& kind) {
+    if (kind == "running") return MutedRowColor(g_theme.rowSelected);
+    if (kind == "timeout") return MutedRowColor(g_theme.rowIdle);
+    if (kind == "planned") return MutedRowColor(g_theme.rowIdle);
+    if (kind == "failed") return MutedRowColor(g_theme.rowFailed);
+    if (kind == "succeeded") return MutedRowColor(g_theme.rowCompleted);
+    if (kind == "takenOver") {
+        // Close to cancelled/idle, but tinted so it is distinguishable.
+        return BlendColor(MutedRowColor(g_theme.rowIdle), g_theme.accent, 0.30f);
+    }
+    return g_theme.panel;
+}
+
+static COLORREF JobKindBaseColor(const std::string& kind, bool& isCustom) {
+    static const ListRowKey kKeys[] = {
+        ListRowKey::JobPlanned, ListRowKey::JobRunning, ListRowKey::JobSucceeded, ListRowKey::JobFailed,
+        ListRowKey::JobTimeout, ListRowKey::JobBlocked, ListRowKey::JobCancelled, ListRowKey::JobClosed,
+        ListRowKey::JobTakenOver, ListRowKey::JobWaitingPermit, ListRowKey::JobWaitingUser};
+    isCustom = false;
+    if (kind == "taskHeading") {
+        COLORREF c = 0;
+        if (GetListRowBgOverride(ListRowKey::TaskHeading, c)) {
+            isCustom = true;
+            return c;
+        }
+        return g_theme.panel;
+    }
+    for (int i = 0; i < kJobStateKindCount; ++i) {
+        if (kind == kJobStateKinds[i]) {
+            COLORREF custom = 0;
+            if (GetListRowBgOverride(kKeys[i], custom)) {
+                isCustom = true;
+                return custom;
+            }
+            break;
+        }
+    }
+    // Without a stored color the job row stays plain; defaults are stored by SeedJobDefaults.
+    return g_theme.panel;
+}
+
+// Stores the built-in tint of the active theme as the initial value of each job key that has no
+// saved color yet. The stored values are ordinary user colors from then on: they show in the
+// 色詳細 tab and are changed or reset like any other. Only the active mode can be seeded, since
+// the tint depends on the theme's colors.
+static COLORREF ComputeRowDefault(int k) {
+    switch (static_cast<ListRowKey>(k)) {
+        case ListRowKey::ProcRunning:  return g_theme.rowRunning;
+        case ListRowKey::ProcIdle:     return g_theme.rowIdle;
+        case ListRowKey::ProcCompleted: return g_theme.rowCompleted;
+        case ListRowKey::ProcFailed:
+        case ListRowKey::ProcKilled:
+        case ListRowKey::ProcTimeout:
+        case ListRowKey::ProcIdleTimeout:
+        case ListRowKey::ProcStartupTimeout: return g_theme.rowFailed;
+        case ListRowKey::TaskHeading: return BlendColor(g_theme.panel, g_theme.accent, 0.08f);
+        default: break;
+    }
+    return ComputeJobKindDefault(kJobStateKinds[k - kJobKeyFirst]);
+}
+
+// Seeds every key that still needs a value, for both the dark and the light mode. Each mode is
+// computed from its own theme (Dark / Light), so the stored values do not depend on which theme
+// is active right now. g_theme is swapped only while computing and restored afterwards.
+static void SeedJobDefaults(int /*mode*/) {
+    const ThemeColors active = g_theme;
+    for (int m = 0; m < kListRowModeCount; ++m) {
+        bool any = false;
+        for (int k = 0; k < kListRowKeyCount; ++k) any = any || g_listRowNeedSeed[m][k];
+        if (!any) continue;
+        g_theme = ThemeFor(m == 0 ? UiTheme::Dark : UiTheme::Light);
+        for (int k = 0; k < kListRowKeyCount; ++k) {
+            if (!g_listRowNeedSeed[m][k]) continue;
+            g_listRowBg[m][k] = ComputeRowDefault(k);
+            g_listRowBgSet[m][k] = true;
+            g_listRowNeedSeed[m][k] = false;
+        }
+    }
+    g_theme = active;
+}
+
 // Maps a process to its row-color key. Returns false for states with no key.
 static bool ProcessRowKey(const ProcessSnapshot& s, ListRowKey& key) {
     switch (s.state) {
         case ProcState::Running:
-            key = (s.idleMs >= 10000) ? ListRowKey::Idle : ListRowKey::Running;
+            key = (s.idleMs >= 10000) ? ListRowKey::ProcIdle : ListRowKey::ProcRunning;
             return true;
         case ProcState::Completed:
-            key = ListRowKey::Completed;
+            key = ListRowKey::ProcCompleted;
             return true;
         case ProcState::TimedOut:
+            key = ListRowKey::ProcTimeout;
+            return true;
         case ProcState::IdleTimedOut:
+            key = ListRowKey::ProcIdleTimeout;
+            return true;
         case ProcState::StartupTimedOut:
-            key = ListRowKey::Timeout;
+            key = ListRowKey::ProcStartupTimeout;
             return true;
         case ProcState::Failed:
+            key = ListRowKey::ProcFailed;
+            return true;
         case ProcState::Killed:
-            key = ListRowKey::Failed;
+            key = ListRowKey::ProcKilled;
             return true;
     }
     return false;
@@ -8866,12 +9026,13 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         std::string kind = "other";
         if (state == "running") {
             kind = "running";
-        } else if (state == "planned") {
+        } else if (state == "planned" || state == "pending") {
             kind = "planned";
         } else if (state == "failed") {
             kind = (lastReason == "timed_out" || lastReason == "idle_timed_out" || lastReason == "startup_timed_out") ? "timeout" : "failed";
-        } else if (state == "takenOver") {
-            kind = "takenOver";
+        } else if (state == "takenOver" || state == "succeeded" || state == "blocked" || state == "cancelled" ||
+                   state == "closed" || state == "waitingForPermit" || state == "waitingForUser") {
+            kind = state;
         }
         row.id = jobId;
         row.kind = kind;
@@ -15112,6 +15273,31 @@ static void LoadShellConfig(DashboardState* st) {
             g_listRowBgSet[m][k] = ParseHexColor(JsonGetString(content, ListRowConfigKey(m, k), ""), c);
             if (g_listRowBgSet[m][k]) g_listRowBg[m][k] = c;
         }
+        // Older configs had five shared keys (row_bg_<mode>_running/idle/completed/timeout/failed).
+        // Use them as the initial value of the new keys that were not saved yet.
+        static const char* const kLegacyNames[] = {"running", "idle", "completed", "timeout", "failed"};
+        static const ListRowKey kLegacyProc[] = {ListRowKey::ProcRunning, ListRowKey::ProcIdle,
+            ListRowKey::ProcCompleted, ListRowKey::ProcTimeout, ListRowKey::ProcFailed};
+        static const ListRowKey kLegacyJob[] = {ListRowKey::JobRunning, ListRowKey::JobRunning,
+            ListRowKey::JobSucceeded, ListRowKey::JobTimeout, ListRowKey::JobFailed};
+        for (int i = 0; i < 5; ++i) {
+            const std::string legacyKey = std::string("row_bg_") + (m == 0 ? "dark_" : "light_") + kLegacyNames[i];
+            COLORREF c = 0;
+            if (!ParseHexColor(JsonGetString(content, legacyKey, ""), c)) continue;
+            for (ListRowKey target : {kLegacyProc[i], kLegacyJob[i]}) {
+                const int k = static_cast<int>(target);
+                if (g_listRowBgSet[m][k]) continue;
+                g_listRowBgSet[m][k] = true;
+                g_listRowBg[m][k] = c;
+            }
+        }
+    }
+    for (int m = 0; m < kListRowModeCount; ++m) {
+        for (int k = 0; k < kListRowKeyCount; ++k) g_listRowNeedSeed[m][k] = !g_listRowBgSet[m][k];
+    }
+    for (int s = 0; s < kRowSatKindCount; ++s) {
+        const int v = static_cast<int>(JsonGetInt(content, RowSatConfigKey(s), 100));
+        g_rowSatPercent[s] = std::clamp(v, 0, kRowSatMax);
     }
     ApplyTheme();
 }
@@ -15154,6 +15340,9 @@ static void SaveShellConfig(const DashboardState* st) {
             listBg << "  \"" << ListRowConfigKey(m, k) << "\": \""
                    << (g_listRowBgSet[m][k] ? FormatHexColor(g_listRowBg[m][k]) : std::string()) << "\",\n";
         }
+    }
+    for (int s = 0; s < kRowSatKindCount; ++s) {
+        listBg << "  \"" << RowSatConfigKey(s) << "\": " << g_rowSatPercent[s] << ",\n";
     }
 
     std::ostringstream ss;
@@ -15763,7 +15952,10 @@ static void InitTrayIcon(DashboardState* st) {
     st->nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     st->nid.uCallbackMessage = WM_PC_TRAYICON;
     st->nid.hIcon = LoadTrayIcon();
-    wcscpy_s(st->nid.szTip, L"Hancho — Multi-Terminal ConPTY Dashboard");
+    // Same text as the window title ("Hancho - <effective data dir>"), so the tooltip
+    // always shows which data directory this dashboard belongs to. szTip holds 128 wchars.
+    std::wstring tip = MainWindowTitle();
+    wcsncpy_s(st->nid.szTip, tip.c_str(), _TRUNCATE);
     st->trayAdded = gui_platform::GetGuiPlatform()->TrayAdd(st->nid);
 }
 
@@ -16111,7 +16303,12 @@ struct SettingsDlgState {
       HWND editTaskListDisplayDays = nullptr;
       HWND lblPerformanceHint = nullptr;
       HWND lblListBg = nullptr;
+      HWND lblJobBg = nullptr;
+      HWND lblSat = nullptr;
       HWND btnListBg[kListRowKeyCount] = {};
+      HWND btnSat[kRowSatKindCount] = {};
+      HWND editSat[kRowSatKindCount] = {};
+      HWND colorSample = nullptr;
       HWND btnListBgReset = nullptr;
       HWND chkEndBlink = nullptr;
       HWND lblEndBlinkSec = nullptr;
@@ -16336,11 +16533,108 @@ static LRESULT CALLBACK SettingsTabSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
 
 static void UpdateSettingsDialogTexts(HWND hwnd);
 
+// Labels for the sample grid rows; same order as kJobStateKinds.
+static const wchar_t* const kSampleJobNames[kJobStateKindCount][3] = {
+    { L"予定 (pending)", L"Planned (pending)", L"Planificado" },
+    { L"実行中", L"Running", L"En ejecución" },
+    { L"成功", L"Succeeded", L"Correcto" },
+    { L"失敗", L"Failed", L"Fallido" },
+    { L"タイムアウト", L"Timeout", L"Tiempo agotado" },
+    { L"ブロック", L"Blocked", L"Bloqueado" },
+    { L"中止", L"Cancelled", L"Cancelado" },
+    { L"クローズ", L"Closed", L"Cerrado" },
+    { L"引き継ぎ", L"Taken over", L"Traspasado" },
+    { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
+    { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
+};
+
+// Sample grid on the 色詳細 tab: each job state (rows) under each saturation setting (columns).
+// The cells use the state's current color with the column's saturation applied.
+static LRESULT CALLBACK ColorSampleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps = {};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc = {};
+            GetClientRect(hwnd, &rc);
+            HFONT font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
+            HGDIOBJ oldFont = SelectObject(hdc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+            HBRUSH bg = CreateSolidBrush(g_theme.panel);
+            FillRect(hdc, &rc, bg);
+            DeleteObject(bg);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, g_theme.listText);
+
+            const int labelX = 8, cellW = 150, cellH = 22, rowH = 24;
+            const int cellX0 = 250;
+            const int headerY = 6;
+            static const wchar_t* const kColHeads[kRowSatKindCount][3] = {
+                { L"タスク", L"Tasks", L"Tareas" },
+                { L"指示", L"Directions", L"Instrucciones" },
+                { L"ジョブ", L"Jobs", L"Trabajos" },
+            };
+            RECT hr = {labelX, headerY, cellX0 - 8, headerY + cellH};
+            DrawTextW(hdc, Tr(L"ジョブ状態 / 列 = 彩度",
+                              L"Job state / column = saturation",
+                              L"Estado / columna = saturación"), -1, &hr,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            for (int c = 0; c < kRowSatKindCount; ++c) {
+                std::wstring head = std::wstring(Tr(kColHeads[c][0], kColHeads[c][1], kColHeads[c][2])) +
+                                    L" " + std::to_wstring(g_rowSatPercent[c]) + L"%";
+                RECT cr = {cellX0 + c * (cellW + 6), headerY, cellX0 + c * (cellW + 6) + cellW, headerY + cellH};
+                DrawTextW(hdc, head.c_str(), -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            for (int r = 0; r < kJobStateKindCount; ++r) {
+                const int y = 36 + r * rowH;
+                RECT lr = {labelX, y, cellX0 - 8, y + cellH};
+                DrawTextW(hdc, Tr(kSampleJobNames[r][0], kSampleJobNames[r][1], kSampleJobNames[r][2]), -1, &lr,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                bool isCustom = false;
+                const COLORREF base = JobKindBaseColor(kJobStateKinds[r], isCustom);
+                for (int c = 0; c < kRowSatKindCount; ++c) {
+                    const COLORREF col = ApplyRowSaturation(base, g_rowSatPercent[c]);
+                    RECT cell = {cellX0 + c * (cellW + 6), y, cellX0 + c * (cellW + 6) + cellW, y + cellH};
+                    HBRUSH b = CreateSolidBrush(col);
+                    FillRect(hdc, &cell, b);
+                    DeleteObject(b);
+                    HBRUSH border = CreateSolidBrush(g_theme.border);
+                    FrameRect(hdc, &cell, border);
+                    DeleteObject(border);
+                    SetTextColor(hdc, ListRowTextFor(col));
+                    const std::string hex = FormatHexColor(col);
+                    DrawTextW(hdc, Utf8ToWide(hex).c_str(), -1, &cell, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SetTextColor(hdc, g_theme.listText);
+                }
+            }
+
+            const int noteY = 36 + kJobStateKindCount * rowH + 8;
+            RECT nr = {labelX, noteY, rc.right - 8, rc.bottom - 4};
+            DrawTextW(hdc, Tr(
+                L"プロセス状態は彩度の対象外です（上の色ボタンで色を設定）。\n"
+                L"この見本は、各ジョブ状態の色に列ごとの彩度を掛けた例です。実際の画面では、タスク見出し・指示見出し・ジョブ行に同じ仕組みで適用されます。",
+                L"Process states are not affected by saturation (set their colors with the buttons above).\n"
+                L"This sample applies each column's saturation to the job-state colors. In the task list it applies to task headings, direction headings and job rows.",
+                L"Los estados de proceso no se ven afectados por la saturación (ajusta sus colores con los botones de arriba).\n"
+                L"Esta muestra aplica la saturación de cada columna a los colores de estado de trabajo."),
+                -1, &nr, DT_LEFT | DT_WORDBREAK);
+
+            SelectObject(hdc, oldFont);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 static void ApplyListRowBgChange(SettingsDlgState* ds, HWND hwnd) {
     SaveShellConfig(ds->dash);
     ApplyListTheme(ds->dash);
     UpdateSettingsDialogTexts(hwnd);
     InvalidateRect(hwnd, nullptr, TRUE);
+    if (ds->colorSample) InvalidateRect(ds->colorSample, nullptr, FALSE);
 }
 
 // Reads the event retention box, applies it to every stream tracker and saves it. Out-of-range
@@ -18761,21 +19055,42 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
     {
         const bool darkMode = ListRowMode() == 0;
         std::wstring listBgLabel = Tr(
-            L"リスト行の背景色 (状態別): ",
-            L"List row background (by state): ",
-            L"Fondo de fila (por estado): ");
+            L"プロセスリスト行の背景色 (状態別): ",
+            L"Process list row background (by state): ",
+            L"Fondo de fila de procesos (por estado): ");
         listBgLabel += darkMode
             ? Tr(L"ダークテーマ用を編集中", L"editing dark theme colors", L"editando colores del tema oscuro")
             : Tr(L"ライトテーマ用を編集中", L"editing light theme colors", L"editando colores del tema claro");
         SetWindowTextW(ds->lblListBg, listBgLabel.c_str());
     }
+    // One entry per ListRowKey, in enum order.
     static const wchar_t* const kListBgNames[kListRowKeyCount][3] = {
+        { L"プロセス: 実行中", L"Process: running", L"Proceso: en ejecución" },
+        { L"プロセス: アイドル", L"Process: idle", L"Proceso: inactivo" },
+        { L"プロセス: 完了", L"Process: completed", L"Proceso: completado" },
+        { L"プロセス: 失敗", L"Process: failed", L"Proceso: fallido" },
+        { L"プロセス: 強制終了", L"Process: killed", L"Proceso: terminado" },
+        { L"プロセス: タイムアウト", L"Process: timeout", L"Proceso: tiempo agotado" },
+        { L"プロセス: アイドル超過", L"Process: idle timeout", L"Proceso: tiempo inactivo agotado" },
+        { L"プロセス: 起動タイムアウト", L"Process: startup timeout", L"Proceso: inicio agotado" },
+        { L"予定 (pending)", L"Planned (pending)", L"Planificado" },
         { L"実行中", L"Running", L"En ejecución" },
-        { L"アイドル", L"Idle", L"Inactivo" },
-        { L"完了", L"Completed", L"Completado" },
-        { L"タイムアウト", L"Timeout", L"Tiempo agotado" },
+        { L"成功", L"Succeeded", L"Correcto" },
         { L"失敗", L"Failed", L"Fallido" },
+        { L"タイムアウト", L"Timeout", L"Tiempo agotado" },
+        { L"ブロック", L"Blocked", L"Bloqueado" },
+        { L"中止", L"Cancelled", L"Cancelado" },
+        { L"クローズ", L"Closed", L"Cerrado" },
+        { L"引き継ぎ", L"Taken over", L"Traspasado" },
+        { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
+        { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
+        { L"タスク見出し", L"Task heading", L"Encabezado de tarea" },
     };
+    SetWindowTextW(ds->lblJobBg, Tr(L"タスクキューリスト行の背景色 (状態別)", L"Task queue list row background (by state)", L"Fondo de fila de la cola de tareas (por estado)"));
+    SetWindowTextW(ds->lblSat, Tr(
+        L"タスク・指示・ジョブの彩度 (100% = 変更なし。クリックするたび 25% 増え、200% の次は 0%)",
+        L"Saturation of tasks, directions and jobs (100% = unchanged; each click adds 25%, after 200% it returns to 0%)",
+        L"Saturación de tareas, instrucciones y trabajos (100% = sin cambios; cada clic suma 25%, tras 200% vuelve a 0%)"));
     for (int k = 0; k < kListRowKeyCount; ++k) {
         std::wstring label = Tr(kListBgNames[k][0], kListBgNames[k][1], kListBgNames[k][2]);
         label += L": ";
@@ -18784,7 +19099,16 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
                                    : std::wstring(Tr(L"既定", L"default", L"predet."));
         SetWindowTextW(ds->btnListBg[k], label.c_str());
     }
-    SetWindowTextW(ds->btnListBgReset, Tr(L"背景色を既定に戻す", L"Reset row colors", L"Restablecer colores"));
+    static const wchar_t* const kSatNames[kRowSatKindCount][3] = {
+        { L"タスク +25%", L"Tasks +25%", L"Tareas +25%" },
+        { L"指示 +25%", L"Directions +25%", L"Instrucciones +25%" },
+        { L"ジョブ +25%", L"Jobs +25%", L"Trabajos +25%" },
+    };
+    for (int s = 0; s < kRowSatKindCount; ++s) {
+        SetWindowTextW(ds->btnSat[s], Tr(kSatNames[s][0], kSatNames[s][1], kSatNames[s][2]));
+        SetWindowTextW(ds->editSat[s], std::to_wstring(g_rowSatPercent[s]).c_str());
+    }
+    SetWindowTextW(ds->btnListBgReset, Tr(L"背景色・彩度を既定に戻す", L"Reset row colors and saturation", L"Restablecer colores y saturación"));
     SetWindowTextW(ds->hwndSoundLabel, Tr(L"終了時の通知音", L"Completion sound", L"Sonido al finalizar"));
     SetWindowTextW(ds->chkSound, Tr(L"プロセス終了時に音を鳴らす", L"Play a sound when a process finishes", L"Reproducir un sonido al finalizar un proceso"));
     SetWindowTextW(ds->btnBrowseSound, Tr(L"参照...", L"Browse...", L"Examinar..."));
@@ -18846,6 +19170,14 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* ds = reinterpret_cast<SettingsDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
+        case WM_SIZE: {
+            // The tab control fills the window below the title bar, so it follows the window size.
+            if (ds && ds->tabCtrl && wParam != SIZE_MINIMIZED) {
+                const int w = LOWORD(lParam), h = HIWORD(lParam);
+                MoveWindow(ds->tabCtrl, 8, 8, (std::max)(0, w - 16), (std::max)(0, h - 16), TRUE);
+            }
+            return 0;
+        }
         case WM_CREATE: {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
             ds = reinterpret_cast<SettingsDlgState*>(cs->lpCreateParams);
@@ -19100,13 +19432,58 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 18, 48, 640, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblListBg, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             SendMessageW(ds->lblWebUiTitle, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
+            // Process states: 4 per row. Job states follow under their own heading, 4 per row.
+            ds->lblJobBg = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 144, 640, 20, hwnd, nullptr, hInst, nullptr);
+            SendMessageW(ds->lblJobBg, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             for (int k = 0; k < kListRowKeyCount; ++k) {
+                int x = 0, y = 0;
+                if (k < static_cast<int>(ListRowKey::JobPlanned)) {
+                    x = 18 + (k % 4) * 165;
+                    y = 72 + (k / 4) * 34;
+                } else {
+                    const int j = k - static_cast<int>(ListRowKey::JobPlanned);
+                    x = 18 + (j % 4) * 165;
+                    y = 168 + (j / 4) * 34;
+                }
                 ds->btnListBg[k] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    18 + k * 126, 72, 120, 30, hwnd,
+                    x, y, 158, 30, hwnd,
                     (HMENU)(INT_PTR)(IDC_SET_LIST_BG_RUNNING + k), hInst, nullptr);
             }
+            ds->lblSat = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 274, 640, 20, hwnd, nullptr, hInst, nullptr);
+            SendMessageW(ds->lblSat, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
+            static const int kSatIds[kRowSatKindCount] = {IDC_SET_SAT_TASK, IDC_SET_SAT_DIRECTION, IDC_SET_SAT_JOB};
+            static const int kSatEditIds[kRowSatKindCount] = {IDC_SET_SAT_EDIT_TASK, IDC_SET_SAT_EDIT_DIRECTION, IDC_SET_SAT_EDIT_JOB};
+            for (int s = 0; s < kRowSatKindCount; ++s) {
+                const int x = 18 + s * 210;
+                ds->btnSat[s] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                    x, 298, 150, 28, hwnd, (HMENU)(INT_PTR)kSatIds[s], hInst, nullptr);
+                ds->editSat[s] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
+                    x + 156, 298, 52, 24, hwnd, (HMENU)(INT_PTR)kSatEditIds[s], hInst, nullptr);
+                SendMessageW(ds->editSat[s], WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
+                CreateWindowExW(0, L"STATIC", L"%", WS_CHILD | WS_VISIBLE,
+                    x + 212, 302, 16, 20, hwnd, nullptr, hInst, nullptr);
+            }
             ds->btnListBgReset = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                18, 112, 220, 30, hwnd, (HMENU)IDC_SET_LIST_BG_RESET, hInst, nullptr);
+                18, 334, 220, 26, hwnd, (HMENU)IDC_SET_LIST_BG_RESET, hInst, nullptr);
+            {
+                static bool sampleClassDone = false;
+                if (!sampleClassDone) {
+                    WNDCLASSEXW wc = {};
+                    wc.cbSize = sizeof(wc);
+                    wc.lpfnWndProc = ColorSampleWndProc;
+                    wc.hInstance = hInst;
+                    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+                    wc.lpszClassName = L"HanchoColorSampleWnd";
+                    RegisterClassExW(&wc);
+                    sampleClassDone = true;
+                }
+                // Lower half of the 色詳細 tab: state x saturation sample grid.
+                ds->colorSample = CreateWindowExW(WS_EX_CLIENTEDGE, L"HanchoColorSampleWnd", L"",
+                    WS_CHILD | WS_VISIBLE, 18, 430, 840, 340, hwnd, nullptr, hInst, nullptr);
+            }
 
             ds->chkEndBlink = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                 18, 368, 520, 24, hwnd, (HMENU)IDC_SET_END_BLINK_ENABLED, hInst, nullptr);
@@ -19592,6 +19969,15 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                        L"Click to choose the row background colour for this state.\nDark and light themes store separate colours.",
                        L"Haz clic para elegir el color de fondo de este estado.\nLos temas claro y oscuro guardan colores distintos."));
             }
+            for (int id : {IDC_SET_SAT_TASK, IDC_SET_SAT_DIRECTION, IDC_SET_SAT_JOB}) {
+                helpId(id,
+                    Tr(L"タスク・指示・ジョブそれぞれの彩度を、100% を基準に 25% 刻みで変えます。\n"
+                       L"彩度を変えると、同じ状態でも種類ごとに色味の違いが分かります。",
+                       L"Changes the saturation of tasks, directions or jobs in 25% steps from 100%.\n"
+                       L"Different saturation tells the kinds apart even when their states match.",
+                       L"Cambia la saturación de tareas, instrucciones o trabajos en pasos de 25% desde 100%.\n"
+                       L"Así se distinguen aunque tengan el mismo estado."));
+            }
             helpId(IDC_SET_LIST_BG_RESET,
                 Tr(L"リスト行の背景色を、テーマ既定の色に戻します。",
                    L"Returns all list row background colours to the theme defaults.",
@@ -19798,8 +20184,11 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->lblDisplayMode, ds->cmbDisplayMode,
                     ds->lblProcFont, ds->cmbProcFont, ds->lblTaskFont, ds->cmbTaskFont, ds->lblTranslateCards, ds->cmbTranslateCards, ds->chkTranslateMode });
                 auto& colors = ds->tabPages[7];
-                colors.insert(colors.end(), { ds->lblListBg, ds->btnListBgReset });
+                colors.insert(colors.end(), { ds->lblListBg, ds->lblJobBg, ds->lblSat, ds->btnListBgReset });
                 colors.insert(colors.end(), ds->btnListBg, ds->btnListBg + kListRowKeyCount);
+                colors.insert(colors.end(), ds->btnSat, ds->btnSat + kRowSatKindCount);
+                colors.insert(colors.end(), ds->editSat, ds->editSat + kRowSatKindCount);
+                colors.push_back(ds->colorSample);
                 behavior.insert(behavior.end(), {
                     ds->hwndSoundLabel, ds->chkSound, ds->editSound, ds->btnBrowseSound, ds->btnTestSound,
                     ds->hwndSoundHint, ds->chkHideEnded, ds->chkUsageGraph, ds->chkRestoreUsageGraph,
@@ -20295,8 +20684,32 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 }
                 return 0;
             }
+            if (id == IDC_SET_SAT_EDIT_TASK || id == IDC_SET_SAT_EDIT_DIRECTION || id == IDC_SET_SAT_EDIT_JOB) {
+                // A typed value is committed when the field loses focus (Tab or click elsewhere).
+                if (HIWORD(wParam) != EN_KILLFOCUS) return 0;
+                const int s = (id == IDC_SET_SAT_EDIT_TASK) ? 0 : (id == IDC_SET_SAT_EDIT_DIRECTION) ? 1 : 2;
+                wchar_t buf[16] = {};
+                GetWindowTextW(ds->editSat[s], buf, 16);
+                const int typed = _wtoi(buf);
+                g_rowSatPercent[s] = std::clamp(typed, 0, kRowSatMax);
+                ApplyListRowBgChange(ds, hwnd);
+                return 0;
+            }
+            if (id == IDC_SET_SAT_TASK || id == IDC_SET_SAT_DIRECTION || id == IDC_SET_SAT_JOB) {
+                if (HIWORD(wParam) != BN_CLICKED) return 0;
+                const int s = (id == IDC_SET_SAT_TASK) ? 0 : (id == IDC_SET_SAT_DIRECTION) ? 1 : 2;
+                // Each click steps the saturation up by 25%; it wraps to 0% after 200%.
+                int next = g_rowSatPercent[s] + kRowSatStep;
+                if (next > kRowSatMax) next = 0;
+                g_rowSatPercent[s] = next;
+                ApplyListRowBgChange(ds, hwnd);
+                return 0;
+            }
             if (id == IDC_SET_LIST_BG_RESET) {
                 for (int k = 0; k < kListRowKeyCount; ++k) g_listRowBgSet[ListRowMode()][k] = false;
+                for (int k = 0; k < kListRowKeyCount; ++k) g_listRowNeedSeed[ListRowMode()][k] = true;
+                SeedJobDefaults(ListRowMode());  // every row key goes back to the computed initial value
+                for (int s = 0; s < kRowSatKindCount; ++s) g_rowSatPercent[s] = 100;
                 ApplyListRowBgChange(ds, hwnd);
                 return 0;
             }
@@ -20541,8 +20954,8 @@ static void ShowSettingsDialog(DashboardState* st) {
     ds->dash = st;
     RECT rcParent = {};
     GetWindowRect(st->hwndMain, &rcParent);
-    int dlgW = 910;
-    int dlgH = 870;
+    int dlgW = 1010;
+    int dlgH = 1000;
     int x = rcParent.left + ((rcParent.right - rcParent.left) - dlgW) / 2;
     int y = rcParent.top + ((rcParent.bottom - rcParent.top) - dlgH) / 2;
 
@@ -23320,24 +23733,24 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         cd->clrText = g_theme.muted; cd->clrTextBk = MutedRowColor(g_theme.panel);
                     } else if (lifecycle == "pending" || lifecycle == "follow_up") {
                         COLORREF custom = 0;
-                        if (GetListRowBgOverride(ListRowKey::Failed, custom)) cd->clrTextBk = custom;
+                        if (GetListRowBgOverride(ListRowKey::ProcFailed, custom)) cd->clrTextBk = custom;
                         else cd->clrTextBk = MutedRowColor(g_theme.rowFailed);
                     } else if (lifecycle == "handling" || lifecycle == "running" ||
                                lifecycle == "waiting_branch" || lifecycle == "waiting_next") {
                         COLORREF custom = 0;
-                        if (GetListRowBgOverride(ListRowKey::Running, custom)) cd->clrTextBk = custom;
+                        if (GetListRowBgOverride(ListRowKey::ProcRunning, custom)) cd->clrTextBk = custom;
                         else cd->clrTextBk = MutedRowColor(g_theme.rowRunning);
                     } else {
                         const std::wstring kind = TriageKindLabel(card);
                         if (kind == Tr(L"タイムアウト", L"Timeout", L"Tiempo agotado") ||
                             kind == Tr(L"ハング", L"Hang", L"Bloqueo")) {
                             COLORREF custom = 0;
-                            if (GetListRowBgOverride(ListRowKey::Timeout, custom)) cd->clrTextBk = custom;
+                            if (GetListRowBgOverride(ListRowKey::ProcTimeout, custom)) cd->clrTextBk = custom;
                             else cd->clrTextBk = MutedRowColor(g_theme.rowIdle);
                         } else if (kind == Tr(L"失敗", L"Failure", L"Fallo") ||
                                    kind == Tr(L"エスカレーション失敗", L"Escalation failure", L"Fallo de escalación")) {
                             COLORREF custom = 0;
-                            if (GetListRowBgOverride(ListRowKey::Failed, custom)) cd->clrTextBk = custom;
+                            if (GetListRowBgOverride(ListRowKey::ProcFailed, custom)) cd->clrTextBk = custom;
                             else cd->clrTextBk = MutedRowColor(g_theme.rowFailed);
                         }
                     }
@@ -25688,31 +26101,20 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                             kind = st->taskJobStates[idx];
                         }
                         lvcd->clrText = g_theme.listText;
-                        ListRowKey taskKey = ListRowKey::Running;
-                        COLORREF custom = 0;
-                        bool hasKey = true;
-                        if (kind == "running") taskKey = ListRowKey::Running;
-                        else if (kind == "timeout") taskKey = ListRowKey::Timeout;
-                        else if (kind == "failed") taskKey = ListRowKey::Failed;
-                        else hasKey = false;
-                        if (hasKey && GetListRowBgOverride(taskKey, custom)) {
-                            lvcd->clrTextBk = custom;
-                            lvcd->clrText = ListRowTextFor(custom);
-                        } else if (kind == "running") {
-                            lvcd->clrTextBk = MutedRowColor(g_theme.rowSelected);
-                        } else if (kind == "timeout") {
-                            lvcd->clrTextBk = MutedRowColor(g_theme.rowIdle);
-                        } else if (kind == "planned") {
-                            lvcd->clrTextBk = MutedRowColor(g_theme.rowIdle);
-                        } else if (kind == "failed") {
-                            lvcd->clrTextBk = MutedRowColor(g_theme.rowFailed);
-                        } else if (kind == "takenOver") {
-                            // Close to cancelled/idle, but tinted so it is distinguishable.
-                            lvcd->clrTextBk = BlendColor(MutedRowColor(g_theme.rowIdle), g_theme.accent, 0.30f);
-                        } else if (kind == "taskHeading") {
-                            lvcd->clrTextBk = BlendColor(g_theme.panel, g_theme.accent, 0.08f);
-                        } else {
-                            lvcd->clrTextBk = g_theme.panel;
+                        bool isCustom = false;
+                        lvcd->clrTextBk = JobKindBaseColor(kind, isCustom);
+                        if (isCustom) lvcd->clrText = ListRowTextFor(lvcd->clrTextBk);
+                        // Task headings, direction headings and jobs are told apart by saturation.
+                        if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size())) {
+                            const auto& dr = st->taskDisplayRows[idx];
+                            int satKind = -1;
+                            if (dr.kind == pc::TaskDisplayRowKind::TaskHeading) satKind = static_cast<int>(RowSatKind::Task);
+                            else if (dr.kind == pc::TaskDisplayRowKind::DirectionHeading) satKind = static_cast<int>(RowSatKind::Direction);
+                            else if (dr.kind == pc::TaskDisplayRowKind::Job) satKind = static_cast<int>(RowSatKind::Job);
+                            if (satKind >= 0 && g_rowSatPercent[satKind] != 100) {
+                                lvcd->clrTextBk = ApplyRowSaturation(lvcd->clrTextBk, g_rowSatPercent[satKind]);
+                                lvcd->clrText = ListRowTextFor(lvcd->clrTextBk);
+                            }
                         }
                         if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size()) &&
                             (st->taskDisplayRows[idx].isSuperseded ||
