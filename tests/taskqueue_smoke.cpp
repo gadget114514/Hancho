@@ -6456,6 +6456,12 @@ int main() {
         const std::string jobId = "jm-standalone-1";
         const std::string jobs = R"([{"id":")" + jobId +
                                  R"(","command":"cmd /c exit 0","summary":"standalone","timeout_sec":30,"max_attempts":1,"hidden":true}])";
+        // Create the queue with one job, then pause it, so the moved job stays pending and its state
+        // cannot change between the snapshots below (a worker could otherwise run it in between).
+        Check(JsonGetBool(jobMoveTm.TaskQueueAdd("jmq",
+              R"([{"id":"jm-init","command":"cmd /c exit 0","summary":"init","timeoutSec":30,"maxAttempts":1}])",
+              0, "", err), "ok", false), "job move: queue created");
+        Check(JsonGetBool(jobMoveTm.TaskQueuePause("jmq", true, err), "ok", false), "job move: queue paused: " + err);
         Check(JsonGetBool(jobMoveTm.TaskQueueAdd("jmq", jobs, 1, "", err), "ok", false),
               "job move: standalone job added");
         const nlohmann::json before = ParseJobJson(jobMoveTm.TaskQueueGet(jobId, false, 0, err));

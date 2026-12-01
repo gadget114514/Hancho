@@ -16562,6 +16562,12 @@ static void LlmAutoPickFromHistory(SettingsDlgState* ds) {
             return;
         }
     }
+    // No recent use of a usable model in the selected range: say so instead of doing nothing.
+    MessageBoxW(ds->hwnd,
+                Tr(L"選んだ期間に、この一覧で使ったモデルの履歴がありません。使用量パネルで期間を広げるか、モデルを手で選んでください。",
+                   L"No recent use of a usable model in this list for the selected range. Widen the range in the usage panel or pick a model by hand.",
+                   L"No hay uso reciente de un modelo utilizable en esta lista para el rango elegido. Amplíe el rango en el panel de uso o elija un modelo manualmente."),
+                Tr(L"自動", L"Auto", L"Automático"), MB_OK | MB_ICONINFORMATION);
 }
 
 static void RefreshPermitRows(SettingsDlgState* ds) {

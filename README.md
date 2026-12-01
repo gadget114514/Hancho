@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.8).
+Check the version with `hancho-cli.exe --version` (current: 0.10.9).
 
 ### Who is this for?
 
@@ -172,6 +172,12 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 The application icons are modeled on the character "Telephone Cat" (電話猫, Denwa Neko) by Kumamine. The face portion uses Kumamine's character "Telephone Cat".
 
 ## Release Notes
+
+### v0.10.9
+- **Triage loop fix**: a failed triage advice run (`triage-llm`) and failed `quickfix` jobs no longer create triage cards, so a failing advice run no longer reopens cards in a loop. Advice responses no longer need a `summary` field; the rationale is used when it is missing.
+- **Retry from triage**: the triage retry action retries a behavior-tree job through its tree instead of being refused.
+- **Wording**: "BT" in the dashboard and triage UI (Japanese text) is shown as 「手続」.
+- **Color settings**: the triage row colors follow the triage kind, and the saturation labels no longer overlap.
 
 ### v0.10.8
 - **Delete one task**: `hancho-cli task delete <id>` removes a single task record. It refuses a task that still has active jobs.
