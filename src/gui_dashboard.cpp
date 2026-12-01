@@ -9100,7 +9100,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             kindStr = Tr(L"指示", L"Direction", L"Dirección");
         } else if (jobId.rfind("btplan:", 0) == 0) {
             summaryStr = Tr(L"[BT 予定] ", L"[BT Plan] ", L"[Plan BT] ") + summaryStr;
-            kindStr = Tr(L"予定 (BT)", L"Planned (BT)", L"Previsto (BT)");
+            kindStr = Tr(L"予定", L"Planned (BT)", L"Previsto (BT)");
         } else {
             kindStr = Tr(L"ジョブ", L"Job", L"Trabajo");
         }
