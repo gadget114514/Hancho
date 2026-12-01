@@ -751,6 +751,7 @@ enum ControlId {
     IDC_SET_SAT_EDIT_TASK = 6323,     // 6323..6325: typed saturation percent for the same three kinds
     IDC_SET_SAT_EDIT_DIRECTION = 6324,
     IDC_SET_SAT_EDIT_JOB = 6325,
+    IDC_SET_TRIAGE_BG_BASE = 6400,    // 6400..6406: triage kind keys, on the triage tab
     IDC_SET_USAGE_BUCKET_1H = 6200,   // 6200..6203: usage graph bucket size per range
     IDC_SET_USAGE_BUCKET_4H = 6201,
     IDC_SET_USAGE_BUCKET_12H = 6202,
@@ -2717,8 +2718,13 @@ enum class ListRowKey : int {
     JobPlanned, JobRunning, JobSucceeded, JobFailed, JobTimeout, JobBlocked,
     JobCancelled, JobClosed, JobTakenOver, JobWaitingPermit, JobWaitingUser,
     TaskHeading,
+    // Triage cards, one key per kind (colored in the triage list, set on the triage tab).
+    TriageHang, TriageTimeout, TriageFailure, TriageEscalation, TriageProcessFailure,
+    TriageTimingDivergence, TriageResourceWait,
     Count
 };
+static const int kTriageKeyFirst = static_cast<int>(ListRowKey::TriageHang);
+static const int kTriageKindCount = static_cast<int>(ListRowKey::Count) - kTriageKeyFirst;
 static const int kListRowKeyCount = static_cast<int>(ListRowKey::Count);
 static const int kListRowModeCount = 2;
 static const char* const kListRowKeyNames[kListRowKeyCount] = {
@@ -2726,7 +2732,9 @@ static const char* const kListRowKeyNames[kListRowKeyCount] = {
     "proc_timeout", "proc_idle_timeout", "proc_startup_timeout",
     "job_planned", "job_running", "job_succeeded", "job_failed", "job_timeout", "job_blocked",
     "job_cancelled", "job_closed", "job_taken_over", "job_waiting_permit", "job_waiting_user",
-    "task_heading"
+    "task_heading",
+    "triage_hang", "triage_timeout", "triage_failure", "triage_escalation", "triage_process_failure",
+    "triage_timing_divergence", "triage_resource_wait"
 };
 static COLORREF g_listRowBg[kListRowModeCount][kListRowKeyCount] = {};
 static bool g_listRowBgSet[kListRowModeCount][kListRowKeyCount] = {};
@@ -2744,6 +2752,15 @@ static const int kRowSatStep = 25;
 static const int kRowSatMax = 200;
 
 static int ListRowMode() { return g_darkThemeActive ? 0 : 1; }
+
+// The row key a color button edits, or -1 when the control is not a row-color button.
+static int RowKeyFromButtonId(int id) {
+    if (id >= IDC_SET_LIST_BG_RUNNING && id < IDC_SET_LIST_BG_RUNNING + kTriageKeyFirst)
+        return id - IDC_SET_LIST_BG_RUNNING;
+    if (id >= IDC_SET_TRIAGE_BG_BASE && id < IDC_SET_TRIAGE_BG_BASE + kTriageKindCount)
+        return kTriageKeyFirst + (id - IDC_SET_TRIAGE_BG_BASE);
+    return -1;
+}
 
 static std::string ListRowConfigKey(int mode, int key) {
     return std::string("row_bg_") + (mode == 0 ? "dark_" : "light_") + kListRowKeyNames[key];
@@ -2890,6 +2907,15 @@ static COLORREF ComputeRowDefault(int k) {
         case ListRowKey::ProcIdleTimeout:
         case ListRowKey::ProcStartupTimeout: return g_theme.rowFailed;
         case ListRowKey::TaskHeading: return BlendColor(g_theme.panel, g_theme.accent, 0.08f);
+        // Same tints the triage list used before the per-kind keys existed.
+        // Saturation raised by 10% so the kinds are easier to tell apart.
+        case ListRowKey::TriageHang:
+        case ListRowKey::TriageTimeout: return ApplyRowSaturation(MutedRowColor(g_theme.rowIdle), 110);
+        case ListRowKey::TriageFailure:
+        case ListRowKey::TriageEscalation: return ApplyRowSaturation(MutedRowColor(g_theme.rowFailed), 110);
+        case ListRowKey::TriageProcessFailure:
+        case ListRowKey::TriageTimingDivergence:
+        case ListRowKey::TriageResourceWait: return g_theme.panel;
         default: break;
     }
     return ComputeJobKindDefault(kJobStateKinds[k - kJobKeyFirst]);
@@ -16324,6 +16350,7 @@ struct SettingsDlgState {
          HWND lblTriageKinds = nullptr;
          HWND chkTriageKinds[5] = {};
          HWND lblTriageLlmPermissions = nullptr;
+         HWND lblTriageColor = nullptr;
          HWND chkTriageLlmPermissions[5] = {};
          nlohmann::json triageKinds = nlohmann::json::object();
       HWND lblTermTitle = nullptr;
@@ -17188,7 +17215,8 @@ static LRESULT CALLBACK TermSessionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
             0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TERM_DLG_LIST)),
             hInst, nullptr);
-        ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+        // Thin grid drawn in WM_NOTIFY (NM_CUSTOMDRAW) instead of LVS_EX_GRIDLINES, which is heavier.
+        ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT);
         {
             LVCOLUMNW col = {};
             col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -17212,7 +17240,7 @@ static LRESULT CALLBACK TermSessionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
             0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TERM_DLG_RETAINED)),
             hInst, nullptr);
-        ListView_SetExtendedListViewStyle(ds->listRetained, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+        ListView_SetExtendedListViewStyle(ds->listRetained, LVS_EX_FULLROWSELECT);
         {
             LVCOLUMNW col = {};
             col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -17323,6 +17351,16 @@ static LRESULT CALLBACK TermSessionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         if (ds && nm->idFrom == IDC_TERM_DLG_LIST && nm->code == NM_DBLCLK) {
             SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_TERM_DLG_KILL, 0), 0);
             return 0;
+        }
+        if (ds && (nm->idFrom == IDC_TERM_DLG_LIST || nm->idFrom == IDC_TERM_DLG_RETAINED) &&
+            nm->code == NM_CUSTOMDRAW) {
+            auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYPOSTPAINT;
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
+                DrawTriageGridLines(cd);
+                return CDRF_DODEFAULT;
+            }
         }
         break;
     }
@@ -19149,8 +19187,16 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
         { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
         { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
         { L"タスク見出し", L"Task heading", L"Encabezado de tarea" },
+        { L"ハング", L"Hang", L"Bloqueo" },
+        { L"タイムアウト", L"Timeout", L"Tiempo agotado" },
+        { L"失敗", L"Failure", L"Fallo" },
+        { L"エスカレーション失敗", L"Escalation failure", L"Fallo de escalación" },
+        { L"プロセス失敗", L"Process failure", L"Fallo de proceso" },
+        { L"タイミング乖離", L"Timing divergence", L"Desviación de tiempo" },
+        { L"リソース待ち", L"Resource wait", L"Espera de recursos" },
     };
     SetWindowTextW(ds->lblJobBg, Tr(L"タスクキューリスト行の背景色 (状態別)", L"Task queue list row background (by state)", L"Fondo de fila de la cola de tareas (por estado)"));
+    SetWindowTextW(ds->lblTriageColor, Tr(L"トリアージ一覧の背景色 (種別ごと)", L"Triage list row background (by kind)", L"Fondo de fila de triaje (por tipo)"));
     SetWindowTextW(ds->lblSat, Tr(
         L"タスク・指示・ジョブの彩度 (100% = 変更なし。クリックするたび 25% 増え、200% の次は 0%)",
         L"Saturation of tasks, directions and jobs (100% = unchanged; each click adds 25%, after 200% it returns to 0%)",
@@ -19500,7 +19546,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ds->lblJobBg = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
                 18, 144, 640, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblJobBg, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
-            for (int k = 0; k < kListRowKeyCount; ++k) {
+            for (int k = 0; k < kTriageKeyFirst; ++k) {
                 int x = 0, y = 0;
                 if (k < static_cast<int>(ListRowKey::JobPlanned)) {
                     x = 18 + (k % 4) * 165;
@@ -19532,6 +19578,16 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             ds->btnListBgReset = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 18, 334, 220, 26, hwnd, (HMENU)IDC_SET_LIST_BG_RESET, hInst, nullptr);
+            // Triage kind colors live on the triage tab (below the permission checkboxes).
+            ds->lblTriageColor = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 448, 640, 20, hwnd, nullptr, hInst, nullptr);
+            SendMessageW(ds->lblTriageColor, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
+            for (int t = 0; t < kTriageKindCount; ++t) {
+                const int k = kTriageKeyFirst + t;
+                ds->btnListBg[k] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                    18 + (t % 4) * 165, 474 + (t / 4) * 34, 158, 30, hwnd,
+                    (HMENU)(INT_PTR)(IDC_SET_TRIAGE_BG_BASE + t), hInst, nullptr);
+            }
             {
                 static bool sampleClassDone = false;
                 if (!sampleClassDone) {
@@ -20021,13 +20077,60 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                                 L"Use the permissionArgs from engines.json as-is. This is the most dangerous option.",
                                 L"Usa permissionArgs de engines.json tal cual. Es la opción más peligrosa."));
             }
+            // Triage tab: one explanation per control.
+            helpId(IDC_SET_TRIAGE_MODE,
+                Tr(L"トリアージの結果を、人が確認せずに実行するかどうかを決めます。\n"
+                   L"手動: 自動では実行しません。すべて自分で判断します。\n"
+                   L"半自動: Hancho の推奨の信頼度が high のときだけ実行します。\n"
+                   L"自動: LLM の助言（信頼度 high か medium）がある場合に実行します。",
+                   L"Decides whether triage results run without a person checking them.\n"
+                   L"Manual: never runs automatically.\n"
+                   L"Semi-automatic: runs only when Hancho's recommendation has high confidence.\n"
+                   L"Automatic: runs when the LLM advice has high or medium confidence.",
+                   L"Decide si los resultados del triaje se ejecutan sin revisión humana.\n"
+                   L"Manual: nunca se ejecuta automáticamente.\n"
+                   L"Semiautomático: solo si la recomendación de Hancho tiene confianza alta.\n"
+                   L"Automático: si el consejo del LLM tiene confianza alta o media."));
+            helpId(IDC_SET_TRIAGE_LLM_MODE,
+                Tr(L"LLM に相談するタイミングを決めます。\n"
+                   L"迷うときだけ: Hancho が判断できないカードだけ相談します。\n"
+                   L"ボタンのときだけ: 人が相談ボタンを押したときだけ相談します。\n"
+                   L"毎回: すべてのカードで LLM に相談します（コストが増えます）。",
+                   L"Decides when the LLM is consulted.\n"
+                   L"When uncertain: only cards Hancho cannot judge.\n"
+                   L"On button only: only when a person presses the consult button.\n"
+                   L"Every card: every card is sent to the LLM (costs more).",
+                   L"Decide cuándo se consulta al LLM.\n"
+                   L"Cuando haya dudas: solo tarjetas que Hancho no puede juzgar.\n"
+                   L"Solo al pulsar: solo cuando alguien pulsa consultar.\n"
+                   L"Cada tarjeta: todas se envían al LLM (cuesta más)."));
+            static const wchar_t* const kKindHelp[5][3] = {
+                {L"ジョブが失敗・タイムアウト・ハングしたときのカードを作ります。\n外すと、ジョブの失敗は自動でカード化されません。",
+                 L"Creates cards when a job fails, times out or hangs.\nWhen unchecked, job failures are not turned into cards automatically.",
+                 L"Crea tarjetas cuando un trabajo falla, agota el tiempo o se bloquea.\nSi se desactiva, no se crean tarjetas automáticamente."},
+                {L"BT（行動ツリー）のエスカレーションが失敗したときのカードを作ります。\n外すと、この失敗は自動でカード化されません。",
+                 L"Creates cards when a behavior-tree escalation fails.\nWhen unchecked, these failures are not turned into cards automatically.",
+                 L"Crea tarjetas cuando falla una escalación del árbol de comportamiento.\nSi se desactiva, no se crean tarjetas automáticamente."},
+                {L"プロセス自体が失敗したときのカードを作ります。\n外すと、プロセスの失敗は自動でカード化されません。",
+                 L"Creates cards when a process itself fails.\nWhen unchecked, process failures are not turned into cards automatically.",
+                 L"Crea tarjetas cuando falla un proceso.\nSi se desactiva, no se crean tarjetas automáticamente."},
+                {L"見積もり時間から実際の時間が大きくずれたときのカードを作ります。\n外すと、この乖離は自動でカード化されません。",
+                 L"Creates cards when the actual time strays far from the estimate.\nWhen unchecked, these divergences are not turned into cards automatically.",
+                 L"Crea tarjetas cuando el tiempo real se aleja mucho de la estimación.\nSi se desactiva, no se crean tarjetas automáticamente."},
+                {L"ジョブがリソースロックを長く待っているときのカードを作ります。\n外すと、この待ちは自動でカード化されません。",
+                 L"Creates cards when a job waits a long time for a resource lock.\nWhen unchecked, these waits are not turned into cards automatically.",
+                 L"Crea tarjetas cuando un trabajo espera mucho un bloqueo de recurso.\nSi se desactiva, no se crean tarjetas automáticamente."},
+            };
             for (int h = 0; h < 5; ++h) {
-                helpId(IDC_SET_TRIAGE_KIND_BASE + h,
-                    Tr(L"この種別の失敗をトリアージの対象に含めます。\n外すと、その失敗は自動でカード化されません。",
-                       L"Includes this failure kind in triage.\nWhen unchecked, these failures are not turned into cards automatically.",
-                       L"Incluye este tipo de fallo en el triaje.\nSi se desactiva, no se crean tarjetas automáticamente."));
+                helpId(IDC_SET_TRIAGE_KIND_BASE + h, Tr(kKindHelp[h][0], kKindHelp[h][1], kKindHelp[h][2]));
             }
-            for (int k = 0; k < kListRowKeyCount; ++k) {
+            for (int t = 0; t < kTriageKindCount; ++t) {
+                helpId(IDC_SET_TRIAGE_BG_BASE + t,
+                    Tr(L"このトリアージ種別の行の背景色を選びます。\nダーク/ライトテーマごとに個別に保存されます。",
+                       L"Chooses the row background for this triage kind.\nDark and light themes store separate colors.",
+                       L"Elige el color de fondo de las filas de este tipo de triaje.\nLos temas claro y oscuro guardan colores distintos."));
+            }
+            for (int k = 0; k < kTriageKeyFirst; ++k) {
                 helpId(IDC_SET_LIST_BG_RUNNING + k,
                     Tr(L"クリックして、この状態の行の背景色を選択します。\nダーク/ライトテーマごとに個別に保存されます。",
                        L"Click to choose the row background colour for this state.\nDark and light themes store separate colours.",
@@ -20250,7 +20353,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->lblProcFont, ds->cmbProcFont, ds->lblTaskFont, ds->cmbTaskFont, ds->lblTranslateCards, ds->cmbTranslateCards, ds->chkTranslateMode });
                 auto& colors = ds->tabPages[7];
                 colors.insert(colors.end(), { ds->lblListBg, ds->lblJobBg, ds->lblSat, ds->btnListBgReset });
-                colors.insert(colors.end(), ds->btnListBg, ds->btnListBg + kListRowKeyCount);
+                colors.insert(colors.end(), ds->btnListBg, ds->btnListBg + kTriageKeyFirst);
                 colors.insert(colors.end(), ds->btnSat, ds->btnSat + kRowSatKindCount);
                 colors.insert(colors.end(), ds->editSat, ds->editSat + kRowSatKindCount);
                 colors.push_back(ds->colorSample);
@@ -20281,6 +20384,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->lblTriageKinds, ds->lblTriageLlmPermissions });
                 triage.insert(triage.end(), ds->chkTriageKinds, ds->chkTriageKinds + 5);
                 triage.insert(triage.end(), ds->chkTriageLlmPermissions, ds->chkTriageLlmPermissions + 5);
+                triage.push_back(ds->lblTriageColor);
+                triage.insert(triage.end(), ds->btnListBg + kTriageKeyFirst, ds->btnListBg + kListRowKeyCount);
                 maintenance.insert(maintenance.end(), { ds->btnShell, ds->btnReset, ds->btnClear,
                                                          ds->hwndPowerPrivilege });
                 webui.insert(webui.end(), {
@@ -20736,9 +20841,9 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 InvalidateRect(ds->tabCtrl, nullptr, TRUE);
                 return 0;
             }
-            if (id >= IDC_SET_LIST_BG_RUNNING && id < IDC_SET_LIST_BG_RUNNING + kListRowKeyCount) {
+            if (RowKeyFromButtonId(id) >= 0) {
                 if (HIWORD(wParam) != BN_CLICKED) return 0;
-                const int k = id - IDC_SET_LIST_BG_RUNNING;
+                const int k = RowKeyFromButtonId(id);
                 static COLORREF customColors[16] = {};
                 CHOOSECOLORW cc = {};
                 cc.lStructSize = sizeof(cc);
@@ -20910,8 +21015,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 
             bool pressed = (dis->itemState & ODS_SELECTED) != 0;
             // List row color buttons show their own color as a swatch.
-            const bool listBgBtn = id >= IDC_SET_LIST_BG_RUNNING && id < IDC_SET_LIST_BG_RUNNING + kListRowKeyCount;
-            const int listBgIdx = listBgBtn ? id - IDC_SET_LIST_BG_RUNNING : 0;
+            const bool listBgBtn = RowKeyFromButtonId(id) >= 0;
+            const int listBgIdx = listBgBtn ? RowKeyFromButtonId(id) : 0;
             const bool listBgSwatch = listBgBtn && g_listRowBgSet[ListRowMode()][listBgIdx] && !pressed;
             COLORREF bg = pressed ? g_theme.border : g_theme.panel;
             if (listBgSwatch) bg = g_listRowBg[ListRowMode()][listBgIdx];
@@ -22343,6 +22448,25 @@ static std::wstring TriageKindLabel(const nlohmann::json& card) {
     if (kind == "bt_escalation_failure" || kind == "process_failure" || kind == "timing_divergence" || kind == "resource_wait")
         return Utf8ToWide(TriageLabel(TriageDisplayLanguage(), "kind", kind));
     return Utf8ToWide(kind);
+}
+
+// The row-color key of a triage card's kind. Returns false for kinds without a color key.
+static bool TriageRowKeyFor(const nlohmann::json& card, ListRowKey& key) {
+    const std::string kind = card.value("kind", std::string());
+    if (kind == "job_failure") {
+        const std::wstring label = TriageKindLabel(card);
+        if (label == Tr(L"ハング", L"Hang", L"Bloqueo")) key = ListRowKey::TriageHang;
+        else if (label == Tr(L"タイムアウト", L"Timeout", L"Tiempo agotado")) key = ListRowKey::TriageTimeout;
+        else if (label == Tr(L"失敗", L"Failure", L"Fallo")) key = ListRowKey::TriageFailure;
+        else return false;
+        return true;
+    }
+    if (kind == "bt_escalation_failure") key = ListRowKey::TriageEscalation;
+    else if (kind == "process_failure") key = ListRowKey::TriageProcessFailure;
+    else if (kind == "timing_divergence") key = ListRowKey::TriageTimingDivergence;
+    else if (kind == "resource_wait") key = ListRowKey::TriageResourceWait;
+    else return false;
+    return true;
 }
 
 static std::wstring TriageCandidateLabel(const nlohmann::json& card, const std::string& candidateId) {
@@ -23810,18 +23934,11 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         if (GetListRowBgOverride(ListRowKey::ProcRunning, custom)) cd->clrTextBk = custom;
                         else cd->clrTextBk = MutedRowColor(g_theme.rowRunning);
                     } else {
-                        const std::wstring kind = TriageKindLabel(card);
-                        if (kind == Tr(L"タイムアウト", L"Timeout", L"Tiempo agotado") ||
-                            kind == Tr(L"ハング", L"Hang", L"Bloqueo")) {
-                            COLORREF custom = 0;
-                            if (GetListRowBgOverride(ListRowKey::ProcTimeout, custom)) cd->clrTextBk = custom;
-                            else cd->clrTextBk = MutedRowColor(g_theme.rowIdle);
-                        } else if (kind == Tr(L"失敗", L"Failure", L"Fallo") ||
-                                   kind == Tr(L"エスカレーション失敗", L"Escalation failure", L"Fallo de escalación")) {
-                            COLORREF custom = 0;
-                            if (GetListRowBgOverride(ListRowKey::ProcFailed, custom)) cd->clrTextBk = custom;
-                            else cd->clrTextBk = MutedRowColor(g_theme.rowFailed);
-                        }
+                        // Other cards are colored by their kind (set on the triage tab).
+                        ListRowKey kindKey = ListRowKey::TriageHang;
+                        COLORREF custom = 0;
+                        if (TriageRowKeyFor(card, kindKey) && GetListRowBgOverride(kindKey, custom))
+                            cd->clrTextBk = custom;
                     }
                 }
                 return CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
