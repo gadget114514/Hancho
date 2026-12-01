@@ -1656,11 +1656,18 @@ static std::map<int, nlohmann::json> g_procCache;
 static uint64_t g_procRevSeen = 0;
 
 static std::vector<ProcessSnapshot> FetchProcessSnapshotsIpc(DashboardState* st) {
-    std::lock_guard<std::mutex> lock(g_procCacheMutex);
-    nlohmann::json req = {{"action", "list"}, {"full", true}};
-    if (g_procRevSeen > 0 && !g_procCache.empty()) req["since_revision"] = g_procRevSeen;
-    nlohmann::json resp;
-    if (GuiIpcCall(st, req, resp) && resp.value("ok", false)) {
+    // The cache lock covers only cache access; the pipe call runs without it.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        nlohmann::json req = {{"action", "list"}, {"full", true}};
+        {
+            std::lock_guard<std::mutex> lock(g_procCacheMutex);
+            if (attempt == 0 && g_procRevSeen > 0 && !g_procCache.empty()) req["since_revision"] = g_procRevSeen;
+            else { g_procRevSeen = 0; g_procCache.clear(); }
+        }
+        nlohmann::json resp;
+        if (!GuiIpcCall(st, req, resp) || !resp.value("ok", false)) break;
+
+        std::lock_guard<std::mutex> lock(g_procCacheMutex);
         bool applied = false;
         if (resp.value("delta", false) && resp.contains("changed") && resp["changed"].is_array()) {
             bool complete = true;
@@ -1695,7 +1702,7 @@ static std::vector<ProcessSnapshot> FetchProcessSnapshotsIpc(DashboardState* st)
             }
             return list;
         }
-        // A delta that does not match the cache: forget it and ask for the full list next time.
+        // A delta that does not match the cache: forget it and retry once with the full list.
         g_procRevSeen = 0;
         g_procCache.clear();
     }
@@ -2898,14 +2905,15 @@ static COLORREF JobKindBaseColor(const std::string& kind, bool& isCustom) {
 // the tint depends on the theme's colors.
 static COLORREF ComputeRowDefault(int k) {
     switch (static_cast<ListRowKey>(k)) {
-        case ListRowKey::ProcRunning:  return g_theme.rowRunning;
+        // Running and failed rows keep the muted tint the lists used before the keys were seeded.
+        case ListRowKey::ProcRunning:  return MutedRowColor(g_theme.rowRunning);
         case ListRowKey::ProcIdle:     return g_theme.rowIdle;
         case ListRowKey::ProcCompleted: return g_theme.rowCompleted;
         case ListRowKey::ProcFailed:
         case ListRowKey::ProcKilled:
         case ListRowKey::ProcTimeout:
         case ListRowKey::ProcIdleTimeout:
-        case ListRowKey::ProcStartupTimeout: return g_theme.rowFailed;
+        case ListRowKey::ProcStartupTimeout: return MutedRowColor(g_theme.rowFailed);
         case ListRowKey::TaskHeading: return BlendColor(g_theme.panel, g_theme.accent, 0.08f);
         // Same tints the triage list used before the per-kind keys existed.
         // Saturation raised by 10% so the kinds are easier to tell apart.
@@ -16335,6 +16343,7 @@ struct SettingsDlgState {
       HWND btnListBg[kListRowKeyCount] = {};
       HWND btnSat[kRowSatKindCount] = {};
       HWND editSat[kRowSatKindCount] = {};
+      HWND lblSatPct[kRowSatKindCount] = {};
       HWND colorSample = nullptr;
       HWND btnListBgReset = nullptr;
       HWND chkEndBlink = nullptr;
@@ -19566,14 +19575,14 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             static const int kSatIds[kRowSatKindCount] = {IDC_SET_SAT_TASK, IDC_SET_SAT_DIRECTION, IDC_SET_SAT_JOB};
             static const int kSatEditIds[kRowSatKindCount] = {IDC_SET_SAT_EDIT_TASK, IDC_SET_SAT_EDIT_DIRECTION, IDC_SET_SAT_EDIT_JOB};
             for (int s = 0; s < kRowSatKindCount; ++s) {
-                const int x = 18 + s * 210;
+                const int x = 18 + s * 236;
                 ds->btnSat[s] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                     x, 298, 150, 28, hwnd, (HMENU)(INT_PTR)kSatIds[s], hInst, nullptr);
                 ds->editSat[s] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
                     x + 156, 298, 52, 24, hwnd, (HMENU)(INT_PTR)kSatEditIds[s], hInst, nullptr);
                 SendMessageW(ds->editSat[s], WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
-                CreateWindowExW(0, L"STATIC", L"%", WS_CHILD | WS_VISIBLE,
+                ds->lblSatPct[s] = CreateWindowExW(0, L"STATIC", L"%", WS_CHILD | WS_VISIBLE,
                     x + 212, 302, 16, 20, hwnd, nullptr, hInst, nullptr);
             }
             ds->btnListBgReset = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -19602,7 +19611,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 }
                 // Lower half of the 色詳細 tab: state x saturation sample grid.
                 ds->colorSample = CreateWindowExW(WS_EX_CLIENTEDGE, L"HanchoColorSampleWnd", L"",
-                    WS_CHILD | WS_VISIBLE, 18, 430, 840, 340, hwnd, nullptr, hInst, nullptr);
+                    WS_CHILD | WS_VISIBLE, 18, 430, 840, 384, hwnd, nullptr, hInst, nullptr);
             }
 
             ds->chkEndBlink = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
@@ -20356,6 +20365,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 colors.insert(colors.end(), ds->btnListBg, ds->btnListBg + kTriageKeyFirst);
                 colors.insert(colors.end(), ds->btnSat, ds->btnSat + kRowSatKindCount);
                 colors.insert(colors.end(), ds->editSat, ds->editSat + kRowSatKindCount);
+                colors.insert(colors.end(), ds->lblSatPct, ds->lblSatPct + kRowSatKindCount);
                 colors.push_back(ds->colorSample);
                 behavior.insert(behavior.end(), {
                     ds->hwndSoundLabel, ds->chkSound, ds->editSound, ds->btnBrowseSound, ds->btnTestSound,
@@ -23924,21 +23934,24 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     const std::string lifecycle = card.value("lifecycle", std::string());
                     if (lifecycle == "done") {
                         cd->clrText = g_theme.muted; cd->clrTextBk = MutedRowColor(g_theme.panel);
-                    } else if (lifecycle == "pending" || lifecycle == "follow_up") {
-                        COLORREF custom = 0;
-                        if (GetListRowBgOverride(ListRowKey::ProcFailed, custom)) cd->clrTextBk = custom;
-                        else cd->clrTextBk = MutedRowColor(g_theme.rowFailed);
-                    } else if (lifecycle == "handling" || lifecycle == "running" ||
-                               lifecycle == "waiting_branch" || lifecycle == "waiting_next") {
-                        COLORREF custom = 0;
-                        if (GetListRowBgOverride(ListRowKey::ProcRunning, custom)) cd->clrTextBk = custom;
-                        else cd->clrTextBk = MutedRowColor(g_theme.rowRunning);
                     } else {
-                        // Other cards are colored by their kind (set on the triage tab).
+                        // Cards with a triage kind are colored by that kind (set on the triage tab).
+                        // Only cards without a kind fall back to the lifecycle colors.
                         ListRowKey kindKey = ListRowKey::TriageHang;
                         COLORREF custom = 0;
-                        if (TriageRowKeyFor(card, kindKey) && GetListRowBgOverride(kindKey, custom))
+                        if (TriageRowKeyFor(card, kindKey) && GetListRowBgOverride(kindKey, custom)) {
                             cd->clrTextBk = custom;
+                            cd->clrText = ListRowTextFor(custom);
+                        } else if (lifecycle == "pending" || lifecycle == "follow_up") {
+                            if (GetListRowBgOverride(ListRowKey::ProcFailed, custom)) cd->clrTextBk = custom;
+                            else cd->clrTextBk = MutedRowColor(g_theme.rowFailed);
+                            cd->clrText = ListRowTextFor(cd->clrTextBk);
+                        } else if (lifecycle == "handling" || lifecycle == "running" ||
+                                   lifecycle == "waiting_branch" || lifecycle == "waiting_next") {
+                            if (GetListRowBgOverride(ListRowKey::ProcRunning, custom)) cd->clrTextBk = custom;
+                            else cd->clrTextBk = MutedRowColor(g_theme.rowRunning);
+                            cd->clrText = ListRowTextFor(cd->clrTextBk);
+                        }
                     }
                 }
                 return CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
