@@ -33,6 +33,7 @@
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <commdlg.h>
+#include <shobjidl.h>
 #include "screenshot.h"
 #include <mmsystem.h>
 #include <map>
@@ -809,6 +810,7 @@ enum ControlId {
     IDC_SET_SHOW_PROCESS_KPI = 6126,
     IDC_SET_SHOW_TASK_KPI = 6127,
     IDC_SET_SHOW_JOB_KPI = 6128,
+    IDC_SET_DATA_DIR_CHANGE = 6129,
     IDC_SET_TERM_LOCAL = 6071,
     IDC_SET_TERM_REMOTE = 6072,
     IDC_SET_TERM_TOKEN = 6076,
@@ -830,7 +832,8 @@ IDM_TRAY_IPC_LOG = 4010,  // debug: core traffic log dialog
     IDM_TRAY_MEMORY = 4006,
     IDM_TRAY_QUIT = 4007,
     IDM_TRAY_SNAPSHOT = 4008,
-    IDM_TRAY_CHAT = 4009
+    IDM_TRAY_CHAT = 4009,
+    IDM_TRAY_SWITCH_DATA_DIR = 4011
 };
 
 enum class ShellType {
@@ -16089,6 +16092,146 @@ static void SaveDashboardSnapshotWithFeedback(DashboardState* st) {
         gui_platform::MessageBoxType::Info);
 }
 
+static void CloseDashboardOnly(DashboardState* st) {
+    if (!st) return;
+    // When a dashboard is attached to a --headless core (it runs in the same
+    // process as the core host window), "Exit" only closes the dashboard.
+    // The core and its jobs keep running and can be reattached later with
+    // `Hancho.exe gui`. `Hancho.exe quit` stops the core itself.
+    bool attachedHeadless = false;
+    for (HWND w = FindWindowW(L"HanchoCoreHostWnd", nullptr); w;
+         w = FindWindowExW(nullptr, w, L"HanchoCoreHostWnd", nullptr)) {
+        DWORD ownerPid = 0;
+        GetWindowThreadProcessId(w, &ownerPid);
+        if (ownerPid == GetCurrentProcessId()) {
+            attachedHeadless = true;
+            break;
+        }
+    }
+    if (attachedHeadless) {
+        HideToTray(st);
+        return;
+    }
+    st->allowExit = true;
+    DestroyWindow(st->hwndMain);
+}
+
+static bool PickFolderDialog(HWND owner, const std::wstring& initialDir, std::wstring& outPath) {
+    outPath.clear();
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool didInit = SUCCEEDED(hrInit);
+
+    bool picked = false;
+    IFileOpenDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&dlg))) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->GetOptions(&opts))) {
+            dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        dlg->SetTitle(Tr(L"データフォルダを選択 (--data-dir)",
+                         L"Select Data Folder (--data-dir)",
+                         L"Seleccionar carpeta de datos (--data-dir)"));
+        if (!initialDir.empty()) {
+            IShellItem* initItem = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(initialDir.c_str(), nullptr,
+                                                     IID_PPV_ARGS(&initItem))) && initItem) {
+                dlg->SetFolder(initItem);
+                initItem->Release();
+            }
+        }
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    outPath = path;
+                    CoTaskMemFree(path);
+                    picked = !outPath.empty();
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    }
+
+    if (didInit) CoUninitialize();
+    return picked;
+}
+
+static bool SwitchDataDirectoryFromGui(DashboardState* st, HWND owner) {
+    if (!st) return false;
+    const std::wstring currentDir = ResolveAbsolutePathWide(GetEffectiveDataDirectoryWide());
+    std::wstring pickedDir;
+    if (!PickFolderDialog(owner ? owner : st->hwndMain, currentDir, pickedDir)) return false;
+
+    std::wstring targetDir = ResolveAbsolutePathWide(pickedDir);
+    while (targetDir.size() > 3 && (targetDir.back() == L'\\' || targetDir.back() == L'/')) {
+        targetDir.pop_back();
+    }
+    if (WideEqualsIgnoreCase(targetDir, currentDir)) {
+        MessageBoxW(owner ? owner : st->hwndMain,
+                    Tr(L"現在開いているデータフォルダと同じです。",
+                       L"That is already the active data folder.",
+                       L"Esa ya es la carpeta de datos activa."),
+                    Tr(L"データフォルダ", L"Data Folder", L"Carpeta de datos"),
+                    MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+
+    const int choice = MessageBoxW(
+        owner ? owner : st->hwndMain,
+        Tr(L"新しいデータフォルダで Hancho を開きます。\n\n"
+           L"「はい」: 新しいフォルダを開き、現在のダッシュボードを閉じます。\n"
+           L"「いいえ」: 現在のダッシュボードも開いたまま別ウィンドウで開きます。",
+           L"Open Hancho with the selected data folder?\n\n"
+           L"Yes: open the new folder and close this dashboard.\n"
+           L"No: keep this dashboard open and launch a second window.",
+           L"¿Abrir Hancho con la carpeta de datos seleccionada?\n\n"
+           L"Sí: abrir la nueva carpeta y cerrar este panel.\n"
+           L"No: mantener este panel abierto y abrir otra ventana."),
+        Tr(L"データフォルダの変更", L"Switch Data Folder", L"Cambiar carpeta de datos"),
+        MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (choice == IDCANCEL) return false;
+
+    wchar_t exeBuf[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    std::wstring exeDir(exeBuf);
+    const size_t slash = exeDir.find_last_of(L"\\/");
+    exeDir = (slash != std::wstring::npos) ? exeDir.substr(0, slash) : L".";
+    std::wstring hanchoExe = PathJoinWide(exeDir, L"Hancho.exe");
+    if (!PathExistsWide(hanchoExe)) hanchoExe = exeBuf;
+
+    std::wstring quotedDir = targetDir;
+    if (quotedDir.size() == 3 && quotedDir[1] == L':' && quotedDir[2] == L'\\') {
+        quotedDir += L'.';
+    }
+    std::wstring cmdLine = L"\"" + hanchoExe + L"\" --data-dir \"" + quotedDir + L"\"";
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(hanchoExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                        DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+        MessageBoxW(owner ? owner : st->hwndMain,
+                    Tr(L"Hancho.exe の起動に失敗しました。",
+                       L"Failed to launch Hancho.exe.",
+                       L"No se pudo iniciar Hancho.exe."),
+                    Tr(L"エラー", L"Error", L"Error"), MB_OK | MB_ICONERROR);
+        return false;
+    }
+    if (pi.hThread) CloseHandle(pi.hThread);
+    if (pi.hProcess) CloseHandle(pi.hProcess);
+
+    if (choice == IDYES) {
+        if (owner && owner != st->hwndMain) DestroyWindow(owner);
+        CloseDashboardOnly(st);
+    }
+    return true;
+}
+
 static void ShowTrayContextMenu(DashboardState* st) {
     if (!st || !st->hwndMain) return;
     POINT pt = {};
@@ -16102,6 +16245,7 @@ static void ShowTrayContextMenu(DashboardState* st) {
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_CHAT, Tr(L"チャットを開く", L"Open Chat", L"Abrir chat"));
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_USAGE, Tr(L"トークン使用量グラフ", L"Token Usage Graph", L"Gráfico de uso de tokens"));
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_MEMORY, Tr(L"メモリ一覧...", L"Memory List...", L"Lista de memoria..."));
+    AppendMenuW(hMenu, MF_STRING, IDM_TRAY_SWITCH_DATA_DIR, Tr(L"データフォルダを変更...", L"Switch Data Folder...", L"Cambiar carpeta de datos..."));
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_SNAPSHOT, Tr(L"スクリーンショットを保存", L"Save Screenshot", L"Guardar captura"));
     AppendMenuW(hMenu, MF_STRING, IDM_TRAY_IPC_LOG, Tr(L"通信ログ（デバッグ）", L"Core traffic log (debug)", L"Registro de tráfico (depuración)"));
     if (IsWindowVisible(st->hwndMain)) {
@@ -16145,31 +16289,14 @@ static void ShowTrayContextMenu(DashboardState* st) {
     } else if (cmd == IDM_TRAY_MEMORY) {
         RestoreFromTray(st);
         ShowMemoryListDialog(st);
+    } else if (cmd == IDM_TRAY_SWITCH_DATA_DIR) {
+        SwitchDataDirectoryFromGui(st, st->hwndMain);
     } else if (cmd == IDM_TRAY_IPC_LOG) {
         ShowIpcLogDialog(st);
     } else if (cmd == IDM_TRAY_HIDE) {
         HideToTray(st);
     } else if (cmd == IDM_TRAY_EXIT) {
-        // When a dashboard is attached to a --headless core (it runs in the same
-        // process as the core host window), "Exit" only closes the dashboard.
-        // The core and its jobs keep running and can be reattached later with
-        // `Hancho.exe gui`. `Hancho.exe quit` stops the core itself.
-        bool attachedHeadless = false;
-        for (HWND w = FindWindowW(L"HanchoCoreHostWnd", nullptr); w;
-             w = FindWindowExW(nullptr, w, L"HanchoCoreHostWnd", nullptr)) {
-            DWORD ownerPid = 0;
-            GetWindowThreadProcessId(w, &ownerPid);
-            if (ownerPid == GetCurrentProcessId()) {
-                attachedHeadless = true;
-                break;
-            }
-        }
-        if (attachedHeadless) {
-            HideToTray(st);
-            return;
-        }
-        st->allowExit = true;
-        DestroyWindow(st->hwndMain);
+        CloseDashboardOnly(st);
     } else if (cmd == IDM_TRAY_QUIT) {
         const std::wstring title = Tr(L"Hancho を完全終了", L"Quit Hancho", L"Salir de Hancho");
         const std::wstring message = Tr(
@@ -16326,6 +16453,9 @@ struct SettingsDlgState {
     HWND btnShell = nullptr;
     HWND btnReset = nullptr;
     HWND btnClear = nullptr;
+    HWND lblDataDir = nullptr;
+    HWND editDataDir = nullptr;
+    HWND btnDataDirChange = nullptr;
     HWND btnClose = nullptr;
     HWND hwndSoundLabel = nullptr;
     HWND chkSound = nullptr;
@@ -18874,6 +19004,18 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
     SetWindowTextW(ds->btnShell, Tr(L"シェル構成...", L"Shell Config...", L"Configurar shell..."));
     SetWindowTextW(ds->btnReset, Tr(L"プロセスIDをリセット", L"Reset Process IDs", L"Restablecer IDs"));
     SetWindowTextW(ds->btnClear, Tr(L"終了履歴を消去", L"Clear Ended", L"Limpiar finalizados"));
+    if (ds->lblDataDir) {
+        SetWindowTextW(ds->lblDataDir, Tr(
+            L"データフォルダ (--data-dir):",
+            L"Data folder (--data-dir):",
+            L"Carpeta de datos (--data-dir):"));
+    }
+    if (ds->btnDataDirChange) {
+        SetWindowTextW(ds->btnDataDirChange, Tr(
+            L"フォルダを変更...",
+            L"Switch Folder...",
+            L"Cambiar carpeta..."));
+    }
     SetWindowTextW(ds->chkHideEnded, Tr(L"終了履歴を非表示", L"Hide ended processes", L"Ocultar finalizados"));
     SetWindowTextW(ds->chkUsageGraph, Tr(L"Usageグラフを provider/model 積み上げ表示", L"Usage graph: stack by provider/model", L"Gráfico de uso: apilar por proveedor/modelo"));
     SetWindowTextW(ds->chkRestoreUsageGraph, Tr(L"終了後もUsageグラフを復元する", L"Restore usage graph after exit", L"Restaurar gráfico de uso tras salir"));
@@ -19434,6 +19576,16 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ds->hwndPowerPrivilege = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
                 18, 92, 700, 48, hwnd, nullptr, hInst, nullptr);
 
+            ds->lblDataDir = CreateWindowExW(0, L"STATIC", L"", WS_CHILD,
+                18, 154, 400, 20, hwnd, nullptr, hInst, nullptr);
+            SendMessageW(ds->lblDataDir, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
+            ds->editDataDir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT",
+                GetEffectiveDataDirectoryWide().c_str(),
+                WS_CHILD | ES_AUTOHSCROLL | ES_READONLY,
+                18, 178, 520, 26, hwnd, nullptr, hInst, nullptr);
+            ds->btnDataDirChange = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | BS_OWNERDRAW,
+                546, 178, 150, 26, hwnd, (HMENU)IDC_SET_DATA_DIR_CHANGE, hInst, nullptr);
+
             ds->hwndSoundLabel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
                 18, 48, 300, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->hwndSoundLabel, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
@@ -19982,6 +20134,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 Tr(L"終了済みプロセスの履歴を一覧から消去します。\n確認ダイアログが表示され、実行中のプロセスは残ります。",
                    L"Clears finished processes from the list.\nA confirmation appears; running processes stay.",
                    L"Borra del historial los procesos terminados.\nAparece una confirmación; los procesos activos permanecen."));
+            helpId(IDC_SET_DATA_DIR_CHANGE,
+                Tr(L"別のデータフォルダ (--data-dir) を選んで Hancho を開きます。\n現在のダッシュボードを閉じるか別ウィンドウで開くか選べます。",
+                   L"Choose another data folder (--data-dir) and open Hancho with it.\nYou can close this dashboard or open a second window.",
+                   L"Elige otra carpeta de datos (--data-dir) y abre Hancho con ella.\nPuedes cerrar este panel o abrir otra ventana."));
             helpId(IDCANCEL,
                 Tr(L"設定を保存してダイアログを閉じます。\n変更内容は次回起動時にも引き継がれます。",
                    L"Saves the settings and closes the dialog.\nChanges persist across restarts.",
@@ -20193,7 +20349,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                              ds->btnMidnight, ds->btnEmber, ds->btnBerry, ds->btnCrimson, ds->btnForest, ds->btnMist,
                              ds->btnPastelBlue, ds->btnPastelOrange, ds->btnPastelPink, ds->btnPastelRed, ds->btnPastelGreen,
                              ds->btnDeepPurple, ds->btnPastelPurple, ds->btnDeepYellow, ds->btnPastelYellow,
-                             ds->btnShell, ds->btnReset, ds->btnClear, ds->btnClose, ds->chkSound, ds->editSound,
+                             ds->btnShell, ds->btnReset, ds->btnClear, ds->editDataDir, ds->btnDataDirChange, ds->btnClose, ds->chkSound, ds->editSound,
                              ds->btnBrowseSound, ds->btnTestSound, ds->chkHideEnded, ds->chkUsageGraph, ds->chkRestoreUsageGraph,
                              ds->chkResourceLocks, ds->chkActivityStyle, ds->chkShowHiddenTasks, ds->lblEventRetention, ds->editEventRetention,
                              ds->lblRefreshInterval, ds->editRefreshInterval,
@@ -20427,7 +20583,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 triage.push_back(ds->lblTriageColor);
                 triage.insert(triage.end(), ds->btnListBg + kTriageKeyFirst, ds->btnListBg + kListRowKeyCount);
                 maintenance.insert(maintenance.end(), { ds->btnShell, ds->btnReset, ds->btnClear,
-                                                         ds->hwndPowerPrivilege });
+                                                         ds->hwndPowerPrivilege,
+                                                         ds->lblDataDir, ds->editDataDir, ds->btnDataDirChange });
                 webui.insert(webui.end(), {
                     ds->lblWebUiTitle, ds->chkWebUi, ds->lblWebUiScope, ds->cmbWebUiScope,
                     ds->lblWebUiAllowedHosts, ds->editWebUiAllowedHosts,
@@ -20986,6 +21143,12 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 if (ds && ds->dash) {
                     ClearFinishedIpc(ds->dash);
                     RefreshDashboardData(ds->dash);
+                }
+                return 0;
+            }
+            if (id == IDC_SET_DATA_DIR_CHANGE) {
+                if (ds && ds->dash) {
+                    SwitchDataDirectoryFromGui(ds->dash, hwnd);
                 }
                 return 0;
             } else if (id == IDC_SET_KPI_SAT && HIWORD(wParam) == CBN_SELCHANGE) {

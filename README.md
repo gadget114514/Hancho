@@ -174,6 +174,7 @@ The application icons are modeled on the character "Telephone Cat" (電話猫, D
 ## Release Notes
 
 ### v0.10.10
+- **Switch data folder**: you can now pick another `--data-dir` from the tray menu or Settings → Maintenance to open Hancho with that folder (closing the current dashboard or opening a second window).
 - **Failure diagnosis**: a failed attempt's exit code and report status (`Status:` line) are shown in the CLI, dashboard and WebUI, including negative Windows crash codes.
 - **Stale reports**: an old report file left by a previous attempt is no longer read as this attempt's status; path resolution and remote-job handling now follow the success check.
 - **Superseded directions**: a direction replaced by a retry consistently shows "Continued" in the dashboard, TUI and WebUI.
