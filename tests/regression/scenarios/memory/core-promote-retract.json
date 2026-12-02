@@ -1,0 +1,43 @@
+{
+  "id": "memory.core-promote-retract",
+  "description": "Seed an L2 note and verify core IPC memory_get, memory_promote, and memory_retract.",
+  "covers": {
+    "core": ["memory_get", "memory_promote", "memory_retract"]
+  },
+  "layers": ["core"],
+  "setup": {
+    "demo": true,
+    "now": "2026-11-21 15:00:00",
+    "files": {
+      "memory/notes.jsonl": {
+        "schema": "hancho.memory.note/1",
+        "id": "note_regress_seed_1",
+        "text": "Seeded L2 note for core regression test.",
+        "tags": ["regression"],
+        "scope": "project",
+        "author": {"type": "human"},
+        "status": "active",
+        "supersedes": null,
+        "expiresAt": null,
+        "createdAt": "2026-11-21 15:00:00",
+        "textHash": "seed_regress_1"
+      }
+    }
+  },
+  "vars": {
+    "memory_id": "note_regress_seed_1",
+    "note_id": "note_regress_seed_1",
+    "retract_reason": "core regression retract"
+  },
+  "operations": [
+    {"op": "memory.get", "expect": "ok", "keep": true},
+    {"op": "memory.approve", "expect": "ok", "keep": true},
+    {"op": "memory.retract", "expect": "ok", "keep": true},
+    {"op": "memory.get", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": [
+    "rev", "process_id", "pid", "host_session", "session",
+    "createdAt", "updatedAt", "approvedAt", "retractedAt", "sourceLine"
+  ]
+}

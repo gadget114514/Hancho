@@ -1,0 +1,56 @@
+{
+  "id": "memory.note-lifecycle",
+  "description": "Run a job, append an L2 note citing the run, get it, approve (promote) it to L3, retract it, then get it again.",
+  "covers": {
+    "cli": ["memory note", "memory get", "memory approve", "memory retract"],
+    "mcp": ["memory_note", "memory_get", "memory_approve", "memory_retract"]
+  },
+  "layers": ["cli", "mcp-claude", "mcp-opencode"],
+  "setup": {
+    "demo": true,
+    "now": "2026-11-21 15:00:00",
+    "files": {
+      "config.json": {
+        "memory": {
+          "l3Promoters": ["hancho-regression"]
+        }
+      }
+    }
+  },
+  "vars": {
+    "queue": "regress",
+    "triage": false,
+    "id": "regress-mem-note-a",
+    "memory_query": "regress-mem-note-a",
+    "note_text": "Keep memory regression notes deterministic.",
+    "note_scope": "project",
+    "note_tag": "regression",
+    "retract_reason": "obsolete regression note",
+    "timeout_ms": 60000,
+    "jobs": [
+      {
+        "id": "regress-mem-note-a",
+        "summary": "memory note lifecycle job",
+        "command": "{dummy} --scenario usage --seed 1",
+        "cwd": "{data}",
+        "timeoutSec": 60,
+        "maxAttempts": 1
+      }
+    ]
+  },
+  "operations": [
+    {"op": "taskqueue.add", "expect": "ok", "keep": false},
+    {"op": "taskqueue.wait", "expect": "ok", "keep": false},
+    {"op": "memory.search", "expect": "ok", "keep": false, "capture": {"source_id": "results.0.id"}},
+    {"op": "memory.note", "expect": "ok", "keep": true, "capture": {"note_id": "id", "memory_id": "id"}},
+    {"op": "memory.get", "expect": "ok", "keep": true},
+    {"op": "memory.approve", "expect": "ok", "keep": true},
+    {"op": "memory.retract", "expect": "ok", "keep": true},
+    {"op": "memory.get", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": [
+    "rev", "process_id", "pid", "host_session", "session",
+    "createdAt", "updatedAt", "approvedAt", "retractedAt", "sourceLine"
+  ]
+}

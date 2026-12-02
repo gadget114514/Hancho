@@ -1,0 +1,43 @@
+{
+  "document": {
+    "attempt": 1,
+    "commands": [
+      "<dummy> --scenario usage --seed 1"
+    ],
+    "cwd": "<data>",
+    "end": "2026-11-21 15:00:00",
+    "errors": [
+      "{\"duration_api_ms\": <n>, \"is_error\": false, \"num_turns\": <n>, \"result\": \"demo run complete\", \"subtype\": \"success\", \"total_cost_usd\": <n>.<n>, \"type\": \"result\", \"usage\": {\"cache_creation_input_tokens\": <n>, \"cache_read_input_tokens\": <n>, \"input_tokens\": <n>, \"output_tokens\": <n>}}"
+    ],
+    "exitCode": 0,
+    "filesEdited": [],
+    "filesRead": [],
+    "goal": "memory regression job a",
+    "id": "rr_regress-mem-a_1",
+    "jobId": "regress-mem-a",
+    "jobName": "regress-mem-a",
+    "origin": {
+      "client": "hancho-cli-cli",
+      "cwd": "<cwd>"
+    },
+    "outcome": "success",
+    "schema": "hancho.memory.run/1",
+    "sources": {
+      "logFile": "regress-mem-a.1.log"
+    },
+    "start": "2026-11-21 15:00:00",
+    "taskqueue": "regress",
+    "timeoutSec": 60
+  },
+  "id": "rr_regress-mem-a_1",
+  "kind": "run",
+  "ok": true,
+  "source": {
+    "file": "memory/records/2026-11.jsonl",
+    "line": 3
+  },
+  "sources": {
+    "logFile": "regress-mem-a.1.log"
+  },
+  "status": "active"
+}

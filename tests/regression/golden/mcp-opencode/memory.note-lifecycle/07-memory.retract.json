@@ -1,0 +1,13 @@
+{
+  "content": [
+    {
+      "json": {
+        "id": "nt_<ts>_1",
+        "ok": true,
+        "path": "memory/notes.jsonl",
+        "retractedBy": "mcp:agent",
+        "status": "retracted"
+      }
+    }
+  ]
+}

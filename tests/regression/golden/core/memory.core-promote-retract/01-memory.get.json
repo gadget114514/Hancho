@@ -1,0 +1,27 @@
+{
+  "document": {
+    "author": {
+      "type": "human"
+    },
+    "expiresAt": null,
+    "id": "note_regress_seed_1",
+    "schema": "hancho.memory.note/1",
+    "scope": "project",
+    "status": "active",
+    "supersedes": null,
+    "tags": [
+      "regression"
+    ],
+    "text": "Seeded L2 note for core regression test.",
+    "textHash": "seed_regress_1"
+  },
+  "id": "note_regress_seed_1",
+  "kind": "note",
+  "ok": true,
+  "source": {
+    "file": "memory/notes.jsonl",
+    "line": 1
+  },
+  "sources": null,
+  "status": "active"
+}

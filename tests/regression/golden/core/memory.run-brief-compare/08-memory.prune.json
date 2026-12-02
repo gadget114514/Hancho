@@ -1,0 +1,13 @@
+{
+  "bytesFreed": 0,
+  "dryRun": true,
+  "exceeded": false,
+  "limitBytes": 0,
+  "nearLimit": false,
+  "ok": true,
+  "prunedFiles": [],
+  "prunedMonths": [],
+  "retentionDays": 90,
+  "totalBytesAfter": 7237,
+  "totalBytesBefore": 7237
+}

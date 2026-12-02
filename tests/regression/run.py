@@ -200,6 +200,8 @@ VOLATILE_TEXT = [
     (re.compile(r"(#)\d+(\s*\[)"), r"\1<n>\2"),
     (re.compile(r"\(\d+(\.\d+)?s\)"), "(<t>s)"),
     (re.compile(r"(Uptime\s*:\s*)\S+"), r"\1<t>"),
+    # Memory note/knowledge ids embed wall-clock timestamps (nt_YYYYMMDD_HHMMSS_N, kn_...).
+    (re.compile(r"\b(nt|kn)_\d{8}_\d{6}_(\d+)\b"), r"\1_<ts>_\2"),
 ]
 
 
@@ -537,8 +539,11 @@ def run_scenario_layer(scenario, layer_name, bin_dir):
     variables.update(base)
     for file_name, content in scenario.get("setup", {}).get("files", {}).items():
         # Written before the core starts, so the core reads these as its own config.
-        (data / file_name).write_text(json.dumps(substitute(content, base), indent=2, ensure_ascii=False) + "\n",
-                                      encoding="utf-8", newline="\n")
+        target = data / file_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        indent = None if file_name.endswith(".jsonl") else 2
+        target.write_text(json.dumps(substitute(content, base), indent=indent, ensure_ascii=False) + "\n",
+                          encoding="utf-8", newline="\n")
     replacements = path_replacements(ctx)
     ok = False
     core = Core(bin_dir, data, now)

@@ -1,0 +1,13 @@
+{
+  "content": [
+    {
+      "json": {
+        "approvedBy": "worker:hancho-regression",
+        "id": "kn_<ts>_1",
+        "noteId": "nt_<ts>_1",
+        "ok": true,
+        "path": "memory/knowledge.jsonl"
+      }
+    }
+  ]
+}

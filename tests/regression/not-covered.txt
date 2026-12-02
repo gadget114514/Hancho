@@ -99,12 +99,7 @@ core/card_remove           future: direction remove
 core/card_run              future: direction run (execute a direction card as a BT job)
 
 # Memory extended operations
-core/memory_get            future: memory get by id; needs a seeded memory record
-core/memory_compare        future: memory compare/inject; requires a completed job run
-core/memory_inject_compare future: memory compare/inject
-core/memory_promote        future: memory promote (L2→L3); requires an L2 note
-core/memory_prune          future: memory prune; requires aged records
-core/memory_retract        future: memory retract by id; needs a seeded memory record
+core/memory_inject_compare out-of-scope: alias for memory_compare (covered by memory.run-brief-compare)
 
 # Task extended operations
 core/task_purge            future: task purge (older-than); requires aged tasks
@@ -231,13 +226,6 @@ mcp/direction_remove       future: direction remove
 mcp/direction_reopen       future: direction reopen
 mcp/direction_run          future: direction run (execute as BT job)
 mcp/direction_translate    future: direction translate (i18n)
-
-# Memory extended operations
-mcp/memory_approve         future: memory approve (L2→L3); requires an L2 note
-mcp/memory_brief           future: memory brief (context window summary); requires a completed job
-mcp/memory_get             future: memory get by id; needs a seeded memory record
-mcp/memory_note            future: memory note (append L2 note)
-mcp/memory_retract         future: memory retract; needs a seeded memory record
 
 # Task extended operations
 mcp/task_purge             future: task purge (older-than); requires aged tasks

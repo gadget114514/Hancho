@@ -1,0 +1,38 @@
+{
+  "content": [
+    {
+      "json": {
+        "count": 1,
+        "indexRebuilt": true,
+        "limit": 10,
+        "ok": true,
+        "query": "regress-mem-a",
+        "ranker": "builtin",
+        "results": [
+          {
+            "engine": "",
+            "failureClass": "",
+            "id": "rr_regress-mem-a_1",
+            "jobName": "regress-mem-a",
+            "kind": "run",
+            "model": "",
+            "outcome": "success",
+            "scope": "",
+            "score": 6.7041,
+            "source": {
+              "file": "memory/records/2026-11.jsonl",
+              "line": 3
+            },
+            "sources": {
+              "logFile": "regress-mem-a.1.log"
+            },
+            "status": "active",
+            "summary": "regress-mem-a: success - memory regression job a",
+            "taskqueue": "regress"
+          }
+        ],
+        "totalMatched": 1
+      }
+    }
+  ]
+}

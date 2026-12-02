@@ -225,6 +225,41 @@
     "cli": "not-applicable",
     "mcp": "not-applicable"
   },
+  "memory.get": {
+    "core": {"action": "memory_get", "args": {"id": "{memory_id}"}},
+    "cli": {"argv": ["memory", "get", "{memory_id}"]},
+    "mcp": {"tool": "memory_get", "args": {"id": "{memory_id}"}}
+  },
+  "memory.brief": {
+    "core": "not-applicable",
+    "cli": {"argv": ["memory", "brief", "--job-name", "{id}", "--taskqueue", "{queue}"]},
+    "mcp": {"tool": "memory_brief", "args": {"jobName": "{id}", "taskqueue": "{queue}"}}
+  },
+  "memory.note": {
+    "core": "not-applicable",
+    "cli": {"argv": ["memory", "note", "--text", "{note_text}", "--scope", "{note_scope}", "--tag", "{note_tag}", "--source", "{source_id}", "--author", "agent"]},
+    "mcp": {"tool": "memory_note", "args": {"text": "{note_text}", "scope": "{note_scope}", "tags": ["{note_tag}"], "sources": ["{source_id}"]}}
+  },
+  "memory.approve": {
+    "core": {"action": "memory_promote", "args": {"id": "{note_id}", "approved_by": "gui:human"}},
+    "cli": {"argv": ["memory", "approve", "{note_id}", "--by", "human"]},
+    "mcp": {"tool": "memory_approve", "args": {"id": "{note_id}"}}
+  },
+  "memory.retract": {
+    "core": {"action": "memory_retract", "args": {"id": "{note_id}", "reason": "{retract_reason}"}},
+    "cli": {"argv": ["memory", "retract", "{note_id}", "--reason", "{retract_reason}"]},
+    "mcp": {"tool": "memory_retract", "args": {"id": "{note_id}", "reason": "{retract_reason}"}}
+  },
+  "memory.compare": {
+    "core": {"action": "memory_compare", "args": {"job": "{id}", "taskqueue": "{queue}"}},
+    "cli": "not-applicable",
+    "mcp": "not-applicable"
+  },
+  "memory.prune": {
+    "core": {"action": "memory_prune", "args": {"dry_run": true, "retention_days": 90}},
+    "cli": {"argv": ["memory", "prune", "--dry-run", "--days", "90"]},
+    "mcp": "not-applicable"
+  },
   "usage.stats": {
     "core": {"action": "get_usage_daily", "args": {"since": "today"}},
     "cli": {"argv": ["usage", "stats", "--since", "today", "--json"]},

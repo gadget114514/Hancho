@@ -1,0 +1,64 @@
+{
+  "content": [
+    {
+      "json": {
+        "avgTokensPerRun": 0.0,
+        "byEngine": [],
+        "byJobName": [
+          {
+            "costUsd": 0.0,
+            "key": "demo-subtasks",
+            "runs": 1,
+            "successRate": 1.0,
+            "successes": 1,
+            "totalTokens": 0
+          },
+          {
+            "costUsd": 0.0,
+            "key": "demo-usage",
+            "runs": 1,
+            "successRate": 1.0,
+            "successes": 1,
+            "totalTokens": 0
+          },
+          {
+            "costUsd": 0.0,
+            "key": "regress-mem-a",
+            "runs": 1,
+            "successRate": 1.0,
+            "successes": 1,
+            "totalTokens": 0
+          }
+        ],
+        "byModel": [],
+        "costUsd": 0.0,
+        "counts": {
+          "knowledge": 0,
+          "note": 0,
+          "run": 3
+        },
+        "failures": [],
+        "indexRebuilt": false,
+        "limitBytes": 0,
+        "ok": true,
+        "runs": 3,
+        "since": "",
+        "storage": {
+          "exceeded": false,
+          "indexBytes": 4588,
+          "l1Bytes": 2814,
+          "l2Bytes": 0,
+          "l3Bytes": 0,
+          "limitBytes": 0,
+          "nearLimit": false,
+          "otherBytes": 0,
+          "totalBytes": 7402
+        },
+        "successRate": 1.0,
+        "successes": 3,
+        "totalBytes": 7402,
+        "totalTokens": 0
+      }
+    }
+  ]
+}

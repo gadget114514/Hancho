@@ -1,0 +1,33 @@
+{
+  "document": {
+    "attempt": "rr_regress-mem-note-a_1",
+    "author": {
+      "type": "agent"
+    },
+    "expiresAt": null,
+    "id": "nt_<ts>_1",
+    "schema": "hancho.memory.note/1",
+    "scope": "project",
+    "sources": [
+      "rr_regress-mem-note-a_1"
+    ],
+    "status": "active",
+    "supersedes": null,
+    "tags": [
+      "regression"
+    ],
+    "text": "Keep memory regression notes deterministic.",
+    "textHash": "fnv1a64:4514f9354e7a7bdd"
+  },
+  "id": "nt_<ts>_1",
+  "kind": "note",
+  "ok": true,
+  "source": {
+    "file": "memory/notes.jsonl",
+    "line": 1
+  },
+  "sources": [
+    "rr_regress-mem-note-a_1"
+  ],
+  "status": "active"
+}
