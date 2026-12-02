@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.9).
+Check the version with `hancho-cli.exe --version` (current: 0.10.10).
 
 ### Who is this for?
 
@@ -172,6 +172,13 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 The application icons are modeled on the character "Telephone Cat" (電話猫, Denwa Neko) by Kumamine. The face portion uses Kumamine's character "Telephone Cat".
 
 ## Release Notes
+
+### v0.10.10
+- **Failure diagnosis**: a failed attempt's exit code and report status (`Status:` line) are shown in the CLI, dashboard and WebUI, including negative Windows crash codes.
+- **Stale reports**: an old report file left by a previous attempt is no longer read as this attempt's status; path resolution and remote-job handling now follow the success check.
+- **Superseded directions**: a direction replaced by a retry consistently shows "Continued" in the dashboard, TUI and WebUI.
+- **ww-enqueue**: task dependencies now default to `on: success`.
+- **Docs**: a Mermaid diagram of the task / direction / job / attempt state lifecycle was added (`doc/task-lifecycle.txt`).
 
 ### v0.10.9
 - **Job list refresh**: while jobs run, the dashboard gets only the changed values (last line, agent thought/message, current tool, status) instead of the full process list every refresh. This cuts the traffic and CPU use during runs.

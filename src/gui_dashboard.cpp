@@ -4749,6 +4749,12 @@ static int64_t DiagInt(const nlohmann::json& j, const char* key, int64_t fallbac
     return (it != j.end() && it->is_number_integer()) ? it->get<int64_t>() : fallback;
 }
 
+static nlohmann::json DiagDetail(const nlohmann::json& failure) {
+    if (!failure.is_object()) return nlohmann::json::object();
+    auto it = failure.find("detail");
+    return (it != failure.end() && it->is_object()) ? *it : nlohmann::json::object();
+}
+
 static uint64_t DiagUInt(const nlohmann::json& j, const char* key, uint64_t fallback = 0) {
     if (!j.is_object()) return fallback;
     auto it = j.find(key);
@@ -4817,11 +4823,12 @@ static std::wstring WhyFailureText(const nlohmann::json& failure) {
     ss << Tr(L"分類: ", L"Class: ", L"Clase: ") << Utf8ToWide(failureClass);
     if (!confidence.empty()) ss << L" (" << Utf8ToWide(confidence) << L")";
     ss << L"\r\n";
-    const int64_t exitCode = DiagInt(failure, "exitCode", -1);
-    if (exitCode >= 0) {
-        ss << Tr(L"終了コード: ", L"Exit code: ", L"Código de salida: ") << exitCode << L"\r\n";
+    const nlohmann::json detail = DiagDetail(failure);
+    if (detail.contains("exitCode") && detail["exitCode"].is_number_integer()) {
+        ss << Tr(L"終了コード: ", L"Exit code: ", L"Código de salida: ")
+           << detail["exitCode"].get<int64_t>() << L"\r\n";
     }
-    const std::string reportStatus = DiagString(failure, "reportStatus");
+    const std::string reportStatus = DiagString(detail, "reportStatus");
     if (!reportStatus.empty()) {
         ss << Tr(L"レポートの状態: ", L"Report status: ", L"Estado del informe: ")
            << Utf8ToWide(reportStatus) << L"\r\n";
@@ -8960,7 +8967,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                     }
                     row.cells[8] = deps;
                 }
-                if (drow.directionState == "planned" && !drow.waitingFor.empty()) {
+                if (drow.supersededBy.empty() && drow.directionState == "planned" && !drow.waitingFor.empty()) {
                     std::wstring shortDeps;
                     const size_t maxDeps = 3;
                     const size_t shown = drow.waitingFor.size() < maxDeps ? drow.waitingFor.size() : maxDeps;
@@ -9071,7 +9078,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         std::string reportStatus;
         if (state == "failed") {
             failureClass = LastFailureClass(j);
-            reportStatus = DiagString(LastFailureOfJob(j), "reportStatus");
+            reportStatus = DiagString(DiagDetail(LastFailureOfJob(j)), "reportStatus");
             if (!failureClass.empty()) ++failureCounts[failureClass];
         }
         std::string kind = "other";

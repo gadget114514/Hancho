@@ -1968,6 +1968,28 @@ int main() {
                   ct4Detail["detail"].value("detail", std::string()).find("Failed to authenticate") !=
                       std::string::npos,
               "CT4 detail carries the engine error");
+
+        WriteFileAtomicWide(workDir + L"/ct9.md",
+                            "Status: BLOCKED\r\n<!-- hancho:report-complete -->\r\n");
+        nlohmann::json staleReportJob = {
+            {"id", "CT9"},
+            {"command", "cmd /c exit 0"},
+            {"summary", "CT9"},
+            {"timeoutSec", 30},
+            {"maxAttempts", 1},
+            {"cwd", workUtf8},
+            {"success", {{"exitCode", 0}, {"contentFile", "ct9.md"}, {"contentRegex", markerRegex}}}};
+        Check(JsonGetBool(tqm.TaskQueueAdd("ctq", nlohmann::json::array({staleReportJob}).dump(),
+                                           0, "", err), "ok", false),
+              "stale report job added: " + err);
+        Check(WaitForState(tqm, "CT9", "failed", 20000), "CT9 failed: report was not refreshed");
+        auto ct9Detail = failureOf("CT9");
+        Check(ct9Detail.contains("detail") && ct9Detail["detail"].is_object() &&
+                  ct9Detail["detail"].value("detail", std::string()).find("not newer than attempt start") !=
+                      std::string::npos,
+              "CT9 detail names the stale report");
+        Check(!ct9Detail.contains("detail") || ct9Detail["detail"].value("reportStatus", std::string()).empty(),
+              "stale report status is not recorded");
     }
 
     // Instructions versioning: H fails, source changed, retry refreshes to rev 2.

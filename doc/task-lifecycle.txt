@@ -1,0 +1,225 @@
+%% Hancho: task / direction / job / attempt の状態ライフサイクル
+%% 状態名はコード上の文字列（src/taskqueue.cpp, src/taskqueue.h, src/triage_manager.cpp）に合わせる
+%% direction は用語集の「指示」（キューへの 1 回の登録: BT 1 本 / taskqueue add 1 回分 / タスクカード / トリアージのカード）
+
+%% ============================================================
+%% 0. 階層と状態の伝播
+%% ============================================================
+flowchart TB
+  T["task<br/>open / running / succeeded / failed / cancelled / closed"]
+  D["direction（指示）<br/>planned / open / running / paused / waitingForLlm / waitingForUser /<br/>succeeded / failed / cancelled / closed"]
+  J["job<br/>pending / running / succeeded / failed / blocked / cancelled /<br/>closed / takenOver / waitingForPermit / waitingForUser"]
+  A["attempt<br/>reason: ok / checkFailed / failed / killed / launchFailed /<br/>interrupted / deferred / permissionResume / waitingForPermit /<br/>engineWaiting / timed_out / idle_timed_out / startup_timed_out"]
+  T -->|"1 : 多（カード / direction）"| D
+  D -->|"1 : 多（BT ノードごとに job を出す）"| J
+  J -->|"1 : 多（maxAttempts の範囲で再実行）"| A
+  A -.->|"成功・失敗を job 状態へ"| J
+  J -.->|"最新系譜を集約（state は計算値）"| D
+  D -.->|"最新 direction が task 状態を決定"| T
+
+
+%% ============================================================
+%% 1. task の状態
+%% 保存された state はキャッシュ。真の状態は direction / job から計算される
+%% （ComputeTaskState / TaskStateLocked, taskqueue.cpp:9120, 10301）
+%% ============================================================
+stateDiagram-v2
+  [*] --> open : task create / まだ job なし
+
+  open --> running : job が実行開始、または direction が running
+  open --> succeeded : 残る work なし（全 job succeeded）
+  open --> failed : 最新 job が failed / blocked / closed
+  open --> cancelled : 最新 job が cancelled
+
+  running --> open : 未着手の planned / open direction が残る
+  running --> running : paused / waitingForPermit / waitingForUser は実行中扱い
+  running --> succeeded : 全最新系譜が succeeded
+  running --> failed : 最新系譜が failed / blocked / closed、<br/>または takeover 結果 failed
+  running --> cancelled : 最新系譜が cancelled
+
+  failed --> running : 新しい direction / card redo（supersedes）でやり直し
+  cancelled --> running : 同じくやり直し
+  succeeded --> running : 同じく新しい work を追加
+
+  open --> closed : task close --result succeeded|failed --reason
+  running --> closed : task close
+  succeeded --> closed : task close
+  failed --> closed : task close
+  cancelled --> closed : task close
+
+  closed --> open : task reopen（ closed を消して再計算）
+  closed --> running : task reopen
+  closed --> succeeded : task reopen
+  closed --> failed : task reopen
+  closed --> cancelled : task reopen
+  closed --> [*] : task purge / delete
+
+  note right of running
+    paused は状態ではなくフラグ
+    state と併存する
+  end note
+
+  note right of closed
+    closed = {result, reason, at}
+    result は succeeded / failed
+  end note
+
+
+%% ============================================================
+%% 2. direction（指示）の状態
+%% 状態は計算値（DirectionStateLocked, taskqueue.cpp:9565）
+%% 失敗 direction = トリアージのカード（同じ id、1 direction に 1 枚）
+%% ============================================================
+stateDiagram-v2
+  [*] --> planned : card add / bt register（まだ job なし）
+  [*] --> running : bt start / routine run / taskqueue add（job を生成）
+  planned --> running : card run（同じレコードが BT 化して実行）
+  planned --> open : 系譜が未確定（空 direction / 循環ガード）
+  open --> running : job が生成されて実行開始
+
+  running --> waitingForLlm : BT が escalate で supervisor に判断を求める
+  running --> waitingForUser : escalate の responder が user / permit 承認待ち
+  waitingForLlm --> running : bt resume（answer）
+  waitingForUser --> running : bt resume / permit 承認
+
+  running --> paused : direction pause（job も pause）
+  paused --> running : resume
+
+  running --> succeeded : 最新系譜の job がすべて succeeded
+  running --> failed : 最新系譜に failed / blocked / tainted closed
+  running --> cancelled : 最新系譜に cancelled
+
+  failed --> pending : トリアージのカードを生成（同じ id）
+  pending --> handling : supervisor が対応中（handoff / manual working）
+  pending --> running : triage decision = retry（同じ direction で再実行）
+  pending --> running : triage decision = retry_raise_timeout
+  pending --> planned : triage decision = redo（新しい direction が supersedes）
+  pending --> closed : triage decision = ignore / ack
+  pending --> cancelled : triage decision = cancel
+
+  failed --> closed : direction close / triage 無効（triage: false）
+  failed --> planned : card redo / direction redo（救済の新 direction）
+  cancelled --> planned : card redo / direction redo
+  closed --> planned : card redo / direction redo
+  succeeded --> [*] : 完了
+  closed --> [*] : 完了
+
+  note right of pending
+    トリアージカード state: pending → acted / ignored / resolved
+    lifecycle: pending → handling → running /
+    waiting_branch / waiting_next / follow_up → done
+    outcome: succeeded / failed_again / rerunning /
+    not_rerun / cancelled / gone
+  end note
+
+  note right of closed
+    closed = {result, reason, at, decision}
+    result = succeeded / failed / ignored
+    依存の充足は succeeded のみ
+  end note
+
+
+%% ============================================================
+%% 3. job の状態（TaskQueueState, taskqueue.h:35 / taskqueue.cpp:59）
+%% ============================================================
+stateDiagram-v2
+  [*] --> pending : job 登録 / requeue / retry
+
+  pending --> running : 依存充足 + スロット空き + 一時停止でない
+  pending --> blocked : success 依存が failed / cancelled / blocked
+  blocked --> pending : 依存が回復（ReevaluateJob）
+
+  running --> succeeded : 成功判定が通る（attempt.reason = ok）
+  running --> pending : attempt 失敗でリトライ（maxAttempts 内）
+  running --> failed : リトライ使い切り（GiveUp）
+  running --> cancelled : 外部 kill（attempt.reason = killed）
+  running --> closed : taskqueue close
+  running --> takenOver : taskqueue takeover
+
+  failed --> pending : taskqueue retry
+  blocked --> pending : taskqueue retry
+  cancelled --> pending : taskqueue retry
+  closed --> pending : taskqueue retry
+  failed --> pending : supersede（新しい job を系譜の先頭に作成）
+  blocked --> pending : supersede
+  cancelled --> pending : supersede
+  closed --> pending : supersede
+  takenOver --> pending : supersede
+
+  takenOver --> takenOver : taskqueue complete --result succeeded|failed<br/>（state は変わらず result を記録）
+
+  pending --> waitingForPermit : permission denied で自動 permit を申請
+  running --> waitingForPermit : permission denied で自動 permit を申請
+  waitingForPermit --> pending : permit 承認
+  waitingForPermit --> failed : permit 拒否（rejectedAll）
+  waitingForPermit --> waitingForUser : 承認ツールがエラー
+
+  note right of running
+    paused はフラグ（SuspendProcess）
+    状態迁移ではなくスケジュール停止
+  end note
+
+  note right of failed
+    終端状態: succeeded / failed / cancelled /
+    closed / blocked / takenOver
+    waitingForPermit / waitingForUser は終端ではない
+  end note
+
+
+%% ============================================================
+%% 4. attempt の状態
+%% attempt には state フィールドはない。running → finish の「reason」と
+%% failure.class が結果を表す（ApplyAttemptOutcome, taskqueue.cpp:7609）
+%% ============================================================
+stateDiagram-v2
+  [*] --> running : job 起動（n = attempts.size() + 1、start を記録）
+
+  running --> ok : endKind = completed かつ成功判定が通る
+  running --> checkFailed : endKind = completed だが成功判定が失敗
+  running --> failed : 一般的な失敗 / plain run の失敗
+  running --> launchFailed : プロセス起動に失敗
+  running --> killed : 外部 kill / job キャンセル
+  running --> timed_out : 実行時間切れ
+  running --> idle_timed_out : 無出力時間切れ
+  running --> startup_timed_out : 起動時間切れ
+  running --> interrupted : Hancho 再起動 / リモート再接続失敗
+  running --> deferred : defer 終了コード（既定 75）/ rate limit 待ち
+  running --> permissionResume : permission denied、セッション継続
+  running --> waitingForPermit : permission denied、人間の承認待ち
+  running --> engineWaiting : engine down、回復待ち
+
+  ok --> job_succeeded : job.state = succeeded（attempts は残る）
+  killed --> job_cancelled : job.state = cancelled（リトライなし・カードなし）
+
+  checkFailed --> retry_or_fail : failure.class を分類
+  failed --> retry_or_fail
+  timed_out --> retry_or_fail
+  idle_timed_out --> retry_or_fail
+  startup_timed_out --> retry_or_fail
+  launchFailed --> retry_or_fail
+  interrupted --> retry_or_fail
+  engineWaiting --> retry_or_fail
+
+  retry_or_fail --> pending : Retry（countedAttempts < maxAttempts）<br/>job.state = pending
+  retry_or_fail --> failed : GiveUp（retry.never / 回数超過）<br/>job.state = failed、トリアージへ
+  pending --> running : retryDelaySec 後に次の attempt（n++）
+
+  deferred --> pending : job.state = pending（maxAttempts を消費しない）
+  permissionResume --> pending : 1 秒後に再開（maxAttempts を消費しない）
+  waitingForPermit --> pending : permit 承認（maxAttempts を消費しない）
+  engineWaiting --> pending : engine 回復（maxAttempts を消費しない）
+
+  note right of retry_or_fail
+    countedAttempts は interrupted / deferred を除く
+    failure.class: launch_error / killed / startup_hang /
+    timeout / idle_stall / permission_denied / auth_error /
+    rate_limited / provider_down / turn_or_context_limit /
+    crash / tool_error_loop / dependency_blocked /
+    resource_conflict / root_cause_not_found / incomplete /
+    success_check_failed / exit_nonzero / unknown
+  end note
+
+  note right of ok
+    memory の outcome は reason から導出:
+    success / cancelled / interrupted / deferred / failed
+  end note

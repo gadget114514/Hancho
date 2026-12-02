@@ -388,6 +388,7 @@ namespace pc {
 // ---------------------------------------------------------------------------
 
 static std::string StrArrayToJson(const std::vector<std::string>& v);
+static std::wstring ResolveJobPathWide(const TaskQueueJob& job, const std::string& path);
 
 // ---------------------------------------------------------------------------
 // Failure classifier (doc/obsoleted/design-v3.md 4.2-4.4)
@@ -709,17 +710,14 @@ static bool ParseCommandEngineModel(const std::string& command, const std::strin
     return !engine.empty() && !model.empty();
 }
 
-static std::string ReadReportStatusLine(const TaskQueueJob& job) {
+static std::string ReadReportStatusLine(const TaskQueueJob& job, const TaskQueueAttempt& attempt) {
     if (job.success.contentFile.empty()) return "";
+    if (!job.host.empty()) return "";
     const std::string& rel = job.success.contentFile;
-    std::wstring pathW;
-    if (rel.size() > 1 && (rel[1] == ':' || rel[0] == '\\' || rel[0] == '/')) {
-        pathW = ResolveAbsolutePathWide(Utf8ToWide(rel));
-    } else {
-        const std::wstring base = job.cwd.empty()
-            ? GetCurrentDirectoryWide() : ResolveAbsolutePathWide(Utf8ToWide(job.cwd));
-        pathW = ResolveAbsolutePathWide(PathJoinWide(base, Utf8ToWide(rel)));
-    }
+    const std::wstring pathW = ResolveJobPathWide(job, rel);
+    uint64_t fileTime = 0;
+    if (!GetFileMtimeWide(pathW, fileTime)) return "";
+    if (attempt.startFiletime > 0 && fileTime <= attempt.startFiletime) return "";
     const std::string text = ReadFileUtf8Wide(pathW);
     const size_t nl = text.find('\n');
     std::string line = nl == std::string::npos ? text : text.substr(0, nl);
@@ -747,7 +745,7 @@ static void FillFailureInputBase(TaskQueueFailureInput& in, const TaskQueueJob& 
     in.idleFirstEventSec = job.idle.firstEventSec;
     in.filesNewerConfigured = !job.success.filesNewer.empty();
     in.outputRegexConfigured = !job.success.outputRegex.empty();
-    in.reportStatus = ReadReportStatusLine(job);
+    in.reportStatus = ReadReportStatusLine(job, attempt);
     in.nowEpochSec = GetNowEpochSec();
     in.externalRules = LoadTaskQueueFailureRules(TaskQueueFailureRulesPath());
     in.command = job.command;
