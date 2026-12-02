@@ -31,7 +31,7 @@ Hancho には、1 コマンドだけ、順番のあるジョブのキュー、�
 ### 実行モデル: task → direction (指示) → job → attempt
 
 Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
-1. **`task`**: 複数の direction、ジョブ、進捗ログを束ねる上位の依頼・目標（`task create/update/show/list/note/close/reopen/purge/wait`、MCP `task_*`）。
+1. **`task`**: 複数の direction、ジョブ、進捗ログを束ねる上位の依頼・目標（`task create/update/show/list/note/close/reopen/delete/purge/wait`、MCP `task_*`）。
 2. **`direction`（`指示`）**: タスク内の作業パッケージ、ビヘイビアツリー計画、またはタスクカード（`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`、MCP `direction_*`）。
 3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。
 4. **`attempt`**: 独立したログ、イベント、失敗診断を持つジョブの 1 回の実行試行。

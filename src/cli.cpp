@@ -3491,21 +3491,23 @@ void PrintCliUsageJson() {
     {
       "name": "memory",
       "description": "Search, read, summarize and reindex Hancho's persistent memory. L1 run records live in memory/records/*.jsonl, L2 notes in memory/notes.jsonl and L3 approved knowledge in memory/knowledge.jsonl. memory/index/ is a derivative index that can be deleted and rebuilt.",
-      "usage": "hancho-cli memory <search|get|brief|stats|note|retract|approve|rebuild> [options]",
+      "usage": "hancho-cli memory <search|get|brief|stats|note|retract|approve|rebuild|prune> [options]",
       "subcommands": [
         {"name": "search", "usage": "hancho-cli memory search [query] [--kind run,note,knowledge] [--scope <scope>] [--file <path>] [--job-name <name>] [--taskqueue <name>] [--engine <name>] [--model <name>] [--outcome <outcome>] [--failure-class <class>] [--since <period>] [--limit <n>]", "description": "BM25-like keyword search over all layers. Results include id, kind, one-line summary, score and the source file/line for memory get."},
         {"name": "get", "usage": "hancho-cli memory get <id> [--kind <run|note|knowledge>]", "description": "Show one record in full with its source file and line."},
         {"name": "brief", "usage": "hancho-cli memory brief [--job-name <name>] [--taskqueue <name>] [--file <path>]... [--scope <scope>]... [--budget-chars <n>] [--no-agent-notes]", "description": "Fixed-shape summary of previous runs, common failures, related notes and project knowledge for a job. Sections are trimmed from the bottom up to fit budgetChars (default 1500), keeping L3 knowledge to the end."},
         {"name": "stats", "usage": "hancho-cli memory stats [--since <period>] [--job-name <name>] [--taskqueue <name>] [--engine <name>] [--model <name>] [--outcome <outcome>] [--compare-inject]", "description": "Compute success rate, duration median/p90, failure classes and token/cost totals from L1 records. --compare-inject also compares runs with and without injected memory: retry success rate, failure-class recurrence and added tokens/cost."},
-        {"name": "approve", "usage": "hancho-cli memory approve <note-id> [--by <name>]", "description": "Promote an L2 note to L3 project knowledge. Human only: this is intentionally not an MCP tool. Writes memory/knowledge.jsonl with approvedBy and approvedAt and retires the note."},
+        {"name": "approve", "usage": "hancho-cli memory approve <note-id> [--by <name>] [--worker <name>]", "description": "Promote an L2 note to L3 project knowledge. Allowed for humans and authorized workers listed in memory.l3Promoters in config.json (also available as MCP memory_approve under the same rule). Writes memory/knowledge.jsonl with approvedBy and approvedAt and retires the note."},
         {"name": "note", "usage": "hancho-cli memory note --text <text> [--scope <scope>] [--tag <tag>]... [--source <id>]... [--supersedes <note-id>] [--expires-at <time>] [--author human|hancho]", "description": "Append an L2 note (create). scope is project, taskqueue:<name>, job:<name>, file:<path> or engine:<name>. Known secret shapes are redacted before writing and job env is never recorded. Agent notes are written through the memory_note MCP tool, which enforces sources, 5 per attempt and duplicate suppression."},
         {"name": "retract", "usage": "hancho-cli memory retract <note-id> [--reason <text>] [--by <name>]", "description": "Append a retraction to memory/notes.jsonl. The original note and the retraction both remain; replay marks the note as retracted."},
-        {"name": "rebuild", "usage": "hancho-cli memory rebuild", "description": "Rebuild memory/index/index.json from the JSONL sources."}
+        {"name": "rebuild", "usage": "hancho-cli memory rebuild", "description": "Rebuild memory/index/index.json from the JSONL sources."},
+        {"name": "prune", "usage": "hancho-cli memory prune [--dry-run|-n] [--days <n>]", "description": "Delete memory/records/*.jsonl (L1) for months older than 90 days (or --days) and enforce the memory/ capacity limit from config.json. L2 notes and L3 knowledge are never deleted."}
       ],
       "options": [
         {"name": "--limit", "value": "<n>", "description": "For search: maximum results (default 20, max 200)."},
         {"name": "--budget-chars", "value": "<n>", "description": "For brief: maximum characters (default 1500)."},
         {"name": "--by", "value": "<name>", "description": "For approve/retract: who performed the action (default cli:human)."},
+        {"name": "--worker", "value": "<name>", "description": "For approve: promote as an authorized worker listed in memory.l3Promoters."},
         {"name": "--scope", "value": "<scope>", "description": "For note: project, taskqueue:<name>, job:<name>, file:<path> or engine:<name> (default project)."},
         {"name": "--tag", "value": "<tag>", "description": "For note: tag (repeatable, comma-separated)."},
         {"name": "--source", "value": "<id>", "description": "For note: existing memory id this note comes from (repeatable, comma-separated)."},
@@ -3513,7 +3515,9 @@ void PrintCliUsageJson() {
         {"name": "--expires-at", "value": "<time>", "description": "For note: expiry timestamp; the note stops being active after it."},
         {"name": "--author", "value": "<human|hancho>", "description": "For note: author type (agents write through MCP memory_note)."},
         {"name": "--reason", "value": "<text>", "description": "For retract: why the note is being retracted."},
-        {"name": "--since", "value": "<period>", "description": "Only records newer than a duration (30m, 6h, 2d) or a date/timestamp."}
+        {"name": "--since", "value": "<period>", "description": "Only records newer than a duration (30m, 6h, 2d) or a date/timestamp."},
+        {"name": "--days", "value": "<n>", "description": "For prune: retention days for L1 run records (default 90 or memory_retention_days)."},
+        {"name": "--dry-run", "value": "", "description": "For prune: list L1 candidate files without deleting."}
       ]
     },
     {
@@ -3597,7 +3601,7 @@ void PrintCliUsageJson() {
           }
         }
       },
-      "tools": ["start_process", "list_processes", "get_process_output", "send_process_input", "wait_process", "kill_process", "run_agent", "wait_agent", "get_agent_stream", "get_agent_state", "update_agent_info", "task_create", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_add", "direction_show", "direction_list", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "direction_close", "direction_reopen", "direction_purge", "taskqueue_add", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "bt_validate", "bt_start", "bt_register", "bt_get", "bt_list", "bt_wait", "bt_resume", "bt_retry", "bt_update", "bt_cancel", "bt_pause", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "memory_search", "memory_get", "memory_brief", "memory_stats", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "agent_health", "dashboard_show", "dashboard_status"]
+      "tools": ["dashboard_snapshot", "start_process", "run_agent", "run_worker", "wait_agent", "wait_worker", "get_agent_stream", "get_worker_stream", "get_agent_state", "get_worker_state", "update_agent_info", "update_worker_info", "list_processes", "get_process_output", "send_process_input", "kill_process", "wait_process", "taskqueue_add", "quickfix", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "task_create", "task_update", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_show", "direction_list", "direction_close", "direction_reopen", "direction_purge", "direction_add", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "bt_validate", "bt_start", "bt_register", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "bt_get", "bt_list", "bt_wait", "bt_resume", "bt_retry", "bt_update", "bt_cancel", "bt_pause", "memory_search", "memory_get", "memory_stats", "memory_brief", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "translate_get", "translate_status", "translate_clear", "triage_list", "triage_get", "triage_decide", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_hosts", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "llm_list", "llm_add", "llm_remove", "llm_set_enabled", "llm_approve", "permit_list", "permit_request", "permit_approve", "permit_revoke", "agent_probe", "worker_probe", "agent_health", "worker_health"]
     }
   },
   "leaving": {
@@ -3618,7 +3622,7 @@ void PrintCliUsageJson() {
       "hancho-cli_start_example": "hancho-cli start --name opencode --cmd \"opencode run ...\" --json-stream --agent-type opencode --wait --wait-ms 0 --json",
       "notes": [
         "Hancho auto-detects common worker CLIs (claude, agy/antigravity, opencode, codex, aider, ollama) and enables JSON stream parsing if detected.",
-        "Parsed events are written to <logfile>.stream.jsonl, and their normalized hancho.event/1 form to <logfile>.events.jsonl. Use GUI context menu 'LLM JSON Stream Events...' or 'hancho-cli worker stream <id>'. Events use the stable hancho.event/1 shape; legacy type strings were removed in v0.11.0.",
+        "Parsed events are written to <logfile>.stream.jsonl, and their normalized hancho.event/1 form to <logfile>.events.jsonl. Use GUI context menu 'LLM JSON Stream Events...' or 'hancho-cli worker stream <id>'. Events use the stable hancho.event/1 shape.",
         "Model is captured from stream fields (model/modelId/llm.model/metadata.model) when present; hover the agent icon in the stream dialog to see it.",
         "Format reference: doc/obsoleted/LLM-jsonstream-format.md"
       ]

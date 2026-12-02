@@ -34,7 +34,7 @@ Hand Hancho one command, a queue of ordered jobs, or a whole behavior tree. It r
 ### Execution Model: task → direction (指示) → job → attempt
 
 In Hancho 0.10.0, work is organized in four distinct hierarchical layers:
-1. **`task`**: High-level goal or user request grouping multiple directions, jobs, and execution logs (`task create/update/show/list/note/close/reopen/purge/wait`, MCP `task_*`).
+1. **`task`**: High-level goal or user request grouping multiple directions, jobs, and execution logs (`task create/update/show/list/note/close/reopen/delete/purge/wait`, MCP `task_*`).
 2. **`direction` (`指示`)**: Work packages within a task, including behavior trees and planned task cards (`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`, MCP `direction_*`).
 3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`).
 4. **`attempt`**: A single runtime execution of a job with isolated logs, events, and failure analysis records.
