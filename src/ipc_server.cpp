@@ -1686,8 +1686,15 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         return "{\"ok\":true}";
     }
     else if (action == "triage_list") {
-        return triageManager_ ? triageManager_->List(JsonGetString(reqJson, "state", "pending"))
-                              : "{\"ok\":false,\"error\":\"triage manager is unavailable\"}";
+        if (!triageManager_) return "{\"ok\":false,\"error\":\"triage manager is unavailable\"}";
+        nlohmann::json req = nlohmann::json::parse(reqJson, nullptr, false);
+        const bool hasSince = req.is_object() &&
+                              (req.contains("since_version") || req.contains("sinceVersion"));
+        const int64_t sinceVer = hasSince
+            ? (req.contains("since_version") ? req.value("since_version", int64_t(-1))
+                                             : req.value("sinceVersion", int64_t(-1)))
+            : int64_t(-1);
+        return triageManager_->List(JsonGetString(reqJson, "state", "pending"), sinceVer, hasSince);
     }
     else if (action == "triage_get") {
         return triageManager_ ? triageManager_->Get(JsonGetString(reqJson, "id", ""))

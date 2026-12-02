@@ -460,8 +460,13 @@ void TriageManager::Refresh() {
     std::vector<std::tuple<std::string, std::string, std::string>> automatic;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        mode_ = mode == "manual" || mode == "semi" || mode == "auto" ? mode : "semi";
-        llmMode_ = llmMode == "manual" || llmMode == "always" || llmMode == "uncertain" ? llmMode : "uncertain";
+        const std::string newMode = mode == "manual" || mode == "semi" || mode == "auto" ? mode : "semi";
+        const std::string newLlmMode = llmMode == "manual" || llmMode == "always" || llmMode == "uncertain" ? llmMode : "uncertain";
+        if (newMode != mode_ || newLlmMode != llmMode_) {
+            mode_ = newMode;
+            llmMode_ = newLlmMode;
+            ++storeRev_;
+        }
         llmEngine_ = engine;
         llmModel_ = model;
         llmConcurrency_ = static_cast<int>(std::clamp<long long>(
@@ -858,16 +863,21 @@ void TriageManager::RefreshIfStale() {
     Refresh();
 }
 
-std::string TriageManager::List(const std::string& requestedState) {
+std::string TriageManager::List(const std::string& requestedState, int64_t sinceVersion,
+                                bool includeVersion) {
     RefreshIfStale();
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string state = requestedState.empty() ? "pending" : requestedState;
     if (state != "pending" && state != "all" && state != "acted" && state != "ignored" && state != "resolved" &&
         state != "open" && state != "follow_up")
         return Error("state must be pending, all, acted, ignored, resolved, open, or follow_up").dump();
+    if (sinceVersion >= 0 && static_cast<uint64_t>(sinceVersion) == storeRev_) {
+        return json{{"ok", true}, {"version", storeRev_}, {"unchanged", true}}.dump();
+    }
     // 102-8: a triage_list is pure output of the card store plus the current mode, so it can be
     // reused until any of those change (every mutation of store_ goes through SaveLocked).
-    const std::string cacheKey = std::to_string(storeRev_) + "|" + mode_ + "|" + llmMode_ + "|" + state;
+    const std::string cacheKey = std::to_string(storeRev_) + "|" + mode_ + "|" + llmMode_ + "|" + state +
+                                 (includeVersion ? "|v" : "");
     if (!listCache_.empty() && listCacheKey_ == cacheKey) return listCache_;
     json cards = json::array();
     int pendingTask = 0;
@@ -933,8 +943,10 @@ std::string TriageManager::List(const std::string& requestedState) {
                     {"waitingBranch", waitingBranch}, {"waitingNext", waitingNext},
                     {"followUp", followUp}, {"done", done}, {"open", open}};
     listCacheKey_ = cacheKey;
-    listCache_ = json{{"ok", true}, {"cards", std::move(cards)}, {"counts", std::move(counts)},
-                      {"jobs", std::move(jobs)}, {"mode", mode_}, {"llmMode", llmMode_}}.dump();
+    json out = {{"ok", true}, {"cards", std::move(cards)}, {"counts", std::move(counts)},
+                {"jobs", std::move(jobs)}, {"mode", mode_}, {"llmMode", llmMode_}};
+    if (includeVersion) out["version"] = storeRev_;
+    listCache_ = out.dump();
     return listCache_;
 }
 

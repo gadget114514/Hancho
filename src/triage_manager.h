@@ -44,7 +44,8 @@ public:
 
     void Start();
     void Stop();
-    std::string List(const std::string& state = "pending");
+    std::string List(const std::string& state = "pending", int64_t sinceVersion = -1,
+                     bool includeVersion = false);
     std::string Get(const std::string& id);
     // Insert (or reopen) one externally produced card without touching the other cards.
     // Returns the card id, or an empty string when the card has no key.
@@ -122,7 +123,7 @@ private:
     std::unordered_map<std::string, nlohmann::json> directionsById_;
     uint64_t lastTaskRev_ = 0;
     // triage_list is rebuilt only when the card store, the mode or the requested state changes.
-    uint64_t storeRev_ = 0;
+    uint64_t storeRev_ = 1;
     std::string listCacheKey_;
     std::string listCache_;
     // Cards whose decision is in progress (action running, not yet recorded). A second decision for

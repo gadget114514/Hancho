@@ -996,6 +996,7 @@ struct DashboardState {
     int autoTriageUnreviewed = 0;
     int triageFollowUp = 0;
     nlohmann::json triageResponse = nlohmann::json::object();
+    int64_t triageVersionSeen = -1;
     std::unordered_set<std::string> seenTriageCards;
     std::unordered_set<std::string> seenAutoTriageCards;
     std::unordered_set<std::string> hiddenTriageCards;
@@ -9675,7 +9676,7 @@ static std::wstring KpiSignature(DashboardState* st) {
         std::to_wstring(tc.closedTasks) + L"|" + std::to_wstring(tc.totalJobs);
 }
 
-static void UpdateTriageFromCore(DashboardState* st);
+static bool UpdateTriageFromCore(DashboardState* st);
 
 static void RefreshDashboardData(DashboardState* st) {
     if (!st) return;
@@ -9977,8 +9978,9 @@ static void RefreshDashboardData(DashboardState* st) {
         for (int row : changedRows) ListView_RedrawItems(st->hwndList, row, row);
     }
     RefreshTaskQueueData(st);
-    UpdateTriageFromCore(st);
-    RefreshTaskQueueData(st, true, true);
+    if (UpdateTriageFromCore(st)) {
+        RefreshTaskQueueData(st, true, true);
+    }
     std::wstring kpiSig = KpiSignature(st);
     if (kpiSig != st->lastKpiSignature) {
         st->lastKpiSignature = std::move(kpiSig);
@@ -25145,11 +25147,18 @@ static std::wstring TriageToastSummary(const nlohmann::json& card) {
     return summary;
 }
 
-static void UpdateTriageFromCore(DashboardState* st) {
-    if (!st) return;
+static bool UpdateTriageFromCore(DashboardState* st) {
+    if (!st) return false;
     nlohmann::json response;
-    if (!GuiIpcCall(st, {{"action", "triage_list"}, {"state", "all"}}, response) ||
-        !response.is_object() || !response.value("ok", false)) return;
+    if (!GuiIpcCall(st, {{"action", "triage_list"}, {"state", "all"}, {"since_version", st->triageVersionSeen}}, response) ||
+        !response.is_object() || !response.value("ok", false)) return false;
+    if (response.value("unchanged", false)) {
+        if (response.contains("version") && response["version"].is_number_integer()) {
+            st->triageVersionSeen = response["version"].get<int64_t>();
+        }
+        return false;
+    }
+    st->triageVersionSeen = response.value("version", int64_t(-1));
     st->triageResponse = response;
     const auto counts = response.value("counts", nlohmann::json::object());
     st->pendingTriageTask = counts.value("pendingTask", 0);
@@ -25180,7 +25189,7 @@ static void UpdateTriageFromCore(DashboardState* st) {
     if (st->hwndHintHistory && IsWindow(st->hwndHintHistory) && IsWindowVisible(st->hwndHintHistory))
         PostMessageW(st->hwndHintHistory, WM_PC_TRIAGE_REFRESH, 0, 0);
 
-    if (!st->showSupervisorHints || !response.contains("cards") || !response["cards"].is_array()) return;
+    if (!st->showSupervisorHints || !response.contains("cards") || !response["cards"].is_array()) return true;
 
     // Baseline: older triage cards existing at startup are never toasted.
     if (!st->triageBaselineDone) {
@@ -25193,7 +25202,7 @@ static void UpdateTriageFromCore(DashboardState* st) {
                 st->seenTriageCards.insert(id);
             }
         }
-        return;
+        return true;
     }
 
     for (const auto& card : response["cards"]) {
@@ -25213,7 +25222,7 @@ static void UpdateTriageFromCore(DashboardState* st) {
                 DisplaySupervisorHint(st, TriageKindLabel(card), TriageToastSummary(card) + L"\r\n" + summary,
                     TriageRecommendation(card), st->hintAutoDismissSec);
                 st->currentTriageCardId = id;
-                return;
+                return true;
             }
         }
         if (card.value("state", std::string()) != "pending") continue;
@@ -25222,8 +25231,9 @@ static void UpdateTriageFromCore(DashboardState* st) {
         DisplaySupervisorHint(st, TriageKindLabel(card), TriageToastSummary(card),
             TriageRecommendation(card), st->hintAutoDismissSec);
         st->currentTriageCardId = id;
-        return;
+        return true;
     }
+    return true;
 }
 
 static void EvaluateSupervisorHint(DashboardState* st, bool forceShow) {
