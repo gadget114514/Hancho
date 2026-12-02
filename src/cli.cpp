@@ -4087,6 +4087,14 @@ int PrintTaskQueueWhy(const std::string& respJson, bool jsonOutput, const std::s
     std::cout << "Why: " << failureClass;
     if (!confidence.empty()) std::cout << " (" << confidence << ")";
     std::cout << "\n";
+    auto detailIt = lastFailure.find("detail");
+    if (detailIt != lastFailure.end() && detailIt->is_object()) {
+        if (detailIt->contains("exitCode") && detailIt->at("exitCode").is_number_integer()) {
+            std::cout << "  Exit code: " << detailIt->at("exitCode").get<int64_t>() << "\n";
+        }
+        std::string reportStatus = detailIt->value("reportStatus", std::string());
+        if (!reportStatus.empty()) std::cout << "  Report status: " << reportStatus << "\n";
+    }
     if (!summary.empty()) std::cout << "  " << summary << "\n";
     std::cout << "Next: " << action;
     if (!retryAt.empty()) std::cout << " (retry at " << retryAt << ")";
@@ -4768,8 +4776,10 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
             }
             std::cout << "Directions (" << dirs.size() << "):\n";
             for (const auto& d : dirs) {
+                const std::string state = d.value("supersededBy", std::string()).empty()
+                    ? d.value("state", std::string()) : "continued";
                 std::cout << "  " << d.value("id", std::string())
-                          << " [" << d.value("state", std::string()) << "] "
+                          << " [" << state << "] "
                           << "(" << d.value("kind", std::string()) << ") "
                           << d.value("title", std::string()) << "\n";
             }
@@ -4778,8 +4788,10 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
         if (action == "direction_show") {
             const nlohmann::json dir = r.value("direction", nlohmann::json::object());
             const nlohmann::json status = r.value("status", nlohmann::json::object());
+            const std::string state = dir.value("supersededBy", std::string()).empty()
+                ? status.value("state", std::string()) : "continued";
             std::cout << dir.value("id", std::string())
-                      << " [" << status.value("state", std::string()) << "] "
+                      << " [" << state << "] "
                       << "(" << dir.value("kind", std::string()) << ") "
                       << dir.value("title", std::string()) << "\n";
             const std::string taskId = dir.value("taskId", std::string());

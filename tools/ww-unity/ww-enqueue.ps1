@@ -5,7 +5,8 @@
 #         Tools\ww-unity\ww-enqueue.cmd 285c 284f -DryRun           (write the JSON, do not register)
 # Each card becomes one job running "ww-run <id> -QueueLocked". The job's resources keep jobs
 # whose write sets overlap apart (one Unity Editor, one writer per authorised path).
-# Jobs of one call chain in argument order: each waits for the previous job (on: done).
+# Jobs of one call chain in argument order: each waits for the previous job (on: success), so a
+# card that reported BLOCKED/FAILED does not trigger the next card.
 # -Parallel: no chaining; -After then applies to every job. -Concurrency <n>: hancho-cli --concurrency.
 param(
     [Parameter(Mandatory = $true, Position = 0, ValueFromRemainingArguments = $true)][string[]]$Card,
@@ -179,7 +180,7 @@ foreach ($cardId in $Card) {
     $job = New-CardJob -CardId $cardId -JobId $jobId -Engine $Engine -Root $root -TasksDir $tasksDir
     # -Parallel: every job waits only for -After (if given); otherwise each waits for the previous job.
     $dependency = if ($Parallel) { $After } else { $previous }
-    if ($dependency) { $job['dependsOn'] = @([ordered]@{ id = $dependency; on = "done" }) }
+    if ($dependency) { $job['dependsOn'] = @([ordered]@{ id = $dependency; on = "success" }) }
     $jobs.Add($job)
     if (-not $Parallel) { $previous = $jobId }
 

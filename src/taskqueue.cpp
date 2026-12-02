@@ -709,6 +709,30 @@ static bool ParseCommandEngineModel(const std::string& command, const std::strin
     return !engine.empty() && !model.empty();
 }
 
+static std::string ReadReportStatusLine(const TaskQueueJob& job) {
+    if (job.success.contentFile.empty()) return "";
+    const std::string& rel = job.success.contentFile;
+    std::wstring pathW;
+    if (rel.size() > 1 && (rel[1] == ':' || rel[0] == '\\' || rel[0] == '/')) {
+        pathW = ResolveAbsolutePathWide(Utf8ToWide(rel));
+    } else {
+        const std::wstring base = job.cwd.empty()
+            ? GetCurrentDirectoryWide() : ResolveAbsolutePathWide(Utf8ToWide(job.cwd));
+        pathW = ResolveAbsolutePathWide(PathJoinWide(base, Utf8ToWide(rel)));
+    }
+    const std::string text = ReadFileUtf8Wide(pathW);
+    const size_t nl = text.find('\n');
+    std::string line = nl == std::string::npos ? text : text.substr(0, nl);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const std::string prefix = "Status:";
+    if (line.rfind(prefix, 0) != 0) return "";
+    const std::string value = line.substr(prefix.size());
+    const size_t first = value.find_first_not_of(" \t");
+    if (first == std::string::npos) return "";
+    const size_t last = value.find_last_not_of(" \t");
+    return value.substr(first, last - first + 1);
+}
+
 static void FillFailureInputBase(TaskQueueFailureInput& in, const TaskQueueJob& job,
                                  const TaskQueueAttempt& attempt) {
     in.jobId = job.id;
@@ -723,6 +747,7 @@ static void FillFailureInputBase(TaskQueueFailureInput& in, const TaskQueueJob& 
     in.idleFirstEventSec = job.idle.firstEventSec;
     in.filesNewerConfigured = !job.success.filesNewer.empty();
     in.outputRegexConfigured = !job.success.outputRegex.empty();
+    in.reportStatus = ReadReportStatusLine(job);
     in.nowEpochSec = GetNowEpochSec();
     in.externalRules = LoadTaskQueueFailureRules(TaskQueueFailureRulesPath());
     in.command = job.command;
@@ -1272,6 +1297,7 @@ TaskQueueFailureDiagnostic ClassifyTaskQueueFailure(const TaskQueueFailureInput&
 
     TaskQueueFailureDiagnostic d;
     d.detail = nlohmann::json::object();
+    d.detail["exitCode"] = in.exitCode;
     const int64_t now = in.nowEpochSec > 0 ? in.nowEpochSec : GetNowEpochSec();
     FillLastActivity(d, in, now);
 
@@ -1737,6 +1763,10 @@ TaskQueueFailureDiagnostic ClassifyTaskQueueFailure(const TaskQueueFailureInput&
         d.detail["rule"] = "builtin.success_check_failed";
         if (!condition.empty()) d.detail["condition"] = condition;
         if (!in.checkDetail.empty()) d.detail["detail"] = in.checkDetail;
+        if (!in.reportStatus.empty()) {
+            d.detail["reportStatus"] = in.reportStatus;
+            d.summary += " (report status: " + in.reportStatus + ")";
+        }
         d.suggestedAction = "retry";
         AddLogEvidence(d, in.logFile, in.logLastLine);
         EnsureEvidence(d, in);

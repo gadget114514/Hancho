@@ -968,7 +968,7 @@
     const name = escapeHtml(job.name || D(job.summary || '') || '(unnamed)');
     const queue = escapeHtml(job.taskqueue || job.queue || 'default');
     const cmd = escapeHtml(job.command || job.commandLine || job.cmd || '-');
-    const stateBadge = `<span class="${getBadgeClass(job.state)}">${escapeHtml(job.state || 'unknown')}</span>`;
+    let stateBadge = `<span class="${getBadgeClass(job.state)}">${escapeHtml(job.state || 'unknown')}</span>`;
     const attempts = Array.isArray(job.attempts) ? job.attempts : [];
     const lastAttempt = attempts.length ? attempts[attempts.length - 1] : null;
     const exitValue = job.exit_code !== undefined ? job.exit_code
@@ -977,6 +977,12 @@
 
     const isRunning = (job.state || '').toLowerCase() === 'running';
     const isFailed = (job.state || '').toLowerCase() === 'failed';
+    if (isFailed) {
+      const failure = job.failure || (lastAttempt && lastAttempt.failure) || null;
+      const detail = failure && failure.detail ? failure.detail : {};
+      if (failure && failure.class) stateBadge += ` <span class="text-muted">${escapeHtml(failure.class)}</span>`;
+      if (detail.reportStatus) stateBadge += ` <span class="text-muted">[${escapeHtml(detail.reportStatus)}]</span>`;
+    }
     const supBy = job.superseded_by || job.supersededBy || '';
     const supFrom = job.supersedes || '';
     const isSuperseded = !!supBy;
@@ -1313,7 +1319,7 @@
             const dPad = effIndent > 0 ? ` style="padding-left: ${effIndent * 24}px;"` : '';
             const dStLower = (d.state || '').toLowerCase();
             if (d.isCard) {
-              const dispState = (dStLower === 'planned' && d.waitingFor.length > 0) ? 'waiting' : d.state;
+              const dispState = d.supersededBy ? 'continued' : ((dStLower === 'planned' && d.waitingFor.length > 0) ? 'waiting' : d.state);
               const cBadge = `<span class="${getBadgeClass(dispState)}">${escapeHtml(dispState)}</span>`;
               const cArrow = d.realJobs.length > 0 ? dArrow : '·';
               const cTitle = d.title ? `${d.cardNumber} ${D(d.title)}` : d.cardNumber;

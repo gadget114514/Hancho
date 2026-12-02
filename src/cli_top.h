@@ -857,6 +857,11 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
         if (lower == "blocked") return "\x1b[35m" + st + "\x1b[0m";
         return st;
     };
+    auto dispDirectionState = [](const pc::TaskDisplayRow& r) -> std::string {
+        if (r.isSuperseded) return "continued";
+        if (r.directionState == "planned" && !r.waitingFor.empty()) return "waiting";
+        return r.directionState;
+    };
 
     // 1. Header Bar
     out << bold("Hancho Top") << "  "
@@ -1054,9 +1059,7 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                             std::string prefix = r.jobCount > 0 ? std::string(r.expanded ? "v " : "> ") : "  ";
                             std::string cardLabel = indentStr + prefix + r.cardNumber +
                                                     (!r.directionTitle.empty() ? (" " + r.directionTitle) : "");
-                            std::string stCol = (r.directionState == "planned" && !r.waitingFor.empty())
-                                                    ? "waiting"
-                                                    : r.directionState;
+                            std::string stCol = dispDirectionState(r);
                             std::string infoCol;
                             if (!r.waitingFor.empty()) {
                                 infoCol = "waiting:";
@@ -1082,7 +1085,7 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                             std::string countStr = std::to_string(r.jobCount) + (r.jobCount == 1 ? " job" : " jobs");
                             row << PadOrTruncate(dirLabel, 24) << " "
                                 << PadOrTruncate(kindCol, 14) << " "
-                                << PadOrTruncate(r.directionState, 11) << " "
+                                << PadOrTruncate(dispDirectionState(r), 11) << " "
                                 << PadOrTruncate(r.resultsCompact.empty() ? "-" : r.resultsCompact, 11) << " "
                                 << PadOrTruncate(countStr + " (direction:" + r.directionId + ")",
                                                  static_cast<size_t>(std::max(10, width - 66)));

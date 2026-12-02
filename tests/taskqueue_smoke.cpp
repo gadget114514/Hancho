@@ -1233,6 +1233,19 @@ int main() {
             auto d = classified(in, "success_check_failed", "retry");
             Check(d.detail.value("condition", std::string()) == "filesNewer",
                   "success_check_failed names the failed condition");
+            Check(d.detail.value("exitCode", -1) == 0, "success_check_failed records exit code 0");
+        }
+        {
+            TaskQueueFailureInput in = makeBase();
+            in.endKind = "completed";
+            in.success = false;
+            in.checkDetail = "content_regex did not match: report.md";
+            in.reportStatus = "BLOCKED";
+            auto d = classified(in, "success_check_failed", "retry");
+            Check(d.detail.value("reportStatus", std::string()) == "BLOCKED",
+                  "success_check_failed keeps the report's BLOCKED status");
+            Check(d.summary.find("BLOCKED") != std::string::npos,
+                  "summary names the BLOCKED report status");
         }
         {
             TaskQueueFailureInput in = makeBase();

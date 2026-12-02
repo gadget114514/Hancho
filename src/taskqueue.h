@@ -273,6 +273,7 @@ struct TaskQueueFailureInput {
     int expectedExitCode = 0;
     bool success = false;      // EvaluateSuccess result
     std::string checkDetail;   // EvaluateSuccess detail
+    std::string reportStatus;  // Status: line of success.contentFile (DONE / BLOCKED / FAILED)
     bool filesNewerConfigured = false;
     bool outputRegexConfigured = false;
     int timeoutSec = 0;

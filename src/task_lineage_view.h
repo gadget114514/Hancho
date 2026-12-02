@@ -146,7 +146,11 @@ inline int64_t ParseTaskTimeEpoch(const std::string& text) {
     if (s[10] == 'T') s[10] = ' ';
     if (s.size() > 19 && (s.back() == 'Z' || s.back() == 'z')) s.pop_back();
     int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+#if defined(_MSC_VER)
+    if (sscanf_s(s.c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) return 0;
+#else
     if (std::sscanf(s.c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) return 0;
+#endif
     std::tm t = {};
     t.tm_year = y - 1900;
     t.tm_mon = mo - 1;

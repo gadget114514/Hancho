@@ -25,11 +25,13 @@ what is different.
 
 - **`-QueueLocked`** (`ww-run`): for hancho-cli task-queue jobs whose `resources` already keep
   overlapping jobs apart. Only the same card blocks the run.
-- **`ww-enqueue` success check**: the job is successful only when the report ends with the
-  result format: the first line is `Status: DONE`, `Status: BLOCKED` or `Status: FAILED`, and the
-  completion marker `<!-- hancho:report-complete -->` is the last line (checked as `contentFile` +
-  `contentRegex`, which is required with `contentFile`) and the engine's final result did not report an error (`engineResult`).
-  A worker that wrote only the headings is a failure, not a success.
+- **`ww-enqueue` success check**: the job is successful only when the report's first line is
+  `Status: DONE`, the completion marker `<!-- hancho:report-complete -->` is the last line (checked
+  as `contentFile` + `contentRegex`, which is required with `contentFile`), and the engine's final
+  result did not report an error (`engineResult`). A first line of `Status: BLOCKED` or
+  `Status: FAILED` is a failure even if the worker exited 0; so is a headings-only report.
+  Cards chained in one `ww-enqueue` call (and `-After`) wait with `on: success`, so a failed card
+  does not start the next one.
 - Every card also gets an LLM review job (`<card>-review`, `ww-review.ps1`) that depends on the card job
   with `on: success`. The reviewer reads the card and the report and writes
   `ww-data/reviews/<report>.review.md` ending in `<!-- hancho:review-complete: CORRECT|INCORRECT -->`.

@@ -4817,6 +4817,15 @@ static std::wstring WhyFailureText(const nlohmann::json& failure) {
     ss << Tr(L"分類: ", L"Class: ", L"Clase: ") << Utf8ToWide(failureClass);
     if (!confidence.empty()) ss << L" (" << Utf8ToWide(confidence) << L")";
     ss << L"\r\n";
+    const int64_t exitCode = DiagInt(failure, "exitCode", -1);
+    if (exitCode >= 0) {
+        ss << Tr(L"終了コード: ", L"Exit code: ", L"Código de salida: ") << exitCode << L"\r\n";
+    }
+    const std::string reportStatus = DiagString(failure, "reportStatus");
+    if (!reportStatus.empty()) {
+        ss << Tr(L"レポートの状態: ", L"Report status: ", L"Estado del informe: ")
+           << Utf8ToWide(reportStatus) << L"\r\n";
+    }
     std::string summary = DiagString(failure, "summary");
     if (!summary.empty()) ss << Tr(L"理由: ", L"Why: ", L"Motivo: ") << Utf8ToWide(summary) << L"\r\n";
     std::string action = DiagString(failure, "suggestedAction");
@@ -4988,7 +4997,7 @@ static std::string TimeOfDayText(const std::string& ts) {
 static std::string StartTimeOfDayText(const std::string& ts) {
     std::string tod = TimeOfDayText(ts);
     int y = 0, m = 0, d = 0;
-    if (std::sscanf(ts.c_str(), "%d-%d-%d", &y, &m, &d) != 3 || m < 1 || m > 12 || d < 1 || d > 31) {
+    if (sscanf_s(ts.c_str(), "%d-%d-%d", &y, &m, &d) != 3 || m < 1 || m > 12 || d < 1 || d > 31) {
         return tod;
     }
     const int64_t startEpoch = ParseTimestampStrToEpoch(ts);
@@ -8624,6 +8633,11 @@ static std::wstring TaskStateLabelWide(const std::string& state) {
     return Utf8ToWide(state);
 }
 
+static std::wstring DirectionStateLabelWide(const std::string& state, const std::string& supersededBy) {
+    if (!supersededBy.empty()) return Tr(L"継続", L"Continued", L"Continuado");
+    return TaskStateLabelWide(state);
+}
+
 static std::wstring TaskResultsSummary(const std::string& resultsCompact) {
     struct ResultCategory {
         wchar_t symbol;
@@ -8960,7 +8974,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                     row.cells[3] = std::wstring(Tr(L"依存待ち", L"Waiting", L"En espera")) +
                                    L" (" + shortDeps + L")";
                 } else {
-                    row.cells[3] = TaskStateLabelWide(drow.directionState);
+                    row.cells[3] = DirectionStateLabelWide(drow.directionState, drow.supersededBy);
                 }
             } else {
                 row.cells[0] = L" " + std::wstring(drow.expanded ? L"\x25BE " : L"\x25B8 ") + Utf8ToWide("direction:" + drow.directionId);
@@ -8969,7 +8983,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                 row.cells[2] = drow.jobCount > 0
                     ? (std::wstring(Tr(L"指示", L"Direction", L"Dirección")) + L" (" + std::to_wstring(drow.jobCount) + L")")
                     : std::wstring(Tr(L"指示", L"Direction", L"Dirección"));
-                row.cells[3] = TaskStateLabelWide(drow.directionState);
+                row.cells[3] = DirectionStateLabelWide(drow.directionState, drow.supersededBy);
             }
             row.cells[4] = TaskResultsSummary(drow.resultsCompact);
 
@@ -9054,8 +9068,10 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         std::string state = JsonGetString(j, "state", "");
         std::string lastReason = LastAttemptReason(j);
         std::string failureClass;
+        std::string reportStatus;
         if (state == "failed") {
             failureClass = LastFailureClass(j);
+            reportStatus = DiagString(LastFailureOfJob(j), "reportStatus");
             if (!failureClass.empty()) ++failureCounts[failureClass];
         }
         std::string kind = "other";
@@ -9123,6 +9139,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         const bool jobPaused = JsonGetBool(j, "paused", false);
         std::wstring stateStr = TaskQueueStateLabel(state, j, stateById, jobPaused);
         if (!failureClass.empty()) stateStr += L" \u00B7 " + Utf8ToWide(failureClass);
+        if (!reportStatus.empty()) stateStr += L" [" + Utf8ToWide(reportStatus) + L"]";
         if (!notes.empty()) stateStr += L" \U0001F4DD";
         std::string attemptStart = LastAttemptField(j, "start");
         std::string attemptEnd = LastAttemptField(j, "end");
