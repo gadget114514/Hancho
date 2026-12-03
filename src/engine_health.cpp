@@ -5,12 +5,18 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mutex>
+#include <set>
 #include <sstream>
 
 namespace pc {
 namespace engine_health {
 
 namespace {
+
+std::mutex g_fileMutex;
+std::mutex g_inFlightMutex;
+std::set<std::string> g_inFlightProbes;
 
 std::string Timestamp(int64_t epochMs) {
     if (epochMs <= 0) return "";
@@ -31,7 +37,56 @@ bool IsRateLimitedClass(const std::string& s) {
            l.find("429") != std::string::npos || l.find("insufficient") != std::string::npos;
 }
 
+bool LoadUnlocked(const std::wstring& path, Store& out, std::string& err) {
+    out = Store();
+    if (!PathExistsWide(path)) return true;
+    const std::string text = ReadFileUtf8Wide(path);
+    if (text.empty()) return true;
+    json j = json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        err = "engine-health.json is not a JSON object";
+        return false;
+    }
+    auto engines = j.find("engines");
+    if (engines == j.end() || !engines->is_object()) return true;
+    for (auto it = engines->begin(); it != engines->end(); ++it) {
+        const std::string key = it.key();
+        const size_t slash = key.find('/');
+        const std::string engine = slash == std::string::npos ? key : key.substr(0, slash);
+        const std::string model = slash == std::string::npos ? "" : key.substr(slash + 1);
+        out.entries[key] = Entry::FromJson(it.value(), engine, model);
+    }
+    return true;
+}
+
+bool SaveUnlocked(const std::wstring& path, const Store& store, std::string& err) {
+    try {
+        WriteFileAtomicWide(path, store.ToJson().dump(2) + "\n");
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
 } // namespace
+
+ScopedProbeGuard::ScopedProbeGuard(const std::string& engine, const std::string& model)
+    : key_(Key(engine, model)) {
+    std::lock_guard<std::mutex> lock(g_inFlightMutex);
+    acquired_ = g_inFlightProbes.insert(key_).second;
+}
+
+ScopedProbeGuard::~ScopedProbeGuard() {
+    if (!acquired_) return;
+    std::lock_guard<std::mutex> lock(g_inFlightMutex);
+    g_inFlightProbes.erase(key_);
+}
+
+bool IsProbeInFlight(const std::string& engine, const std::string& model) {
+    std::lock_guard<std::mutex> lock(g_inFlightMutex);
+    return g_inFlightProbes.count(Key(engine, model)) > 0;
+}
 
 int64_t NowEpochMs() {
     return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -91,6 +146,8 @@ json Entry::ToJson() const {
         {"nextProbeAt", nextProbeAtMs},
         {"probeCount", probeCount},
         {"lastError", lastError},
+        {"lastProbeFailure", lastProbeFailure},
+        {"lastProbeAt", lastProbeAtMs},
         {"retryAt", retryAtMs},
         {"lastSuccessAt", lastSuccessMs},
         {"zeroEventFailures", zeroEventFailures},
@@ -110,6 +167,8 @@ Entry Entry::FromJson(const json& j, const std::string& engine, const std::strin
     e.nextProbeAtMs = j.value("nextProbeAt", static_cast<int64_t>(0));
     e.probeCount = j.value("probeCount", 0);
     e.lastError = j.value("lastError", std::string());
+    e.lastProbeFailure = j.value("lastProbeFailure", std::string());
+    e.lastProbeAtMs = j.value("lastProbeAt", static_cast<int64_t>(0));
     e.retryAtMs = j.value("retryAt", static_cast<int64_t>(0));
     e.lastSuccessMs = j.value("lastSuccessAt", static_cast<int64_t>(0));
     e.zeroEventFailures = j.value("zeroEventFailures", 0);
@@ -130,35 +189,13 @@ json Store::ToJson() const {
 }
 
 bool Load(const std::wstring& path, Store& out, std::string& err) {
-    out = Store();
-    if (!PathExistsWide(path)) return true;
-    const std::string text = ReadFileUtf8Wide(path);
-    if (text.empty()) return true;
-    json j = json::parse(text, nullptr, false);
-    if (j.is_discarded() || !j.is_object()) {
-        err = "engine-health.json is not a JSON object";
-        return false;
-    }
-    auto engines = j.find("engines");
-    if (engines == j.end() || !engines->is_object()) return true;
-    for (auto it = engines->begin(); it != engines->end(); ++it) {
-        const std::string key = it.key();
-        const size_t slash = key.find('/');
-        const std::string engine = slash == std::string::npos ? key : key.substr(0, slash);
-        const std::string model = slash == std::string::npos ? "" : key.substr(slash + 1);
-        out.entries[key] = Entry::FromJson(it.value(), engine, model);
-    }
-    return true;
+    std::lock_guard<std::mutex> lock(g_fileMutex);
+    return LoadUnlocked(path, out, err);
 }
 
 bool Save(const std::wstring& path, const Store& store, std::string& err) {
-    try {
-        WriteFileAtomicWide(path, store.ToJson().dump(2) + "\n");
-        return true;
-    } catch (const std::exception& e) {
-        err = e.what();
-        return false;
-    }
+    std::lock_guard<std::mutex> lock(g_fileMutex);
+    return SaveUnlocked(path, store, err);
 }
 
 Entry* Find(Store& store, const std::string& engine, const std::string& model) {
@@ -209,91 +246,114 @@ bool MarkDown(const std::wstring& path, const std::string& engine, const std::st
               const std::string& failureClass, const std::string& detail, int64_t nowMs,
               int64_t retryAtMs, const Settings& settings) {
     if (!IsDownWorthyFailure(failureClass)) return false;
-    Store store;
-    std::string err;
-    if (!Load(path, store, err)) return false;
-    Entry& e = store.entries[Key(engine, model)];
-    e.engine = engine;
-    e.model = model;
-    const bool wasDown = e.status == "down";
-    if (!wasDown) {
-        e.status = "down";
-        e.sinceMs = nowMs;
-        e.probeCount = 0;
-        e.nextProbeAtMs = nowMs + NextProbeDelayMs(settings, 0);
+    bool wasDown = false;
+    int64_t sinceMs = 0;
+    int64_t nextProbeAtMs = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_fileMutex);
+        Store store;
+        std::string err;
+        if (!LoadUnlocked(path, store, err)) return false;
+        Entry& e = store.entries[Key(engine, model)];
+        e.engine = engine;
+        e.model = model;
+        wasDown = e.status == "down";
+        if (!wasDown) {
+            e.status = "down";
+            e.sinceMs = nowMs;
+            e.probeCount = 0;
+            e.nextProbeAtMs = nowMs + NextProbeDelayMs(settings, 0);
+        }
+        e.reason = failureClass;
+        e.lastError = detail.empty() ? failureClass : detail;
+        if (retryAtMs > 0) e.retryAtMs = retryAtMs;
+        if (e.retryAtMs > e.nextProbeAtMs) e.nextProbeAtMs = e.retryAtMs;
+        sinceMs = e.sinceMs;
+        nextProbeAtMs = e.nextProbeAtMs;
+        if (!SaveUnlocked(path, store, err)) return false;
     }
-    e.reason = failureClass;
-    e.lastError = detail.empty() ? failureClass : detail;
-    if (retryAtMs > 0) e.retryAtMs = retryAtMs;
-    if (e.retryAtMs > e.nextProbeAtMs) e.nextProbeAtMs = e.retryAtMs;
-    if (!Save(path, store, err)) return false;
-    if (!wasDown) EmitEvent("engineDown", engine, model, failureClass, e.sinceMs, e.nextProbeAtMs);
+    if (!wasDown) EmitEvent("engineDown", engine, model, failureClass, sinceMs, nextProbeAtMs);
     return true;
 }
 
 bool MarkHealthy(const std::wstring& path, const std::string& engine, const std::string& model,
                  const std::string& reason, int64_t nowMs) {
-    Store store;
-    std::string err;
-    if (!Load(path, store, err)) return false;
-    Entry* e = Find(store, engine, model);
-    if (!e) return true;
-    const bool wasDown = e->status == "down";
-    e->status = "healthy";
-    e->sinceMs = 0;
-    e->nextProbeAtMs = 0;
-    e->retryAtMs = 0;
-    e->probeCount = 0;
-    e->zeroEventFailures = 0;
-    e->lastSuccessMs = nowMs;
-    e->reason.clear();
-    e->lastError.clear();
-    (void)reason;
-    if (!Save(path, store, err)) return false;
+    bool wasDown = false;
+    {
+        std::lock_guard<std::mutex> lock(g_fileMutex);
+        Store store;
+        std::string err;
+        if (!LoadUnlocked(path, store, err)) return false;
+        Entry* e = Find(store, engine, model);
+        if (!e) return true;
+        wasDown = e->status == "down";
+        e->status = "healthy";
+        e->sinceMs = 0;
+        e->nextProbeAtMs = 0;
+        e->retryAtMs = 0;
+        e->probeCount = 0;
+        e->zeroEventFailures = 0;
+        e->lastSuccessMs = nowMs;
+        e->reason.clear();
+        e->lastError.clear();
+        e->lastProbeFailure.clear();
+        e->lastProbeAtMs = 0;
+        if (!SaveUnlocked(path, store, err)) return false;
+    }
     if (wasDown) EmitEvent("engineRecovered", engine, model, reason, 0, 0);
     return true;
 }
 
 bool MarkSuccess(const std::wstring& path, const std::string& engine, const std::string& model,
                  int64_t nowMs) {
+    std::lock_guard<std::mutex> lock(g_fileMutex);
     Store store;
     std::string err;
-    if (!Load(path, store, err)) return false;
+    if (!LoadUnlocked(path, store, err)) return false;
     Entry& e = store.entries[Key(engine, model)];
     e.engine = engine;
     e.model = model;
     e.lastSuccessMs = nowMs;
     e.zeroEventFailures = 0;
-    return Save(path, store, err);
+    return SaveUnlocked(path, store, err);
 }
 
 bool RecordZeroEventFailure(const std::wstring& path, const std::string& engine,
                             const std::string& model, int64_t nowMs) {
+    std::lock_guard<std::mutex> lock(g_fileMutex);
     Store store;
     std::string err;
-    if (!Load(path, store, err)) return false;
+    if (!LoadUnlocked(path, store, err)) return false;
     Entry& e = store.entries[Key(engine, model)];
     e.engine = engine;
     e.model = model;
     e.zeroEventFailures++;
     (void)nowMs;
-    return Save(path, store, err);
+    return SaveUnlocked(path, store, err);
 }
 
 bool RecordFailedProbe(const std::wstring& path, const std::string& engine,
                        const std::string& model, const std::string& failureClass,
                        const std::string& detail, int64_t nowMs, const Settings& settings) {
+    std::lock_guard<std::mutex> lock(g_fileMutex);
     Store store;
     std::string err;
-    if (!Load(path, store, err)) return false;
+    if (!LoadUnlocked(path, store, err)) return false;
     Entry* e = Find(store, engine, model);
     if (!e || e->status != "down") return true;
     e->probeCount++;
-    e->reason = failureClass.empty() ? "probe_failed" : failureClass;
-    e->lastError = detail.empty() ? e->reason : detail;
-    e->nextProbeAtMs = nowMs + NextProbeDelayMs(settings, e->probeCount);
+    const std::string probeCls = failureClass.empty() ? "probe_failed" : failureClass;
+    if (e->reason.empty()) e->reason = probeCls;
+    e->lastProbeFailure = probeCls;
+    e->lastProbeAtMs = nowMs;
+    e->lastError = detail.empty() ? probeCls : detail;
+    int64_t delayMs = NextProbeDelayMs(settings, e->probeCount);
+    if (IsRateLimitedClass(e->reason) && e->retryAtMs > 0 && nowMs >= e->retryAtMs) {
+        delayMs = std::min<int64_t>(delayMs, 15 * 60 * 1000);
+    }
+    e->nextProbeAtMs = nowMs + delayMs;
     if (e->retryAtMs > e->nextProbeAtMs) e->nextProbeAtMs = e->retryAtMs;
-    return Save(path, store, err);
+    return SaveUnlocked(path, store, err);
 }
 
 bool Reset(const std::wstring& path, const std::string& engine, const std::string& model,
@@ -322,6 +382,15 @@ ProbeRunResult RunDueHealthProbes(const std::wstring& healthPath, int64_t nowMs,
     options.ttlSuccessSec = 0;
     options.ttlFailureSec = 0;
     for (const auto& em : due) {
+        ScopedProbeGuard guard(em.first, em.second);
+        if (!guard.Acquired()) continue;
+        // Re-check after acquiring the in-flight guard in case another thread just finished.
+        Store latest;
+        std::string latestErr;
+        if (Load(healthPath, latest, latestErr)) {
+            const Entry* e = Find(latest, em.first, em.second);
+            if (!e || !ProbeDue(*e, nowMs)) continue;
+        }
         ProbeOutcome out = ProbeEngine(registry, em.first, em.second, options);
         result.probed++;
         if (out.ok) {
@@ -334,6 +403,61 @@ ProbeRunResult RunDueHealthProbes(const std::wstring& healthPath, int64_t nowMs,
         }
     }
     return result;
+}
+
+bool ProbeEngineIfDue(const std::wstring& healthPath, const std::string& engine,
+                      const std::string& model, int64_t nowMs, const Settings& settings) {
+    Store store;
+    std::string err;
+    if (!Load(healthPath, store, err)) return true;
+    const Entry* e = Find(store, engine, model);
+    if (!e || e->status != "down") return true;
+    if (!ProbeDue(*e, nowMs)) return false;
+
+    ScopedProbeGuard guard(engine, model);
+    if (!guard.Acquired()) return false;
+
+    // Re-check after acquiring the in-flight guard in case another thread just finished.
+    if (!Load(healthPath, store, err)) return true;
+    e = Find(store, engine, model);
+    if (!e || e->status != "down") return true;
+    if (!ProbeDue(*e, nowMs)) return false;
+
+    WorkerEngineRegistry registry;
+    const std::wstring enginesPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"engines.json");
+    if (PathExistsWide(enginesPath)) registry.LoadFromJson(ReadFileUtf8Wide(enginesPath), err);
+    ProbeOptions options;
+    options.timeoutSec = settings.probeTimeoutSec;
+    options.noCache = true;   // health probes must not be answered from the 10-minute cache
+    options.ttlSuccessSec = 0;
+    options.ttlFailureSec = 0;
+    ProbeOutcome out = ProbeEngine(registry, engine, model, options);
+    if (out.ok) {
+        MarkHealthy(healthPath, engine, model, "probe succeeded", NowEpochMs());
+        return true;
+    }
+    const std::string cls = out.failureClass.empty() ? "probe_failed" : out.failureClass;
+    RecordFailedProbe(healthPath, engine, model, cls, out.detail, NowEpochMs(), settings);
+    return false;
+}
+
+bool IsEngineDown(const std::wstring& healthPath, const std::string& engine,
+                  const std::string& model) {
+    Store store;
+    std::string err;
+    if (!Load(healthPath, store, err)) return false;
+    return IsDown(store, engine, model);
+}
+
+void SyncManualProbe(const std::wstring& healthPath, const std::string& engine,
+                     const std::string& model, bool ok, const std::string& failureClass,
+                     const std::string& detail, int64_t nowMs, const Settings& settings) {
+    if (ok) {
+        MarkHealthy(healthPath, engine, model, "probe succeeded (manual)", nowMs);
+    } else {
+        const std::string cls = failureClass.empty() ? "probe_failed" : failureClass;
+        RecordFailedProbe(healthPath, engine, model, cls, detail, nowMs, settings);
+    }
 }
 
 } // namespace engine_health

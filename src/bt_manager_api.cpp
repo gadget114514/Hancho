@@ -1,6 +1,7 @@
 #include "bt_manager.h"
 #include "bt_templates.h"
 #include "common.h"
+#include "engine_health.h"
 #include "nlohmann/json.hpp"
 
 #include <sstream>
@@ -316,9 +317,20 @@ std::string BtManager::Validate(const std::string& jsonText, bool strict) {
     return BehaviorTree::ValidateResponse(jsonText, this, strict);
 }
 
-std::string BtManager::Start(const std::string& jsonTextIn, bool paused, bool triage) {
-    std::string err;
+std::string BtManager::Start(const std::string& jsonTextIn, bool paused, bool triage,
+                             bool replace) {
+    if (!paused) {
+        engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                          engine_health::NowEpochMs(),
+                                          engine_health::LoadSettings());
+    }
     std::lock_guard<std::mutex> lock(mutex_);
+    return StartLocked(jsonTextIn, paused, triage, replace);
+}
+
+std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, bool triage,
+                                   bool replace) {
+    std::string err;
 
     // A tree with no "cwd" runs its exec/agent nodes in the working directory of whoever started it
     // (the origin recorded with SetBtOrigin). Without this, jobs inherited the core's own directory
@@ -359,6 +371,16 @@ std::string BtManager::Start(const std::string& jsonTextIn, bool paused, bool tr
         }
         if (st == "planned" && !existing->second->tree->DirectionId().empty()) {
             registeredDirectionId = existing->second->tree->DirectionId();
+        } else if (replace) {
+            CancelQueuedJobsForTree(btId);
+            std::string tqErr;
+            tqm_.RemoveJobsForTree(btId, tqErr);
+            if (!tqErr.empty()) {
+                WriteAuditLog("BT_REPLACE_ERR", "remove jobs for '" + btId + "' failed: " + tqErr);
+            }
+            trees_.erase(existing);
+            RemoveFileWide(GetBtStateFileWide(btId));
+            RemoveFileWide(GetBtEventsFileWide(btId));
         }
     }
 
@@ -380,6 +402,7 @@ std::string BtManager::Start(const std::string& jsonTextIn, bool paused, bool tr
         return MakeErrorJson(dirErr);
     }
     tree->SetDirectionId(dirId);
+    tree->SetTriage(effTriage);
 
     tree->SetJobRunner(this);
     tree->SetProber(this);
@@ -410,6 +433,76 @@ std::string BtManager::Start(const std::string& jsonTextIn, bool paused, bool tr
     }
     resp["warnings"] = std::move(warningArray);
     return resp.dump();
+}
+
+std::string BtManager::Restart(const std::string& id, bool paused) {
+    if (!paused) {
+        engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                          engine_health::NowEpochMs(),
+                                          engine_health::LoadSettings());
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = trees_.find(id);
+    if (it == trees_.end() || !it->second || !it->second->tree) {
+        return MakeErrorJson("behavior tree not found: " + id);
+    }
+    const std::string st = it->second->tree->State();
+    if (st == "running" || st == "waitingForLlm" || st == "waitingForUser" || st == "paused") {
+        return MakeErrorJson("behavior tree '" + id + "' is already active; cancel it before restarting");
+    }
+
+    const std::string defJson = it->second->tree->DefinitionJson();
+    json def = json::parse(defJson, nullptr, false);
+    if (def.is_discarded() || !def.is_object() || !def.contains("id") || !def.contains("root")) {
+        return MakeErrorJson("failed to read behavior tree definition for restart: " + id);
+    }
+    const bool triage = it->second->tree->Triage();
+    return StartLocked(defJson, paused, triage, true);
+}
+
+std::string BtManager::Wake(const std::string& id, const std::string& node) {
+    engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                      engine_health::NowEpochMs(),
+                                      engine_health::LoadSettings());
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = trees_.find(id);
+    if (it == trees_.end() || !it->second || !it->second->tree) {
+        return MakeErrorJson("behavior tree not found: " + id);
+    }
+    TreeEntry& entry = *it->second;
+    int woken = 0;
+    std::string err;
+    activeLaunchingQueueName_ = entry.tree->TaskQueueName();
+    bool ok = entry.tree->Wake(node, NowEpochMs(), woken, err);
+    activeLaunchingQueueName_.clear();
+    if (!ok) {
+        return MakeErrorJson(err);
+    }
+    PersistEntryLocked(entry);
+    timerCv_.notify_all();
+    waitCv_.notify_all();
+    json resp = BuildTreeResponseJson(*entry.tree, TreeView::Summary);
+    resp["woken"] = woken;
+    return resp.dump();
+}
+
+int BtManager::WakeForEngine(const std::string& engine, const std::string& model) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    int totalWoken = 0;
+    const int64_t nowMs = NowEpochMs();
+    for (auto& [id, entry] : trees_) {
+        (void)id;
+        if (!entry || !entry->tree || !entry->tree->HasWaitingForEngine()) continue;
+        activeLaunchingQueueName_ = entry->tree->TaskQueueName();
+        const int woken = entry->tree->OnEngineRecovered(engine, model, nowMs);
+        activeLaunchingQueueName_.clear();
+        if (woken > 0) {
+            totalWoken += woken;
+            PersistEntryLocked(*entry);
+        }
+    }
+    timerCv_.notify_all();
+    return totalWoken;
 }
 
 std::string BtManager::Register(const std::string& jsonTextIn, const std::string& taskId,
@@ -472,6 +565,7 @@ std::string BtManager::Register(const std::string& jsonTextIn, const std::string
         return MakeErrorJson(dirErr);
     }
     tree->SetDirectionId(dirId);
+    tree->SetTriage(effTriage);
 
     tree->SetJobRunner(this);
     tree->SetProber(this);
@@ -599,6 +693,9 @@ std::string BtManager::Resume(const std::string& id,
                               const std::string& answer,
                               const std::string& rationale,
                               const std::string& varsJson) {
+    engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                      engine_health::NowEpochMs(),
+                                      engine_health::LoadSettings());
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = trees_.find(id);
     if (it == trees_.end() || !it->second || !it->second->tree) {
@@ -641,6 +738,9 @@ std::string BtManager::Resume(const std::string& id,
 std::string BtManager::Retry(const std::string& id,
                              const std::string& fromNode,
                              bool resetCounters) {
+    engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                      engine_health::NowEpochMs(),
+                                      engine_health::LoadSettings());
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = trees_.find(id);
     if (it == trees_.end() || !it->second || !it->second->tree) {
@@ -682,6 +782,73 @@ std::string BtManager::Update(const std::string& id,
 std::string BtManager::Update(const std::string& id,
                               const std::string& jsonText) {
     return Update(id, "", jsonText);
+}
+
+std::string BtManager::Append(const std::string& id,
+                              const std::string& parentNode,
+                              const std::string& nodeJsonText) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = trees_.find(id);
+    if (it == trees_.end() || !it->second || !it->second->tree) {
+        return MakeErrorJson("behavior tree not found: " + id);
+    }
+    TreeEntry& entry = *it->second;
+    std::string err;
+    if (!entry.tree->AppendNode(parentNode, nodeJsonText, NowEpochMs(), err)) {
+        return MakeErrorJson(err);
+    }
+    PersistEntryLocked(entry);
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+}
+
+std::string BtManager::InsertAfter(const std::string& id,
+                                   const std::string& afterNode,
+                                   const std::string& nodeJsonText) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = trees_.find(id);
+    if (it == trees_.end() || !it->second || !it->second->tree) {
+        return MakeErrorJson("behavior tree not found: " + id);
+    }
+    TreeEntry& entry = *it->second;
+    std::string err;
+    if (!entry.tree->InsertNodeAfter(afterNode, nodeJsonText, NowEpochMs(), err)) {
+        return MakeErrorJson(err);
+    }
+    PersistEntryLocked(entry);
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+}
+
+std::string BtManager::ReplaceNode(const std::string& id,
+                                   const std::string& node,
+                                   const std::string& nodeJsonText) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = trees_.find(id);
+    if (it == trees_.end() || !it->second || !it->second->tree) {
+        return MakeErrorJson("behavior tree not found: " + id);
+    }
+    TreeEntry& entry = *it->second;
+    std::string err;
+    if (!entry.tree->ReplaceNode(node, nodeJsonText, NowEpochMs(), err)) {
+        return MakeErrorJson(err);
+    }
+    PersistEntryLocked(entry);
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+}
+
+std::string BtManager::Prune(const std::string& id,
+                             const std::string& node) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = trees_.find(id);
+    if (it == trees_.end() || !it->second || !it->second->tree) {
+        return MakeErrorJson("behavior tree not found: " + id);
+    }
+    TreeEntry& entry = *it->second;
+    std::string err;
+    if (!entry.tree->PruneNode(node, NowEpochMs(), err)) {
+        return MakeErrorJson(err);
+    }
+    PersistEntryLocked(entry);
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
 }
 
 std::string BtManager::Cancel(const std::string& id) {
@@ -727,6 +894,11 @@ std::string BtManager::Remove(const std::string& id) {
 }
 
 std::string BtManager::Pause(const std::string& id, bool paused) {
+    if (!paused) {
+        engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                          engine_health::NowEpochMs(),
+                                          engine_health::LoadSettings());
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = trees_.find(id);
     if (it == trees_.end() || !it->second || !it->second->tree) {

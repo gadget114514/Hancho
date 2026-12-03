@@ -108,6 +108,14 @@ int LastSockError() {
 #endif
 }
 
+bool IsPortBusyError(int err) {
+#ifdef _WIN32
+    return err == WSAEADDRINUSE || err == WSAEACCES;
+#else
+    return err == EADDRINUSE;
+#endif
+}
+
 // Waits until s is readable (or writable). Returns >0 ready, 0 timeout, <0 error.
 int WaitSock(socket_t s, int timeoutMs, bool forWrite = false) {
     fd_set set;
@@ -476,6 +484,7 @@ struct IpmsgNode::Impl {
     mutable std::mutex mu;
     std::condition_variable cv;
     IpmsgConfig cfg;
+    uint16_t configuredPort = kIpmsgDefaultPort;
     std::vector<Cidr> allow;
     std::string selfUser, selfHost, selfNick;
     std::map<std::string, Peer> peers;
@@ -592,10 +601,14 @@ struct IpmsgNode::Impl {
 
     // Broadcast + configured hosts.
     void SendEntryTargets(const std::string& data) {
-        SendTo(data, 0xffffffffu, cfg.port);
+        const uint16_t targetPort = configuredPort ? configuredPort : cfg.port;
+        SendTo(data, 0xffffffffu, targetPort);
+        if (cfg.port != targetPort) {
+            SendTo(data, 0xffffffffu, cfg.port);
+        }
         for (const auto& h : cfg.hosts) {
             std::string addr = h;
-            uint16_t port = cfg.port;
+            uint16_t port = targetPort;
             size_t colon = h.rfind(':');
             if (colon != std::string::npos) {
                 addr = h.substr(0, colon);
@@ -1378,6 +1391,7 @@ bool IpmsgNode::Start(const IpmsgConfig& cfgIn, std::string* outError) {
     {
         std::lock_guard<std::mutex> lk(d.mu);
         d.cfg = cfgIn;
+        d.configuredPort = cfgIn.port ? cfgIn.port : kIpmsgDefaultPort;
         d.allow.clear();
         for (const auto& s : cfgIn.allowFrom) {
             Cidr c;
@@ -1397,34 +1411,129 @@ bool IpmsgNode::Start(const IpmsgConfig& cfgIn, std::string* outError) {
     };
     uint32_t bindAddr = 0;
     if (!ParseIpv4(cfgIn.bind, bindAddr)) return fail("invalid bind address: " + cfgIn.bind);
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(cfgIn.port);
-    sa.sin_addr.s_addr = htonl(bindAddr);
 
-    d.udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (d.udp == kInvalidSocket) return fail("cannot create UDP socket");
-    int on = 1;
-    setsockopt(d.udp, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on));
+    auto tryBindPort = [&](uint16_t candidate, uint16_t& actualPort, int& outErr,
+                           std::string& outStage) -> bool {
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(candidate);
+        sa.sin_addr.s_addr = htonl(bindAddr);
+
+        socket_t udpSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (udpSock == kInvalidSocket) {
+            outErr = LastSockError();
+            outStage = "cannot create UDP socket";
+            return false;
+        }
+        int on = 1;
+        setsockopt(udpSock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&on), sizeof(on));
 #ifdef _WIN32
-    // Do not let another process steal the port.
-    BOOL excl = TRUE;
-    setsockopt(d.udp, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+        // Do not let another process steal the port.
+        BOOL excl = TRUE;
+        setsockopt(udpSock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
 #endif
-    if (::bind(d.udp, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0)
-        return fail("cannot bind UDP " + cfgIn.bind + ":" + std::to_string(cfgIn.port) +
-                    " (error " + std::to_string(LastSockError()) + ")");
+        if (::bind(udpSock, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
+            outErr = LastSockError();
+            outStage = "cannot bind UDP";
+            CloseSock(udpSock);
+            return false;
+        }
 
-    d.tcp = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (d.tcp == kInvalidSocket) return fail("cannot create TCP socket");
+        uint16_t chosen = candidate;
+        if (chosen == 0) {
+            sockaddr_in boundSa{};
 #ifdef _WIN32
-    setsockopt(d.tcp, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+            int boundLen = sizeof(boundSa);
 #else
-    setsockopt(d.tcp, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
+            socklen_t boundLen = sizeof(boundSa);
 #endif
-    if (::bind(d.tcp, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0 || ::listen(d.tcp, 16) != 0)
-        return fail("cannot listen on TCP " + cfgIn.bind + ":" + std::to_string(cfgIn.port) +
-                    " (error " + std::to_string(LastSockError()) + ")");
+            if (::getsockname(udpSock, reinterpret_cast<sockaddr*>(&boundSa), &boundLen) != 0 ||
+                boundSa.sin_port == 0) {
+                outErr = LastSockError();
+                outStage = "cannot query bound UDP port";
+                CloseSock(udpSock);
+                return false;
+            }
+            chosen = ntohs(boundSa.sin_port);
+            sa.sin_port = htons(chosen);
+        }
+
+        socket_t tcpSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (tcpSock == kInvalidSocket) {
+            outErr = LastSockError();
+            outStage = "cannot create TCP socket";
+            CloseSock(udpSock);
+            return false;
+        }
+#ifdef _WIN32
+        setsockopt(tcpSock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+#else
+        setsockopt(tcpSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
+#endif
+        if (::bind(tcpSock, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0 || ::listen(tcpSock, 16) != 0) {
+            outErr = LastSockError();
+            outStage = "cannot listen on TCP";
+            CloseSock(tcpSock);
+            CloseSock(udpSock);
+            return false;
+        }
+
+        d.udp = udpSock;
+        d.tcp = tcpSock;
+        actualPort = chosen;
+        return true;
+    };
+
+    // Multiple HanchoCore instances running concurrently for different --data-dir
+    // paths may share the same default/configured Chat port. Probe subsequent ports
+    // on address-in-use (and finally an OS-assigned ephemeral port) so concurrent
+    // instances do not fail with CHAT_START_FAILED (WSAEADDRINUSE / 10048).
+    constexpr int kMaxPortProbe = 64;
+    constexpr int kMaxEphemeralAttempts = 16;
+    uint16_t boundPort = 0;
+    int lastErr = 0;
+    std::string lastStage;
+    bool bound = false;
+
+    if (cfgIn.port == 0) {
+        for (int attempt = 0; attempt < kMaxEphemeralAttempts; ++attempt) {
+            if (tryBindPort(0, boundPort, lastErr, lastStage)) {
+                bound = true;
+                break;
+            }
+            if (!IsPortBusyError(lastErr)) break;
+        }
+    } else {
+        for (int offset = 0; offset < kMaxPortProbe; ++offset) {
+            const uint32_t candidate32 =
+                static_cast<uint32_t>(cfgIn.port) + static_cast<uint32_t>(offset);
+            if (candidate32 > 65535u) break;
+            const uint16_t candidate = static_cast<uint16_t>(candidate32);
+            if (tryBindPort(candidate, boundPort, lastErr, lastStage)) {
+                bound = true;
+                break;
+            }
+            if (!IsPortBusyError(lastErr)) break;
+        }
+        if (!bound && IsPortBusyError(lastErr)) {
+            for (int attempt = 0; attempt < kMaxEphemeralAttempts; ++attempt) {
+                if (tryBindPort(0, boundPort, lastErr, lastStage)) {
+                    bound = true;
+                    break;
+                }
+                if (!IsPortBusyError(lastErr)) break;
+            }
+        }
+    }
+    if (!bound) {
+        return fail(lastStage + " " + cfgIn.bind + ":" + std::to_string(cfgIn.port) +
+                    " (error " + std::to_string(lastErr) + ")");
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(d.mu);
+        d.cfg.port = boundPort;
+    }
 
     d.stop = false;
     running_ = true;
@@ -1437,8 +1546,12 @@ bool IpmsgNode::Start(const IpmsgConfig& cfgIn, std::string* outError) {
         d.Touch();
     }
     d.SendEntryTargets(entry);
-    WriteAuditLog("IPMSG_START", "listening on " + cfgIn.bind + ":" + std::to_string(cfgIn.port) +
-                                     " (UDP+TCP) as " + d.selfNick);
+    std::string startMsg = "listening on " + cfgIn.bind + ":" + std::to_string(boundPort) +
+                           " (UDP+TCP) as " + d.selfNick;
+    if (cfgIn.port != 0 && boundPort != cfgIn.port) {
+        startMsg += " (fallback from busy port " + std::to_string(cfgIn.port) + ")";
+    }
+    WriteAuditLog("IPMSG_START", startMsg);
     return true;
 }
 
@@ -1480,6 +1593,9 @@ nlohmann::json IpmsgNode::Status() const {
     out["ok"] = true;
     out["running"] = running_.load();
     out["config"] = d.cfg.ToJson();
+    if (d.configuredPort != 0 && d.configuredPort != d.cfg.port) {
+        out["configured_port"] = d.configuredPort;
+    }
     out["user"] = d.selfUser;
     out["host"] = d.selfHost;
     out["nickname"] = d.selfNick;
@@ -1639,7 +1755,7 @@ nlohmann::json IpmsgNode::Send(const std::string& toIn, const std::string& text,
             if (targets.empty()) {
                 // Unknown host: allow "ip" or "ip:port" directly.
                 std::string addr = to;
-                uint16_t port = d.cfg.port;
+                uint16_t port = d.configuredPort ? d.configuredPort : d.cfg.port;
                 size_t colon = to.rfind(':');
                 if (colon != std::string::npos) {
                     addr = to.substr(0, colon);

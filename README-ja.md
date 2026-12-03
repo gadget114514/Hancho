@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.10）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.11）。
 
 ### 対象ユーザー
 
@@ -39,7 +39,7 @@ Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 ### Direction とタスクカードのワークフロー
 
 大きな依頼は、タスク内のカード（planned な direction）に分割して進めます:
-- **追加とインポート**: `hancho-cli direction add --task <id> --number <num> --title "..."` で個別に追加するか、`direction import --task <id> --file <md> [--translate-cards <all|title|off>]` で Markdown から一括取り込み。
+- **追加とインポート**: `hancho-cli direction add --task <id> --number <num> --title "..." [--after <n1,n2> | --after-planned <n1,n2>]` で個別に追加（`--after` は依存カードの全完了時に独立カードを自動起動、`--after-planned` は `direction run` まで待機）するか、`direction import --task <id> --file <md> [--translate-cards <all|title|off>]` で Markdown から一括取り込み。
 - **依存を満たしたカードの一括実行**: `hancho-cli direction run --ready --task <id> [--max <n>]` で依存が満たされたカードを順に実行（`direction run <num>` で単体実行も可能）。
 - **救済とやり直し**: 失敗・キャンセル・クローズされたカードは `hancho-cli direction redo <num> --task <id> [--run] [--force]` で救済カード（`<number>-r<n>`）を作成して再試行。
 - **エクスポートと翻訳**: `direction export --task <id> [--lang <en|ja|es>]` で Markdown に書き出し、`direction translate --task <id>` で非英語カードを英語に翻訳。
@@ -51,6 +51,11 @@ BT の末端ノード名を用語刷新に揃えました:
 - **`agent`**: エンジン・モデル・自動切り替えを持つ LLM エージェントにタスクを委託（旧名・別名: `worker`）。
 - 決まった定型作業は名前付き**ルーチン**（`routine list/show/run/save/check/ask/approve/reject`）として保存し、LLM なしで一意の実行 ID で繰り返し実行できます。実行は必ず 1 つのタスクの下に 1 つの direction として載ります。`--task <id>`（MCP `routine_run` の `task`）を渡すと既存のオープンタスクに追加し、省略すると Hancho がタスクを自動生成します。詳しくは [ルーチン](doc/obsoleted/routines-ja.md)。
 - 単体の BT 定義は、実行せずに既存タスクの **planned の direction** として登録できます: `hancho-cli bt register --file plan.json --task <id>`（MCP `bt_register`）。ジョブは作られず、後で同じ定義で `bt start` すると同じ direction を再利用します。
+- 実行中または planned のツリーは、JSON 全体を書き直さずにノード単位で構造編集できます:
+  - `hancho-cli bt append --id <id> [--node <parent>] --bt '<node_json>'`（MCP `bt_append`）: 複合ノード（省略時は `root`）の末尾に子ノードを追加。
+  - `hancho-cli bt insert --id <id> --after <node> --bt '<node_json>'`（MCP `bt_insert`）: 親複合ノード内で `<node>` の直後に兄弟ノードを挿入。
+  - `hancho-cli bt replace --id <id> --node <node> --bt '<node_json>'`（MCP `bt_replace`）: 非実行中ノードを別定義に置換（ノード `type` や部分構造の変更も可）。
+  - `hancho-cli bt prune --id <id> --node <node>`（MCP `bt_prune`）: 複合ノードから非実行中の単一子ノードだけを削除（ツリー全体を削除する `bt remove --id <id>` と分離して誤操作を防止）。
 
 ### ダッシュボードと UI の強化
 
@@ -168,6 +173,13 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 アプリアイコンには、くまみねのキャラクター「電話猫」をモデルに用いました。くまみねのキャラクター「電話猫」を顔部分に使っています。
 
 ## リリースノート
+
+### v0.10.11
+- **`direction --after` 自動起動と `--after-planned`**: `direction add` / `direction edit` の `--after <n1,n2>` は、すべての依存カードが `succeeded` になった時点（AND-join）で独立した `planned` カードを自動起動します（すでにシーケンスや親 BT に属するカードは自動起動しません）。従来の手動待機（`direction run` まで `planned` 維持）が必要な場合は `--after-planned <n1,n2>` を使います。
+- **ビヘイビアツリーの構造編集（`bt append` / `insert` / `replace` / `prune`）**: ツリー全体 JSON を書き直さずに部分変更できるサブコマンドと MCP ツール（`bt_append`, `bt_insert`, `bt_replace`, `bt_prune`）を追加しました。単一ノード削除は `bt remove`（ツリー全体削除）と誤用しないよう `bt prune` に分離しています。
+- **`BtManager::Restart` の初期 `vars` 保持**: `DefinitionJson()` を導入し、再起動時にトップレベル初期 `vars` を維持したまま実行時状態や `<node>.result` を除外するようにしました。
+- **エンジンヘルス・Core Watchdog の安定化**: `engine_health` のロック外プローブ化と `in-flight` 排他、`active-cores` PID 管理・SEH 診断・ログローテート排他・正常終了時の Watchdog 誤起動抑止を実装しました。
+- **CLI ヘルプ整理と各サブコマンド対応**: `web` / `hosts` / `event` / `adapter` / `agent` / `bt` / `direction` の `--help`・`--help all`・`--help --json` を整備し、`core restart` の PID フォールバックを追加しました。
 
 ### v0.10.10
 - **トリアージ IPC 通信量削減**: `triage_list` が `since_version` に対応し、カードに変更がないときは全件を再送せず `unchanged: true`（約 40 バイト）だけを返すようにしました。
@@ -558,7 +570,7 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 - **長く待てて取り消せる待機**: MCP の `bt_wait` は既定で最大 10 分待ちます（`timeoutMs` を負にすると無制限）。待っている間もほかの MCP 呼び出しに応答し、`notifications/cancelled` で約 2 秒以内に止まります。`hancho-cli bt wait` の既定は 60 秒のままです。
 
 ### v2.9.0
-- **ビヘイビアツリー**: 監督役の LLM が、複数手順の作業全体（分岐、ビルド修正ループ、リトライ、条件の確認、ワーカー LLM の手順、判断）を 1 つの JSON のツリーとして `bt_start` で渡せるようになりました。Hancho がツリーを実行し、各手順を普通のタスクキューのジョブとして追加します。LLM が呼ばれるのは `escalate` の判断と終了時だけです。MCP ツール `bt_validate`, `bt_start`, `bt_get`, `bt_list`, `bt_wait`, `bt_resume`, `bt_retry`, `bt_update`, `bt_cancel`, `bt_pause` と `hancho-cli bt ...` コマンドを追加しました。詳しくは [ビヘイビアツリー](#ビヘイビアツリー-次に何をするかの判断を-hancho-の中で行う) と [doc/obsoleted/behavior-tree-ja.md](doc/obsoleted/behavior-tree-ja.md) を参照してください。
+- **ビヘイビアツリー**: 監督役の LLM が、複数手順の作業全体（分岐、ビルド修正ループ、リトライ、条件の確認、ワーカー LLM の手順、判断）を 1 つの JSON のツリーとして `bt_start` で渡せます。Hancho がツリーを実行し、各手順を普通のタスクキューのジョブとして追加します。LLM が呼ばれるのは `escalate` の判断と終了時だけです。MCP ツール `bt_validate`, `bt_start`, `bt_get`, `bt_list`, `bt_wait`, `bt_resume`, `bt_retry`, `bt_update`, `bt_append`, `bt_insert`, `bt_replace`, `bt_prune`, `bt_cancel`, `bt_pause` と `hancho-cli bt ...` コマンド（`append` / `insert --after` / `replace` / `prune` による部分構造編集に対応）が利用できます。詳しくは [ビヘイビアツリー](#ビヘイビアツリー-次に何をするかの判断を-hancho-の中で行う) と [doc/obsoleted/behavior-tree-ja.md](doc/obsoleted/behavior-tree-ja.md) を参照してください。
 - **ワーカーのエンジン**: `worker` の手順は、エンジン（`claude`, `agy`, `opencode`, `codex`、またはデータディレクトリの `engines.json` の独自定義）とモデルで指定します。確認なしで動かすための引数はエンジン定義の側だけに置きます。
 - **ビヘイビアツリーの表示**: ツールバーの **BT** ボタン（Ctrl+Shift+B）か、タスクの右クリックメニュー「ビヘイビアツリーで表示」で、各ツリー、どのノードがどのタスクを起動したか、どこまで進んだかを表示します。実行中のツリーが上に来て、24 時間より前に終わったツリーは「すべて表示」をオンにしない限り隠れます。
 - **LLM 向けの help**: `Hancho.exe --help`、`hancho-cli help`、`hancho-cli help --json` に、ジョブを手で足す代わりにビヘイビアツリーを使う場面と使い方を書きました。

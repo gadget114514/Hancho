@@ -86,6 +86,8 @@ constexpr UINT WM_PC_TRAYICON         = WM_APP + 104;
 constexpr UINT WM_PC_INITIAL_REFRESH    = WM_APP + 105;
 constexpr UINT WM_PC_INITIAL_TASK_USAGE = WM_APP + 106;
 constexpr UINT WM_PC_DASH_SNAPSHOT = WM_APP + 109;  // 102-4: background data-fetch snapshot
+constexpr UINT WM_PC_DATADIR_REFRESH_THEME = WM_APP + 110;
+constexpr UINT WM_PC_DATADIR_REFRESH_LANG  = WM_APP + 111;
 
 // 初回 usage ワーカースレッドのフェイルセーフタイムアウト (ms)
 constexpr uint64_t kInitialUsageTimeoutMs = 15000;
@@ -127,6 +129,11 @@ constexpr UINT_PTR TIMER_TRIAGE_SETTLE_ID = 7; // repaints children once after a
 constexpr UINT_PTR TIMER_DASH_LAYOUT_ID = 8;   // coalesces expensive dashboard layout during splitter drag / resize
 constexpr UINT_PTR TIMER_TASK_SEARCH_ID = 9;   // 102-6: debounces the task-list search box
 constexpr UINT_PTR TIMER_CLOCK_ID = 10;        // clock and IPC traffic rate, independent of the data refresh period
+constexpr UINT_PTR TIMER_CORE_WATCHDOG_ID = 11; // periodic core ping & auto-restart on consecutive failures
+constexpr UINT kCoreWatchdogIntervalMs = 15000;
+constexpr int kCoreWatchdogPingTimeoutMs = 2000;
+constexpr int kCoreWatchdogFailThreshold = 3;
+constexpr ULONGLONG kCoreWatchdogRestartCooldownMs = 30000;
 constexpr int kClockTimerMs = 1000;
 constexpr int64_t kIpcRateWindowSec = 15;
 constexpr int kTaskSearchDebounceMs = 300;
@@ -513,6 +520,18 @@ static void DrawTriageGridLines(const NMLVCUSTOMDRAW* lvcd) {
     SelectObject(hdc, oldPen);
 }
 
+static LRESULT HandleThinGridCustomDraw(LPARAM lParam) {
+    const auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+    if (!cd) return CDRF_DODEFAULT;
+    if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYPOSTPAINT;
+    if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
+        DrawTriageGridLines(cd);
+        return CDRF_DODEFAULT;
+    }
+    return CDRF_DODEFAULT;
+}
+
 // Low-saturation variant of a theme row color (keeps brightness, mutes the hue).
 static COLORREF MutedRowColor(COLORREF c) {
     int r = GetRValue(c);
@@ -707,6 +726,7 @@ enum ControlId {
     IDC_COMBO_TASK_ORIGIN = 1055,  // origin filter for the task list (shown with the task search bar)
     IDC_BTN_TASK_VIEW_MODE = 1056, // toggle between Task view (2-level) and Job view (flat)
     IDC_BTN_ROUTINES = 1057,
+    IDC_BTN_DATA_DIR = 1058,
     IDC_SET_LANG_JA = 6001,
     IDC_SET_LANG_EN = 6002,
     IDC_SET_LANG_ES = 6003,
@@ -973,6 +993,8 @@ struct DashboardState {
     HWND hwndTermSessionsDlg = nullptr;
     HWND hwndBtnRoutines = nullptr;
     HWND hwndRoutinesDlg = nullptr;
+    HWND hwndBtnDataDir = nullptr;
+    HWND hwndDataDirDlg = nullptr;
     bool notifyTerminalSessions = true;
     bool termSessionNotifyInitialized = false;
     std::map<uint32_t, std::wstring> knownTermSessions;
@@ -1239,6 +1261,16 @@ struct DashboardState {
     // Process handle for the core captured before "Quit Hancho", so the wait is on the
     // actual process and a stuck core can be terminated instead of blocking forever.
     HANDLE coreProcessHandle = nullptr;
+    // Periodic core health watchdog (standalone dashboard/tray mode only: ipc == nullptr).
+    std::atomic<bool> coreWatchdogInFlight{false};
+    std::atomic<bool> coreWatchdogStop{false};
+    std::thread coreWatchdogThread;
+    int coreWatchdogConsecutiveFails = 0;
+    ULONGLONG coreWatchdogLastRestartMs = 0;
+    DWORD lastKnownCorePid = 0;
+    HANDLE coreWatchdogProcessHandle = nullptr;
+    bool coreWatchdogHadRegisteredCore = false;
+    bool coreWatchdogIntentionalExit = false;
     NOTIFYICONDATAW nid = {};
     bool trayAdded = false;
 
@@ -1582,6 +1614,298 @@ static bool GuiIpcCall(DashboardState* st, const nlohmann::json& req, nlohmann::
         return false;
     }
     return true;
+}
+
+static std::wstring GetActiveCoreFilePathForWatchdog() {
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    const std::wstring root = (n > 0 && n < MAX_PATH) ? std::wstring(buf)
+                                                      : GetDefaultLogsDirectoryWide();
+    std::wstring path = GetEffectiveDataDirectoryWide();
+    for (auto& ch : path) {
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    uint32_t hash = 2166136261u;
+    for (wchar_t ch : path) {
+        hash ^= static_cast<uint32_t>(ch);
+        hash *= 16777619u;
+    }
+    wchar_t tagBuf[16] = {};
+    swprintf_s(tagBuf, 16, L"%08x", hash);
+    return PathJoinWide(PathJoinWide(root, L"Hancho\\active-cores"),
+                        std::wstring(L"core-") + tagBuf + L".json");
+}
+
+static bool IsHanchoCoreProcessHandle(HANDLE hProc) {
+    if (!hProc) return false;
+    std::vector<wchar_t> imgBuf(1024, L'\0');
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        DWORD imgLen = static_cast<DWORD>(imgBuf.size());
+        if (QueryFullProcessImageNameW(hProc, 0, imgBuf.data(), &imgLen)) {
+            if (imgLen == 0) return false;
+            const std::wstring fullPath(imgBuf.data(), imgLen);
+            const size_t slash = fullPath.find_last_of(L"\\/");
+            const std::wstring baseName = (slash == std::wstring::npos)
+                ? fullPath
+                : fullPath.substr(slash + 1);
+            return WideEqualsIgnoreCase(baseName, L"HanchoCore.exe") ||
+                   WideEqualsIgnoreCase(baseName, L"Hancho.exe");
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return false;
+        imgBuf.resize(imgBuf.size() * 2, L'\0');
+    }
+    return false;
+}
+
+static std::wstring FormatDataDirArgForCmdLine(const std::wstring& dir) {
+    std::wstring out = dir;
+    while (out.size() > 3 && (out.back() == L'\\' || out.back() == L'/')) {
+        out.pop_back();
+    }
+    if (!out.empty() && out.back() == L'\\') {
+        out += L'.';
+    }
+    return out;
+}
+
+static std::wstring ResolveCoreExecutablePathForWatchdog() {
+    wchar_t exeBuf[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exeBuf, MAX_PATH)) return L"";
+    const std::wstring current = exeBuf;
+    const size_t slash = current.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return current;
+    const std::wstring dir = current.substr(0, slash + 1);
+    const std::wstring coreExe = dir + L"HanchoCore.exe";
+    const DWORD coreAttr = GetFileAttributesW(coreExe.c_str());
+    if (coreAttr != INVALID_FILE_ATTRIBUTES && !(coreAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return coreExe;
+    }
+    const std::wstring hanchoExe = dir + L"Hancho.exe";
+    const DWORD hanchoAttr = GetFileAttributesW(hanchoExe.c_str());
+    if (hanchoAttr != INVALID_FILE_ATTRIBUTES && !(hanchoAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return hanchoExe;
+    }
+    return current;
+}
+
+static void StartCoreWatchdogTick(DashboardState* st, HWND hwnd) {
+    if (!st || st->ipc || st->waitingForCoreExit || st->allowExit) return;
+    if (st->coreWatchdogStop.load(std::memory_order_acquire)) return;
+    if (st->coreWatchdogInFlight.load(std::memory_order_acquire)) return;
+    if (st->coreWatchdogThread.joinable()) {
+        st->coreWatchdogThread.join();
+    }
+    st->coreWatchdogInFlight.store(true, std::memory_order_release);
+    st->coreWatchdogThread = std::thread([st, hwnd]() {
+        struct InFlightGuard {
+            std::atomic<bool>& flag;
+            ~InFlightGuard() { flag.store(false, std::memory_order_release); }
+        } guard{st->coreWatchdogInFlight};
+
+        if (st->coreWatchdogStop.load(std::memory_order_acquire)) return;
+
+        std::string resp;
+        std::string err;
+        bool timedOut = false;
+        const bool sent = SendIpcRequest(
+            "{\"action\":\"ping\"}", resp, err, false, kCoreWatchdogPingTimeoutMs, &timedOut);
+        if (st->coreWatchdogStop.load(std::memory_order_acquire)) return;
+
+        const std::wstring activeCoreFile = GetActiveCoreFilePathForWatchdog();
+        bool alive = false;
+        DWORD pingPid = 0;
+        std::string pingStatus;
+        if (sent) {
+            pingPid = static_cast<DWORD>(JsonGetInt(resp, "pid", 0));
+            pingStatus = JsonGetString(resp, "status", "");
+            if (pingStatus == "starting" || JsonGetBool(resp, "ok", false)) {
+                alive = true;
+            }
+        }
+
+        if (alive) {
+            if (pingPid != 0 && pingPid != GetCurrentProcessId()) {
+                const bool needHandle =
+                    !st->coreWatchdogProcessHandle ||
+                    pingPid != st->lastKnownCorePid ||
+                    WaitForSingleObject(st->coreWatchdogProcessHandle, 0) == WAIT_OBJECT_0;
+                st->lastKnownCorePid = pingPid;
+                if (needHandle) {
+                    if (st->coreWatchdogProcessHandle) {
+                        CloseHandle(st->coreWatchdogProcessHandle);
+                        st->coreWatchdogProcessHandle = nullptr;
+                    }
+                    HANDLE hProc = OpenProcess(
+                        SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        FALSE, pingPid);
+                    if (hProc && IsHanchoCoreProcessHandle(hProc)) {
+                        st->coreWatchdogProcessHandle = hProc;
+                    } else if (hProc) {
+                        CloseHandle(hProc);
+                    }
+                }
+            }
+            if (pingStatus == "starting") {
+                st->coreWatchdogHadRegisteredCore = false;
+            } else if (PathExistsWide(activeCoreFile)) {
+                st->coreWatchdogHadRegisteredCore = true;
+            }
+            if (st->coreWatchdogConsecutiveFails > 0 || st->coreWatchdogIntentionalExit) {
+                WriteAuditLog("CORE_WATCHDOG",
+                    "core ping recovered after " + std::to_string(st->coreWatchdogConsecutiveFails) +
+                    " failure(s) pid=" + std::to_string(pingPid) +
+                    (pingStatus.empty() ? "" : (" status=" + pingStatus)));
+            }
+            st->coreWatchdogConsecutiveFails = 0;
+            st->coreWatchdogIntentionalExit = false;
+            return;
+        }
+
+        // Distinguish intentional Core exit (quit IPC calls UnregisterActiveCore, removing
+        // active-cores/core-<tag>.json) from a crash (where the file remains on disk).
+        const bool mutexHeld = IsHanchoRunningForDataDirWide();
+        const bool activeCoreRegistered = PathExistsWide(activeCoreFile);
+        if (!activeCoreRegistered && (!mutexHeld || st->coreWatchdogHadRegisteredCore)) {
+            if (st->coreWatchdogProcessHandle &&
+                WaitForSingleObject(st->coreWatchdogProcessHandle, 0) == WAIT_OBJECT_0) {
+                CloseHandle(st->coreWatchdogProcessHandle);
+                st->coreWatchdogProcessHandle = nullptr;
+            }
+            if (!mutexHeld) {
+                st->coreWatchdogHadRegisteredCore = false;
+            }
+            if (!st->coreWatchdogIntentionalExit) {
+                st->coreWatchdogIntentionalExit = true;
+                st->coreWatchdogConsecutiveFails = 0;
+                WriteAuditLog("CORE_WATCHDOG",
+                    "core exited intentionally (active-cores entry absent); skipping auto-restart"
+                    " lastPid=" + std::to_string(st->lastKnownCorePid) +
+                    " mutexHeld=" + (mutexHeld ? "true" : "false"));
+            }
+            return;
+        }
+
+        ++st->coreWatchdogConsecutiveFails;
+        WriteAuditLog("CORE_WATCHDOG",
+            "core ping failed (" + std::to_string(st->coreWatchdogConsecutiveFails) + "/" +
+            std::to_string(kCoreWatchdogFailThreshold) + ") lastPid=" +
+            std::to_string(st->lastKnownCorePid) + " timedOut=" +
+            (timedOut ? "true" : "false") +
+            (err.empty() ? "" : (" error=" + err)));
+
+        if (st->coreWatchdogConsecutiveFails < kCoreWatchdogFailThreshold) return;
+
+        const ULONGLONG now = GetTickCount64();
+        if (st->coreWatchdogLastRestartMs != 0 &&
+            (now - st->coreWatchdogLastRestartMs) < kCoreWatchdogRestartCooldownMs) {
+            return;
+        }
+        if (st->coreWatchdogStop.load(std::memory_order_acquire)) return;
+        st->coreWatchdogLastRestartMs = now;
+
+        // If a hung core still holds the instance mutex, terminate it before relaunching.
+        // Prefer the previously captured process handle (immune to PID reuse) and always
+        // verify the target image name is HanchoCore.exe or Hancho.exe before terminating.
+        if (IsHanchoRunningForDataDirWide()) {
+            HANDLE hTarget = nullptr;
+            bool closeTarget = false;
+            const DWORD targetPid = st->lastKnownCorePid;
+            if (st->coreWatchdogProcessHandle) {
+                if (WaitForSingleObject(st->coreWatchdogProcessHandle, 0) == WAIT_TIMEOUT) {
+                    hTarget = st->coreWatchdogProcessHandle;
+                } else {
+                    CloseHandle(st->coreWatchdogProcessHandle);
+                    st->coreWatchdogProcessHandle = nullptr;
+                }
+            }
+            if (!hTarget && targetPid != 0 && targetPid != GetCurrentProcessId()) {
+                hTarget = OpenProcess(
+                    SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    FALSE, targetPid);
+                closeTarget = (hTarget != nullptr);
+            }
+            if (hTarget) {
+                if (IsHanchoCoreProcessHandle(hTarget)) {
+                    const bool killed = TerminateProcess(hTarget, 1) != FALSE;
+                    if (killed) WaitForSingleObject(hTarget, 3000);
+                    WriteAuditLog("CORE_WATCHDOG",
+                        std::string(killed ? "terminated" : "failed to terminate") +
+                        " unresponsive core pid=" + std::to_string(targetPid));
+                    if (!closeTarget && killed) {
+                        CloseHandle(st->coreWatchdogProcessHandle);
+                        st->coreWatchdogProcessHandle = nullptr;
+                    }
+                } else {
+                    WriteAuditLog("CORE_WATCHDOG",
+                        "refusing to terminate pid=" + std::to_string(targetPid) +
+                        " (process image is not HanchoCore.exe/Hancho.exe)");
+                    if (!closeTarget) {
+                        CloseHandle(st->coreWatchdogProcessHandle);
+                        st->coreWatchdogProcessHandle = nullptr;
+                    }
+                }
+                if (closeTarget) CloseHandle(hTarget);
+            }
+        }
+
+        if (st->coreWatchdogStop.load(std::memory_order_acquire)) return;
+
+        // Clear any stale auto-start failure marker so CLI/MCP clients are not blocked.
+        const std::wstring markerPath = GetLogsDirectoryWide() + L"\\core-autostart-failed.marker";
+        DeleteFileW(markerPath.c_str());
+
+        if (IsHanchoRunningForDataDirWide()) {
+            WriteAuditLog("CORE_WATCHDOG",
+                "core mutex is still held; skipping auto-restart (lastPid=" +
+                std::to_string(st->lastKnownCorePid) + ")");
+            return;
+        }
+
+        const std::wstring coreExe = ResolveCoreExecutablePathForWatchdog();
+        if (coreExe.empty()) {
+            WriteAuditLog("CORE_WATCHDOG", "failed to resolve core executable path for auto-restart");
+            return;
+        }
+
+        std::wstring cmd = L"\"" + coreExe + L"\" --headless";
+        if (HasCustomDataDirectory()) {
+            cmd += L" --data-dir \"" + FormatDataDirArgForCmdLine(GetEffectiveDataDirectoryWide()) + L"\"";
+        }
+
+        if (st->coreWatchdogStop.load(std::memory_order_acquire)) return;
+
+        STARTUPINFOW si = {};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = {};
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+
+        if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+            const DWORD newPid = pi.dwProcessId;
+            CloseHandle(pi.hThread);
+            if (st->coreWatchdogProcessHandle) {
+                CloseHandle(st->coreWatchdogProcessHandle);
+            }
+            st->coreWatchdogProcessHandle = pi.hProcess;
+            st->lastKnownCorePid = newPid;
+            st->coreWatchdogConsecutiveFails = 0;
+            st->coreWatchdogHadRegisteredCore = false;
+            st->coreWatchdogIntentionalExit = false;
+            WriteAuditLog("CORE_WATCHDOG",
+                "auto-restarted headless core after " +
+                std::to_string(kCoreWatchdogFailThreshold) +
+                " consecutive ping failures newPid=" + std::to_string(newPid));
+            if (hwnd && !st->coreWatchdogStop.load(std::memory_order_acquire)) {
+                PostMessageW(hwnd, WM_PC_INITIAL_REFRESH, 0, 0);
+            }
+        } else {
+            WriteAuditLog("CORE_WATCHDOG",
+                "failed to auto-restart headless core winerr=" + std::to_string(GetLastError()));
+        }
+    });
 }
 
 // Usage points recorded by the core (HanchoCore keeps the live history; this dashboard process
@@ -4319,6 +4643,12 @@ static void UpdatePanelToggleLabels(DashboardState* st) {
                    L"Opens the routine management dialog.\nReview, run, approve or reject saved behavior tree routines.",
                    L"Abre el diálogo de gestión de rutinas.\nRevisa, ejecuta, aprueba o rechaza rutinas de árbol de comportamiento guardadas."));
         }
+        if (st->hwndBtnDataDir) {
+            UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnDataDir,
+                Tr(L"データフォルダ切り替えダイアログを開きます。\n過去に開いたデータフォルダの履歴からクリックして起動したり、別のフォルダを選択できます。",
+                   L"Opens the data folder switcher dialog.\nClick a previously opened data folder from history to launch Hancho with it, or browse for another folder.",
+                   L"Abre el diálogo de cambio de carpeta de datos.\nHaz clic en una carpeta del historial para iniciar Hancho con ella o elige otra."));
+        }
         if (st->hwndBtnKillAll) {
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnKillAll,
                 Tr(L"実行中・待機中のすべてのプロセスを強制終了します。\n確認ダイアログが表示され、実行中のジョブも停止します。",
@@ -5640,7 +5970,7 @@ static LRESULT CALLBACK PastRunsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ds->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                 20, 166, 700, 180, hwnd, (HMENU)2703, nullptr, nullptr);
-            ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_INFOTIP);
+            ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
             PastRunsAddColumn(ds->list, 0, Tr(L"開始", L"Started", L"Inicio"), 170);
             PastRunsAddColumn(ds->list, 1, Tr(L"結果", L"Outcome", L"Resultado"), 90);
             PastRunsAddColumn(ds->list, 2, Tr(L"失敗分類", L"Failure", L"Fallo"), 170);
@@ -5658,7 +5988,7 @@ static LRESULT CALLBACK PastRunsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ds->whyList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                 20, 166, 700, 90, hwnd, (HMENU)2706, nullptr, nullptr);
-            ListView_SetExtendedListViewStyle(ds->whyList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_INFOTIP);
+            ListView_SetExtendedListViewStyle(ds->whyList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
             PastRunsAddColumn(ds->whyList, 0, Tr(L"種別", L"Kind", L"Tipo"), 70);
             PastRunsAddColumn(ds->whyList, 1, Tr(L"ファイル", L"File", L"Archivo"), 500);
             PastRunsAddColumn(ds->whyList, 2, Tr(L"位置", L"Location", L"Ubicación"), 150);
@@ -5717,6 +6047,9 @@ static LRESULT CALLBACK PastRunsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         wcsncpy_s(tip->pszText, static_cast<size_t>(tip->cchTextMax), it->second.c_str(), _TRUNCATE);
                     return 0;
                 }
+            }
+            if (nm && (nm->hwndFrom == ds->list || nm->hwndFrom == ds->whyList) && nm->code == NM_CUSTOMDRAW) {
+                return HandleThinGridCustomDraw(lParam);
             }
             if (nm && nm->hwndFrom == ds->list && nm->code == LVN_GETINFOTIPW) {
                 auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(lParam);
@@ -5927,7 +6260,7 @@ static LRESULT CALLBACK TaskOpenWhyWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             ds->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                 12, 12, 760, 300, hwnd, (HMENU)3301, nullptr, nullptr);
-            ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_INFOTIP);
+            ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
             PastRunsAddColumn(ds->list, 0, Tr(L"種別", L"Kind", L"Tipo"), 110);
             PastRunsAddColumn(ds->list, 1, Tr(L"ID", L"ID", L"ID"), 190);
             PastRunsAddColumn(ds->list, 2, Tr(L"理由", L"Detail", L"Detalle"), 520);
@@ -5971,6 +6304,9 @@ static LRESULT CALLBACK TaskOpenWhyWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         case WM_NOTIFY: {
             if (!ds) break;
             auto* nm = reinterpret_cast<NMHDR*>(lParam);
+            if (nm && nm->hwndFrom == ds->list && nm->code == NM_CUSTOMDRAW) {
+                return HandleThinGridCustomDraw(lParam);
+            }
             if (nm && nm->hwndFrom == ds->list && nm->code == LVN_GETINFOTIPW) {
                 auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(lParam);
                 SetListInfoTip(tip, ListViewFullCellText(ds->list, tip->iItem, tip->iSubItem));
@@ -6392,7 +6728,7 @@ static LRESULT CALLBACK MemoryListWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             ds->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                 12, 46, 500, 400, hwnd, (HMENU)2803, nullptr, nullptr);
-            ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_INFOTIP);
+            ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
             MemoryListAddColumn(ds->list, 0, L"ID", 150);
             MemoryListAddColumn(ds->list, 1, Tr(L"レイヤー", L"Layer", L"Capa"), 95);
             MemoryListAddColumn(ds->list, 2, Tr(L"作者", L"Author", L"Autor"), 70);
@@ -6460,6 +6796,9 @@ static LRESULT CALLBACK MemoryListWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         case WM_NOTIFY: {
             if (!ds) break;
             auto* nm = reinterpret_cast<NMHDR*>(lParam);
+            if (nm && nm->hwndFrom == ds->list && nm->code == NM_CUSTOMDRAW) {
+                return HandleThinGridCustomDraw(lParam);
+            }
             if (nm && nm->hwndFrom == ds->list && nm->code == LVN_GETINFOTIPW) {
                 auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(lParam);
                 SetListInfoTip(tip, ListViewFullCellText(ds->list, tip->iItem, tip->iSubItem));
@@ -10298,6 +10637,7 @@ static void LayoutControls(DashboardState* st, int width, int height) {
         {st->hwndBtnViewTasks, S(150)},
         {st->hwndBtnSettings, S(90)},
         {st->hwndBtnRoutines, S(78)},
+        {st->hwndBtnDataDir, S(88)},
         {st->hwndBtnKillAll, S(74)},
         {st->hwndBtnGridView, S(28)},
         {st->hwndBtnToggleList, S(28)},
@@ -15558,6 +15898,9 @@ static void ApplyListTheme(DashboardState* st) {
     }
     if (st->hwndTab) InvalidateRect(st->hwndTab, nullptr, TRUE);
     ApplyStreamPaneTheme(st);
+    if (st->hwndDataDirDlg && IsWindow(st->hwndDataDirDlg)) {
+        SendMessageW(st->hwndDataDirDlg, WM_PC_DATADIR_REFRESH_THEME, 0, 0);
+    }
 }
 
 static void UpdateClock(DashboardState* st) {
@@ -15595,6 +15938,8 @@ static void UpdateToolbarLabels(DashboardState* st) {
     if (!st) return;
     if (st->hwndBtnRoutines)
         SetWindowTextW(st->hwndBtnRoutines, Tr(L"ルーチン", L"Routines", L"Rutinas"));
+    if (st->hwndBtnDataDir)
+        SetWindowTextW(st->hwndBtnDataDir, Tr(L"📁 フォルダ", L"📁 Data Dir", L"📁 Carpeta"));
     if (st->hwndBtnSettings)
         SetWindowTextW(st->hwndBtnSettings, Tr(L"設定", L"Settings", L"Ajustes"));
     if (st->hwndBtnKillAll)
@@ -15669,6 +16014,9 @@ static void ApplyLanguageToUi(DashboardState* st) {
     UpdateListHeaderSortIndicator(st);
     UpdateTaskListHeaders(st);
     RefreshDashboardData(st);
+    if (st->hwndDataDirDlg && IsWindow(st->hwndDataDirDlg)) {
+        SendMessageW(st->hwndDataDirDlg, WM_PC_DATADIR_REFRESH_LANG, 0, 0);
+    }
     InvalidateRect(st->hwndMain, nullptr, FALSE);
 }
 
@@ -16161,16 +16509,107 @@ static bool PickFolderDialog(HWND owner, const std::wstring& initialDir, std::ws
     return picked;
 }
 
-static bool SwitchDataDirectoryFromGui(DashboardState* st, HWND owner) {
-    if (!st) return false;
-    const std::wstring currentDir = ResolveAbsolutePathWide(GetEffectiveDataDirectoryWide());
-    std::wstring pickedDir;
-    if (!PickFolderDialog(owner ? owner : st->hwndMain, currentDir, pickedDir)) return false;
+namespace {
 
-    std::wstring targetDir = ResolveAbsolutePathWide(pickedDir);
-    while (targetDir.size() > 3 && (targetDir.back() == L'\\' || targetDir.back() == L'/')) {
-        targetDir.pop_back();
+struct DataDirHistoryEntry {
+    std::wstring path;
+    std::string lastOpenedAt;
+};
+
+constexpr size_t kMaxDataDirHistory = 20;
+
+std::wstring NormalizeDataDirPathWide(const std::wstring& path) {
+    std::wstring out = ResolveAbsolutePathWide(path);
+    while (out.size() > 3 && (out.back() == L'\\' || out.back() == L'/')) {
+        out.pop_back();
     }
+    return out;
+}
+
+std::wstring DataDirHistoryFilePath() {
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    const std::wstring root = (n > 0 && n < MAX_PATH) ? std::wstring(buf)
+                                                      : GetDefaultLogsDirectoryWide();
+    return PathJoinWide(PathJoinWide(root, L"Hancho"), L"data-dir-history.json");
+}
+
+std::vector<DataDirHistoryEntry> LoadDataDirHistory() {
+    std::vector<DataDirHistoryEntry> entries;
+    const std::string text = ReadFileUtf8Wide(DataDirHistoryFilePath());
+    if (text.empty()) return entries;
+    const nlohmann::json doc = nlohmann::json::parse(text, nullptr, false);
+    if (!doc.is_object() || !doc.contains("history") || !doc["history"].is_array()) {
+        return entries;
+    }
+    for (const auto& item : doc["history"]) {
+        if (!item.is_object()) continue;
+        const std::string pathUtf8 = item.value("path", std::string());
+        if (pathUtf8.empty()) continue;
+        const std::wstring norm = NormalizeDataDirPathWide(Utf8ToWide(pathUtf8));
+        if (norm.empty()) continue;
+        bool dup = false;
+        for (const auto& existing : entries) {
+            if (WideEqualsIgnoreCase(existing.path, norm)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        DataDirHistoryEntry e;
+        e.path = norm;
+        e.lastOpenedAt = item.value("lastOpenedAt", std::string());
+        entries.push_back(std::move(e));
+        if (entries.size() >= kMaxDataDirHistory) break;
+    }
+    return entries;
+}
+
+void SaveDataDirHistory(const std::vector<DataDirHistoryEntry>& entries) {
+    const std::wstring filePath = DataDirHistoryFilePath();
+    const size_t slash = filePath.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        EnsureDirectoryWide(filePath.substr(0, slash));
+    }
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& e : entries) {
+        if (e.path.empty()) continue;
+        arr.push_back({
+            {"path", WideToUtf8(e.path)},
+            {"lastOpenedAt", e.lastOpenedAt}
+        });
+    }
+    const nlohmann::json doc = {{"history", arr}};
+    WriteFileAtomicWide(filePath, doc.dump(2));
+}
+
+void RecordDataDirHistory(const std::wstring& dir) {
+    const std::wstring norm = NormalizeDataDirPathWide(dir);
+    if (norm.empty()) return;
+    std::vector<DataDirHistoryEntry> entries = LoadDataDirHistory();
+    entries.erase(
+        std::remove_if(entries.begin(), entries.end(), [&norm](const DataDirHistoryEntry& e) {
+            return WideEqualsIgnoreCase(e.path, norm);
+        }),
+        entries.end());
+    DataDirHistoryEntry top;
+    top.path = norm;
+    top.lastOpenedAt = GetCurrentTimestampStr();
+    entries.insert(entries.begin(), std::move(top));
+    if (entries.size() > kMaxDataDirHistory) {
+        entries.resize(kMaxDataDirHistory);
+    }
+    SaveDataDirHistory(entries);
+}
+
+} // namespace
+
+static bool LaunchHanchoWithDataDir(DashboardState* st, HWND owner, const std::wstring& pickedDir) {
+    if (!st) return false;
+    const std::wstring currentDir = NormalizeDataDirPathWide(GetEffectiveDataDirectoryWide());
+    const std::wstring targetDir = NormalizeDataDirPathWide(pickedDir);
+    if (targetDir.empty()) return false;
+
     if (WideEqualsIgnoreCase(targetDir, currentDir)) {
         MessageBoxW(owner ? owner : st->hwndMain,
                     Tr(L"現在開いているデータフォルダと同じです。",
@@ -16181,9 +16620,20 @@ static bool SwitchDataDirectoryFromGui(DashboardState* st, HWND owner) {
         return false;
     }
 
+    const DWORD attrs = GetFileAttributesW(targetDir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        MessageBoxW(owner ? owner : st->hwndMain,
+                    Tr(L"指定されたデータフォルダが見つかりません。",
+                       L"The selected data folder does not exist.",
+                       L"La carpeta de datos seleccionada no existe."),
+                    Tr(L"Hanchoのエラー", L"Hancho Error", L"Error de Hancho"),
+                    MB_OK | MB_ICONERROR);
+        return false;
+    }
+
     const int choice = MessageBoxW(
         owner ? owner : st->hwndMain,
-        Tr(L"新しいデータフォルダで Hancho を開きます。\n\n"
+        Tr(L"選択したデータフォルダで Hancho を開きます。\n\n"
            L"「はい」: 新しいフォルダを開き、現在のダッシュボードを閉じます。\n"
            L"「いいえ」: 現在のダッシュボードも開いたまま別ウィンドウで開きます。",
            L"Open Hancho with the selected data folder?\n\n"
@@ -16221,17 +16671,462 @@ static bool SwitchDataDirectoryFromGui(DashboardState* st, HWND owner) {
                     Tr(L"Hancho.exe の起動に失敗しました。",
                        L"Failed to launch Hancho.exe.",
                        L"No se pudo iniciar Hancho.exe."),
-                    Tr(L"エラー", L"Error", L"Error"), MB_OK | MB_ICONERROR);
+                    Tr(L"Hanchoのエラー", L"Hancho Error", L"Error de Hancho"), MB_OK | MB_ICONERROR);
         return false;
     }
     if (pi.hThread) CloseHandle(pi.hThread);
     if (pi.hProcess) CloseHandle(pi.hProcess);
+    RecordDataDirHistory(targetDir);
 
     if (choice == IDYES) {
         if (owner && owner != st->hwndMain) DestroyWindow(owner);
         CloseDashboardOnly(st);
     }
     return true;
+}
+
+static bool SwitchDataDirectoryFromGui(DashboardState* st, HWND owner) {
+    if (!st) return false;
+    const std::wstring currentDir = NormalizeDataDirPathWide(GetEffectiveDataDirectoryWide());
+    std::wstring pickedDir;
+    if (!PickFolderDialog(owner ? owner : st->hwndMain, currentDir, pickedDir)) return false;
+    return LaunchHanchoWithDataDir(st, owner, pickedDir);
+}
+
+namespace {
+
+constexpr int IDC_DATADIR_LIST   = 7001;
+constexpr int IDC_DATADIR_BROWSE = 7002;
+constexpr int IDC_DATADIR_CLEAR  = 7003;
+constexpr int IDC_DATADIR_CLOSE  = 7004;
+
+struct DataDirDlgState {
+    DashboardState* dash = nullptr;
+    HWND hwnd = nullptr;
+    HWND lblCurrentTitle = nullptr;
+    HWND edtCurrentPath = nullptr;
+    HWND lblHistTitle = nullptr;
+    HWND lblHistHint = nullptr;
+    HWND list = nullptr;
+    HWND btnBrowse = nullptr;
+    HWND btnClear = nullptr;
+    HWND btnClose = nullptr;
+    HBRUSH panelBrush = nullptr;
+    std::vector<DataDirHistoryEntry> entries;
+};
+
+void LayoutDataDirDialog(DataDirDlgState* ds, int clientW, int clientH) {
+    if (!ds || clientW <= 0 || clientH <= 0) return;
+    const int m = S(16);
+    const int contentW = std::max(S(120), clientW - m * 2);
+    int y = m;
+
+    if (ds->lblCurrentTitle) {
+        MoveWindow(ds->lblCurrentTitle, m, y, contentW, S(20), TRUE);
+    }
+    y += S(22);
+    if (ds->edtCurrentPath) {
+        MoveWindow(ds->edtCurrentPath, m, y, contentW, S(24), TRUE);
+    }
+    y += S(34);
+
+    if (ds->lblHistTitle) {
+        MoveWindow(ds->lblHistTitle, m, y, contentW, S(20), TRUE);
+    }
+    y += S(20);
+    if (ds->lblHistHint) {
+        MoveWindow(ds->lblHistHint, m, y, contentW, S(18), TRUE);
+    }
+    y += S(24);
+
+    const int btnH = S(30);
+    const int btnY = std::max(y + S(60), clientH - m - btnH);
+    const int listH = std::max(S(60), btnY - S(12) - y);
+    if (ds->list) {
+        MoveWindow(ds->list, m, y, contentW, listH, TRUE);
+        const int col1W = S(136);
+        const int col0W = std::max(S(180), contentW - col1W - GetSystemMetrics(SM_CXVSCROLL) - S(6));
+        ListView_SetColumnWidth(ds->list, 0, col0W);
+        ListView_SetColumnWidth(ds->list, 1, col1W);
+    }
+
+    const int browseW = S(172);
+    const int clearW = S(120);
+    const int closeW = S(100);
+    const int gap = S(8);
+    if (ds->btnBrowse) MoveWindow(ds->btnBrowse, m, btnY, browseW, btnH, TRUE);
+    if (ds->btnClear) MoveWindow(ds->btnClear, m + browseW + gap, btnY, clearW, btnH, TRUE);
+    if (ds->btnClose) MoveWindow(ds->btnClose, clientW - m - closeW, btnY, closeW, btnH, TRUE);
+}
+
+void PopulateDataDirHistoryList(DataDirDlgState* ds) {
+    if (!ds || !ds->list) return;
+    ds->entries = LoadDataDirHistory();
+    const std::wstring currentDir = NormalizeDataDirPathWide(GetEffectiveDataDirectoryWide());
+    ListView_DeleteAllItems(ds->list);
+    for (int i = 0; i < static_cast<int>(ds->entries.size()); ++i) {
+        const auto& e = ds->entries[static_cast<size_t>(i)];
+        const bool isCurrent = WideEqualsIgnoreCase(e.path, currentDir);
+        LVITEMW item = {};
+        item.mask = LVIF_TEXT;
+        item.iItem = i;
+        item.pszText = const_cast<wchar_t*>(e.path.c_str());
+        ListView_InsertItem(ds->list, &item);
+
+        std::wstring statusText = isCurrent
+            ? Tr(L"● 使用中", L"● Active", L"● Activo")
+            : Utf8ToWide(e.lastOpenedAt);
+        ListView_SetItemText(ds->list, i, 1, const_cast<wchar_t*>(statusText.c_str()));
+    }
+}
+
+void RefreshDataDirDialogTheme(DataDirDlgState* ds) {
+    if (!ds || !ds->hwnd) return;
+    if (ds->panelBrush) {
+        DeleteObject(ds->panelBrush);
+    }
+    ds->panelBrush = CreateSolidBrush(g_theme.panel);
+    if (ds->list) {
+        ListView_SetBkColor(ds->list, g_theme.panel);
+        ListView_SetTextBkColor(ds->list, g_theme.panel);
+        ListView_SetTextColor(ds->list, g_theme.listText);
+    }
+    ApplyNativeThemeToWindow(ds->hwnd);
+    if (ds->list) {
+        InvalidateRect(ds->list, nullptr, TRUE);
+        RedrawWindow(ds->list, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+        if (HWND hHdr = ListView_GetHeader(ds->list)) {
+            InvalidateRect(hHdr, nullptr, TRUE);
+        }
+    }
+    if (ds->edtCurrentPath) {
+        InvalidateRect(ds->edtCurrentPath, nullptr, TRUE);
+    }
+    RedrawWindow(ds->hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
+}
+
+void RefreshDataDirDialogLabels(DataDirDlgState* ds) {
+    if (!ds || !ds->hwnd) return;
+    SetWindowTextW(ds->hwnd, Tr(L"データフォルダの切り替え", L"Switch Data Folder", L"Cambiar carpeta de datos"));
+    if (ds->lblCurrentTitle) {
+        SetWindowTextW(ds->lblCurrentTitle,
+            Tr(L"現在のデータフォルダ", L"Current Data Folder", L"Carpeta de datos actual"));
+    }
+    if (ds->lblHistTitle) {
+        SetWindowTextW(ds->lblHistTitle,
+            Tr(L"最近開いたデータフォルダ", L"Recent Data Folders", L"Carpetas de datos recientes"));
+    }
+    if (ds->lblHistHint) {
+        SetWindowTextW(ds->lblHistHint,
+            Tr(L"項目をクリックすると、そのデータフォルダで Hancho を起動します",
+               L"Click an entry to launch Hancho with that data folder",
+               L"Haz clic en un elemento para iniciar Hancho con esa carpeta"));
+    }
+    if (ds->btnBrowse) {
+        SetWindowTextW(ds->btnBrowse, Tr(L"別のフォルダを参照...", L"Browse Folder...", L"Elegir carpeta..."));
+    }
+    if (ds->btnClear) {
+        SetWindowTextW(ds->btnClear, Tr(L"履歴をクリア", L"Clear History", L"Limpiar historial"));
+    }
+    if (ds->btnClose) {
+        SetWindowTextW(ds->btnClose, Tr(L"閉じる", L"Close", L"Cerrar"));
+    }
+    if (ds->list) {
+        const wchar_t* colTitles[2] = {
+            Tr(L"データフォルダ", L"Data Folder", L"Carpeta de datos"),
+            Tr(L"最終使用", L"Last Opened", L"Último uso"),
+        };
+        HWND hHdr = ListView_GetHeader(ds->list);
+        for (int i = 0; i < 2; ++i) {
+            LVCOLUMNW lvc = {};
+            lvc.mask = LVCF_TEXT;
+            lvc.pszText = const_cast<wchar_t*>(colTitles[i]);
+            ListView_SetColumn(ds->list, i, &lvc);
+            if (hHdr) {
+                HDITEMW hdi = {};
+                hdi.mask = HDI_FORMAT;
+                if (Header_GetItem(hHdr, i, &hdi)) {
+                    hdi.fmt |= HDF_OWNERDRAW;
+                    Header_SetItem(hHdr, i, &hdi);
+                }
+            }
+        }
+        if (hHdr) InvalidateRect(hHdr, nullptr, TRUE);
+    }
+    PopulateDataDirHistoryList(ds);
+    RedrawWindow(ds->hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+LRESULT CALLBACK DataDirDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* ds = reinterpret_cast<DataDirDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        ds = reinterpret_cast<DataDirDlgState*>(cs->lpCreateParams);
+        if (!ds) return -1;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ds));
+        ds->hwnd = hwnd;
+
+        const std::wstring currentDir = NormalizeDataDirPathWide(GetEffectiveDataDirectoryWide());
+        ds->lblCurrentTitle = CreateWindowExW(
+            0, L"STATIC",
+            Tr(L"現在のデータフォルダ", L"Current Data Folder", L"Carpeta de datos actual"),
+            WS_CHILD | WS_VISIBLE,
+            0, 0, 100, 20, hwnd, nullptr, nullptr, nullptr);
+
+        ds->edtCurrentPath = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"EDIT", currentDir.c_str(),
+            WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
+            0, 0, 100, 24, hwnd, nullptr, nullptr, nullptr);
+
+        ds->lblHistTitle = CreateWindowExW(
+            0, L"STATIC",
+            Tr(L"最近開いたデータフォルダ", L"Recent Data Folders", L"Carpetas de datos recientes"),
+            WS_CHILD | WS_VISIBLE,
+            0, 0, 100, 20, hwnd, nullptr, nullptr, nullptr);
+
+        ds->lblHistHint = CreateWindowExW(
+            0, L"STATIC",
+            Tr(L"項目をクリックすると、そのデータフォルダで Hancho を起動します",
+               L"Click an entry to launch Hancho with that data folder",
+               L"Haz clic en un elemento para iniciar Hancho con esa carpeta"),
+            WS_CHILD | WS_VISIBLE,
+            0, 0, 100, 18, hwnd, nullptr, nullptr, nullptr);
+
+        ds->list = CreateWindowExW(
+            WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+            WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DATADIR_LIST)), nullptr, nullptr);
+        ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_ONECLICKACTIVATE);
+
+        LVCOLUMNW col0 = {};
+        col0.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        col0.pszText = const_cast<wchar_t*>(Tr(L"データフォルダ", L"Data Folder", L"Carpeta de datos"));
+        col0.cx = S(440);
+        col0.iSubItem = 0;
+        ListView_InsertColumn(ds->list, 0, &col0);
+
+        LVCOLUMNW col1 = {};
+        col1.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        col1.pszText = const_cast<wchar_t*>(Tr(L"最終使用", L"Last Opened", L"Último uso"));
+        col1.cx = S(136);
+        col1.iSubItem = 1;
+        ListView_InsertColumn(ds->list, 1, &col1);
+
+        if (HWND hHdr = ListView_GetHeader(ds->list)) {
+            for (int i = 0; i < 2; ++i) {
+                HDITEMW hdi = {};
+                hdi.mask = HDI_FORMAT;
+                if (Header_GetItem(hHdr, i, &hdi)) {
+                    hdi.fmt |= HDF_OWNERDRAW;
+                    Header_SetItem(hHdr, i, &hdi);
+                }
+            }
+            SetWindowSubclass(hHdr, HeaderSubclassProc, 1, 0);
+        }
+        SetWindowSubclass(ds->list, ListViewSubclassProc, 1, 0);
+
+        ds->btnBrowse = CreateWindowExW(
+            0, L"BUTTON", Tr(L"別のフォルダを参照...", L"Browse Folder...", L"Elegir carpeta..."),
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0, 0, 170, 30, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DATADIR_BROWSE)), nullptr, nullptr);
+
+        ds->btnClear = CreateWindowExW(
+            0, L"BUTTON", Tr(L"履歴をクリア", L"Clear History", L"Limpiar historial"),
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0, 0, 120, 30, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DATADIR_CLEAR)), nullptr, nullptr);
+
+        ds->btnClose = CreateWindowExW(
+            0, L"BUTTON", Tr(L"閉じる", L"Close", L"Cerrar"),
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0, 0, 100, 30, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DATADIR_CLOSE)), nullptr, nullptr);
+
+        if (ds->dash && ds->dash->hFontUi) {
+            EnumChildWindows(hwnd, [](HWND child, LPARAM lp) -> BOOL {
+                SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(lp), TRUE);
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(ds->dash->hFontUi));
+            if (ds->dash->hFontUiBold) {
+                SendMessageW(ds->lblCurrentTitle, WM_SETFONT, reinterpret_cast<WPARAM>(ds->dash->hFontUiBold), TRUE);
+                SendMessageW(ds->lblHistTitle, WM_SETFONT, reinterpret_cast<WPARAM>(ds->dash->hFontUiBold), TRUE);
+            }
+        }
+        RefreshDataDirDialogTheme(ds);
+
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        LayoutDataDirDialog(ds, rc.right - rc.left, rc.bottom - rc.top);
+        PopulateDataDirHistoryList(ds);
+        return 0;
+    }
+    case WM_PC_DATADIR_REFRESH_THEME:
+        if (ds) RefreshDataDirDialogTheme(ds);
+        return 0;
+    case WM_PC_DATADIR_REFRESH_LANG:
+        if (ds) RefreshDataDirDialogLabels(ds);
+        return 0;
+    case WM_SIZE:
+        if (ds && wParam != SIZE_MINIMIZED) {
+            LayoutDataDirDialog(ds, LOWORD(lParam), HIWORD(lParam));
+        }
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        mmi->ptMinTrackSize.x = S(480);
+        mmi->ptMinTrackSize.y = S(320);
+        return 0;
+    }
+    case WM_NOTIFY: {
+        if (!ds) break;
+        const auto* nm = reinterpret_cast<NMHDR*>(lParam);
+        if (nm && nm->hwndFrom == ds->list && nm->code == NM_CUSTOMDRAW) {
+            return HandleThinGridCustomDraw(lParam);
+        }
+        if (nm && nm->hwndFrom == ds->list && nm->code == LVN_ITEMACTIVATE) {
+            const auto* act = reinterpret_cast<NMITEMACTIVATE*>(lParam);
+            if (act->iItem >= 0 && static_cast<size_t>(act->iItem) < ds->entries.size()) {
+                const std::wstring targetPath = ds->entries[static_cast<size_t>(act->iItem)].path;
+                if (LaunchHanchoWithDataDir(ds->dash, hwnd, targetPath)) {
+                    if (IsWindow(hwnd)) DestroyWindow(hwnd);
+                }
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_COMMAND: {
+        if (!ds) break;
+        const int id = LOWORD(wParam);
+        if (id == IDC_DATADIR_BROWSE) {
+            if (SwitchDataDirectoryFromGui(ds->dash, hwnd)) {
+                if (IsWindow(hwnd)) DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        if (id == IDC_DATADIR_CLEAR) {
+            if (MessageBoxW(hwnd,
+                            Tr(L"データフォルダの履歴をすべてクリアしますか？",
+                               L"Clear all data folder history?",
+                               L"¿Limpiar todo el historial de carpetas de datos?"),
+                            Tr(L"履歴をクリア", L"Clear History", L"Limpiar historial"),
+                            MB_YESNO | MB_ICONQUESTION) != IDYES) {
+                return 0;
+            }
+            SaveDataDirHistory({});
+            RecordDataDirHistory(GetEffectiveDataDirectoryWide());
+            PopulateDataDirHistoryList(ds);
+            return 0;
+        }
+        if (id == IDC_DATADIR_CLOSE || id == IDCANCEL) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    }
+    case WM_ERASEBKGND: {
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        FillRect(reinterpret_cast<HDC>(wParam), &rc,
+                 g_dialogBgBrush ? g_dialogBgBrush : reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1));
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        HWND ctrl = reinterpret_cast<HWND>(lParam);
+        if (ds && ctrl == ds->edtCurrentPath) {
+            SetTextColor(hdc, g_theme.listText);
+            SetBkColor(hdc, g_theme.panel);
+            return reinterpret_cast<LRESULT>(ds->panelBrush ? ds->panelBrush : GetStockObject(BLACK_BRUSH));
+        }
+        SetTextColor(hdc, (ds && ctrl == ds->lblHistHint) ? g_theme.muted : g_theme.text);
+        SetBkColor(hdc, g_theme.windowBg);
+        SetBkMode(hdc, TRANSPARENT);
+        return reinterpret_cast<LRESULT>(g_dialogBgBrush ? g_dialogBgBrush
+                                                         : GetStockObject(WHITE_BRUSH));
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (ds) {
+            if (ds->dash && ds->dash->hwndDataDirDlg == hwnd) {
+                ds->dash->hwndDataDirDlg = nullptr;
+            }
+            if (ds->panelBrush) {
+                DeleteObject(ds->panelBrush);
+                ds->panelBrush = nullptr;
+            }
+            delete ds;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+static void ShowDataDirDialog(DashboardState* st, HWND owner) {
+    if (!st) return;
+    if (st->hwndDataDirDlg && IsWindow(st->hwndDataDirDlg)) {
+        if (IsIconic(st->hwndDataDirDlg)) ShowWindow(st->hwndDataDirDlg, SW_RESTORE);
+        else ShowWindow(st->hwndDataDirDlg, SW_SHOW);
+        SetForegroundWindow(st->hwndDataDirDlg);
+        return;
+    }
+
+    RecordDataDirHistory(GetEffectiveDataDirectoryWide());
+
+    constexpr const wchar_t* kDataDirWndClass = L"HanchoDataDirWnd";
+    static bool registered = false;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = DataDirDlgWndProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g_dialogBgBrush ? g_dialogBgBrush : reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = kDataDirWndClass;
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    auto* ds = new DataDirDlgState();
+    ds->dash = st;
+
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX;
+    RECT winRc = { 0, 0, S(640), S(420) };
+    AdjustWindowRectEx(&winRc, style, FALSE, 0);
+    const int winW = winRc.right - winRc.left;
+    const int winH = winRc.bottom - winRc.top;
+
+    HWND anchor = (owner && IsWindow(owner)) ? owner : st->hwndMain;
+    RECT parentRc = {};
+    if (anchor && GetWindowRect(anchor, &parentRc)) {
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &parentRc, 0);
+    }
+    const int posX = parentRc.left + ((parentRc.right - parentRc.left) - winW) / 2;
+    const int posY = parentRc.top + ((parentRc.bottom - parentRc.top) - winH) / 2;
+
+    HWND dlg = CreateWindowExW(
+        0, kDataDirWndClass,
+        Tr(L"データフォルダの切り替え", L"Switch Data Folder", L"Cambiar carpeta de datos"),
+        style,
+        posX, posY, winW, winH,
+        anchor, nullptr, hInst, ds);
+    if (!dlg) {
+        delete ds;
+        return;
+    }
+    st->hwndDataDirDlg = dlg;
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
 }
 
 static void ShowTrayContextMenu(DashboardState* st) {
@@ -16292,7 +17187,7 @@ static void ShowTrayContextMenu(DashboardState* st) {
         RestoreFromTray(st);
         ShowMemoryListDialog(st);
     } else if (cmd == IDM_TRAY_SWITCH_DATA_DIR) {
-        SwitchDataDirectoryFromGui(st, st->hwndMain);
+        ShowDataDirDialog(st, st->hwndMain);
     } else if (cmd == IDM_TRAY_IPC_LOG) {
         ShowIpcLogDialog(st);
     } else if (cmd == IDM_TRAY_HIDE) {
@@ -16312,6 +17207,11 @@ static void ShowTrayContextMenu(DashboardState* st) {
                         MB_YESNO | MB_ICONWARNING) != IDYES) {
             return;
         }
+        st->coreWatchdogStop.store(true, std::memory_order_release);
+        KillTimer(st->hwndMain, TIMER_CORE_WATCHDOG_ID);
+        if (st->coreWatchdogThread.joinable()) {
+            st->coreWatchdogThread.join();
+        }
         nlohmann::json response;
         std::string error;
         // Capture the core process before asking it to stop: the handle lets us wait for the
@@ -16323,8 +17223,16 @@ static void ShowTrayContextMenu(DashboardState* st) {
         nlohmann::json ping;
         if (GuiIpcCall(st, {{"action", "ping"}}, ping, nullptr, 2000)) {
             const DWORD corePid = static_cast<DWORD>(ping.value("pid", 0));
-            if (corePid != 0 && corePid != GetCurrentProcessId())
-                st->coreProcessHandle = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, corePid);
+            if (corePid != 0 && corePid != GetCurrentProcessId()) {
+                HANDLE hProc = OpenProcess(
+                    SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    FALSE, corePid);
+                if (hProc && IsHanchoCoreProcessHandle(hProc)) {
+                    st->coreProcessHandle = hProc;
+                } else if (hProc) {
+                    CloseHandle(hProc);
+                }
+            }
         }
         const bool sent = GuiIpcCall(st, {{"action", "quit"}}, response, &error, 5000);
         if (!IsHanchoRunningForDataDirWide()) {
@@ -17706,7 +18614,7 @@ static LRESULT CALLBACK IpcLogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         ds->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                                    WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                                    0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(IDC_IPCLOG_LIST), hInst, nullptr);
-        ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+        ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         const wchar_t* cols[] = {L"#", L"時刻", L"action", L"送信", L"受信", L"ms", L"結果"};
         const int widths[] = {60, 110, 220, 70, 70, 60, 60};
         for (int i = 0; i < 7; ++i) {
@@ -17739,6 +18647,9 @@ static LRESULT CALLBACK IpcLogWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
     case WM_NOTIFY: {
         auto* nm = reinterpret_cast<NMHDR*>(lParam);
+        if (ds && nm->idFrom == IDC_IPCLOG_LIST && nm->code == NM_CUSTOMDRAW) {
+            return HandleThinGridCustomDraw(lParam);
+        }
         if (ds && nm->idFrom == IDC_IPCLOG_LIST && nm->code == LVN_ITEMCHANGED) {
             auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lParam);
             if ((nmlv->uChanged & LVIF_STATE) && (nmlv->uNewState & LVIS_SELECTED)) {
@@ -18473,7 +19384,7 @@ static LRESULT CALLBACK RoutinesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             } else {
                 std::string err = resp.value("error", "Failed to run routine");
                 gui_platform::GetGuiPlatform()->ShowMessageBox(hwnd,
-                    Tr(L"エラー", L"Error", L"Error"),
+                    Tr(L"Hanchoのエラー", L"Hancho Error", L"Error de Hancho"),
                     Utf8ToWide(err), gui_platform::MessageBoxType::Error);
             }
             return 0;
@@ -18504,7 +19415,7 @@ static LRESULT CALLBACK RoutinesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             } else {
                 std::string err = resp.value("error", "Failed to check routine");
                 gui_platform::GetGuiPlatform()->ShowMessageBox(hwnd,
-                    Tr(L"エラー", L"Error", L"Error"),
+                    Tr(L"Hanchoのエラー", L"Hancho Error", L"Error de Hancho"),
                     Utf8ToWide(err), gui_platform::MessageBoxType::Error);
             }
             return 0;
@@ -18532,7 +19443,7 @@ static LRESULT CALLBACK RoutinesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 } else {
                     std::string err = resp.value("error", "Failed to approve routine");
                     gui_platform::GetGuiPlatform()->ShowMessageBox(hwnd,
-                        Tr(L"エラー", L"Error", L"Error"),
+                        Tr(L"Hanchoのエラー", L"Hancho Error", L"Error de Hancho"),
                         Utf8ToWide(err), gui_platform::MessageBoxType::Error);
                 }
             }
@@ -18560,7 +19471,7 @@ static LRESULT CALLBACK RoutinesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 } else {
                     std::string err = resp.value("error", "Failed to reject routine");
                     gui_platform::GetGuiPlatform()->ShowMessageBox(hwnd,
-                        Tr(L"エラー", L"Error", L"Error"),
+                        Tr(L"Hanchoのエラー", L"Hancho Error", L"Error de Hancho"),
                         Utf8ToWide(err), gui_platform::MessageBoxType::Error);
                 }
             }
@@ -21150,7 +22061,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             if (id == IDC_SET_DATA_DIR_CHANGE) {
                 if (ds && ds->dash) {
-                    SwitchDataDirectoryFromGui(ds->dash, hwnd);
+                    ShowDataDirDialog(ds->dash, hwnd);
                 }
                 return 0;
             } else if (id == IDC_SET_KPI_SAT && HIWORD(wParam) == CBN_SELCHANGE) {
@@ -25341,6 +26252,8 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 90, 24, hwnd, (HMENU)IDC_BTN_SETTINGS, nullptr, nullptr);
             st->hwndBtnRoutines = CreateWindowExW(0, L"BUTTON", Tr(L"ルーチン", L"Routines", L"Rutinas"),
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 78, 24, hwnd, (HMENU)IDC_BTN_ROUTINES, nullptr, nullptr);
+            st->hwndBtnDataDir = CreateWindowExW(0, L"BUTTON", Tr(L"📁 フォルダ", L"📁 Data Dir", L"📁 Carpeta"),
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 88, 24, hwnd, (HMENU)IDC_BTN_DATA_DIR, nullptr, nullptr);
             st->hwndBtnKillAll = CreateWindowExW(0, L"BUTTON", L"Kill All",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 74, 24, hwnd, (HMENU)IDC_BTN_KILL_ALL, nullptr, nullptr);
             if (st->pm) {
@@ -25443,6 +26356,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 addTool(st->hwndBtnIpmsg);
                 addTool(st->hwndBtnSettings);
                 addTool(st->hwndBtnRoutines);
+                addTool(st->hwndBtnDataDir);
                 addTool(st->hwndBtnKillAll);
                 addTool(st->hwndBtnViewTasks);
                 addTool(st->hwndBtnUsage);
@@ -25453,6 +26367,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
 
             LoadShellConfig(st);
+            RecordDataDirHistory(GetEffectiveDataDirectoryWide());
             UpdateToolbarLabels(st);
             SetWindowTextW(hwnd, MainWindowTitle().c_str());
 
@@ -25526,7 +26441,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             SetWindowSubclass(st->hwndTab, TabSubclassProc, 1, 0);
 
             HWND uiCtrls[] = {
-                st->hwndBtnSettings, st->hwndBtnRoutines, st->hwndBtnKillAll,
+                st->hwndBtnSettings, st->hwndBtnRoutines, st->hwndBtnDataDir, st->hwndBtnKillAll,
                 st->hwndBtnGridView,
                 st->hwndBtnToggleList, st->hwndBtnToggleTerm, st->hwndBtnTermSessions, st->hwndBtnStreamPane, st->hwndBtnBtView, st->hwndBtnHideTray, st->hwndBtnRefresh,
                 st->hwndBtnHint, st->hwndBtnHistory, st->hwndBtnIpmsg, st->hwndClock,
@@ -25566,6 +26481,9 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
             SetTimer(hwnd, TIMER_CLOCK_ID, kClockTimerMs, nullptr);
             SetTimer(hwnd, TIMER_KPI_ANIM_ID, 60, nullptr);
+            if (st && !st->ipc) {
+                SetTimer(hwnd, TIMER_CORE_WATCHDOG_ID, kCoreWatchdogIntervalMs, nullptr);
+            }
             st->initialTaskUsagePending = true;
             StartDashboardDataFetch(st, hwnd);
             PostMessageW(hwnd, WM_PC_INITIAL_REFRESH, 0, 0);
@@ -25673,6 +26591,9 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             } else if (wParam == TIMER_CLOCK_ID && st) {
                 UpdateClock(st);
                 return 0;
+            } else if (wParam == TIMER_CORE_WATCHDOG_ID && st) {
+                StartCoreWatchdogTick(st, hwnd);
+                return 0;
             } else if (wParam == TIMER_REFRESH_ID && st) {
                 PerfOutScope perf("tick", "refresh");
                 // The core is shutting down after "Quit Hancho"; polling it
@@ -25727,7 +26648,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     // The graceful shutdown did not finish. Terminate the core instead of
                     // leaving an unclosable window and an invisible process behind.
                     bool killed = false;
-                    if (st->coreProcessHandle) {
+                    if (st->coreProcessHandle && IsHanchoCoreProcessHandle(st->coreProcessHandle)) {
                         killed = TerminateProcess(st->coreProcessHandle, 1) != FALSE;
                         WaitForSingleObject(st->coreProcessHandle, 3000);
                     }
@@ -26142,6 +27063,8 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 ShowTermSessionsDialog(st);
             } else if (id == IDC_BTN_ROUTINES) {
                 ShowRoutinesDialog(st);
+            } else if (id == IDC_BTN_DATA_DIR) {
+                ShowDataDirDialog(st, hwnd);
             } else if (id == IDC_BTN_REFRESH) {
                 WakeDashboardDataFetch(st);
                 RefreshDashboardData(st);
@@ -26749,10 +27672,19 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_DESTROY: {
             KillTimer(hwnd, TIMER_REFRESH_ID);
             KillTimer(hwnd, TIMER_CLOCK_ID);
+            KillTimer(hwnd, TIMER_CORE_WATCHDOG_ID);
             KillTimer(hwnd, TIMER_KPI_ANIM_ID);
             KillTimer(hwnd, TIMER_QUIT_WAIT_ID);
     if (st) {
         KillTimer(hwnd, TIMER_TASK_SEARCH_ID);
+        st->coreWatchdogStop.store(true, std::memory_order_release);
+        if (st->coreWatchdogThread.joinable()) {
+            st->coreWatchdogThread.join();
+        }
+        if (st->coreWatchdogProcessHandle) {
+            CloseHandle(st->coreWatchdogProcessHandle);
+            st->coreWatchdogProcessHandle = nullptr;
+        }
         StopDashboardDataFetch(st);
         st->cancelInitialUsage.store(true, std::memory_order_relaxed);
         if (st->initialUsageThread.joinable()) {

@@ -118,6 +118,10 @@ public:
     virtual ~IBtProber() = default;
     virtual BtProbeResult Probe(const std::string& engine, const std::string& model,
                                 int timeoutSec) = 0;
+    virtual BtProbeResult ProbeUncached(const std::string& engine, const std::string& model,
+                                        int timeoutSec) {
+        return Probe(engine, model, timeoutSec);
+    }
 };
 
 // Shared engine health (091-6). The BT core stays storage-agnostic: BtManager wires the
@@ -131,7 +135,11 @@ public:
                           int64_t /*nowMs*/) {}
     virtual void MarkHealthy(const std::string& /*engine*/, const std::string& /*model*/,
                              const std::string& /*reason*/, int64_t /*nowMs*/) {}
+    virtual void RecordFailedProbe(const std::string& /*engine*/, const std::string& /*model*/,
+                                   const std::string& /*failureClass*/, const std::string& /*detail*/,
+                                   int64_t /*nowMs*/) {}
     virtual int64_t NextProbeAtMs(const std::string& /*engine*/, const std::string& /*model*/) const { return 0; }
+    virtual int64_t RetryAtMs(const std::string& /*engine*/, const std::string& /*model*/) const { return 0; }
     virtual bool IsDownWorthy(const std::string& failureClass) const {
         return failureClass == "startup_hang" || failureClass == "probe_failed" ||
                failureClass == "startup_timed_out" || failureClass == "idle_stall" ||
@@ -326,6 +334,9 @@ public:
 
     // Earliest active timer deadline in ms (wait, timeout, escalate fallback/timeout), or 0 when none.
     int64_t NextWakeMs() const;
+    bool HasWaitingForEngine() const;
+    int OnEngineRecovered(const std::string& engine, const std::string& model, int64_t nowMs);
+    bool Wake(const std::string& nodeKey, int64_t nowMs, int& outWoken, std::string& err);
 
     bool Resume(const std::string& nodeKey,
                 const std::string& answer,
@@ -355,6 +366,25 @@ public:
                           int64_t nowMs,
                           std::string& err);
 
+    bool AppendNode(const std::string& parentNodeKey,
+                    const std::string& nodeJsonText,
+                    int64_t nowMs,
+                    std::string& err);
+
+    bool InsertNodeAfter(const std::string& afterNodeKey,
+                         const std::string& nodeJsonText,
+                         int64_t nowMs,
+                         std::string& err);
+
+    bool ReplaceNode(const std::string& targetNodeKey,
+                     const std::string& nodeJsonText,
+                     int64_t nowMs,
+                     std::string& err);
+
+    bool PruneNode(const std::string& targetNodeKey,
+                   int64_t nowMs,
+                   std::string& err);
+
     bool SetPaused(bool paused, int64_t nowMs, std::string& err);
 
     // State and getters
@@ -365,6 +395,8 @@ public:
     const std::string& TaskId() const { return taskId_; }
     const std::string& DirectionId() const { return directionId_; }
     void SetDirectionId(const std::string& id) { directionId_ = id; }
+    bool Triage() const { return triage_; }
+    void SetTriage(bool triage) { triage_ = triage; hasTriage_ = true; }
     // Marks a freshly registered tree as planned: it is persisted and visible, but no
     // jobs are created until Start/Tick runs it.
     void MarkPlanned(int64_t nowMs);
@@ -404,6 +436,9 @@ public:
 
     // Persisted state format (section 7), compatible with ParseBtDebugTree.
     std::string ToStateJson() const;
+    // Original definition JSON (preserving top-level initial vars and definition structure,
+    // without runtime state fields). Suitable for restarting the tree from scratch.
+    std::string DefinitionJson() const;
 
     const std::vector<BtEvent>& Events() const { return events_; }
     std::vector<BtEvent> GetEventsSince(uint64_t sinceSeq) const;
@@ -423,6 +458,8 @@ private:
     std::string intent_;
     std::string taskId_;
     std::string directionId_;
+    bool triage_ = true;
+    bool hasTriage_ = false;
     std::string taskqueue_;
     std::string cwd_;
     std::string notifyFile_;

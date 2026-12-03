@@ -743,7 +743,10 @@ void IpcServer::StartIpmsg() {
     }
     std::string err;
     if (!ipmsg_->Start(cfg, &err)) {
-        WriteAuditLog("CHAT_START_FAILED", err.empty() ? "cannot start Chat" : err);
+        // IpmsgNode::Start already writes CHAT_START_FAILED with the exact error.
+        if (err.empty()) {
+            WriteAuditLog("CHAT_START_FAILED", "cannot start Chat");
+        }
     }
 }
 

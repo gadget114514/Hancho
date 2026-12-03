@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.10).
+Check the version with `hancho-cli.exe --version` (current: 0.10.11).
 
 ### Who is this for?
 
@@ -42,7 +42,7 @@ In Hancho 0.10.0, work is organized in four distinct hierarchical layers:
 ### Direction & Task Card Workflow
 
 Large tasks are split into cards (planned directions) inside a task:
-- **Add / Import**: Add individual cards via `hancho-cli direction add --task <id> --number <num> --title "..."` or batch import from Markdown files via `direction import --task <id> --file <md> [--translate-cards <all|title|off>]`.
+- **Add / Import**: Add individual cards via `hancho-cli direction add --task <id> --number <num> --title "..." [--after <n1,n2> | --after-planned <n1,n2>]` (`--after` auto-runs independent cards once all dependencies succeed; `--after-planned` waits for an explicit `direction run`) or batch import from Markdown files via `direction import --task <id> --file <md> [--translate-cards <all|title|off>]`.
 - **Run Ready Cards**: Advance dependency-satisfied cards with `hancho-cli direction run --ready --task <id> [--max <n>]` (or run a specific card with `direction run <num>`).
 - **Rescue & Redo**: Rescue failed, cancelled, or closed cards with `hancho-cli direction redo <num> --task <id> [--run] [--force]`, creating an explicit superseding `<number>-r<n>` card.
 - **Export & Translate**: Export task cards back to Markdown with `direction export --task <id> [--lang <en|ja|es>]`, and translate stored non-English cards with `direction translate --task <id>`.
@@ -54,6 +54,11 @@ Behavior tree leaf types are aligned around modern terminology:
 - **`agent`**: Delegates work to an LLM agent with engine, model, and automatic engine switching (alias: `worker`).
 - Saved workflows can be registered as named **routines** (`routine list/show/run/save/check/ask/approve/reject`) and executed repeatedly with unique run IDs without LLM intervention. Each run is one direction under a task: pass `--task <id>` (`routine_run` MCP: `task`) to attach it to an existing open task, or omit it to have Hancho create a task automatically. See [Routines](doc/obsoleted/routines.md).
 - A standalone BT definition can be registered as a **planned direction** of an existing task without starting it: `hancho-cli bt register --file plan.json --task <id>` (MCP `bt_register`). No jobs are created, and a later `bt start` with the same definition reuses the direction.
+- Running or planned trees can be structurally edited node-by-node without rewriting the entire JSON:
+  - `hancho-cli bt append --id <id> [--node <parent>] --bt '<node_json>'` (MCP `bt_append`): append a child node to a composite (defaults to `root`).
+  - `hancho-cli bt insert --id <id> --after <node> --bt '<node_json>'` (MCP `bt_insert`): insert a sibling node immediately after `<node>` in its parent composite.
+  - `hancho-cli bt replace --id <id> --node <node> --bt '<node_json>'` (MCP `bt_replace`): replace a non-running node (node `type` and subtree structure may change).
+  - `hancho-cli bt prune --id <id> --node <node>` (MCP `bt_prune`): remove a single non-running child node from a composite without deleting the whole tree (distinct from `bt remove --id <id>`, which removes the entire tree).
 
 ### Dashboard & UI Highlights
 
@@ -172,6 +177,13 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 The application icons are modeled on the character "Telephone Cat" (電話猫, Denwa Neko) by Kumamine. The face portion uses Kumamine's character "Telephone Cat".
 
 ## Release Notes
+
+### v0.10.11
+- **Direction `--after` auto-run & `--after-planned`**: `direction add` / `direction edit` with `--after <n1,n2>` now automatically start independent `planned` cards once all dependencies in `after` become `succeeded` (AND-join). Cards already belonging to a sequence/parent BT are never auto-started. Use `--after-planned <n1,n2>` to preserve manual waiting (`planned` until `direction run`).
+- **Behavior tree structural editing (`bt append` / `insert` / `replace` / `prune`)**: Added node-level tree modification subcommands and MCP tools (`bt_append`, `bt_insert`, `bt_replace`, `bt_prune`) so plans can be extended or adjusted without rewriting the full tree JSON. `bt prune` removes a single non-running child node safely without risking whole-tree deletion (`bt remove`).
+- **`BtManager::Restart` initial vars & `DefinitionJson()`**: `Restart` now uses `DefinitionJson()`, preserving top-level initial `vars` while stripping runtime state fields and generated `<node>.result` vars.
+- **Engine health & Core watchdog stability**: Added `in-flight` synchronization and off-mutex probing in `engine_health`, `BtManager`, and `TaskQueueManager`; improved `active-cores` PID tracking, SEH crash diagnostics, log rotation locking, and safe `HanchoCore` watchdog handling on clean quit.
+- **CLI slim help & `--help` coverage**: Added `--help` / `--help all` / `--help --json` consistency across `web`, `hosts`, `event`, `adapter`, `agent`, `bt`, and `direction`, plus PID fallback for `hancho-cli core restart`.
 
 ### v0.10.10
 - **Triage IPC traffic**: `triage_list` now accepts `since_version` and returns `unchanged: true` (~40 bytes) when cards have not changed, instead of resending the entire card store on every dashboard refresh.
@@ -562,7 +574,7 @@ The application icons are modeled on the character "Telephone Cat" (電話猫, D
 - **Long, cancellable waits**: the MCP `bt_wait` waits up to 10 minutes by default (a negative `timeoutMs` waits with no limit). Other MCP calls are still served while it waits, and `notifications/cancelled` stops it within about 2 seconds. `hancho-cli bt wait` keeps a 60-second default.
 
 ### v2.9.0
-- **Behavior trees**: a supervisor LLM can submit a whole multi-step plan (branches, build-fix loops, retries, condition checks, worker LLM steps, decisions) as one JSON tree with `bt_start`. Hancho runs it, adds each step as an ordinary task-queue job, and calls the LLM back only for `escalate` decisions or at the end. New MCP tools `bt_validate`, `bt_start`, `bt_get`, `bt_list`, `bt_wait`, `bt_resume`, `bt_retry`, `bt_update`, `bt_cancel`, `bt_pause` and `hancho-cli bt ...` commands. See [Behavior trees](#behavior-trees-the-next-step-decisions-run-inside-hancho) and [doc/obsoleted/behavior-tree.md](doc/obsoleted/behavior-tree.md).
+- **Behavior trees**: a supervisor LLM can submit a whole multi-step plan (branches, build-fix loops, retries, condition checks, worker LLM steps, decisions) as one JSON tree with `bt_start`. Hancho runs it, adds each step as an ordinary task-queue job, and calls the LLM back only for `escalate` decisions or at the end. Includes MCP tools `bt_validate`, `bt_start`, `bt_get`, `bt_list`, `bt_wait`, `bt_resume`, `bt_retry`, `bt_update`, `bt_append`, `bt_insert`, `bt_replace`, `bt_prune`, `bt_cancel`, `bt_pause` and `hancho-cli bt ...` commands (`append`, `insert --after`, `replace`, and `prune` allow structural edits without rewriting the entire tree). See [Behavior trees](#behavior-trees-the-next-step-decisions-run-inside-hancho) and [doc/obsoleted/behavior-tree.md](doc/obsoleted/behavior-tree.md).
 - **Worker engines**: `worker` steps name an engine (`claude`, `agy`, `opencode`, `codex`, or your own in `engines.json` in the data directory) and a model; permission flags stay in the engine definition.
 - **Behavior tree view**: the **BT** toolbar button (Ctrl+Shift+B), or "Show in Behavior Tree" on a task's right-click menu, shows each tree, which node started which task, and how far it has run. Active trees come first; finished trees older than 24 hours are hidden unless "Show all" is on.
 - **Help for LLMs**: `Hancho.exe --help`, `hancho-cli help` and `hancho-cli help --json` explain when to use a behavior tree instead of adding jobs by hand.

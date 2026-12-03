@@ -7,9 +7,11 @@
 #include "taskqueue.h"
 #include "bt_manager.h"
 #include "translation_store.h"
+#include "engine_health.h"
 #include "mcp_server.h"
 #include "gui_dashboard.h"
 #include "gui_ipmsg.h"
+#include "gui_theme.h"
 #include "cli.h"
 #include "ipc_client.h"
 #include "power.h"
@@ -19,10 +21,13 @@
 #endif
 #include <shellapi.h>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -449,6 +454,91 @@ static void CoreHostShowGui(CoreHostContext* ctx) {
     }
 }
 
+constexpr UINT kCoreHeartbeatTimerId = 101;
+constexpr UINT kCoreHeartbeatIntervalMs = 5 * 60 * 1000;
+static ULONGLONG g_coreHostStartTick = 0;
+static wchar_t g_coreCrashLogPath[MAX_PATH] = {};
+
+static void WriteHex64(char* dst, uint64_t val, int digits) {
+    static const char kHex[] = "0123456789ABCDEF";
+    for (int i = digits - 1; i >= 0; --i) {
+        dst[i] = kHex[val & 0xF];
+        val >>= 4;
+    }
+}
+
+static void WriteDecFixed(char* dst, uint32_t val, int digits) {
+    for (int i = digits - 1; i >= 0; --i) {
+        dst[i] = static_cast<char>('0' + (val % 10));
+        val /= 10;
+    }
+}
+
+static size_t WriteDecVar(char* dst, uint32_t val) {
+    char tmp[16];
+    size_t n = 0;
+    do {
+        tmp[n++] = static_cast<char>('0' + (val % 10));
+        val /= 10;
+    } while (val != 0);
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = tmp[n - 1 - i];
+    }
+    return n;
+}
+
+static size_t AppendAscii(char* dst, size_t pos, size_t cap, const char* src) {
+    while (*src && pos < cap) {
+        dst[pos++] = *src++;
+    }
+    return pos;
+}
+
+static LONG WINAPI CoreUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
+    if (g_coreCrashLogPath[0] != L'\0') {
+        HANDLE h = CreateFileW(g_coreCrashLogPath, FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            SYSTEMTIME st = {};
+            GetLocalTime(&st);
+            const DWORD pid = GetCurrentProcessId();
+            const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+            const uintptr_t addr = (ep && ep->ExceptionRecord)
+                ? reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress) : 0;
+
+            char line[160];
+            size_t pos = 0;
+            constexpr size_t kCap = sizeof(line);
+
+            line[pos++] = '[';
+            WriteDecFixed(line + pos, st.wYear, 4); pos += 4;
+            line[pos++] = '-';
+            WriteDecFixed(line + pos, st.wMonth, 2); pos += 2;
+            line[pos++] = '-';
+            WriteDecFixed(line + pos, st.wDay, 2); pos += 2;
+            line[pos++] = ' ';
+            WriteDecFixed(line + pos, st.wHour, 2); pos += 2;
+            line[pos++] = ':';
+            WriteDecFixed(line + pos, st.wMinute, 2); pos += 2;
+            line[pos++] = ':';
+            WriteDecFixed(line + pos, st.wSecond, 2); pos += 2;
+            pos = AppendAscii(line, pos, kCap, "] [PID:");
+            pos += WriteDecVar(line + pos, pid);
+            pos = AppendAscii(line, pos, kCap, "] [CORE_CRASH] SEH code=0x");
+            WriteHex64(line + pos, code, 8); pos += 8;
+            pos = AppendAscii(line, pos, kCap, " addr=0x");
+            WriteHex64(line + pos, static_cast<uint64_t>(addr), 16); pos += 16;
+            pos = AppendAscii(line, pos, kCap, "\r\n");
+
+            DWORD written = 0;
+            WriteFile(h, line, static_cast<DWORD>(pos), &written, nullptr);
+            CloseHandle(h);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static LRESULT CALLBACK CoreHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     CoreHostContext* ctx =
         reinterpret_cast<CoreHostContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -487,7 +577,32 @@ static LRESULT CALLBACK CoreHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             PostQuitMessage(0);
             return 0;
+        case WM_TIMER:
+            if (wParam == kCoreHeartbeatTimerId) {
+                const ULONGLONG uptimeSec = (GetTickCount64() - g_coreHostStartTick) / 1000;
+                int activeJobs = 0;
+                if (ctx && ctx->tqm) {
+                    const TaskQueueCounts counts = ctx->tqm->GetJobCounts();
+                    activeJobs = counts.running + counts.waiting +
+                                 (counts.pending - counts.neverRunnablePending);
+                    if (activeJobs < 0) activeJobs = 0;
+                }
+                int runningBts = 0;
+                if (ctx && ctx->btm) {
+                    const BtRemainingInfo info = ctx->btm->GetRemainingInfo();
+                    for (const auto& g : info.groups) {
+                        if (g.state == "running") ++runningBts;
+                    }
+                }
+                WriteAuditLog("CORE_HEARTBEAT", "uptimeSec=" + std::to_string(uptimeSec) +
+                              " pid=" + std::to_string(GetCurrentProcessId()) +
+                              " jobs=" + std::to_string(activeJobs) +
+                              " bts=" + std::to_string(runningBts));
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
         case WM_DESTROY:
+            KillTimer(hwnd, kCoreHeartbeatTimerId);
             PostQuitMessage(0);
             return 0;
     }
@@ -511,24 +626,62 @@ static BOOL WINAPI CoreHostCtrlHandler(DWORD type) {
 }
 
 static int RunCoreHost(platform::IInstanceLock* instanceLock, bool showGuiAtStart) {
+    g_coreHostStartTick = GetTickCount64();
+    {
+        const std::wstring crashPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"core-crash.log");
+        wcsncpy_s(g_coreCrashLogPath, MAX_PATH, crashPath.c_str(), _TRUNCATE);
+    }
+    SetUnhandledExceptionFilter(CoreUnhandledExceptionFilter);
     std::set_terminate([] {
-        WriteAuditLog("CRASH", "std::terminate called: unhandled exception");
+        std::string reason = "unhandled exception";
+        try {
+            if (std::current_exception()) std::rethrow_exception(std::current_exception());
+        } catch (const std::exception& ex) {
+            reason = std::string("std::exception: ") + ex.what();
+        } catch (...) {
+            reason = "unknown C++ exception";
+        }
+        WriteAuditLog("CORE_CRASH", "std::terminate called: " + reason);
         std::abort();
     });
 
     int exitCode = 0;
     {
+        auto logPhase = [](const char* phase, ULONGLONG t0) {
+            const ULONGLONG ms = GetTickCount64() - t0;
+            WriteAuditLog("CORE_STARTUP", std::string("phase=") + phase + " ms=" + std::to_string(ms));
+        };
+
+        StartupIpcPipe startupPipe;
+        startupPipe.Start("process_manager", g_coreHostStartTick);
+        RegisterActiveCore();
+
+        ULONGLONG t0 = GetTickCount64();
         ProcessManager pm;
+        logPhase("process_manager", t0);
+
+        startupPipe.SetPhase("taskqueue_manager");
+        t0 = GetTickCount64();
         TaskQueueManager tqm;
+        logPhase("taskqueue_manager", t0);
+
         tqm.SetProcessManager(&pm);
         pm.SetProcessFinishedCallback([&tqm](int pid, int ec, const std::string& kind) {
             tqm.OnProcessFinished(pid, ec, kind);
         });
+
+        startupPipe.SetPhase("bt_manager");
+        t0 = GetTickCount64();
         BtManager btm(pm, tqm);
+        logPhase("bt_manager", t0);
+
         // Translation cache and translate-llm worker (card 106-2). Started before IPC so the
         // translate_* actions always find a running store.
+        startupPipe.SetPhase("translation_store");
+        t0 = GetTickCount64();
         TranslationStore translations(&pm, [&btm]() { return &btm.Engines(); });
         SetActiveTranslationStore(&translations);
+        logPhase("translation_store", t0);
         tqm.SetSuspendCallback([](const std::string& jobId, const std::string& state,
                                   const std::string& action) {
             (void)jobId;
@@ -552,6 +705,7 @@ static int RunCoreHost(platform::IInstanceLock* instanceLock, bool showGuiAtStar
         ctx.tqm = &tqm;
         ctx.btm = &btm;
 
+        startupPipe.SetPhase("ipc_server");
         IpcServer ipc(pm, tqm, &btm);
         ctx.ipc = &ipc;
         ipc.SetHeadless(true);
@@ -559,9 +713,12 @@ static int RunCoreHost(platform::IInstanceLock* instanceLock, bool showGuiAtStar
         HWND hwnd = CreateWindowExW(0, kCoreHostClass, L"Hancho Core", WS_POPUP,
                                     0, 0, 0, 0, nullptr, nullptr, wc.hInstance, &ctx);
         if (!hwnd) {
+            startupPipe.Stop();
+            UnregisterActiveCore();
             exitCode = 1;
         } else {
             g_coreHostHwnd = hwnd;
+            SetTimer(hwnd, kCoreHeartbeatTimerId, kCoreHeartbeatIntervalMs, nullptr);
             SetConsoleCtrlHandler(CoreHostCtrlHandler, TRUE);
 
             ipc.SetGuiShowCallback([hwnd] {
@@ -575,9 +732,13 @@ static int RunCoreHost(platform::IInstanceLock* instanceLock, bool showGuiAtStar
                                             : pc::SuspendSystem(action == "hibernate", outError);
             });
 
+            t0 = GetTickCount64();
             translations.Start();
             ipc.Start();
-            RegisterActiveCore();
+            startupPipe.Stop();
+            logPhase("ipc_and_register", t0);
+            WriteAuditLog("CORE_STARTUP", "ready totalMs=" +
+                          std::to_string(GetTickCount64() - g_coreHostStartTick));
             if (showGuiAtStart) CoreHostShowGui(&ctx);
 
             MSG msg;
@@ -631,6 +792,8 @@ static int RunCoreHost(platform::IInstanceLock* instanceLock, bool showGuiAtStar
     }
     // Keep the instance lock until the process managers have killed the jobs and saved
     // their state. A dashboard waiting for this mutex then knows the core is really gone.
+    WriteAuditLog("CORE_EXIT", "exitCode=" + std::to_string(exitCode) +
+                  " uptimeSec=" + std::to_string((GetTickCount64() - g_coreHostStartTick) / 1000));
     if (instanceLock) instanceLock->Release();
     return exitCode;
 }
@@ -749,12 +912,29 @@ static void AttachParentConsoleForCli() {
 // Starts the background core without asking. The dashboard cannot work without a core, so the
 // old yes/no prompt only added a click to every launch. --no-prompt keeps the script-friendly
 // "fail instead of launching" behavior.
-static bool WaitForCorePing(HANDLE coreProcess, int timeoutMs) {
+static bool WaitForCorePing(HANDLE coreProcess, int timeoutMs,
+                            const std::atomic<bool>* cancelFlag = nullptr,
+                            std::function<void(const std::string& phase)> onStartingPhase = nullptr,
+                            DWORD* outPid = nullptr,
+                            std::string* outLastPhase = nullptr) {
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
     while (GetTickCount64() < deadline) {
+        if (cancelFlag && cancelFlag->load()) return false;
         Sleep(100);
+        if (cancelFlag && cancelFlag->load()) return false;
         std::string resp, err;
-        if (SendIpcRequest("{\"action\":\"ping\"}", resp, err, false)) return true;
+        if (SendIpcRequest("{\"action\":\"ping\"}", resp, err, false, 1500)) {
+            const DWORD pid = static_cast<DWORD>(JsonGetInt(resp, "pid", 0));
+            if (pid != 0 && outPid) *outPid = pid;
+            const std::string status = JsonGetString(resp, "status", "");
+            if (status == "starting") {
+                const std::string phase = JsonGetString(resp, "phase", "");
+                if (!phase.empty() && outLastPhase) *outLastPhase = phase;
+                if (onStartingPhase) onStartingPhase(phase);
+            } else if (JsonGetBool(resp, "ok", false)) {
+                return true;
+            }
+        }
         // The core we launched exited (crash, or it lost the instance lock to another
         // core) and nobody holds the lock now: waiting longer cannot succeed.
         if (coreProcess && WaitForSingleObject(coreProcess, 0) == WAIT_OBJECT_0 &&
@@ -770,25 +950,59 @@ static void ReportCoreStartError(const wchar_t* title, const wchar_t* message) {
         std::cerr << WideToUtf8(message) << std::endl;
         WriteAuditLog("CORE_START_ERROR", WideToUtf8(message));
     } else {
+        WriteAuditLog("CORE_START_ERROR", WideToUtf8(message));
         MessageBoxW(nullptr, message, title, MB_ICONERROR);
     }
 }
 
-static bool StartCoreHeadless() {
-    // Restoring many jobs can make the core slow to open its pipe; the old 5 seconds
-    // made callers give up and start yet another core.
-    const int kCoreStartWaitMs = 30000;
+enum class CoreStartOutcome {
+    Ready,
+    Cancelled,
+    AlreadyRunningNoResponse,
+    LaunchFailed,
+    WaitTimeout,
+};
 
+struct CoreStartResult {
+    CoreStartOutcome outcome = CoreStartOutcome::WaitTimeout;
+    DWORD corePid = 0;
+    ULONGLONG elapsedMs = 0;
+    std::string lastPhase;
+    DWORD launchWinError = 0;
+};
+
+constexpr int kCoreStartWaitMs = 120000;
+constexpr int kCoreStartWaitSec = kCoreStartWaitMs / 1000;
+
+static void ClearAutoStartFailureMarkerFile() {
+    const std::wstring markerPath = GetLogsDirectoryWide() + L"\\core-autostart-failed.marker";
+    DeleteFileW(markerPath.c_str());
+}
+
+static CoreStartResult StartCoreHeadlessCore(
+    const std::atomic<bool>* cancelFlag,
+    std::function<void(const std::string& phase)> onStartingPhase = nullptr) {
+    CoreStartResult result;
+    const ULONGLONG startTick = GetTickCount64();
+
+    // Restoring many jobs can make the core slow to open its pipe.
     // A core is already starting (it holds the instance lock): wait for it instead of
     // launching another one.
     if (IsHanchoRunningForDataDirWide()) {
-        if (WaitForCorePing(nullptr, kCoreStartWaitMs)) return true;
-        const wchar_t* waitErrText = TrMain(
-            L"Hancho コアは起動していますが、応答がありません。",
-            L"Hancho core is running but does not respond."
-        );
-        ReportCoreStartError(TrMain(L"エラー", L"Error"), waitErrText);
-        return false;
+        if (WaitForCorePing(nullptr, kCoreStartWaitMs, cancelFlag, std::move(onStartingPhase),
+                            &result.corePid, &result.lastPhase)) {
+            result.elapsedMs = GetTickCount64() - startTick;
+            result.outcome = CoreStartOutcome::Ready;
+            ClearAutoStartFailureMarkerFile();
+            return result;
+        }
+        result.elapsedMs = GetTickCount64() - startTick;
+        if (cancelFlag && cancelFlag->load()) {
+            result.outcome = CoreStartOutcome::Cancelled;
+            return result;
+        }
+        result.outcome = CoreStartOutcome::AlreadyRunningNoResponse;
+        return result;
     }
 
     const std::wstring coreExe = EnsureRoleExecutable(L"HanchoCore.exe");
@@ -812,26 +1026,374 @@ static bool StartCoreHeadless() {
 
     if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
-        const wchar_t* errText = TrMain(
-            L"Hancho コアの起動に失敗しました。",
-            L"Failed to launch Hancho headless core."
-        );
-        const wchar_t* errTitle = TrMain(L"エラー", L"Error");
-        ReportCoreStartError(errTitle, errText);
+        result.launchWinError = GetLastError();
+        result.elapsedMs = GetTickCount64() - startTick;
+        result.outcome = CoreStartOutcome::LaunchFailed;
+        return result;
+    }
+    result.corePid = pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    const bool ready = WaitForCorePing(pi.hProcess, kCoreStartWaitMs, cancelFlag, std::move(onStartingPhase),
+                                       &result.corePid, &result.lastPhase);
+    CloseHandle(pi.hProcess);
+    result.elapsedMs = GetTickCount64() - startTick;
+    if (ready) {
+        result.outcome = CoreStartOutcome::Ready;
+        ClearAutoStartFailureMarkerFile();
+        return result;
+    }
+    if (cancelFlag && cancelFlag->load()) {
+        result.outcome = CoreStartOutcome::Cancelled;
+        return result;
+    }
+    result.outcome = CoreStartOutcome::WaitTimeout;
+    return result;
+}
+
+namespace {
+
+constexpr UINT kCoreLoadingTimerId = 1;
+constexpr UINT kCoreLoadingTimerMs = 33; // ~30 fps
+constexpr UINT WM_APP_CORE_DONE = WM_APP + 1;
+
+struct CoreLoadingWindowState {
+    DashboardPalette palette;
+    HFONT titleFont = nullptr;
+    HFONT subFont = nullptr;
+    ULONGLONG startTick = 0;
+    double dpiScale = 1.0;
+    std::atomic<bool>* cancelFlag = nullptr;
+    mutable std::mutex phaseMutex;
+    std::string startupPhase;
+};
+
+std::wstring DescribeStartupPhase(const std::string& phase) {
+    if (phase == "process_manager") {
+        return TrMain(L"プロセスマネージャーを初期化しています", L"Initializing process manager...");
+    }
+    if (phase == "taskqueue_manager") {
+        return TrMain(L"タスクキューを読み込んでいます", L"Loading task queues...");
+    }
+    if (phase == "bt_manager") {
+        return TrMain(L"ビヘイビアツリーを読み込んでいます", L"Loading behavior trees...");
+    }
+    if (phase == "translation_store") {
+        return TrMain(L"翻訳キャッシュを準備しています", L"Preparing translation store...");
+    }
+    if (phase == "ipc_server") {
+        return TrMain(L"IPC サーバーを起動しています", L"Starting IPC server...");
+    }
+    return TrMain(L"コアサービスの起動を待機しています", L"Waiting for core service...");
+}
+
+int ScaleLoadingPx(double scale, int px) {
+    return static_cast<int>(std::round(px * scale));
+}
+
+COLORREF LerpColor(COLORREF a, COLORREF b, double t) {
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    const int r = static_cast<int>(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t);
+    const int g = static_cast<int>(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t);
+    const int bl = static_cast<int>(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t);
+    return RGB(r, g, bl);
+}
+
+void PaintCoreLoadingWindow(HWND hwnd, const CoreLoadingWindowState* state) {
+    PAINTSTRUCT ps = {};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    const int width = rc.right - rc.left;
+    const int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0 || !state) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    HDC memDc = CreateCompatibleDC(hdc);
+    HBITMAP memBmp = CreateCompatibleBitmap(hdc, width, height);
+    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+
+    HBRUSH bgBrush = CreateSolidBrush(state->palette.windowBg);
+    FillRect(memDc, &rc, bgBrush);
+    DeleteObject(bgBrush);
+
+    const ULONGLONG elapsed = GetTickCount64() - state->startTick;
+    const double phase = static_cast<double>(elapsed % 1000) / 1000.0;
+
+    const double scale = state->dpiScale;
+    auto S = [scale](int px) { return ScaleLoadingPx(scale, px); };
+
+    // Animated dot-ring spinner on the left.
+    const int cx = S(52);
+    const int cy = (height - S(14)) / 2;
+    const double ringRadius = 15.0 * scale;
+    const int dotCount = 10;
+    constexpr double kTwoPi = 6.283185307179586;
+    HGDIOBJ oldPen = SelectObject(memDc, GetStockObject(NULL_PEN));
+    for (int i = 0; i < dotCount; ++i) {
+        const double normPos = static_cast<double>(i) / dotCount;
+        double dist = phase - normPos;
+        if (dist < 0.0) dist += 1.0;
+        // Trailing fade behind the active dot.
+        const double intensity = (dist < 0.65) ? (1.0 - dist / 0.65) : 0.0;
+        const double angle = normPos * kTwoPi - 1.57079632679;
+        const int dx = cx + static_cast<int>(std::round(std::cos(angle) * ringRadius));
+        const int dy = cy + static_cast<int>(std::round(std::sin(angle) * ringRadius));
+        const int r = S((intensity > 0.5) ? 4 : 3);
+        HBRUSH dotBrush = CreateSolidBrush(
+            LerpColor(state->palette.border, state->palette.accent, intensity));
+        HGDIOBJ oldBrush = SelectObject(memDc, dotBrush);
+        Ellipse(memDc, dx - r, dy - r, dx + r + 1, dy + r + 1);
+        SelectObject(memDc, oldBrush);
+        DeleteObject(dotBrush);
+    }
+    SelectObject(memDc, oldPen);
+
+    // Status text on the right.
+    SetBkMode(memDc, TRANSPARENT);
+    const int dotStep = static_cast<int>((elapsed / 400) % 4);
+    std::wstring titleText = TrMain(L"Hancho 初期化中", L"Initializing Hancho");
+    titleText.append(static_cast<size_t>(dotStep), L'.');
+
+    const int textLeft = S(88);
+    const int textRight = width - S(20);
+    HGDIOBJ oldFont = SelectObject(memDc, state->titleFont ? state->titleFont : GetStockObject(DEFAULT_GUI_FONT));
+    SetTextColor(memDc, state->palette.text);
+    RECT titleRc = { textLeft, cy - S(22), textRight, cy + S(2) };
+    DrawTextW(memDc, titleText.c_str(), -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    SelectObject(memDc, state->subFont ? state->subFont : GetStockObject(DEFAULT_GUI_FONT));
+    SetTextColor(memDc, state->palette.muted);
+    std::string phaseCopy;
+    {
+        std::lock_guard<std::mutex> lock(state->phaseMutex);
+        phaseCopy = state->startupPhase;
+    }
+    const int elapsedSec = static_cast<int>(elapsed / 1000);
+    const std::wstring subText = DescribeStartupPhase(phaseCopy) + L" (" + std::to_wstring(elapsedSec) +
+        TrMain(L"秒 / ", L"s / ") + std::to_wstring(kCoreStartWaitSec) +
+        TrMain(L"秒)", L"s)");
+    RECT subRc = { textLeft, cy + S(4), textRight, cy + S(24) };
+    DrawTextW(memDc, subText.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(memDc, oldFont);
+
+    // Bottom indeterminate marquee bar.
+    const int barMargin = S(24);
+    const int barW = width - barMargin * 2;
+    const int barH = std::max(2, S(4));
+    const int barY = height - S(16);
+    if (barW > 40) {
+        RECT trackRc = { barMargin, barY, barMargin + barW, barY + barH };
+        HBRUSH trackBrush = CreateSolidBrush(state->palette.border);
+        FillRect(memDc, &trackRc, trackBrush);
+        DeleteObject(trackBrush);
+
+        const double t = static_cast<double>(elapsed % 1600) / 1600.0;
+        const double eased = 0.5 - 0.5 * std::cos(t * kTwoPi);
+        const int thumbW = (barW * 3) / 10;
+        const int thumbX = barMargin + static_cast<int>(std::round((barW - thumbW) * eased));
+        RECT thumbRc = { thumbX, barY, thumbX + thumbW, barY + barH };
+        HBRUSH thumbBrush = CreateSolidBrush(state->palette.accent);
+        FillRect(memDc, &thumbRc, thumbBrush);
+        DeleteObject(thumbBrush);
+    }
+
+    BitBlt(hdc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
+    SelectObject(memDc, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDc);
+    EndPaint(hwnd, &ps);
+}
+
+LRESULT CALLBACK CoreLoadingWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<CoreLoadingWindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        state = reinterpret_cast<CoreLoadingWindowState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+        SetTimer(hwnd, kCoreLoadingTimerId, kCoreLoadingTimerMs, nullptr);
+        return 0;
+    }
+    case WM_TIMER:
+        if (wParam == kCoreLoadingTimerId) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        PaintCoreLoadingWindow(hwnd, state);
+        return 0;
+    case WM_APP_CORE_DONE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_CLOSE:
+        if (state && state->cancelFlag) state->cancelFlag->store(true);
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, kCoreLoadingTimerId);
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+CoreStartResult RunStartCoreWithLoadingDialog() {
+    CoreLoadingWindowState state;
+    state.palette = GetDashboardPalette();
+    InitDashboardDarkMode(state.palette.dark);
+    state.startTick = GetTickCount64();
+
+    std::atomic<bool> cancelFlag{false};
+    state.cancelFlag = &cancelFlag;
+
+    const HINSTANCE hInst = GetModuleHandleW(nullptr);
+    HICON bigIcon = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+    if (!bigIcon) bigIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    HICON smallIcon = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    if (!smallIcon) smallIcon = bigIcon;
+
+    const wchar_t* kClassName = L"HanchoCoreLoadingWindow";
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = CoreLoadingWndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_APPSTARTING);
+    wc.hIcon = bigIcon;
+    wc.hIconSm = smallIcon;
+    wc.lpszClassName = kClassName;
+    RegisterClassExW(&wc);
+
+    double dpiScale = 1.0;
+    if (HDC screenDc = GetDC(nullptr)) {
+        const int dpi = GetDeviceCaps(screenDc, LOGPIXELSX);
+        ReleaseDC(nullptr, screenDc);
+        if (dpi > 0) dpiScale = static_cast<double>(dpi) / 96.0;
+    }
+    state.dpiScale = dpiScale;
+
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    const DWORD exStyle = WS_EX_APPWINDOW;
+    RECT winRc = { 0, 0, ScaleLoadingPx(dpiScale, 410), ScaleLoadingPx(dpiScale, 120) };
+    AdjustWindowRectEx(&winRc, style, FALSE, exStyle);
+    const int winW = winRc.right - winRc.left;
+    const int winH = winRc.bottom - winRc.top;
+
+    RECT workArea = {};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    const int posX = workArea.left + ((workArea.right - workArea.left) - winW) / 2;
+    const int posY = workArea.top + ((workArea.bottom - workArea.top) - winH) / 2;
+
+    const wchar_t* fontName = TrMain(L"Yu Gothic UI", L"Segoe UI");
+    state.titleFont = CreateFontW(-ScaleLoadingPx(dpiScale, 16), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, fontName);
+    state.subFont = CreateFontW(-ScaleLoadingPx(dpiScale, 12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, fontName);
+
+    HWND hwnd = CreateWindowExW(
+        exStyle, kClassName, L"Hancho", style,
+        posX, posY, winW, winH,
+        nullptr, nullptr, hInst, &state);
+    if (!hwnd) {
+        if (state.titleFont) DeleteObject(state.titleFont);
+        if (state.subFont) DeleteObject(state.subFont);
+        return StartCoreHeadlessCore(nullptr);
+    }
+
+    ApplyDashboardNativeTheme(hwnd);
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    CoreStartResult result;
+    std::thread worker([&result, &cancelFlag, &state, hwnd] {
+        result = StartCoreHeadlessCore(&cancelFlag, [&state](const std::string& phase) {
+            std::lock_guard<std::mutex> lock(state.phaseMutex);
+            state.startupPhase = phase;
+        });
+        PostMessageW(hwnd, WM_APP_CORE_DONE, 0, 0);
+    });
+
+    MSG msg = {};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (worker.joinable()) worker.join();
+    if (state.titleFont) DeleteObject(state.titleFont);
+    if (state.subFont) DeleteObject(state.subFont);
+    return result;
+}
+
+} // namespace
+
+static std::wstring FormatCoreStartDetails(const CoreStartResult& res) {
+    std::wstring details = L"\n";
+    if (res.corePid != 0) {
+        details += L"PID: " + std::to_wstring(res.corePid) + L", ";
+    }
+    const ULONGLONG elapsedSec = (res.elapsedMs + 500) / 1000;
+    details += TrMain(L"経過時間: ", L"Elapsed: ") + std::to_wstring(elapsedSec) +
+               TrMain(L"秒", L"s");
+    if (!res.lastPhase.empty()) {
+        details += TrMain(L", フェーズ: ", L", Phase: ") + Utf8ToWide(res.lastPhase);
+    }
+    if (res.launchWinError != 0) {
+        details += L", WinError: " + std::to_wstring(res.launchWinError);
+    }
+    details += TrMain(
+        L"\n対処法: 'hancho-cli core status' で状態を確認するか、'hancho-cli core restart' でコアを再起動してください。",
+        L"\nHint: Run 'hancho-cli core status' to inspect or 'hancho-cli core restart' to restart the core."
+    );
+    return details;
+}
+
+static bool StartCoreHeadless() {
+    const CoreStartResult res = ShouldSuppressDialogs()
+        ? StartCoreHeadlessCore(nullptr)
+        : RunStartCoreWithLoadingDialog();
+
+    switch (res.outcome) {
+    case CoreStartOutcome::Ready:
+        return true;
+    case CoreStartOutcome::Cancelled:
+        return false;
+    case CoreStartOutcome::AlreadyRunningNoResponse: {
+        const std::wstring msg = std::wstring(TrMain(
+            L"Hancho コアは起動していますが、応答がありません。",
+            L"Hancho core is running but does not respond."
+        )) + FormatCoreStartDetails(res);
+        ReportCoreStartError(TrMain(L"Hanchoのエラー", L"Hancho Error"), msg.c_str());
         return false;
     }
-    CloseHandle(pi.hThread);
-    const bool ready = WaitForCorePing(pi.hProcess, kCoreStartWaitMs);
-    CloseHandle(pi.hProcess);
-    if (ready) return true;
-
-    const wchar_t* waitErrText = TrMain(
-        L"Hancho コアの起動待機中にタイムアウトしました。",
-        L"Timed out waiting for Hancho headless core to start."
-    );
-    const wchar_t* errTitle = TrMain(L"エラー", L"Error");
-    ReportCoreStartError(errTitle, waitErrText);
-    return false;
+    case CoreStartOutcome::LaunchFailed: {
+        const std::wstring msg = std::wstring(TrMain(
+            L"Hancho コアの起動に失敗しました。",
+            L"Failed to launch Hancho headless core."
+        )) + FormatCoreStartDetails(res);
+        ReportCoreStartError(TrMain(L"Hanchoのエラー", L"Hancho Error"), msg.c_str());
+        return false;
+    }
+    case CoreStartOutcome::WaitTimeout:
+    default: {
+        const std::wstring msg = std::wstring(TrMain(
+            L"Hancho コアの起動待機中にタイムアウトしました。",
+            L"Timed out waiting for Hancho headless core to start."
+        )) + FormatCoreStartDetails(res);
+        ReportCoreStartError(TrMain(L"Hanchoのエラー", L"Hancho Error"), msg.c_str());
+        return false;
+    }
+    }
 }
 
 int main() {
@@ -971,8 +1533,12 @@ int main() {
         // IPC client only: no main dashboard. Start the headless core if it is
         // not running (same behavior as `Hancho.exe gui`).
         std::string pingResp, pingErr;
-        if (!SendIpcRequest("{\"action\":\"ping\"}", pingResp, pingErr, false)) {
-            if (noPrompt || ResolveAutoStartMode() == AutoStartMode::Off) {
+        const bool pingOk = SendIpcRequest("{\"action\":\"ping\"}", pingResp, pingErr, false);
+        const bool coreStarting = pingOk && JsonGetString(pingResp, "status", "") == "starting";
+        const bool coreReady = pingOk && !coreStarting && JsonGetBool(pingResp, "ok", false);
+        if (!coreReady) {
+            if (!coreStarting && !IsHanchoRunningForDataDirWide() &&
+                (noPrompt || ResolveAutoStartMode() == AutoStartMode::Off)) {
                 std::cerr << "Hancho core is not running. Please start it with: Hancho.exe --headless";
                 if (HasCustomDataDirectory()) {
                     std::cerr << " --data-dir \"" << WideToUtf8(GetEffectiveDataDirectoryWide()) << "\"";
@@ -1021,13 +1587,16 @@ int main() {
             return 0;
         }
 
-        // 2. Check if the Hancho core is running.
+        // 2. Check if the Hancho core is running and ready.
         std::string pingResp, pingErr;
-        bool coreRunning = SendIpcRequest("{\"action\":\"ping\"}", pingResp, pingErr, false);
+        const bool pingOk = SendIpcRequest("{\"action\":\"ping\"}", pingResp, pingErr, false);
+        const bool coreStarting = pingOk && JsonGetString(pingResp, "status", "") == "starting";
+        const bool coreReady = pingOk && !coreStarting && JsonGetBool(pingResp, "ok", false);
 
-        // 3. If not running, start the core in headless mode automatically.
-        if (!coreRunning) {
-            if (noPrompt || ResolveAutoStartMode() == AutoStartMode::Off) {
+        // 3. If not ready (not running or still starting), start/wait for the headless core.
+        if (!coreReady) {
+            if (!coreStarting && !IsHanchoRunningForDataDirWide() &&
+                (noPrompt || ResolveAutoStartMode() == AutoStartMode::Off)) {
                 std::cerr << "Hancho core is not running. Please start it with: Hancho.exe --headless";
                 if (HasCustomDataDirectory()) {
                     std::cerr << " --data-dir \"" << WideToUtf8(GetEffectiveDataDirectoryWide()) << "\"";

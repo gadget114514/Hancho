@@ -1164,7 +1164,7 @@ public:
                         const std::string& title, const std::string& body,
                         const std::vector<std::string>& after, const std::string& tmpl,
                         const std::string& paramsJson, const std::string& originJson,
-                        std::string& outError);
+                        std::string& outError, bool afterAutoRun = true);
     std::string CardList(const std::string& taskId, std::string& outError);
     std::string CardShow(const std::string& idOrNumber, const std::string& taskId,
                          std::string& outError);
@@ -1174,7 +1174,9 @@ public:
                          bool hasAfter, const std::vector<std::string>& after,
                          bool hasTemplate, const std::string& tmpl,
                          bool hasParams, const std::string& paramsJson,
-                         const std::string& session, std::string& outError);
+                         const std::string& session, std::string& outError,
+                         bool hasAfterAutoRun = false, bool afterAutoRun = true);
+    std::vector<std::string> GetAutoRunReadyCards(const std::string& taskId);
     std::string CardRemove(const std::string& taskId, const std::string& number,
                            const std::string& session, std::string& outError);
     std::string CardRedo(const std::string& taskId, const std::string& idOrNumber,

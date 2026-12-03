@@ -543,6 +543,8 @@ IpcServer::~IpcServer() {
     Stop();
 }
 
+static void FlushPollingIpcSummary();
+
 #ifdef _WIN32
 bool IpcServer::Start() {
     stop_ = false;
@@ -584,6 +586,7 @@ void IpcServer::Stop() {
     if (acceptThread_.joinable()) {
         acceptThread_.join();
     }
+    FlushPollingIpcSummary();
 }
 
 void IpcServer::AcceptLoop() {
@@ -660,6 +663,230 @@ void IpcServer::HandleClient(HANDLE hPipe) {
 
     DisconnectNamedPipe(hPipe);
     CloseHandle(hPipe);
+}
+
+struct StartupIpcPipe::State {
+    std::mutex mu;
+    std::string phase = "starting";
+    uint64_t startTickMs = 0;
+    std::atomic<bool> stop{false};
+    HANDLE stopEvent = nullptr;
+
+    ~State() {
+        if (stopEvent) {
+            CloseHandle(stopEvent);
+            stopEvent = nullptr;
+        }
+    }
+
+    std::string BuildResponse(const std::string& reqJson) {
+        std::string phaseCopy;
+        uint64_t startTick = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            phaseCopy = phase;
+            startTick = startTickMs;
+        }
+        const uint64_t now = GetTickCount64();
+        const uint64_t elapsedMs = (now >= startTick) ? (now - startTick) : 0;
+        const std::string action = JsonGetString(reqJson, "action", "");
+        if (action == "ping") {
+            return "{\"ok\":true,\"status\":\"starting\",\"phase\":\"" +
+                   JsonEscape(phaseCopy) + "\",\"elapsedMs\":" +
+                   std::to_string(elapsedMs) + ",\"pid\":" +
+                   std::to_string(GetCurrentProcessId()) + ",\"headless\":true}";
+        }
+        return "{\"ok\":false,\"status\":\"starting\",\"error\":\"Hancho core is starting\",\"phase\":\"" +
+               JsonEscape(phaseCopy) + "\",\"elapsedMs\":" +
+               std::to_string(elapsedMs) + "}";
+    }
+
+    void HandleClient(HANDLE hPipe) {
+        HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ioEvent) {
+            DisconnectNamedPipe(hPipe);
+            CloseHandle(hPipe);
+            return;
+        }
+
+        std::string req;
+        char buf[4096];
+        while (true) {
+            ResetEvent(ioEvent);
+            OVERLAPPED ov = {};
+            ov.hEvent = ioEvent;
+            DWORD bytesRead = 0;
+            BOOL ok = ReadFile(hPipe, buf, sizeof(buf), &bytesRead, &ov);
+            DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+            if (!ok && err == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(ioEvent, 2000) != WAIT_OBJECT_0) {
+                    CancelIoEx(hPipe, &ov);
+                    GetOverlappedResult(hPipe, &ov, &bytesRead, TRUE);
+                    break;
+                }
+                ok = GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE);
+                err = ok ? ERROR_SUCCESS : GetLastError();
+            } else if (!ok && err == ERROR_MORE_DATA) {
+                ok = GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE);
+                err = ok ? ERROR_SUCCESS : GetLastError();
+            }
+            if (bytesRead > 0) {
+                req.append(buf, bytesRead);
+            }
+            if (ok) break;
+            if (err != ERROR_MORE_DATA) break;
+            if (req.size() > 256 * 1024) break;
+        }
+
+        if (!req.empty()) {
+            std::string resp = BuildResponse(req);
+            const std::string encoding = JsonGetString(req, "encoding", "json");
+            const std::string compression = JsonGetString(req, "compression", "");
+            if (encoding != "json" || !compression.empty()) {
+                resp = IpcEncodeResponse(resp, encoding, compression);
+            }
+            ResetEvent(ioEvent);
+            OVERLAPPED ov = {};
+            ov.hEvent = ioEvent;
+            DWORD written = 0;
+            BOOL writeOk = WriteFile(hPipe, resp.data(), static_cast<DWORD>(resp.size()), &written, &ov);
+            if (!writeOk && GetLastError() == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(ioEvent, 2000) == WAIT_OBJECT_0) {
+                    GetOverlappedResult(hPipe, &ov, &written, FALSE);
+                } else {
+                    CancelIoEx(hPipe, &ov);
+                    GetOverlappedResult(hPipe, &ov, &written, TRUE);
+                }
+            }
+            FlushFileBuffers(hPipe);
+        }
+
+        CloseHandle(ioEvent);
+        DisconnectNamedPipe(hPipe);
+        CloseHandle(hPipe);
+    }
+};
+
+static HANDLE CreateStartupPipeInstance() {
+    return CreateNamedPipeW(
+        GetPipeNameWide().c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_UNLIMITED_INSTANCES,
+        256 * 1024,
+        64 * 1024,
+        0,
+        nullptr
+    );
+}
+
+StartupIpcPipe::StartupIpcPipe() = default;
+
+StartupIpcPipe::~StartupIpcPipe() {
+    Stop();
+}
+
+bool StartupIpcPipe::Start(const std::string& initialPhase, uint64_t startTickMs) {
+    Stop();
+    auto st = std::make_shared<State>();
+    st->phase = initialPhase.empty() ? "starting" : initialPhase;
+    st->startTickMs = startTickMs ? startTickMs : GetTickCount64();
+    st->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!st->stopEvent) return false;
+
+    // Create the first pipe instance synchronously so clients can connect immediately.
+    HANDLE firstPipe = CreateStartupPipeInstance();
+    state_ = st;
+    acceptThread_ = std::thread([st, firstPipe]() mutable {
+        HANDLE ovEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ovEvent) {
+            if (firstPipe != INVALID_HANDLE_VALUE) CloseHandle(firstPipe);
+            return;
+        }
+        HANDLE hPipe = firstPipe;
+        firstPipe = INVALID_HANDLE_VALUE;
+        while (!st->stop.load()) {
+            if (hPipe == INVALID_HANDLE_VALUE) {
+                hPipe = CreateStartupPipeInstance();
+                if (hPipe == INVALID_HANDLE_VALUE) {
+                    WaitForSingleObject(st->stopEvent, 100);
+                    continue;
+                }
+            }
+
+            ResetEvent(ovEvent);
+            OVERLAPPED ov = {};
+            ov.hEvent = ovEvent;
+            BOOL connected = ConnectNamedPipe(hPipe, &ov);
+            if (!connected) {
+                DWORD err = GetLastError();
+                if (err == ERROR_PIPE_CONNECTED) {
+                    connected = TRUE;
+                } else if (err == ERROR_IO_PENDING) {
+                    HANDLE handles[2] = { ovEvent, st->stopEvent };
+                    DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                    if (waitRes == WAIT_OBJECT_0) {
+                        DWORD dummy = 0;
+                        connected = GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
+                    } else {
+                        CancelIoEx(hPipe, &ov);
+                        DWORD dummy = 0;
+                        GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+                        CloseHandle(hPipe);
+                        hPipe = INVALID_HANDLE_VALUE;
+                        break;
+                    }
+                } else {
+                    CloseHandle(hPipe);
+                    hPipe = INVALID_HANDLE_VALUE;
+                    continue;
+                }
+            }
+
+            if (st->stop.load()) {
+                if (connected) DisconnectNamedPipe(hPipe);
+                CloseHandle(hPipe);
+                hPipe = INVALID_HANDLE_VALUE;
+                break;
+            }
+
+            if (connected) {
+                HANDLE clientPipe = hPipe;
+                hPipe = INVALID_HANDLE_VALUE;
+                std::thread([st, clientPipe] {
+                    try {
+                        st->HandleClient(clientPipe);
+                    } catch (...) {
+                        DisconnectNamedPipe(clientPipe);
+                        CloseHandle(clientPipe);
+                    }
+                }).detach();
+            } else {
+                CloseHandle(hPipe);
+                hPipe = INVALID_HANDLE_VALUE;
+            }
+        }
+        if (hPipe != INVALID_HANDLE_VALUE) CloseHandle(hPipe);
+        CloseHandle(ovEvent);
+    });
+    return true;
+}
+
+void StartupIpcPipe::SetPhase(const std::string& phase) {
+    if (!state_) return;
+    std::lock_guard<std::mutex> lock(state_->mu);
+    state_->phase = phase;
+}
+
+void StartupIpcPipe::Stop() {
+    if (state_) {
+        state_->stop.store(true);
+        if (state_->stopEvent) SetEvent(state_->stopEvent);
+    }
+    if (acceptThread_.joinable()) {
+        acceptThread_.join();
+    }
+    state_.reset();
 }
 
 #endif
@@ -1597,9 +1824,82 @@ static std::string HandleRoutineAsk(RoutineManager& routines, BtManager* btm,
     return out.dump();
 }
 
+namespace {
+
+bool IsHighFreqPollingAction(const std::string& action) {
+    return action == "ping" || action == "term_sessions" ||
+           action == "list" || action == "get_agent_state" || action == "get_worker_state" ||
+           action == "get_process_output" || action == "get_agent_stream" || action == "get_worker_stream" ||
+           action == "taskqueue_counts" || action == "taskqueue_changes" ||
+           action == "taskqueue_list" || action == "taskqueue_get" ||
+           action == "task_list" || action == "task_show" ||
+           action == "direction_list" || action == "direction_show" ||
+           action == "bt_list" || action == "bt_get" ||
+           action == "triage_list" || action == "triage_get" ||
+           action == "memory_storage_stats" || action == "memory_stats" ||
+           action == "chat_status" || action == "chat_inbox" || action == "chat_peers" ||
+           action == "routine_list" || action == "usage_stats" ||
+           action == "translate_status";
+}
+
+struct PollingIpcSummaryState {
+    std::mutex mu;
+    std::map<std::string, int64_t> counts;
+    uint64_t lastFlushMs = GetNowTickMs();
+};
+
+PollingIpcSummaryState& GetPollingIpcSummaryState() {
+    static PollingIpcSummaryState state;
+    return state;
+}
+
+void WritePollingIpcSummary(const std::map<std::string, int64_t>& flushSnapshot) {
+    if (flushSnapshot.empty()) return;
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& kv : flushSnapshot) {
+        if (!first) oss << ", ";
+        first = false;
+        oss << kv.first << " x" << kv.second;
+    }
+    WriteAuditLog("IPC_SUMMARY", oss.str());
+}
+
+void RecordPollingIpcForSummary(const std::string& action) {
+    if (action == "ping") return;
+    auto& state = GetPollingIpcSummaryState();
+    std::map<std::string, int64_t> flushSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(state.mu);
+        state.counts[action]++;
+        const uint64_t now = GetNowTickMs();
+        if (now - state.lastFlushMs >= 60000) {
+            flushSnapshot.swap(state.counts);
+            state.lastFlushMs = now;
+        }
+    }
+    WritePollingIpcSummary(flushSnapshot);
+}
+
+} // namespace
+
+static void FlushPollingIpcSummary() {
+    auto& state = GetPollingIpcSummaryState();
+    std::map<std::string, int64_t> flushSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(state.mu);
+        if (state.counts.empty()) return;
+        flushSnapshot.swap(state.counts);
+        state.lastFlushMs = GetNowTickMs();
+    }
+    WritePollingIpcSummary(flushSnapshot);
+}
+
 std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
     std::string action = JsonGetString(reqJson, "action", "");
-    if (action != "ping" && action != "term_sessions") {
+    if (IsHighFreqPollingAction(action)) {
+        RecordPollingIpcForSummary(action);
+    } else {
         WriteAuditLog("IPC_REQ", RedactIpcToken(reqJson));
     }
     std::ostringstream oss;
@@ -2616,6 +2916,9 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 return session;
             };
             if (dirAction == "direction_add") {
+                const bool afterAutoRun = req.contains("afterAutoRun")
+                    ? req.value("afterAutoRun", true)
+                    : !req.value("afterPlanned", false);
                 resp = tqm_.CardAdd(getTaskId(),
                                     JsonGetString(reqJson, "number", ""),
                                     JsonGetString(reqJson, "title", ""),
@@ -2623,8 +2926,17 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                     parseAfter(),
                                     JsonGetString(reqJson, "template", ""),
                                     getParamsJson(),
-                                    ExtractRawJsonValue(reqJson, "origin"), err);
+                                    ExtractRawJsonValue(reqJson, "origin"), err,
+                                    afterAutoRun);
+                if (btm_) {
+                    nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
+                    if (d.is_object() && d.value("ok", false)) btm_->TriggerAutoRun(getTaskId());
+                }
             } else if (dirAction == "direction_edit") {
+                const bool hasAfterAutoRun = req.contains("afterAutoRun") || req.contains("afterPlanned");
+                const bool afterAutoRun = req.contains("afterAutoRun")
+                    ? req.value("afterAutoRun", true)
+                    : !req.value("afterPlanned", false);
                 resp = tqm_.CardEdit(getTaskId(),
                                      JsonGetString(reqJson, "number", ""),
                                      req.contains("title") && req["title"].is_string(),
@@ -2637,7 +2949,12 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                      req.value("template", std::string()),
                                      req.contains("params"),
                                      getParamsJson(),
-                                     getSession(), err);
+                                     getSession(), err,
+                                     hasAfterAutoRun, afterAutoRun);
+                if (btm_) {
+                    nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
+                    if (d.is_object() && d.value("ok", false)) btm_->TriggerAutoRun(getTaskId());
+                }
             } else if (dirAction == "direction_remove") {
                 resp = tqm_.CardRemove(getTaskId(),
                                        JsonGetString(reqJson, "number", ""),
@@ -2748,6 +3065,9 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         std::string err;
         std::string resp;
         if (action == "card_add") {
+            const bool afterAutoRun = req.contains("afterAutoRun")
+                ? req.value("afterAutoRun", true)
+                : !req.value("afterPlanned", false);
             resp = tqm_.CardAdd(getTaskId(),
                                 JsonGetString(reqJson, "number", ""),
                                 JsonGetString(reqJson, "title", ""),
@@ -2755,7 +3075,12 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                 parseAfter(),
                                 JsonGetString(reqJson, "template", ""),
                                 getParamsJson(),
-                                ExtractRawJsonValue(reqJson, "origin"), err);
+                                ExtractRawJsonValue(reqJson, "origin"), err,
+                                afterAutoRun);
+            if (btm_) {
+                nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
+                if (d.is_object() && d.value("ok", false)) btm_->TriggerAutoRun(getTaskId());
+            }
         } else if (action == "card_list") {
             resp = tqm_.CardList(getTaskId(), err);
         } else if (action == "card_show") {
@@ -2763,6 +3088,10 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             if (idOrNum.empty()) idOrNum = JsonGetString(reqJson, "number", "");
             resp = tqm_.CardShow(idOrNum, getTaskId(), err);
         } else if (action == "card_edit") {
+            const bool hasAfterAutoRun = req.contains("afterAutoRun") || req.contains("afterPlanned");
+            const bool afterAutoRun = req.contains("afterAutoRun")
+                ? req.value("afterAutoRun", true)
+                : !req.value("afterPlanned", false);
             resp = tqm_.CardEdit(getTaskId(),
                                  JsonGetString(reqJson, "number", ""),
                                  req.contains("title") && req["title"].is_string(),
@@ -2775,7 +3104,12 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                  req.value("template", std::string()),
                                  req.contains("params"),
                                  getParamsJson(),
-                                 getSession(), err);
+                                 getSession(), err,
+                                 hasAfterAutoRun, afterAutoRun);
+            if (btm_) {
+                nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
+                if (d.is_object() && d.value("ok", false)) btm_->TriggerAutoRun(getTaskId());
+            }
         } else if (action == "card_remove") {
             resp = tqm_.CardRemove(getTaskId(),
                                    JsonGetString(reqJson, "number", ""),
@@ -3549,7 +3883,8 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                     triage = btDef["triage"].get<bool>();
                 }
             }
-            resp = btm_->Start(btJson, JsonGetBool(reqJson, "paused", false), triage);
+            bool replace = JsonGetBool(reqJson, "replace", false);
+            resp = btm_->Start(btJson, JsonGetBool(reqJson, "paused", false), triage, replace);
             if (JsonGetBool(reqJson, "cancel_on_client_exit", false)) {
                 const uint32_t clientPid = static_cast<uint32_t>(JsonGetInt(reqJson, "client_pid", 0));
                 if (clientPid > 0) {
@@ -3640,9 +3975,37 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 return "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
             }
             resp = btm_->Update(id, node, btJson);
+        } else if (action == "bt_append") {
+            std::string id = req.value("id", std::string());
+            std::string node = req.value("node", std::string());
+            std::string btJson, err;
+            if (!extractBtPayload(btJson, err)) {
+                return "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
+            }
+            resp = btm_->Append(id, node, btJson);
+        } else if (action == "bt_insert") {
+            std::string id = req.value("id", std::string());
+            std::string after = req.value("after", req.value("node", std::string()));
+            std::string btJson, err;
+            if (!extractBtPayload(btJson, err)) {
+                return "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
+            }
+            resp = btm_->InsertAfter(id, after, btJson);
+        } else if (action == "bt_replace") {
+            std::string id = req.value("id", std::string());
+            std::string node = req.value("node", std::string());
+            std::string btJson, err;
+            if (!extractBtPayload(btJson, err)) {
+                return "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
+            }
+            resp = btm_->ReplaceNode(id, node, btJson);
         } else if (action == "bt_cancel") {
             std::string id = req.value("id", std::string());
             resp = btm_->Cancel(id);
+        } else if (action == "bt_prune") {
+            std::string id = req.value("id", std::string());
+            std::string node = req.value("node", std::string());
+            resp = btm_->Prune(id, node);
         } else if (action == "bt_remove") {
             std::string id = req.value("id", std::string());
             resp = btm_->Remove(id);
@@ -3654,6 +4017,22 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 else if (req["paused"].is_string()) paused = (req["paused"].get<std::string>() != "false" && req["paused"].get<std::string>() != "0");
             }
             resp = btm_->Pause(id, paused);
+        } else if (action == "bt_restart") {
+            std::string id = req.value("id", std::string());
+            bool paused = JsonGetBool(reqJson, "paused", false);
+            resp = btm_->Restart(id, paused);
+        } else if (action == "bt_wake") {
+            std::string id = req.value("id", std::string());
+            std::string node = req.value("node", std::string());
+            std::string engine = req.value("engine", std::string());
+            std::string model = req.value("model", std::string());
+            if (id.empty() && !engine.empty()) {
+                int woken = btm_->WakeForEngine(engine, model);
+                nlohmann::json out = {{"ok", true}, {"woken", woken}};
+                resp = out.dump();
+            } else {
+                resp = btm_->Wake(id, node);
+            }
         } else {
             return "{\"ok\":false,\"error\":\"Unknown BT IPC action: " + JsonEscape(action) + "\"}";
         }

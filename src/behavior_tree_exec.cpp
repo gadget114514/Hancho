@@ -318,18 +318,48 @@ bool BehaviorTree::Impl::ExpandForeachNode(BehaviorTree& bt, BtNode& node, int64
     return true;
 }
 
+// 091-6: if a down engine's probe is due (nextProbeAt <= now && retryAt <= now), probe it
+// immediately instead of deferring and mark it healthy when the probe succeeds.
+bool BehaviorTree::Impl::TryRecoverDownEngine(BehaviorTree& bt, const BtNode& node,
+                                              const std::string& engine,
+                                              const std::string& model, int64_t nowMs) {
+    if (!bt.health_ || !bt.prober_ || engine.empty() || !bt.health_->IsDown(engine, model)) {
+        return false;
+    }
+    const int64_t nextProbeAt = bt.health_->NextProbeAtMs(engine, model);
+    const int64_t retryAt = bt.health_->RetryAtMs(engine, model);
+    if (nextProbeAt > nowMs || retryAt > nowMs) return false;
+    const int timeoutSec = node.probeTimeoutSec > 0 ? node.probeTimeoutSec : 0;
+    BtProbeResult pr = bt.prober_->ProbeUncached(engine, model, timeoutSec);
+    if (pr.ok) {
+        bt.health_->MarkHealthy(engine, model, "probe succeeded", nowMs);
+        return true;
+    }
+    // Another thread is already probing this engine/model or just completed a probe;
+    // do not double-count probeCount or overwrite the fresher backoff state.
+    if (pr.failureClass == "probe_in_flight" || pr.failureClass == "probe_not_due") {
+        return false;
+    }
+    const std::string cls = pr.failureClass.empty() ? "probe_failed" : pr.failureClass;
+    bt.health_->RecordFailedProbe(engine, model, cls, pr.detail, nowMs);
+    return false;
+}
+
 // 091-6: keep a leaf waiting (never failed) while its engine is down.
 bool BehaviorTree::Impl::HoldForEngine(BehaviorTree& bt, BtNode& node,
                                        const std::string& engine,
                                        const std::string& model, int64_t nowMs) {
     if (!bt.health_ || engine.empty() || !bt.health_->IsDown(engine, model)) return false;
+    if (TryRecoverDownEngine(bt, node, engine, model, nowMs)) return false;
     node.waitingForEngine = true;
     node.state = "running";
     node.lastEngine = engine;
     node.lastModel = model;
     node.detail = "engine down: " + engine + "/" + model;
-    const int64_t next = bt.health_->NextProbeAtMs(engine, model);
-    node.engineWaitUntilMs = next > nowMs ? next : (nowMs + 1000);
+    const int64_t next = std::max(bt.health_->NextProbeAtMs(engine, model),
+                                  bt.health_->RetryAtMs(engine, model));
+    const int64_t cap = nowMs + 2000;
+    node.engineWaitUntilMs = (next > nowMs) ? (next < cap ? next : cap) : (nowMs + 1000);
     bt.EmitEvent(nowMs, "nodeHeldForEngine", node.nodeKey, node.state, node.detail, node.runs);
     return true;
 }
@@ -476,7 +506,8 @@ bool BehaviorTree::Impl::TrySwitchFromDownEngine(BehaviorTree& bt, BtNode& node,
     for (size_t i = static_cast<size_t>(cur) + 1; i < node.engineCandidates.size() && !usable; ++i) {
         const BtEngineChoice& c = node.engineCandidates[i];
         if (bt.catalog_ && !bt.catalog_->IsApprovedForList("worker", c.engine, c.model)) continue;
-        if (bt.health_->IsDown(c.engine, c.model)) continue;
+        if (bt.health_->IsDown(c.engine, c.model) &&
+            !TryRecoverDownEngine(bt, node, c.engine, c.model, nowMs)) continue;
         usable = true;
     }
     if (!usable) return false;
@@ -763,16 +794,22 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                         node.recentFailSignatures.clear();
                         continue;
                     }
-                    // 091-6: skip a down engine and start from the next approved candidate.
+                    // 091-6: skip a down engine and start from the next approved candidate,
+                    // unless its probe is already due and succeeds immediately.
+                    bool recoveredByProbe = false;
                     if (bt.health_ && bt.health_->IsDown(choice.engine, choice.model)) {
-                        node.engineAttempts.push_back({choice.engine, choice.model, "skipped",
-                                                       "engineDown", "engine is down; waiting for recovery"});
-                        node.engineCandidateIndex++;
-                        node.switchFailCounts.clear();
-                        node.recentFailSignatures.clear();
-                        continue;
+                        if (TryRecoverDownEngine(bt, node, choice.engine, choice.model, nowMs)) {
+                            recoveredByProbe = true;
+                        } else {
+                            node.engineAttempts.push_back({choice.engine, choice.model, "skipped",
+                                                           "engineDown", "engine is down; waiting for recovery"});
+                            node.engineCandidateIndex++;
+                            node.switchFailCounts.clear();
+                            node.recentFailSignatures.clear();
+                            continue;
+                        }
                     }
-                    if (node.probe && bt.prober_) {
+                    if (!recoveredByProbe && node.probe && bt.prober_) {
                         BtProbeResult pr = bt.prober_->Probe(choice.engine, choice.model,
                                                             node.probeTimeoutSec > 0 ? node.probeTimeoutSec : 60);
                         if (!pr.ok) {

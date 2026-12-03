@@ -33,6 +33,89 @@
       "timeoutSec": 10
     },
     {
+      "id": "bt.engine.down_hold_capped_and_cancel_retry",
+      "kind": "api",
+      "summary": "Down engine wait is capped at 2s and cancel/retry clears waitingForEngine",
+      "timeoutSec": 10
+    },
+    {
+      "id": "bt.restart.definition_preserves_initial_vars",
+      "kind": "api",
+      "summary": "BehaviorTree::DefinitionJson preserves initial vars across execution and state reload",
+      "timeoutSec": 10
+    },
+    {
+      "id": "bt.structure.append_insert_replace",
+      "kind": "api",
+      "summary": "BehaviorTree AppendNode, InsertNodeAfter, ReplaceNode, and PruneNode structural edits",
+      "timeoutSec": 10
+    },
+    {
+      "id": "cli.help.bt_subcommands",
+      "kind": "cli",
+      "summary": "hancho-cli bt --help lists append, insert, replace, and prune subcommands",
+      "command": "${EXEDIR}/hancho-cli.exe bt --help",
+      "timeoutSec": 30,
+      "expect": {
+        "exitCode": 0,
+        "stdoutContains": ["append", "insert", "replace", "prune"]
+      }
+    },
+    {
+      "id": "cli.help.direction_after_planned",
+      "kind": "cli",
+      "summary": "hancho-cli direction --help lists --after-planned option",
+      "command": "${EXEDIR}/hancho-cli.exe direction --help",
+      "timeoutSec": 30,
+      "expect": {
+        "exitCode": 0,
+        "stdoutContains": ["--after", "--after-planned"]
+      }
+    },
+    {
+      "id": "cli.help.slim",
+      "kind": "cli",
+      "summary": "hancho-cli --help prints slim command summary",
+      "command": "${EXEDIR}/hancho-cli.exe --help",
+      "timeoutSec": 30,
+      "expect": {
+        "exitCode": 0,
+        "stdoutContains": ["COMMANDS:", "--help all"]
+      }
+    },
+    {
+      "id": "cli.help.agent_probe",
+      "kind": "cli",
+      "summary": "hancho-cli agent probe --help prints probe help without --engine error",
+      "command": "${EXEDIR}/hancho-cli.exe agent probe --help",
+      "timeoutSec": 30,
+      "expect": {
+        "exitCode": 0,
+        "stdoutContains": ["--no-cache", "--engine"]
+      }
+    },
+    {
+      "id": "cli.help.web",
+      "kind": "cli",
+      "summary": "hancho-cli web --help exits 0 and prints usage without launching a browser",
+      "command": "${EXEDIR}/hancho-cli.exe web --help",
+      "timeoutSec": 30,
+      "expect": {
+        "exitCode": 0,
+        "stdoutContains": ["Usage: hancho-cli web", "--print-url"]
+      }
+    },
+    {
+      "id": "cli.help.unknown_cmd",
+      "kind": "cli",
+      "summary": "hancho-cli unknown command prints short error and exits 1",
+      "command": "${EXEDIR}/hancho-cli.exe nonexistent_cmd_xyz",
+      "timeoutSec": 30,
+      "expect": {
+        "exitCode": 1
+      }
+    },
+    {
       "id": "cli.version.json",
       "kind": "cli",
       "summary": "hancho-cli version --json returns ok/program/version",

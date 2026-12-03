@@ -38,6 +38,8 @@ struct Entry {
     int64_t nextProbeAtMs = 0;
     int probeCount = 0;
     std::string lastError;
+    std::string lastProbeFailure;     // most recent failed probe class (distinct from initial down reason)
+    int64_t lastProbeAtMs = 0;
     int64_t retryAtMs = 0;            // explicit quota reset time: never probe before this
     int64_t lastSuccessMs = 0;
     int zeroEventFailures = 0;        // recent failures with no worker activity events
@@ -88,6 +90,25 @@ bool Reset(const std::wstring& path, const std::string& engine, const std::strin
 void EmitEvent(const std::string& type, const std::string& engine, const std::string& model,
                const std::string& reason, int64_t sinceMs, int64_t nextProbeAtMs);
 
+// Process-wide in-flight probe guard keyed by engine/model.
+// Prevents concurrent threads (e.g. BtManager and TaskQueueManager) from double-probing
+// the same engine/model or racing on engine-health.json updates.
+class ScopedProbeGuard {
+public:
+    ScopedProbeGuard(const std::string& engine, const std::string& model);
+    ~ScopedProbeGuard();
+    ScopedProbeGuard(const ScopedProbeGuard&) = delete;
+    ScopedProbeGuard& operator=(const ScopedProbeGuard&) = delete;
+
+    bool Acquired() const { return acquired_; }
+
+private:
+    std::string key_;
+    bool acquired_ = false;
+};
+
+bool IsProbeInFlight(const std::string& engine, const std::string& model);
+
 struct ProbeRunResult {
     int probed = 0;
     int recovered = 0;
@@ -96,6 +117,20 @@ struct ProbeRunResult {
 // Called by the core scheduler: probe every down engine whose nextProbeAt (and retryAt) passed.
 ProbeRunResult RunDueHealthProbes(const std::wstring& healthPath, int64_t nowMs,
                                   const Settings& settings);
+
+// Probes a single down engine immediately if nextProbeAt <= nowMs && retryAt <= nowMs.
+// Marks healthy on success, or records the failed probe on failure.
+// Returns true if the engine is now healthy (was not down, or probe succeeded); false if still down.
+bool ProbeEngineIfDue(const std::wstring& healthPath, const std::string& engine,
+                      const std::string& model, int64_t nowMs, const Settings& settings);
+
+// True if engine/model is currently recorded as "down" in healthPath.
+bool IsEngineDown(const std::wstring& healthPath, const std::string& engine,
+                  const std::string& model);
+// Syncs a manual probe outcome (CLI/MCP agent_probe) into engine health.
+void SyncManualProbe(const std::wstring& healthPath, const std::string& engine,
+                     const std::string& model, bool ok, const std::string& failureClass,
+                     const std::string& detail, int64_t nowMs, const Settings& settings);
 
 } // namespace engine_health
 } // namespace pc

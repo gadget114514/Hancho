@@ -3753,13 +3753,24 @@ int main() {
         Check(ReadFileUtf8Wide(eh::EventsPath()).find("\"engineDown\"") != std::string::npos,
               "0916: engineDown event is written");
 
-        // (4) backoff doubles from 1s to 2s after a failed probe.
-        Check(eh::RecordFailedProbe(healthPath, "hangdummy", "m1", "startup_hang", "still silent",
+        // (4) backoff doubles from 1s to 2s after a failed probe, preserving initial down reason.
+        Check(eh::RecordFailedProbe(healthPath, "hangdummy", "m1", "probe_failed", "still silent",
                                     t0 + 1100, settings), "0916: failed probe recorded");
         Check(eh::Load(healthPath, store, errH), "0916: state reloads after probe");
         downEntry = eh::Find(store, "hangdummy", "m1");
         Check(downEntry && downEntry->probeCount == 1 &&
-              downEntry->nextProbeAtMs >= t0 + 1100 + 1900, "0916: backoff interval doubles");
+              downEntry->reason == "startup_hang" &&
+              downEntry->lastProbeFailure == "probe_failed" &&
+              downEntry->nextProbeAtMs >= t0 + 1100 + 1900,
+              "0916: backoff interval doubles and keeps initial down reason");
+
+        // (4b) manual probe sync marks a down engine healthy.
+        Check(eh::IsEngineDown(healthPath, "hangdummy", "m1"), "0916: IsEngineDown reports true");
+        eh::SyncManualProbe(healthPath, "hangdummy", "m1", true, "", "ok", t0 + 1200, settings);
+        Check(!eh::IsEngineDown(healthPath, "hangdummy", "m1"),
+              "0916: SyncManualProbe(ok) recovers engine");
+        Check(eh::MarkDown(healthPath, "hangdummy", "m1", "startup_hang", "no events", t0, 0, settings),
+              "0916: re-mark hangdummy down for persistence check");
 
         // (5) explicit retryAt holds probing even after nextProbeAt.
         Check(eh::MarkDown(healthPath, "okdummy", "m2", "rate_limited", "quota exhausted",
@@ -3840,6 +3851,44 @@ int main() {
               "0916: core probe restores health and starts the waiting job");
         Check(eh::Load(healthPath, store, errH) && !eh::IsDown(store, "okdummy", "m4"),
               "0916: engine is healthy after the successful probe");
+
+        // (3b) immediate probe on assignment when nextProbeAt<=now && retryAt<=now.
+        {
+            const int64_t nowImm = eh::NowEpochMs();
+            Check(eh::MarkDown(healthPath, "okdummy", "m4", "startup_hang", "no events",
+                               nowImm - 5000, 0, settings),
+                  "0916: mark okdummy/m4 down in the past (nextProbeAt <= now)");
+            Check(eh::Load(healthPath, store, errH) && eh::IsDown(store, "okdummy", "m4"),
+                  "0916: okdummy/m4 is down before immediate probe");
+            Check(eh::ProbeEngineIfDue(healthPath, "okdummy", "m4", nowImm, settings),
+                  "0916: ProbeEngineIfDue probes immediately and recovers healthy engine");
+            Check(eh::Load(healthPath, store, errH) && !eh::IsDown(store, "okdummy", "m4"),
+                  "0916: okdummy/m4 is healthy after ProbeEngineIfDue");
+
+            // Respects retryAt > now even when nextProbeAt <= now.
+            Check(eh::MarkDown(healthPath, "okdummy", "m4", "rate_limited", "quota",
+                               nowImm - 5000, nowImm + 60000, settings),
+                  "0916: mark okdummy/m4 down with future retryAt");
+            Check(!eh::ProbeEngineIfDue(healthPath, "okdummy", "m4", nowImm, settings),
+                  "0916: ProbeEngineIfDue does not probe before retryAt");
+            Check(eh::Load(healthPath, store, errH) && eh::IsDown(store, "okdummy", "m4"),
+                  "0916: okdummy/m4 stays down when retryAt > now");
+            Check(eh::Reset(healthPath, "okdummy", "m4", eh::NowEpochMs()),
+                  "0916: reset okdummy/m4 after retryAt check");
+
+            // Scheduler assignment path: job on a due-down engine recovers immediately without switching.
+            Check(eh::MarkDown(healthPath, "okdummy", "m4", "startup_hang", "no events",
+                               eh::NowEpochMs() - 5000, 0, settings),
+                  "0916: mark okdummy/m4 down with due nextProbeAt for scheduler assignment");
+            const std::string addImm = ehTqm.TaskQueueAdd("eh",
+                R"([{"id":"EH-IMM-PROBE","summary":"imm-probe","command":"cmd /c echo OK -Engine okdummy -Model m4","timeout_sec":10,"max_attempts":1}])",
+                1, "", errAdd);
+            Check(JsonGetBool(addImm, "ok", false), "0916: immediate-probe job added: " + errAdd + " " + addImm);
+            Check(WaitForState(ehTqm, "EH-IMM-PROBE", "succeeded", 8000),
+                  "0916: due-down engine probed immediately on assignment and job succeeds");
+            Check(eh::Load(healthPath, store, errH) && !eh::IsDown(store, "okdummy", "m4"),
+                  "0916: okdummy/m4 is healthy after scheduler immediate probe");
+        }
 
         // (18) approved worker-list switch on a down engine, and engine_switch:false.
         const std::wstring llmPath = llm::DefaultPath();
@@ -5360,6 +5409,13 @@ int main() {
             Check(listAfterSuc["cards"][1]["waitingFor"].empty() &&
                       listAfterSuc["cards"][1].value("ready", false),
                   "104-1: closed(succeeded) satisfies after dependency");
+            Check(parse(cTm.CardAdd(taskA, "102-4", "Planned dep card", "b", {"102-2"}, "", "{}", "{}", err, false)).value("ok", false),
+                  "104-1: CardAdd 102-4 with --after-planned succeeds");
+            const std::vector<std::string> autoReady = cTm.GetAutoRunReadyCards(taskA);
+            Check(autoReady.size() == 1 && autoReady[0] == "102-3",
+                  "104-1: GetAutoRunReadyCards returns 102-3 (--after) and omits 102-4 (--after-planned)");
+            Check(parse(cTm.CardRemove(taskA, "102-4", "", err)).value("ok", false),
+                  "104-1: cleanup 102-4");
 
             // 8) CardRemove on planned card + closed task rejection.
             Check(parse(cTm.CardAdd(taskA, "102-9", "Temp card", "tmp", {}, "", "{}", "{}", err)).value("ok", false),
@@ -5889,7 +5945,7 @@ int main() {
                 return out;
             };
 
-            const std::string helpTxt = runCli(L"help");
+            const std::string helpTxt = runCli(L"--help all");
             Check(helpTxt.find("--wait-scope") != std::string::npos &&
                       helpTxt.find("--cancel-on-exit") != std::string::npos &&
                       helpTxt.find("--follow") != std::string::npos &&

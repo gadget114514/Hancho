@@ -865,6 +865,30 @@ void UnregisterActiveCore() {
     std::filesystem::remove(std::filesystem::path(ActiveCoreFile(DataDirectoryTag())), ec);
 }
 
+DWORD ReadActiveCorePidForDataDir() {
+    const std::string text = ReadFileUtf8Wide(ActiveCoreFile(DataDirectoryTag()));
+    if (text.empty()) return 0;
+    const nlohmann::json doc = nlohmann::json::parse(text, nullptr, false);
+    if (!doc.is_object()) return 0;
+    const DWORD pid = static_cast<DWORD>(doc.value("pid", static_cast<uint64_t>(0)));
+    if (pid == 0 || !ProcessIsAlive(pid)) return 0;
+    return pid;
+}
+
+std::wstring FormatDataDirCliArgWide(const std::wstring& dir) {
+    if (dir.empty()) return L"";
+    std::wstring out = dir;
+    while (out.size() > 3 && (out.back() == L'\\' || out.back() == L'/')) {
+        out.pop_back();
+    }
+    if (out.size() == 3 && out[1] == L':' && out[2] == L'\\') {
+        out += L'.';
+    } else if (!out.empty() && out.back() == L'\\') {
+        out += L'\\';
+    }
+    return L"--data-dir \"" + out + L"\"";
+}
+
 bool AdoptActiveCoreDataDir(std::string& outWarning) {
     outWarning.clear();
     if (!g_dataDirOverride.empty()) return false;
@@ -1016,7 +1040,7 @@ void AppendToLogFileWide(const std::wstring& filePath, const std::string& data) 
     HANDLE hFile = CreateFileW(
         filePath.c_str(),
         FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
@@ -1102,6 +1126,68 @@ std::string ReadFileUtf8Wide(const std::wstring& filePath) {
     return buf;
 }
 
+namespace {
+
+constexpr uint64_t kAuditLogMaxBytes = 10ull * 1024 * 1024;
+constexpr int kAuditLogMaxGenerations = 5;
+std::mutex g_auditLogMutex;
+
+bool AuditLogNeedsRotation(const std::wstring& auditPath, size_t incomingBytes) {
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(auditPath.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    const uint64_t currentSize =
+        (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+    if (currentSize == 0) return false;
+    return currentSize >= kAuditLogMaxBytes || incomingBytes > kAuditLogMaxBytes - currentSize;
+}
+
+void RotateAuditLogIfNeeded(const std::wstring& auditPath, size_t incomingBytes) {
+    if (!AuditLogNeedsRotation(auditPath, incomingBytes)) {
+        return;
+    }
+
+    const std::wstring mutexName = L"Local\\Hancho_AuditLogRotate_v1_" + DataDirectoryTag();
+    HANDLE hMutex = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+    if (!hMutex) {
+        return;
+    }
+    struct ScopedNamedMutex {
+        HANDLE h = nullptr;
+        bool locked = false;
+        ~ScopedNamedMutex() {
+            if (locked) ReleaseMutex(h);
+            if (h) CloseHandle(h);
+        }
+    } guard{hMutex, false};
+
+    const DWORD waitRes = WaitForSingleObject(hMutex, 2000);
+    if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_ABANDONED) {
+        return;
+    }
+    guard.locked = true;
+
+    // Re-check after acquiring the cross-process mutex in case another process already rotated.
+    if (!AuditLogNeedsRotation(auditPath, incomingBytes)) {
+        return;
+    }
+
+    const std::wstring oldest = auditPath + L"." + std::to_wstring(kAuditLogMaxGenerations);
+    DeleteFileW(oldest.c_str());
+    for (int gen = kAuditLogMaxGenerations - 1; gen >= 1; --gen) {
+        const std::wstring src = auditPath + L"." + std::to_wstring(gen);
+        const std::wstring dst = auditPath + L"." + std::to_wstring(gen + 1);
+        if (GetFileAttributesW(src.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+    const std::wstring firstGen = auditPath + L".1";
+    MoveFileExW(auditPath.c_str(), firstGen.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+} // namespace
+
 void WriteAuditLog(const std::string& category, const std::string& message) {
     SYSTEMTIME st = {};
     GetLocalTime(&st);
@@ -1111,7 +1197,11 @@ void WriteAuditLog(const std::string& category, const std::string& message) {
     std::wstring auditPath = GetLogsDirectoryWide() + L"\\hancho_" + Utf8ToWide(dateBuf) + L".log";
     std::ostringstream oss;
     oss << "[" << GetCurrentTimestampStr() << "] [PID:" << GetCurrentProcessId() << "] [" << category << "] " << message << "\r\n";
-    AppendToLogFileWide(auditPath, oss.str());
+    const std::string line = oss.str();
+
+    std::lock_guard<std::mutex> lock(g_auditLogMutex);
+    RotateAuditLogIfNeeded(auditPath, line.size());
+    AppendToLogFileWide(auditPath, line);
 }
 
 std::string FormatUptimeHMS(uint64_t ms) {

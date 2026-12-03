@@ -268,6 +268,55 @@ int main() {
               "R11 retry refused while waitingForLlm: " + err);
     }
 
+    // R12. Structural editing APIs (AppendNode, InsertNodeAfter, ReplaceNode, PruneNode):
+    // mutate a live sequence safely, reject running-node / duplicate-id edits, and execute to completion.
+    {
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        const char* def = R"JSON({"id":"rg-struct","root":{"type":"sequence","id":"seq","children":[
+            {"type":"worker","id":"step1","summary":"s1","prompt":"p1","timeoutSec":60,"engine":"claude","model":"m"},
+            {"type":"worker","id":"step2","summary":"s2","prompt":"p2","timeoutSec":60,"engine":"claude","model":"m"}
+        ]}})JSON";
+        Check(bt.LoadDefinition(def, &catalog, err), "R12 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(runner.startedWorkers.size() == 1 && runner.startedWorkers[0].proposedJobId == "rg-struct-step1-1",
+              "R12 step1 started");
+
+        // Running node cannot be replaced or pruned.
+        Check(!bt.ReplaceNode("step1",
+                              R"JSON({"type":"worker","id":"step1","summary":"s1","prompt":"changed","timeoutSec":60,"engine":"claude","model":"m"})JSON",
+                              1050, err),
+              "R12 ReplaceNode rejects running node");
+        Check(!bt.PruneNode("step1", 1051, err), "R12 PruneNode rejects running node");
+
+        // Appending / inserting after step1 / replacing step2 / pruning unwanted node while step1 runs:
+        Check(bt.AppendNode("seq",
+                            R"JSON({"type":"worker","id":"step3","summary":"s3","prompt":"p3","timeoutSec":60,"engine":"claude","model":"m"})JSON",
+                            1100, err),
+              "R12 AppendNode succeeds: " + err);
+        Check(bt.InsertNodeAfter("step1",
+                                 R"JSON({"type":"worker","id":"step1b","summary":"s1b","prompt":"p1b","timeoutSec":60,"engine":"claude","model":"m"})JSON",
+                                 1101, err),
+              "R12 InsertNodeAfter succeeds: " + err);
+        Check(bt.ReplaceNode("step2",
+                             R"JSON({"type":"sequence","id":"step2","children":[{"type":"worker","id":"step2a","summary":"s2a","prompt":"p2a","timeoutSec":60,"engine":"claude","model":"m"}]})JSON",
+                             1102, err),
+              "R12 ReplaceNode changes leaf to sequence: " + err);
+        Check(bt.PruneNode("step3", 1103, err), "R12 PruneNode removes unstarted step3: " + err);
+
+        // Execute through step1 -> step1b -> step2a and verify completion.
+        bt.OnJobFinished("rg-struct-step1-1", true, 0, "", "ok1", 1200);
+        Check(runner.startedWorkers.size() == 2 && runner.startedWorkers[1].proposedJobId == "rg-struct-step1b-1",
+              "R12 inserted step1b runs next");
+        bt.OnJobFinished("rg-struct-step1b-1", true, 0, "", "ok1b", 1300);
+        Check(runner.startedWorkers.size() == 3 && runner.startedWorkers[2].proposedJobId == "rg-struct-step2a-1",
+              "R12 replaced step2a runs after step1b");
+        bt.OnJobFinished("rg-struct-step2a-1", true, 0, "", "ok2a", 1400);
+        Check(bt.State() == "succeeded", "R12 edited sequence finishes as succeeded");
+    }
+
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);
     return g_failures ? 1 : 0;
 }

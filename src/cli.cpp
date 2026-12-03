@@ -44,6 +44,14 @@
 
 namespace pc {
 
+static bool HasHelpFlag(const std::vector<std::string>& args, size_t startIdx = 2) {
+    for (size_t i = startIdx; i < args.size(); ++i) {
+        if (args[i] == "--") break;
+        if (args[i] == "--help" || args[i] == "-h") return true;
+    }
+    return false;
+}
+
 namespace {
 
 std::filesystem::path NativePath(const std::wstring& path) {
@@ -322,7 +330,27 @@ int RunAgentUninstallTemplate(const std::vector<std::string>& args, size_t start
 // hancho-cli event emit --kind <kind> [--text <text>] [--tool <name>] [--activity <a>]
 //                       [--target <t>] [--status <s>] [--data <json-object>] [--pipe <name>]
 // Writes one hancho.event/1 line to HANCHO_EVENT_PIPE (or --pipe). Used by wrapper scripts.
+void PrintEventHelp() {
+    std::cout <<
+"Usage: hancho-cli event emit --kind <kind> [options]\n\n"
+"Write one hancho.event/1 line to HANCHO_EVENT_PIPE (or --pipe).\n\n"
+"Options:\n"
+"  --kind <kind>         Event kind (required)\n"
+"  --text <text>         Event text payload\n"
+"  --tool <name>         Tool name\n"
+"  --activity <name>     Activity name\n"
+"  --target <target>     Target identifier\n"
+"  --status <status>     Status string\n"
+"  --data <json-object>  Additional JSON object fields merged into event data\n"
+"  --pipe <name>         Override HANCHO_EVENT_PIPE endpoint\n"
+"  --json, -j            Output JSON\n";
+}
+
 int RunEventCommand(const std::vector<std::string>& args, size_t startIdx, bool jsonOutput) {
+    if (HasHelpFlag(args, startIdx) || (startIdx < args.size() && args[startIdx] == "help")) {
+        PrintEventHelp();
+        return 0;
+    }
     std::string op = (startIdx < args.size() && args[startIdx][0] != '-') ? args[startIdx] : "emit";
     auto fail = [&](const std::string& message) {
         if (jsonOutput) {
@@ -594,7 +622,21 @@ int RunUsageCommand(const std::vector<std::string>& args, size_t startIdx, bool 
 
 // hancho-cli adapter test <name> [--file <adapter.json>] [--dir <test-dir>]
 // Compares normalized {kind, data} pairs against tests/adapters/<name>/*.expected.jsonl.
+void PrintAdapterHelp() {
+    std::cout <<
+"Usage: hancho-cli adapter test <name> [--file <adapter.json>] [--dir <test-dir>] [--json]\n\n"
+"Run adapter golden tests against tests/adapters/<name>/*.expected.jsonl.\n\n"
+"Options:\n"
+"  --file <adapter.json>  Explicit adapter JSON file path\n"
+"  --dir <test-dir>       Directory containing test fixtures\n"
+"  --json, -j             Output JSON\n";
+}
+
 int RunAdapterCommand(const std::vector<std::string>& args, size_t startIdx, bool jsonOutput) {
+    if (HasHelpFlag(args, startIdx) || (startIdx < args.size() && args[startIdx] == "help")) {
+        PrintAdapterHelp();
+        return 0;
+    }
     std::string op = (startIdx < args.size() && args[startIdx][0] != '-') ? args[startIdx] : "test";
     auto fail = [&](const std::string& message) {
         if (jsonOutput) {
@@ -2252,7 +2294,42 @@ McpUninstallOutcome UninstallMcpConfig(const std::string& client, const std::str
 
 void PrintCliUsage() {
     std::cout <<
-"hancho-cli " PC_VERSION " - Hancho console client\n"
+"hancho-cli " PC_VERSION " - Hancho console client\n\n"
+"USAGE:\n"
+"  hancho-cli [--json] [--data-dir <path>] <command> [options]\n\n"
+"GLOBAL OPTIONS:\n"
+"  --json, -j               Print machine-readable JSON\n"
+"  --data-dir <path>        Use <path> as the data directory for this call\n"
+"  --host <host[:port]>     Send IPC request to a remote Hancho host\n"
+"  --no-autostart           Fail instead of auto-starting Hancho core\n"
+"  -h, --help, --list       Show this summary (use `help <cmd>` for details)\n"
+"  -V, --version            Show version\n\n"
+"COMMANDS:\n"
+"  start / run              Launch a process or run a one-shot taskqueue\n"
+"  list / logs / send / wait / kill   Inspect or control running processes\n"
+"  agent / worker           Agent stream, state, probe, and health commands\n"
+"  task                     Create, inspect, note, close, and wait on tasks\n"
+"  taskqueue (tq)           Manage persistent job queues and DAG dependencies\n"
+"  bt                       Validate, start, inspect, wait, resume, retry behavior trees\n"
+"  direction                Manage ordered multi-step task directions\n"
+"  routine                  List, run, check, approve, or reject BT routines\n"
+"  triage                   Inspect and decide pending failure triage cards\n"
+"  memory                   Search, read, note, approve, or retract agent memory\n"
+"  llm / permit             Manage approved engines/models and execution permits\n"
+"  usage / export           Show token/time usage stats or export logs/state\n"
+"  chat                     Send and read LAN chat (IPMsg) messages\n"
+"  dashboard / top          Open dashboard window or show live TUI monitor\n"
+"  core                     Inspect Core status or restart Core (status, restart)\n"
+"  mcp / translate / power  MCP setup, translation cache, and power control\n"
+"  reset / quit             Reset project state or stop the running core\n\n"
+"MORE HELP:\n"
+"  hancho-cli help <command> [sub]   Show command-specific options\n"
+"  hancho-cli --help all / help topics   Show full guide, concepts, and MCP reference\n";
+}
+
+void PrintCliTopics() {
+    std::cout <<
+"hancho-cli " PC_VERSION " - Topics & Concepts\n"
 R"(
 USAGE:
   hancho-cli [--json] <command> [options]
@@ -2797,10 +2874,10 @@ AUDIT (feedback on the supervisor's plan; preview, rule-based, no LLM call yet):
    task wait <id> [--timeout-ms N]
 
 DIRECTIONS (指示; a task card is a planned direction inside a task):
-   direction add --task <id> --number <num> --title "..." [--body "..." | --body-file <md>] [--after <n1,n2>] [--template <name>] [--params <json>]
+   direction add --task <id> --number <num> --title "..." [--body "..." | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]
    direction list [--task <id>] [--state <state>] [--limit N]
    direction show <number|dir_<id>> [--task <id>]
-   direction edit <number> --task <id> [--title "..."] [--body "..." | --body-file <md>] [--after <n1,n2>] [--template <name>] [--params <json>]
+   direction edit <number> --task <id> [--title "..."] [--body "..." | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]
    direction remove <number> --task <id>
    direction run (<number> | --ready [--max <n>]) --task <id> [--force]
    direction redo <number> --task <id> [--body "..." | --body-file <md>] [--params <json>] [--reason "..."] [--run] [--force]
@@ -2827,6 +2904,10 @@ BEHAVIOR TREES (for LLM agents; next step depends on results):
   bt template [<name>] [--json]             Show a hang-safe BT template (list when no name)
   bt retry --id <id> [--from <node>] [--reset-counters]
   bt update --id <id> [--node <node>] (--file <path> | --bt <json> | --patch <json>)
+  bt append --id <id> [--node <parent>] (--file <path> | --bt <json>)
+  bt insert --id <id> --after <node> (--file <path> | --bt <json>)
+  bt replace --id <id> (--node <node> | <node>) (--file <path> | --bt <json>)
+  bt prune --id <id> (--node <node> | <node>)
   bt cancel --id <id>  |  bt remove --id <id> (alias: rm)
   bt pause --id <id> [--paused true|false]
       Leaves: exec (one command; alias: job), agent (one task for a worker LLM; engine/model; alias: worker);
@@ -2968,7 +3049,7 @@ SETUP FOR LLM AGENTS:
 "                  taskqueue_pause_job, taskqueue_resume_job, taskqueue_wait,\n"
 "                  taskqueue_purge, taskqueue_link, taskqueue_unlink, taskqueue_graph\n"
 "      Behavior tree: bt_validate, bt_start, bt_register, bt_get, bt_list, bt_wait,\n"
-"                  bt_resume, bt_retry, bt_update, bt_cancel, bt_pause\n"
+"                  bt_resume, bt_retry, bt_update, bt_append, bt_insert, bt_replace, bt_prune, bt_cancel, bt_pause\n"
 "      Power:      power_suspend, power_shutdown, power_cancel, power_status\n"
 "      Chat:       chat_status, chat_hosts (alias: chat_peers), chat_refresh,\n"
 "                  chat_send, chat_get, chat_inbox, chat_wait, chat_read,\n"
@@ -3287,10 +3368,10 @@ void PrintCliUsageJson() {
       "description": "Manage directions (指示): the lifecycle of BTs, job groups and the planned cards of a task; add, run and rescue cards through the card BT template.",
       "usage": "hancho-cli direction <add|list|show|edit|remove|run|redo|import|export|translate|close|reopen|purge> ...",
       "subcommands": [
-        {"name": "add", "usage": "hancho-cli direction add --task <id> --number <num> --title \"...\" [--body \"...\" | --body-file <md>] [--after <n1,n2>] [--template <name>] [--params <json>]", "description": "Add a planned task card to an open task."},
+        {"name": "add", "usage": "hancho-cli direction add --task <id> --number <num> --title \"...\" [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]", "description": "Add a planned task card to an open task. --after auto-runs independent cards when dependencies succeed; --after-planned keeps them planned until direction run."},
         {"name": "list", "usage": "hancho-cli direction list [--task <id>] [--state <state>] [--limit N]", "description": "List directions, optionally filtered by task or state."},
         {"name": "show", "usage": "hancho-cli direction show <number|dir_<id>> [--task <id>] [--json]", "description": "Show a direction or task card by direction id or card number, including its body, dependencies and jobs."},
-        {"name": "edit", "usage": "hancho-cli direction edit <number> --task <id> [--title \"...\"] [--body \"...\" | --body-file <md>] [--after <n1,n2>] [--template <name>] [--params <json>]", "description": "Edit a planned task card."},
+        {"name": "edit", "usage": "hancho-cli direction edit <number> --task <id> [--title \"...\"] [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]", "description": "Edit a planned task card."},
         {"name": "remove", "usage": "hancho-cli direction remove <number> --task <id>", "description": "Remove a planned task card from a task."},
         {"name": "run", "usage": "hancho-cli direction run (<number> | --ready [--max <n>]) --task <id> [--force]", "description": "Run a planned card or all dependency-satisfied ready cards."},
         {"name": "redo", "usage": "hancho-cli direction redo <number> --task <id> [--body \"...\" | --body-file <md>] [--params <json>] [--reason \"...\"] [--run] [--force]", "description": "Create a rescue card (<number>-r<n>) superseding a failed, cancelled, or closed card."},
@@ -3307,7 +3388,7 @@ void PrintCliUsageJson() {
     {
       "name": "bt",
       "description": "Behavior trees: submit a whole multi-step workflow (branches, fix loops, checks, worker LLM steps, escalations) as one JSON document; Hancho runs it and each leaf becomes an ordinary task-queue job. See agent.behavior_tree and doc/obsoleted/behavior-tree.md.",
-      "usage": "hancho-cli bt <validate|template|start|get|tasks|list|wait|resume|retry|update|cancel|remove|pause> ...",
+      "usage": "hancho-cli bt <validate|template|start|get|tasks|list|wait|resume|retry|update|append|insert|replace|prune|cancel|remove|pause> ...",
       "subcommands": [
         {"name": "validate", "usage": "hancho-cli bt validate --file <bt.json> | --bt <json>", "description": "Check a tree without running it."},
         {"name": "template", "usage": "hancho-cli bt template [<name>] [--json]", "description": "Show a hang-safe BT template; omit the name to list them."},
@@ -3320,6 +3401,10 @@ void PrintCliUsageJson() {
         {"name": "list", "usage": "hancho-cli bt list", "description": "All trees and their states."},
         {"name": "retry", "usage": "hancho-cli bt retry --id <id> [--from <node>] [--reset-counters]", "description": "Resume a failed tree from the failed leaf or the given node."},
         {"name": "update", "usage": "hancho-cli bt update --id <id> [--node <node>] --file <path> | --bt <json> | --patch <json>", "description": "Replace the definition of non-running nodes; the tree shape cannot change."},
+        {"name": "append", "usage": "hancho-cli bt append --id <id> [--node <parent>] --file <path> | --bt <json>", "description": "Append a child node to a composite node (default: root)."},
+        {"name": "insert", "usage": "hancho-cli bt insert --id <id> --after <node> --file <path> | --bt <json>", "description": "Insert a sibling node immediately after <node> in its parent composite."},
+        {"name": "replace", "usage": "hancho-cli bt replace --id <id> (--node <node> | <node>) --file <path> | --bt <json>", "description": "Replace a non-running node (node type and subtree structure may change)."},
+        {"name": "prune", "usage": "hancho-cli bt prune --id <id> [--node] <node>", "description": "Remove a single non-running child node from a composite without removing the whole tree."},
         {"name": "cancel", "usage": "hancho-cli bt cancel --id <id>", "description": "Cancel the tree and its running jobs."},
         {"name": "remove", "usage": "hancho-cli bt remove --id <id>", "description": "Stop the tree and remove its state and event files. Alias: rm."},
         {"name": "pause", "usage": "hancho-cli bt pause --id <id> [--paused true|false]", "description": "Stop or resume starting new leaves; running jobs continue."}
@@ -3539,6 +3624,19 @@ void PrintCliUsageJson() {
       ]
     },
     {
+      "name": "core",
+      "description": "Inspect Hancho Core health or restart the background Core process.",
+      "usage": "hancho-cli core <status|restart> [options]",
+      "subcommands": [
+        {"name": "status", "usage": "hancho-cli core status [--json]", "description": "Ping the Core and report status, PID, pipe, data directory, and failure marker state."},
+        {"name": "restart", "usage": "hancho-cli core restart [--cancel-jobs] [--timeout <sec>] [--json]", "description": "Stop the running Core (forcing termination if stuck), clear any auto-start failure marker, and launch a fresh headless Core."}
+      ],
+      "options": [
+        {"name": "--cancel-jobs", "value": "", "description": "For restart: cancel active jobs while stopping the existing Core."},
+        {"name": "--timeout", "value": "<sec>", "description": "For restart: seconds to wait for the restarted Core to answer ping (default 120)."}
+      ]
+    },
+    {
       "name": "help",
       "description": "Show command usage.",
       "usage": "hancho-cli help [--json]",
@@ -3601,7 +3699,7 @@ void PrintCliUsageJson() {
           }
         }
       },
-      "tools": ["dashboard_snapshot", "start_process", "run_agent", "run_worker", "wait_agent", "wait_worker", "get_agent_stream", "get_worker_stream", "get_agent_state", "get_worker_state", "update_agent_info", "update_worker_info", "list_processes", "get_process_output", "send_process_input", "kill_process", "wait_process", "taskqueue_add", "quickfix", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "task_create", "task_update", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_show", "direction_list", "direction_close", "direction_reopen", "direction_purge", "direction_add", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "bt_validate", "bt_start", "bt_register", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "bt_get", "bt_list", "bt_wait", "bt_resume", "bt_retry", "bt_update", "bt_cancel", "bt_pause", "memory_search", "memory_get", "memory_stats", "memory_brief", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "translate_get", "translate_status", "translate_clear", "triage_list", "triage_get", "triage_decide", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_hosts", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "llm_list", "llm_add", "llm_remove", "llm_set_enabled", "llm_approve", "permit_list", "permit_request", "permit_approve", "permit_revoke", "agent_probe", "worker_probe", "agent_health", "worker_health"]
+      "tools": ["dashboard_snapshot", "start_process", "run_agent", "run_worker", "wait_agent", "wait_worker", "get_agent_stream", "get_worker_stream", "get_agent_state", "get_worker_state", "update_agent_info", "update_worker_info", "list_processes", "get_process_output", "send_process_input", "kill_process", "wait_process", "taskqueue_add", "quickfix", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "task_create", "task_update", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_show", "direction_list", "direction_close", "direction_reopen", "direction_purge", "direction_add", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "bt_validate", "bt_start", "bt_register", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "bt_get", "bt_list", "bt_wait", "bt_resume", "bt_retry", "bt_update", "bt_append", "bt_insert", "bt_replace", "bt_prune", "bt_cancel", "bt_pause", "memory_search", "memory_get", "memory_stats", "memory_brief", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "translate_get", "translate_status", "translate_clear", "triage_list", "triage_get", "triage_decide", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_hosts", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "llm_list", "llm_add", "llm_remove", "llm_set_enabled", "llm_approve", "permit_list", "permit_request", "permit_approve", "permit_revoke", "agent_probe", "worker_probe", "agent_health", "worker_health"]
     }
   },
   "leaving": {
@@ -3998,8 +4096,170 @@ void PrintOutput(const std::string& text, const std::string& label = "Output") {
     if (text.back() != '\n') std::cout << "\n";
 }
 
-std::string BuildTransportError(const std::string& message) {
-    return "{\"ok\":false,\"error\":\"" + JsonEscape(message) + "\"}";
+bool CheckAutoStartFailureMarker(std::string& outPath, int64_t& outAgeSec) {
+    outPath.clear();
+    outAgeSec = -1;
+    const std::wstring markerW = GetLogsDirectoryWide() + L"\\core-autostart-failed.marker";
+    outPath = WideToUtf8(markerW);
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fa = {};
+    if (!GetFileAttributesExW(markerW.c_str(), GetFileExInfoStandard, &fa)) {
+        return false;
+    }
+    FILETIME nowFt = {};
+    GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER then{}, now{};
+    then.LowPart = fa.ftLastWriteTime.dwLowDateTime;
+    then.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+    now.LowPart = nowFt.dwLowDateTime;
+    now.HighPart = nowFt.dwHighDateTime;
+    if (now.QuadPart >= then.QuadPart) {
+        outAgeSec = static_cast<int64_t>((now.QuadPart - then.QuadPart) / 10000000ULL);
+    } else {
+        outAgeSec = 0;
+    }
+    return true;
+#else
+    std::error_code ec;
+    const std::filesystem::path p = NativePath(markerW);
+    if (!std::filesystem::exists(p, ec)) return false;
+    outAgeSec = 0;
+    return true;
+#endif
+}
+
+void ClearAutoStartFailureMarker() {
+    const std::wstring markerW = GetLogsDirectoryWide() + L"\\core-autostart-failed.marker";
+#ifdef _WIN32
+    DeleteFileW(markerW.c_str());
+#else
+    std::error_code ec;
+    std::filesystem::remove(NativePath(markerW), ec);
+#endif
+}
+
+struct TransportErrorDiag {
+    int64_t pid = 0;
+    int64_t elapsedMs = -1;
+    bool timedOut = false;
+    bool mutexHeld = false;
+    bool markerPresent = false;
+    int64_t markerAgeSec = -1;
+    std::string markerPath;
+    std::string phase;
+    std::string hint;
+    std::string enrichedMessage;
+};
+
+TransportErrorDiag DiagnoseTransportError(const std::string& message, int64_t elapsedMs = -1,
+                                          bool timedOut = false) {
+    TransportErrorDiag diag;
+    diag.elapsedMs = elapsedMs;
+    diag.timedOut = timedOut;
+    diag.mutexHeld = IsHanchoRunningForDataDirWide();
+    diag.markerPresent = CheckAutoStartFailureMarker(diag.markerPath, diag.markerAgeSec);
+
+    std::string lower = message;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool looksLikeTimeout = timedOut ||
+        lower.find("timed out") != std::string::npos ||
+        lower.find("timeout") != std::string::npos ||
+        lower.find("did not open its ipc pipe") != std::string::npos ||
+        lower.find("failed to connect") != std::string::npos;
+    const bool looksLikeMarker = diag.markerPresent ||
+        lower.find("failed to start recently") != std::string::npos ||
+        lower.find("core-autostart-failed.marker") != std::string::npos;
+
+    if (diag.mutexHeld || looksLikeTimeout || looksLikeMarker) {
+        std::string pingResp, pingErr;
+        if (SendIpcRequest("{\"action\":\"ping\"}", pingResp, pingErr, false, 500)) {
+            diag.pid = JsonGetInt(pingResp, "pid", 0);
+            const std::string st = JsonGetString(pingResp, "status", "");
+            if (st == "starting") {
+                diag.phase = JsonGetString(pingResp, "phase", "");
+            }
+        }
+        if (diag.pid <= 0) {
+            const DWORD activePid = ReadActiveCorePidForDataDir();
+            if (activePid != 0) {
+                diag.pid = static_cast<int64_t>(activePid);
+            }
+        }
+    }
+
+    if (looksLikeMarker) {
+        diag.hint = "Run 'hancho-cli core restart' to clear the failure marker and restart Core, "
+                    "or 'hancho-cli core status' to inspect.";
+    } else if (looksLikeTimeout || diag.mutexHeld) {
+        diag.hint = "Run 'hancho-cli core status' to inspect Core state or 'hancho-cli core restart' "
+                    "to restart Core.";
+    } else {
+        diag.hint = "Run 'hancho-cli core status' or 'hancho-cli core restart' to check/start Core.";
+    }
+
+    std::ostringstream detail;
+    bool anyDetail = false;
+    auto addField = [&](const std::string& kv) {
+        if (anyDetail) detail << ", ";
+        detail << kv;
+        anyDetail = true;
+    };
+    if (diag.pid > 0) {
+        addField("pid=" + std::to_string(diag.pid));
+    } else if (diag.mutexHeld) {
+        addField("pid=unknown (core mutex held)");
+    }
+    if (diag.elapsedMs >= 0) {
+        if (diag.elapsedMs >= 1000) {
+            std::ostringstream es;
+            es << std::fixed << std::setprecision(1) << (static_cast<double>(diag.elapsedMs) / 1000.0) << "s";
+            addField("elapsed=" + es.str());
+        } else {
+            addField("elapsed=" + std::to_string(diag.elapsedMs) + "ms");
+        }
+    }
+    if (!diag.phase.empty()) {
+        addField("phase=" + diag.phase);
+    }
+    if (diag.markerPresent) {
+        std::string m = "marker=" + diag.markerPath;
+        if (diag.markerAgeSec >= 0) m += " (age=" + std::to_string(diag.markerAgeSec) + "s)";
+        addField(m);
+    }
+
+    diag.enrichedMessage = message;
+    if (anyDetail) {
+        diag.enrichedMessage += " [" + detail.str() + "]";
+    }
+    if (!diag.hint.empty()) {
+        diag.enrichedMessage += " Hint: " + diag.hint;
+    }
+    return diag;
+}
+
+std::string BuildTransportError(const std::string& message, int64_t elapsedMs = -1,
+                                bool timedOut = false) {
+    const TransportErrorDiag diag = DiagnoseTransportError(message, elapsedMs, timedOut);
+    nlohmann::json j;
+    j["ok"] = false;
+    j["error"] = diag.enrichedMessage;
+    j["hint"] = diag.hint;
+    j["core_running"] = diag.mutexHeld;
+    if (diag.pid > 0) j["pid"] = diag.pid;
+    if (diag.elapsedMs >= 0) j["elapsed_ms"] = diag.elapsedMs;
+    if (diag.timedOut) j["timed_out"] = true;
+    if (!diag.phase.empty()) j["phase"] = diag.phase;
+    if (diag.markerPresent) {
+        j["autostart_failed_marker"] = true;
+        j["autostart_failed_marker_path"] = diag.markerPath;
+        if (diag.markerAgeSec >= 0) j["autostart_failed_marker_age_sec"] = diag.markerAgeSec;
+    }
+    return j.dump();
+}
+
+std::string FormatTransportErrorText(const std::string& message, int64_t elapsedMs = -1,
+                                     bool timedOut = false) {
+    return DiagnoseTransportError(message, elapsedMs, timedOut).enrichedMessage;
 }
 
 int CompletionExitCode(const std::string& procJson) {
@@ -4974,10 +5234,14 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
                            << warningText;
             return 0;
         }
-        if (action == "bt_start") {
+        if (action == "bt_start" || action == "bt_restart") {
             size_t count = collectBtWarnings(respJson, warningText);
             if (count > 0) std::cout << "Behavior tree started with " << count << " warning(s):\n"
                                      << warningText;
+        }
+        if (action == "bt_wake") {
+            int woken = JsonGetInt(respJson, "woken", 0);
+            std::cout << "Woken " << woken << " waiting node(s).\n";
         }
         if (action == "bt_register") {
             std::cout << "Behavior tree registered as planned"
@@ -5220,9 +5484,235 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
 
 } // namespace
 
+static void PrintStartHelp() {
+    std::cout <<
+"Usage: hancho-cli start [options] [--cmd \"<command>\" | -- <command...>]\n\n"
+"Launch a supervised process (pipe, ConPTY, or console mode).\n\n"
+"Options:\n"
+"  --cmd <command>            Command line to execute\n"
+"  --name <label>             Display name on dashboard\n"
+"  --cwd <dir>                Working directory (default: current directory)\n"
+"  --mode <pipe|pty|console>  Execution mode (default: pipe)\n"
+"  --pty                      Shortcut for --mode pty\n"
+"  --open-stdin               Keep stdin writable in pipe mode (default)\n"
+"  --close-stdin              Close stdin after launch in pipe mode\n"
+"  --log-file, --log <path>   Custom output log path\n"
+"  --done-file, --done <path> Custom completion marker file path\n"
+"  --timeout <sec>            Max runtime timeout in seconds (0 = unlimited)\n"
+"  --idle-timeout <sec>       Hang timeout if no output for N seconds\n"
+"  --eta, --estimate-end <t>  Estimated end time\n"
+"  --engine, --agent <type>   Worker engine hint for JSON stream parsing\n"
+"  --stream                   Enable JSONL stream parsing\n"
+"  --notes <text>             Supervisor notes\n"
+"  --goal <text>              Supervisor goal\n"
+"  --wait                     Block until process exits\n"
+"  --wait-ms <ms>             Max wait in ms (default: 500; 0 = unlimited with --wait)\n"
+"  --allow-chain              Allow chained shell operators (&&, ||, &, ;)\n"
+"  --json, -j                 Output JSON\n";
+}
+
+static void PrintRunHelp() {
+    std::cout <<
+"Usage:\n"
+"  hancho-cli run --file <jobs.json> | --bt <plan.json> [CI options]\n"
+"  hancho-cli run [start options] [--cmd \"<command>\" | -- <command...>]\n\n"
+"Run a one-shot taskqueue/behavior-tree (CI mode) or launch a process (alias for `start`).\n\n"
+"CI / Queue Options:\n"
+"  --file <jobs.json>         Register and run a taskqueue JSON file\n"
+"  --bt <plan.json>           Start and run a behavior tree JSON file\n"
+"  --taskqueue <name>         Target taskqueue name\n"
+"  --task <id>                Associate run with a task ID\n"
+"  --exit-on-drain            Wait until all jobs drain and exit with status code\n"
+"  --wait-scope <queue|direction>  Scope of wait condition\n"
+"  --cancel-on-exit           Cancel remaining jobs on interrupt/exit\n"
+"  --follow                   Stream progress while waiting\n"
+"  --logs-dir <dir>           Copy job logs to <dir> on completion\n"
+"  --report <junit.xml>       Write JUnit XML report\n"
+"  --report-output            Include job output in report\n"
+"  --report-output-bytes <n>  Max bytes of output per job in report\n"
+"  --timeout <sec>            Overall timeout in seconds\n"
+"  --count-superseded         Include superseded jobs in summary counts\n"
+"  --ephemeral                Use an isolated ephemeral data directory\n"
+"  --seed-from <dir>          Seed ephemeral data dir from <dir>\n"
+"  --triage                   Enable failure triage during the run\n"
+"  --json, -j                 Output JSON\n\n"
+"Without CI flags, `run` accepts the same options as `hancho-cli start --help`.\n";
+}
+
+static void PrintListHelp() {
+    std::cout <<
+"Usage: hancho-cli list [<id>] [--id <id>] [--full] [--json]\n"
+"Aliases: status\n\n"
+"List managed processes and their live metrics, or inspect one process by ID.\n\n"
+"Options:\n"
+"  --id <id>   Filter to a specific process ID\n"
+"  --full      Include full details\n"
+"  --json, -j  Output JSON\n";
+}
+
+static void PrintLogsHelp() {
+    std::cout <<
+"Usage: hancho-cli logs [<id>] [--id <id>] [--tail <lines>] [--wait-ms <ms>] [--raw] [--json]\n"
+"Aliases: output\n\n"
+"Fetch output logs for a managed process.\n\n"
+"Options:\n"
+"  --id <id>       Process ID\n"
+"  --tail <lines>  Show only the last N lines\n"
+"  --wait-ms <ms>  Wait up to N ms for new output\n"
+"  --raw           Keep ANSI escape codes (stripped by default)\n"
+"  --json, -j      Output JSON\n";
+}
+
+static void PrintSendHelp() {
+    std::cout <<
+"Usage: hancho-cli send [<id>] [<text>] [--id <id>] [--input <text>] [--no-newline] [--wait-ms <ms>] [--json]\n"
+"Aliases: write\n\n"
+"Send input text to a running process's stdin or ConPTY session.\n\n"
+"Options:\n"
+"  --id <id>       Process ID\n"
+"  --input <text>  Input string to write\n"
+"  --no-newline    Do not append a trailing newline\n"
+"  --wait-ms <ms>  Wait up to N ms for response output (default: 400)\n"
+"  --json, -j      Output JSON\n";
+}
+
+static void PrintWaitHelp() {
+    std::cout <<
+"Usage: hancho-cli wait [<id>] [--id <id>] [--wait-ms <ms>] [--json]\n\n"
+"Wait until the specified managed process exits or wait-ms elapses.\n\n"
+"Options:\n"
+"  --id <id>       Process ID\n"
+"  --wait-ms <ms>  Max wait in ms (default: 30000; 0 = unlimited)\n"
+"  --json, -j      Output JSON\n";
+}
+
+static void PrintKillHelp() {
+    std::cout <<
+"Usage: hancho-cli kill [<id>] [--id <id>] [--json]\n\n"
+"Forcefully terminate the process tree (Job Object) for a managed process.\n\n"
+"Options:\n"
+"  --id <id>   Process ID\n"
+"  --json, -j  Output JSON\n";
+}
+
+static void PrintTaskQueueHelp() {
+    std::cout <<
+"Usage: hancho-cli taskqueue <subcommand> [options] [--json]\n"
+"Aliases: tq\n\n"
+"Manage persistent job queues and DAG dependencies.\n\n"
+"Subcommands:\n"
+"  add          Register jobs from a JSON file (--file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--task <id>])\n"
+"  list         List jobs ([<name>] [--state <s>] [--since <period>] [--origin <o>] [--bt <id>] [--task <id>] [--limit <n>] [--all])\n"
+"  get          Show full details of one job (<id> [--rev <n>] [--no-instructions])\n"
+"  why          Explain why a job's last attempt failed (<id>)\n"
+"  retry        Retry a failed job (<id>) or all failed jobs (--failed [<name>] [--since <period>])\n"
+"  supersede    Clone a finished unsuccessful job with edits (<id> --reason \"...\" [--patch <json>])\n"
+"  move         Move a standalone job into an open task (<id> --to <taskId>)\n"
+"  cancel       Cancel a job (<id>)\n"
+"  takeover     Mark a job as taken over by the supervisor (--id <id> --reason \"...\")\n"
+"  complete     Finish a taken-over job (--id <id> --reason \"...\" [--result succeeded|failed] [--report <path>])\n"
+"  close        Close a job (<id>)\n"
+"  pause|resume Pause or resume a queue (<name>)\n"
+"  pause-job|resume-job  Pause or resume a single job (<id>)\n"
+"  link|unlink  Add or remove a dependency (--job <id> --depends-on <id> [--on success|done])\n"
+"  graph        Show dependency graph ([<name>] [--root <id>])\n"
+"  wait         Long-poll for queue changes (<name> [--since <version>] [--timeout-ms <ms>])\n"
+"  purge        Remove finished jobs (<name> [--states ...] | --older-than-days <N>)\n"
+"  remove       Remove a job (<id>)\n"
+"  update       Update a job's fields (<id> [--patch <json>])\n"
+"  record-plain Record a plain execution (--cmd <cmd> [--name <name>] [--exit-code <n>])\n";
+}
+
+static void PrintLlmHelp() {
+    std::cout <<
+"Usage: hancho-cli llm <subcommand> [options] [--json]\n\n"
+"Manage approved LLM engines and models for agent, consult, and supervisor lists.\n\n"
+"Subcommands:\n"
+"  list     Show configured models ([--list agent|consult|supervisor])\n"
+"  add      Propose/add a model (--list <l> --engine <e> --model <m> [--provider <p>] [--rank <n>] [--note <text>] [--reason <text>])\n"
+"  remove   Remove a model (--list <l> --engine <e> --model <m> --reason \"...\")\n"
+"  enable   Enable a model (--list <l> --engine <e> --model <m> --reason \"...\")\n"
+"  disable  Disable a model (--list <l> --engine <e> --model <m> --reason \"...\")\n"
+"  approve  Approve a proposed model (--list <l> --engine <e> --model <m> --user-said \"...\")\n"
+"  edit     Edit an entry (--list <l> --engine <e> --model <m> [--new-engine <e>] [--new-model <m>] [--new-provider <p>] --reason \"...\")\n";
+}
+
+static void PrintPermitHelp() {
+    std::cout <<
+"Usage: hancho-cli permit <subcommand> [options] [--json]\n\n"
+"Manage execution permits (proposed, approved, rejected, revoked).\n\n"
+"Subcommands:\n"
+"  list     List permits ([--scope <scope>])\n"
+"  request  Request a new permit (--kind <k> --target <t> [--engine <e>] [--scope <s>] [--reason <text>])\n"
+"  approve  Approve a proposed permit (<id> --user-said \"...\")\n"
+"  reject   Reject a proposed permit (<id> [--reason \"...\"])\n"
+"  revoke   Revoke an approved permit (<id> --reason \"...\")\n";
+}
+
+static void PrintDashboardHelp() {
+    std::cout <<
+"Usage: hancho-cli dashboard [show|open|status] [--json]\n"
+"Aliases: dash\n\n"
+"Ask the running Hancho core to show its desktop dashboard or report GUI availability.\n\n"
+"Subcommands:\n"
+"  show, open  Open or focus the desktop dashboard window (default)\n"
+"  status      Report whether the dashboard can be opened\n";
+}
+
+static void PrintTopHelp() {
+    std::cout <<
+"Usage: hancho-cli top [--once] [--interval <ms>] [--json]\n\n"
+"Terminal dashboard (TUI) for monitoring processes, task queues, and tasks.\n\n"
+"Options:\n"
+"  --once              Render one snapshot and exit (non-interactive)\n"
+"  --interval <ms>     Refresh interval in milliseconds (alias: --interval-ms)\n"
+"  --json, -j          Output JSON snapshot\n";
+}
+
+static void PrintMcpHelp() {
+    std::cout <<
+"Usage: hancho-cli mcp <install|uninstall> [options] [--json]\n\n"
+"Register or unregister Hancho as an MCP server for Claude Code or OpenCode.\n\n"
+"Subcommands:\n"
+"  install    Write or update the Hancho MCP server entry\n"
+"  uninstall  Remove the Hancho MCP server entry\n\n"
+"Options:\n"
+"  --client, -c <claude|opencode>  Target client (default: claude)\n"
+"  --path, -p <file>               Explicit config file path\n"
+"  --name <name>                   MCP server name (default: hancho)\n"
+"  --data-dir <path>               Data directory to embed or remove\n"
+"  --dry-run                       Preview changes without writing\n"
+"  --delete-data-dir               Also delete the data directory (uninstall only)\n"
+"  --json, -j                      Output JSON\n";
+}
+
+static void PrintResetHelp() {
+    std::cout <<
+"Usage: hancho-cli reset [--yes] [--json]\n\n"
+"Delete all project data entries under the effective Hancho data directory.\n"
+"Without --yes, lists the entries that would be deleted without modifying anything.\n"
+"Refused while Hancho is running for that data directory.\n\n"
+"Options:\n"
+"  --yes       Confirm and delete all entries\n"
+"  --json, -j  Output JSON\n";
+}
+
+static void PrintQuitHelp() {
+    std::cout <<
+"Usage: hancho-cli quit [--cancel-jobs] [--json]\n\n"
+"Stop the running Hancho core for the effective data directory.\n\n"
+"Options:\n"
+"  --cancel-jobs  Cancel running jobs during shutdown\n"
+"  --json, -j     Output JSON\n";
+}
+
 // hancho-cli reset [--yes]: deletes every entry under the project data directory.
 // Without --yes it only lists the targets. Refused while Hancho is running for that directory.
 static int RunProjectReset(const std::vector<std::string>& args, bool jsonOutput) {
+    if (HasHelpFlag(args, 2)) {
+        PrintResetHelp();
+        return 0;
+    }
     auto fail = [&](const std::string& msg) {
         if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"" << JsonEscape(msg) << "\"}\n";
         else std::cerr << "Error: " << msg << "\n";
@@ -5262,7 +5752,20 @@ static int RunProjectReset(const std::vector<std::string>& args, bool jsonOutput
     return 0;
 }
 
+static void PrintWebHelp() {
+    std::cout <<
+"Usage: hancho-cli web [--print-url|-p|--url] [--json]\n\n"
+"Open the Hancho WebUI in the default browser, or print its URL.\n\n"
+"Options:\n"
+"  --print-url, -p, --url  Print the WebUI URL without launching a browser\n"
+"  --json, -j              Output URL, port, and token as JSON\n";
+}
+
 static int RunWebCommand(const std::vector<std::string>& args, bool jsonOutput) {
+    if (HasHelpFlag(args, 2) || (args.size() >= 3 && args[2] == "help")) {
+        PrintWebHelp();
+        return 0;
+    }
     bool printUrlOnly = false;
     for (size_t i = 2; i < args.size(); ++i) {
         if (args[i] == "--print-url" || args[i] == "-p" || args[i] == "--url") {
@@ -5326,6 +5829,10 @@ static int RunWebCommand(const std::vector<std::string>& args, bool jsonOutput) 
 // hancho-cli top: terminal dashboard for headless cores (doc/obsoleted/design-v3.md 2.4, doc/obsoleted/tui-design-ja.md).
 // Features interactive tab navigation, process/queue monitoring, and raw mode handling.
 static int RunTopCommand(const std::vector<std::string>& args, bool jsonOutput) {
+    if (HasHelpFlag(args, 2)) {
+        PrintTopHelp();
+        return 0;
+    }
     return top::RunTopLoop(args, jsonOutput);
 }
 
@@ -6269,7 +6776,27 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
     return exitCode;
 }
 
+static void PrintHostsHelp() {
+    std::cout <<
+"Usage: hancho-cli hosts <subcommand> [options]\n\n"
+"Manage remote Hancho hosts.\n\n"
+"Subcommands:\n"
+"  list, status            List registered remote hosts (default)\n"
+"  add <name> <address>    Register a remote host\n"
+"  remove, rm <name>       Remove a registered remote host\n"
+"  ping, test <name>       Ping a remote host\n\n"
+"Options for 'hosts add':\n"
+"  --token-env <VAR>          Environment variable holding the host token\n"
+"  --token-credential <NAME>  Credential Manager target for the host token\n"
+"  --disabled                 Register the host in disabled state\n"
+"  --json, -j                 Output JSON\n";
+}
+
 int RunHostsCommand(const std::vector<std::string>& args, bool jsonOutput) {
+    if (HasHelpFlag(args, 2) || (args.size() >= 3 && args[2] == "help")) {
+        PrintHostsHelp();
+        return 0;
+    }
     const std::string op = args.size() >= 3 ? args[2] : "list";
     HostRegistry registry;
     std::string err;
@@ -7183,6 +7710,10 @@ static int RunIpmsgCommand(const std::vector<std::string>& args, bool jsonOutput
 
 int RunLlmCommand(const std::vector<std::string>& args, bool jsonOutput) {
     const std::string op = args.size() > 2 ? args[2] : "list";
+    if (op == "help" || op == "--help" || op == "-h" || HasHelpFlag(args, 2)) {
+        PrintLlmHelp();
+        return 0;
+    }
     auto argVal = [&args](const std::string& flag) -> std::string {
         for (size_t i = 3; i + 1 < args.size(); ++i) {
             if (args[i] == flag) return args[i + 1];
@@ -7278,6 +7809,10 @@ int RunLlmCommand(const std::vector<std::string>& args, bool jsonOutput) {
 
 int RunPermitCommand(const std::vector<std::string>& args, bool jsonOutput) {
     const std::string op = args.size() > 2 ? args[2] : "list";
+    if (op == "help" || op == "--help" || op == "-h" || HasHelpFlag(args, 2)) {
+        PrintPermitHelp();
+        return 0;
+    }
     auto argVal = [&args](const std::string& flag) -> std::string {
         for (size_t i = 3; i + 1 < args.size(); ++i) {
             if (args[i] == flag) return args[i + 1];
@@ -7356,12 +7891,58 @@ int RunPermitCommand(const std::vector<std::string>& args, bool jsonOutput) {
     return failWith("unknown permit command: " + op + " (list, request, approve, reject, revoke)");
 }
 
+static void PrintWorkerProbeHelp(const std::string& cmd) {
+    std::cout <<
+"hancho-cli " << cmd << " probe\n"
+"  Health-check an engine with a minimal prompt (closed stdin).\n\n"
+"USAGE:\n"
+"  hancho-cli " << cmd << " probe --engine <engine> [--model <model>] [--timeout <sec>] [--no-cache] [--json]\n\n"
+"OPTIONS:\n"
+"  --engine, -e <name>   Engine name (e.g. claude, codex, opencode, agy)\n"
+"  --model, -m <name>    Model name (optional)\n"
+"  --timeout, -t <sec>   Probe timeout in seconds (default: 60)\n"
+"  --no-cache            Bypass probes.json cache (always bypassed when engine is DOWN)\n"
+"  --json, -j            Output JSON\n\n"
+"BEHAVIOR:\n"
+"  A live probe that succeeds marks a DOWN engine healthy (engineRecovered).\n";
+}
+
+static void PrintWorkerHealthHelp(const std::string& cmd) {
+    std::cout <<
+"hancho-cli " << cmd << " health\n"
+"  Show or reset circuit-breaker health state in <data-dir>/engine-health.json.\n\n"
+"USAGE:\n"
+"  hancho-cli " << cmd << " health [--reset <engine/model>] [--json]\n\n"
+"OPTIONS:\n"
+"  --reset <engine/model>   Clear DOWN state and mark the engine healthy\n"
+"  --json, -j               Output JSON\n";
+}
+
+static void PrintWorkerCommandHelp(const std::string& cmd) {
+    std::cout <<
+"hancho-cli " << cmd << " <subcommand> [options]\n\n"
+"SUBCOMMANDS:\n"
+"  status               Show running worker/agent status (--id <n>)\n"
+"  stream               Show live event stream (--id <n> [--tail N] [--summary])\n"
+"  info / update        Update supervisor notes or goal (--id <n>)\n"
+"  probe                Health-check an engine (--engine, --model, --timeout, --no-cache)\n"
+"  health               Show or reset engine health (--reset <engine/model>)\n"
+"  install-template     Install worker prompt template\n"
+"  uninstall-template   Remove worker prompt template\n\n"
+"Run \"hancho-cli " << cmd << " <subcommand> --help\" for details.\n";
+}
+
 int RunWorkerProbeCommand(const std::vector<std::string>& args, bool jsonOutput) {
+    const std::string cmdName = (args.size() >= 2) ? args[1] : "agent";
     std::string engine, model;
     int timeoutSec = 60;
     bool noCache = false;
     for (size_t i = 3; i < args.size(); ++i) {
         const std::string& a = args[i];
+        if (a == "--help" || a == "-h") {
+            PrintWorkerProbeHelp(cmdName);
+            return 0;
+        }
         if ((a == "--engine" || a == "-e") && i + 1 < args.size()) engine = args[++i];
         else if ((a == "--model" || a == "-m") && i + 1 < args.size()) model = args[++i];
         else if ((a == "--timeout" || a == "-t") && i + 1 < args.size()) {
@@ -7381,15 +7962,42 @@ int RunWorkerProbeCommand(const std::vector<std::string>& args, bool jsonOutput)
     if (PathExistsWide(enginesPath)) {
         registry.LoadFromJson(ReadFileUtf8Wide(enginesPath), engErr);
     }
+    const std::wstring healthPath = engine_health::DefaultPath();
     ProbeOptions opts;
     opts.timeoutSec = timeoutSec > 0 ? timeoutSec : 60;
-    opts.noCache = noCache;
+    opts.noCache = noCache || engine_health::IsEngineDown(healthPath, engine, model);
     ProbeOutcome out = ProbeEngine(registry, engine, model, opts);
+    if (!out.cached) {
+        engine_health::SyncManualProbe(healthPath, out.engine, out.model, out.ok,
+                                       out.failureClass, out.detail,
+                                       engine_health::NowEpochMs(),
+                                       engine_health::LoadSettings());
+        if (out.ok) {
+            nlohmann::json wakeReq = {
+                {"action", "bt_wake"},
+                {"engine", out.engine},
+                {"model", out.model}
+            };
+            std::string wakeResp, wakeErr;
+            SendIpcRequest(wakeReq.dump(), wakeResp, wakeErr, false, 2000);
+        }
+    }
     if (jsonOutput) {
         std::cout << out.ToJson().dump(2) << "\n";
     } else {
         std::cout << (out.ok ? "OK " : "FAIL ") << out.engine << "/" << out.model
-                  << " " << out.elapsedMs << "ms" << (out.cached ? " (cached)" : "");
+                  << " " << out.elapsedMs << "ms";
+        if (out.cached) {
+            if (out.cachedAgeSec >= 3600) {
+                std::cout << " (cached " << (out.cachedAgeSec / 3600) << "h ago)";
+            } else if (out.cachedAgeSec >= 60) {
+                std::cout << " (cached " << (out.cachedAgeSec / 60) << "m ago)";
+            } else if (out.cachedAgeSec >= 0) {
+                std::cout << " (cached " << out.cachedAgeSec << "s ago)";
+            } else {
+                std::cout << " (cached)";
+            }
+        }
         if (!out.failureClass.empty()) std::cout << " " << out.failureClass;
         if (!out.detail.empty()) std::cout << " - " << out.detail;
         std::cout << "\n";
@@ -7399,9 +8007,14 @@ int RunWorkerProbeCommand(const std::vector<std::string>& args, bool jsonOutput)
 
 static int RunWorkerHealthCommand(const std::vector<std::string>& args, bool jsonOutput) {
     namespace eh = engine_health;
+    const std::string cmdName = (args.size() >= 2) ? args[1] : "agent";
     std::string resetKey;
     for (size_t i = 3; i < args.size(); ++i) {
         const std::string& a = args[i];
+        if (a == "--help" || a == "-h") {
+            PrintWorkerHealthHelp(cmdName);
+            return 0;
+        }
         if (a == "--reset" && i + 1 < args.size()) resetKey = args[++i];
         else if (a.rfind("--reset=", 0) == 0) resetKey = a.substr(8);
     }
@@ -7420,6 +8033,15 @@ static int RunWorkerHealthCommand(const std::vector<std::string>& args, bool jso
         const std::string model = resetKey.substr(slash + 1);
         if (!eh::Reset(path, engine, model, eh::NowEpochMs())) {
             return fail("could not reset " + resetKey);
+        }
+        {
+            nlohmann::json wakeReq = {
+                {"action", "bt_wake"},
+                {"engine", engine},
+                {"model", model}
+            };
+            std::string wakeResp, wakeErr;
+            SendIpcRequest(wakeReq.dump(), wakeResp, wakeErr, false, 2000);
         }
         if (jsonOutput) {
             std::cout << "{\"ok\":true,\"reset\":\"" << JsonEscape(resetKey)
@@ -7450,13 +8072,52 @@ static int RunWorkerHealthCommand(const std::vector<std::string>& args, bool jso
         if (store.entries.empty()) {
             std::cout << "No engine health records.\n";
         } else {
+            auto formatEpochLocal = [](int64_t ms) -> std::string {
+                if (ms <= 0) return "-";
+                std::time_t sec = static_cast<std::time_t>(ms / 1000);
+                std::tm tmLocal = {};
+#ifdef _WIN32
+                localtime_s(&tmLocal, &sec);
+#else
+                localtime_r(&sec, &tmLocal);
+#endif
+                char buf[32] = {};
+                std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+                              tmLocal.tm_year + 1900, tmLocal.tm_mon + 1, tmLocal.tm_mday,
+                              tmLocal.tm_hour, tmLocal.tm_min, tmLocal.tm_sec);
+                return std::string(buf);
+            };
+            auto formatRel = [](int64_t deltaMs) -> std::string {
+                const bool past = deltaMs < 0;
+                int64_t s = (past ? -deltaMs : deltaMs) / 1000;
+                const int64_t h = s / 3600;
+                const int64_t m = (s % 3600) / 60;
+                s %= 60;
+                std::ostringstream os;
+                if (h > 0) os << h << "h" << m << "m";
+                else if (m > 0) os << m << "m";
+                else os << s << "s";
+                return past ? ("overdue " + os.str()) : ("in " + os.str());
+            };
+            const int64_t nowMs = eh::NowEpochMs();
             for (const auto& kv : store.entries) {
                 const auto& e = kv.second;
                 std::cout << (e.status == "down" ? "DOWN " : "OK   ") << kv.first;
                 if (e.status == "down") {
-                    std::cout << " since " << e.sinceMs << " reason=" << e.reason
+                    std::cout << " since=" << formatEpochLocal(e.sinceMs)
+                              << " reason=" << e.reason
                               << " probeCount=" << e.probeCount;
-                    if (e.retryAtMs > 0) std::cout << " retryAt=" << e.retryAtMs;
+                    if (!e.lastProbeFailure.empty() && e.lastProbeFailure != e.reason) {
+                        std::cout << " lastProbe=" << e.lastProbeFailure;
+                    }
+                    if (e.nextProbeAtMs > 0) {
+                        std::cout << " nextProbe=" << formatEpochLocal(e.nextProbeAtMs)
+                                  << " (" << formatRel(e.nextProbeAtMs - nowMs) << ")";
+                    }
+                    if (e.retryAtMs > 0) {
+                        std::cout << " retryAt=" << formatEpochLocal(e.retryAtMs)
+                                  << " (" << formatRel(e.retryAtMs - nowMs) << ")";
+                    }
                 }
                 std::cout << "\n";
             }
@@ -7466,6 +8127,10 @@ static int RunWorkerHealthCommand(const std::vector<std::string>& args, bool jso
 }
 
 static int RunDashboardCommand(const std::vector<std::string>& args, bool jsonOutput) {
+    if (HasHelpFlag(args, 2) || (args.size() >= 3 && args[2] == "help")) {
+        PrintDashboardHelp();
+        return 0;
+    }
     std::string action = "gui_show";
     if (args.size() >= 3) {
         const std::string op = args[2];
@@ -7481,12 +8146,421 @@ static int RunDashboardCommand(const std::vector<std::string>& args, bool jsonOu
         }
     }
     std::string resp, err;
-    if (!SendIpcRequest("{\"action\":\"" + action + "\"}", resp, err, true)) {
-        if (jsonOutput) std::cout << BuildTransportError(err) << "\n";
-        else std::cerr << "Error: " << err << "\n";
+    bool timedOut = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!SendIpcRequest("{\"action\":\"" + action + "\"}", resp, err, true, 0, &timedOut)) {
+        const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (jsonOutput) std::cout << BuildTransportError(err, elapsedMs, timedOut) << "\n";
+        else std::cerr << "Error: " << FormatTransportErrorText(err, elapsedMs, timedOut) << "\n";
         return 1;
     }
     return PrintResponse("dashboard", resp, jsonOutput, 0, false);
+}
+
+void PrintCoreHelp() {
+    std::cout <<
+"Usage: hancho-cli core <subcommand> [options]\n\n"
+"Inspect or restart the Hancho Core background service.\n\n"
+"Subcommands:\n"
+"  status   Ping the Core and report status, PID, pipe, data dir, and failure marker\n"
+"  restart  Stop the running Core (forcing kill if stuck), clear failure marker, and relaunch\n\n"
+"Options for 'core restart':\n"
+"  --cancel-jobs      Cancel active jobs while stopping the existing Core\n"
+"  --timeout <sec>    Seconds to wait for the restarted Core to respond (default: 120)\n"
+"  --json, -j         Output machine-readable JSON\n";
+}
+
+#ifdef _WIN32
+std::wstring ResolveCoreExeForCliRestart() {
+    wchar_t exePath[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return L"";
+    const std::wstring current = exePath;
+    const size_t slash = current.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return L"";
+    const std::wstring dir = current.substr(0, slash + 1);
+    const std::wstring coreExe = dir + L"HanchoCore.exe";
+    const DWORD coreAttr = GetFileAttributesW(coreExe.c_str());
+    if (coreAttr != INVALID_FILE_ATTRIBUTES && !(coreAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return coreExe;
+    }
+    const std::wstring hanchoExe = dir + L"Hancho.exe";
+    const DWORD hanchoAttr = GetFileAttributesW(hanchoExe.c_str());
+    if (hanchoAttr != INVALID_FILE_ATTRIBUTES && !(hanchoAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return hanchoExe;
+    }
+    return L"";
+}
+
+bool IsHanchoCoreProcessHandle(HANDLE hProc) {
+    if (!hProc) return false;
+    std::vector<wchar_t> imgBuf(1024, L'\0');
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        DWORD imgLen = static_cast<DWORD>(imgBuf.size());
+        if (QueryFullProcessImageNameW(hProc, 0, imgBuf.data(), &imgLen)) {
+            if (imgLen == 0) return false;
+            const std::wstring fullPath(imgBuf.data(), imgLen);
+            const size_t slash = fullPath.find_last_of(L"\\/");
+            const std::wstring baseName = (slash == std::wstring::npos)
+                ? fullPath
+                : fullPath.substr(slash + 1);
+            return WideEqualsIgnoreCase(baseName, L"HanchoCore.exe") ||
+                   WideEqualsIgnoreCase(baseName, L"Hancho.exe");
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return false;
+        imgBuf.resize(imgBuf.size() * 2, L'\0');
+    }
+    return false;
+}
+#endif
+
+int RunCoreCommand(const std::vector<std::string>& args, bool jsonOutput) {
+    if (HasHelpFlag(args, 2) || (args.size() >= 3 && args[2] == "help")) {
+        PrintCoreHelp();
+        return 0;
+    }
+    const std::string op = (args.size() >= 3 && args[2][0] != '-') ? args[2] : "status";
+    if (op != "status" && op != "restart") {
+        const std::string msg = "unknown core subcommand: " + op + " (expected: status, restart)";
+        if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"" << JsonEscape(msg) << "\"}\n";
+        else std::cerr << "Error: " << msg << "\n";
+        return 1;
+    }
+
+    const std::string dataDir = WideToUtf8(GetEffectiveDataDirectoryWide());
+    const std::string pipeName = WideToUtf8(GetPipeNameWide());
+
+    if (op == "status") {
+        const bool mutexHeld = IsHanchoRunningForDataDirWide();
+        std::string markerPath;
+        int64_t markerAgeSec = -1;
+        const bool markerPresent = CheckAutoStartFailureMarker(markerPath, markerAgeSec);
+
+        std::string pingResp, pingErr;
+        bool timedOut = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool pingOk = SendIpcRequest("{\"action\":\"ping\"}", pingResp, pingErr, false, 2000, &timedOut);
+        const int64_t pingElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        std::string status = "stopped";
+        int64_t pid = 0;
+        bool headless = false;
+        std::string phase;
+        int64_t startupElapsedMs = 0;
+        bool responsive = false;
+
+        if (pingOk) {
+            pid = JsonGetInt(pingResp, "pid", 0);
+            headless = JsonGetBool(pingResp, "headless", false);
+            const std::string respStatus = JsonGetString(pingResp, "status", "");
+            if (respStatus == "starting") {
+                status = "starting";
+                phase = JsonGetString(pingResp, "phase", "");
+                startupElapsedMs = JsonGetInt(pingResp, "elapsedMs", 0);
+                responsive = true;
+            } else if (JsonGetBool(pingResp, "ok", false)) {
+                status = "running";
+                responsive = true;
+            } else {
+                status = "unresponsive";
+            }
+        } else if (mutexHeld) {
+            status = "unresponsive";
+        } else {
+            status = "stopped";
+        }
+
+        if (pid <= 0 && (mutexHeld || status == "unresponsive")) {
+            const DWORD activePid = ReadActiveCorePidForDataDir();
+            if (activePid != 0) {
+                pid = static_cast<int64_t>(activePid);
+            }
+        }
+
+        std::string hint;
+        if (status == "unresponsive") {
+            hint = "Run 'hancho-cli core restart' to restart the unresponsive Core.";
+        } else if (status == "stopped") {
+            hint = "Run 'hancho-cli core restart' or 'Hancho.exe --headless' to start Core.";
+        } else if (markerPresent) {
+            hint = "Stale core-autostart-failed.marker detected; run 'hancho-cli core restart' if auto-start is blocked.";
+        }
+
+        const bool healthy = (status == "running" || status == "starting");
+        if (jsonOutput) {
+            nlohmann::json out;
+            out["ok"] = true;
+            out["status"] = status;
+            out["running"] = (mutexHeld || responsive);
+            out["responsive"] = responsive;
+            out["pid"] = pid;
+            out["headless"] = headless;
+            out["ping_elapsed_ms"] = pingElapsedMs;
+            out["timed_out"] = timedOut;
+            out["data_dir"] = dataDir;
+            out["pipe"] = pipeName;
+            out["autostart_failed_marker"] = markerPresent;
+            if (markerPresent) {
+                out["autostart_failed_marker_path"] = markerPath;
+                if (markerAgeSec >= 0) out["autostart_failed_marker_age_sec"] = markerAgeSec;
+            }
+            if (!phase.empty()) {
+                out["phase"] = phase;
+                out["startup_elapsed_ms"] = startupElapsedMs;
+            }
+            if (!responsive && !pingErr.empty()) out["error"] = pingErr;
+            if (!hint.empty()) out["hint"] = hint;
+            std::cout << out.dump(2) << "\n";
+        } else {
+            std::cout << "Core status: " << status;
+            if (pid > 0) {
+                std::cout << " (pid=" << pid;
+                if (responsive) std::cout << ", headless=" << (headless ? "true" : "false");
+                std::cout << ")";
+            }
+            std::cout << " [ping=" << pingElapsedMs << "ms]\n";
+            if (!phase.empty()) {
+                std::cout << "Startup phase: " << phase << " (elapsed=" << (startupElapsedMs / 1000) << "s)\n";
+            }
+            std::cout << "Data dir: " << dataDir << "\n";
+            std::cout << "Pipe: " << pipeName << "\n";
+            if (markerPresent) {
+                std::cout << "Auto-start failure marker: " << markerPath;
+                if (markerAgeSec >= 0) std::cout << " (age=" << markerAgeSec << "s)";
+                std::cout << "\n";
+            }
+            if (!responsive && !pingErr.empty()) {
+                std::cout << "Error: " << pingErr << "\n";
+            }
+            if (!hint.empty()) {
+                std::cout << "Hint: " << hint << "\n";
+            }
+        }
+        return healthy ? 0 : 1;
+    }
+
+    // op == "restart"
+    bool cancelJobs = false;
+    int timeoutSec = 120;
+    for (size_t i = 3; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--cancel-jobs") {
+            cancelJobs = true;
+        } else if ((a == "--timeout" || a == "-t") && i + 1 < args.size()) {
+            try { timeoutSec = std::stoi(args[++i]); } catch (...) { timeoutSec = 120; }
+            if (timeoutSec < 5) timeoutSec = 5;
+        } else {
+            const std::string msg = "unknown option for core restart: " + a;
+            if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"" << JsonEscape(msg) << "\"}\n";
+            else std::cerr << "Error: " << msg << "\n";
+            return 1;
+        }
+    }
+
+    const auto restartStart = std::chrono::steady_clock::now();
+    auto elapsedTotalMs = [&]() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - restartStart).count();
+    };
+
+    // 1. Probe existing Core PID and stop it if running.
+    int64_t oldPid = 0;
+    {
+        std::string pingResp, pingErr;
+        if (SendIpcRequest("{\"action\":\"ping\"}", pingResp, pingErr, false, 2000)) {
+            oldPid = JsonGetInt(pingResp, "pid", 0);
+        }
+    }
+    if (oldPid <= 0) {
+        const DWORD activePid = ReadActiveCorePidForDataDir();
+        if (activePid != 0) {
+            oldPid = static_cast<int64_t>(activePid);
+        }
+    }
+    bool forcedStop = false;
+    const bool wasRunning = (oldPid > 0) || IsHanchoRunningForDataDirWide();
+    if (wasRunning) {
+#ifdef _WIN32
+        HANDLE oldProc = nullptr;
+        if (oldPid > 0 && static_cast<DWORD>(oldPid) != GetCurrentProcessId()) {
+            HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                   FALSE, static_cast<DWORD>(oldPid));
+            if (h) {
+                if (IsHanchoCoreProcessHandle(h)) {
+                    oldProc = h;
+                } else {
+                    CloseHandle(h);
+                    oldPid = 0;
+                }
+            }
+        }
+#endif
+        std::string quitResp, quitErr;
+        const std::string quitReq = std::string("{\"action\":\"quit\",\"cancel_jobs\":") +
+            (cancelJobs ? "true" : "false") + "}";
+        SendIpcRequest(quitReq, quitResp, quitErr, false, 5000);
+
+#ifdef _WIN32
+        if (oldProc) {
+            if (WaitForSingleObject(oldProc, 10000) != WAIT_OBJECT_0) {
+                if (IsHanchoCoreProcessHandle(oldProc)) {
+                    forcedStop = TerminateProcess(oldProc, 1) != FALSE;
+                    WaitForSingleObject(oldProc, 3000);
+                }
+            }
+            CloseHandle(oldProc);
+        } else {
+            for (int i = 0; i < 100 && IsHanchoRunningForDataDirWide(); ++i) SleepMs(100);
+        }
+#else
+        for (int i = 0; i < 100 && IsHanchoRunningForDataDirWide(); ++i) SleepMs(100);
+#endif
+        if (IsHanchoRunningForDataDirWide()) {
+            const int64_t ms = elapsedTotalMs();
+            const std::string hint = "Core mutex is still held (old_pid=" + std::to_string(oldPid) +
+                "). Terminate HanchoCore.exe / Hancho.exe in Task Manager and re-run 'hancho-cli core restart'.";
+            if (jsonOutput) {
+                nlohmann::json out;
+                out["ok"] = false;
+                out["error"] = "existing Core did not exit within 10s";
+                out["old_pid"] = oldPid;
+                out["elapsed_ms"] = ms;
+                out["hint"] = hint;
+                std::cout << out.dump(2) << "\n";
+            } else {
+                std::cerr << "Error: existing Core did not exit within 10s [old_pid=" << oldPid
+                          << ", elapsed=" << ms << "ms]\nHint: " << hint << "\n";
+            }
+            return 1;
+        }
+    }
+
+    // 2. Clear any auto-start failure marker before relaunching.
+    ClearAutoStartFailureMarker();
+
+    // 3. Launch new headless Core and wait for ready ping.
+#ifdef _WIN32
+    const std::wstring coreExe = ResolveCoreExeForCliRestart();
+    if (coreExe.empty()) {
+        const std::string msg = "could not locate HanchoCore.exe or Hancho.exe next to hancho-cli.exe";
+        if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"" << JsonEscape(msg) << "\"}\n";
+        else std::cerr << "Error: " << msg << "\n";
+        return 1;
+    }
+    std::wstring cmd = L"\"" + coreExe + L"\" --headless";
+    if (HasCustomDataDirectory()) {
+        const std::wstring dataDirArg = FormatDataDirCliArgWide(GetEffectiveDataDirectoryWide());
+        if (!dataDirArg.empty()) {
+            cmd += L" " + dataDirArg;
+        }
+    }
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+        const DWORD winErr = GetLastError();
+        const std::string msg = "failed to launch headless Core (winerr=" + std::to_string(winErr) + ")";
+        if (jsonOutput) {
+            nlohmann::json out;
+            out["ok"] = false;
+            out["error"] = msg;
+            out["elapsed_ms"] = elapsedTotalMs();
+            out["hint"] = "Verify HanchoCore.exe / Hancho.exe exists and is executable.";
+            std::cout << out.dump(2) << "\n";
+        } else {
+            std::cerr << "Error: " << msg << "\n";
+        }
+        return 1;
+    }
+    CloseHandle(pi.hThread);
+    int64_t newPid = static_cast<int64_t>(pi.dwProcessId);
+    std::string lastPhase;
+    bool ready = false;
+    bool exitedEarly = false;
+    const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSec);
+    while (std::chrono::steady_clock::now() < waitDeadline) {
+        SleepMs(200);
+        std::string resp, err;
+        if (SendIpcRequest("{\"action\":\"ping\"}", resp, err, false, 1500)) {
+            const int64_t p = JsonGetInt(resp, "pid", 0);
+            if (p > 0) newPid = p;
+            const std::string st = JsonGetString(resp, "status", "");
+            if (st == "starting") {
+                const std::string ph = JsonGetString(resp, "phase", "");
+                if (!ph.empty()) lastPhase = ph;
+            } else if (JsonGetBool(resp, "ok", false)) {
+                ready = true;
+                break;
+            }
+        }
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0 && !IsHanchoRunningForDataDirWide()) {
+            exitedEarly = true;
+            break;
+        }
+    }
+    CloseHandle(pi.hProcess);
+
+    const int64_t totalMs = elapsedTotalMs();
+    if (!ready) {
+        const std::string reason = exitedEarly
+            ? "restarted Core exited before becoming ready"
+            : ("timed out waiting " + std::to_string(timeoutSec) + "s for restarted Core to become ready");
+        const std::string hint = "Check logs/hancho_*.log and core-crash.log, then run 'hancho-cli core status'.";
+        WriteAuditLog("CORE_RESTART", "failed: " + reason + " pid=" + std::to_string(newPid) +
+                      " elapsedMs=" + std::to_string(totalMs) +
+                      (lastPhase.empty() ? "" : (" phase=" + lastPhase)));
+        if (jsonOutput) {
+            nlohmann::json out;
+            out["ok"] = false;
+            out["error"] = reason;
+            out["old_pid"] = oldPid;
+            out["pid"] = newPid;
+            out["elapsed_ms"] = totalMs;
+            if (!lastPhase.empty()) out["phase"] = lastPhase;
+            out["hint"] = hint;
+            std::cout << out.dump(2) << "\n";
+        } else {
+            std::cerr << "Error: " << reason << " [pid=" << newPid << ", elapsed=" << totalMs << "ms";
+            if (!lastPhase.empty()) std::cerr << ", phase=" << lastPhase;
+            std::cerr << "]\nHint: " << hint << "\n";
+        }
+        return 1;
+    }
+
+    WriteAuditLog("CORE_RESTART", "restarted core oldPid=" + std::to_string(oldPid) +
+                  " newPid=" + std::to_string(newPid) +
+                  " forcedStop=" + (forcedStop ? "true" : "false") +
+                  " elapsedMs=" + std::to_string(totalMs));
+    if (jsonOutput) {
+        nlohmann::json out;
+        out["ok"] = true;
+        out["action"] = "core_restart";
+        out["old_pid"] = oldPid;
+        out["pid"] = newPid;
+        out["forced_stop"] = forcedStop;
+        out["elapsed_ms"] = totalMs;
+        out["data_dir"] = dataDir;
+        std::cout << out.dump(2) << "\n";
+    } else {
+        std::cout << (wasRunning ? "Hancho core restarted" : "Hancho core started")
+                  << " (pid=" << newPid;
+        if (oldPid > 0) std::cout << ", old_pid=" << oldPid;
+        if (forcedStop) std::cout << ", forced_stop=true";
+        std::cout << ", elapsed=" << totalMs << "ms)\n";
+    }
+    return 0;
+#else
+    const std::string msg = "core restart launch is only supported on Windows";
+    if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"" << JsonEscape(msg) << "\"}\n";
+    else std::cerr << "Error: " << msg << "\n";
+    return 1;
+#endif
 }
 
 int RunCli(const std::vector<std::string>& rawArgs) {
@@ -7579,7 +8653,29 @@ int RunCli(const std::vector<std::string>& rawArgs) {
         else PrintCliUsage();
         return 1;
     }
-    if (subcmd == "--help" || subcmd == "-h" || subcmd == "help" || subcmd == "--list") {
+    if (subcmd == "--help" || subcmd == "-h" || subcmd == "--list") {
+        if (args.size() >= 3 && args[2] == "all") {
+            if (jsonOutput) PrintCliUsageJson();
+            else PrintCliTopics();
+            return 0;
+        }
+        if (jsonOutput) PrintCliUsageJson();
+        else PrintCliUsage();
+        return 0;
+    }
+    if (subcmd == "help") {
+        if (args.size() >= 3 && args[2] != "help" && args[2] != "--help" && args[2] != "-h") {
+            if (args[2] == "topics" || args[2] == "topic" || args[2] == "all") {
+                PrintCliTopics();
+                return 0;
+            }
+            std::vector<std::string> forwarded;
+            forwarded.push_back(args[0]);
+            for (size_t i = 2; i < args.size(); ++i) forwarded.push_back(args[i]);
+            forwarded.push_back("--help");
+            if (jsonOutput) forwarded.push_back("--json");
+            return RunCli(forwarded);
+        }
         if (jsonOutput) PrintCliUsageJson();
         else PrintCliUsage();
         return 0;
@@ -7633,6 +8729,7 @@ int RunCli(const std::vector<std::string>& rawArgs) {
     if (subcmd == "permit") return RunPermitCommand(args, jsonOutput);
     if (subcmd == "web" || subcmd == "ui") return RunWebCommand(args, jsonOutput);
     if (subcmd == "dashboard" || subcmd == "dash") return RunDashboardCommand(args, jsonOutput);
+    if (subcmd == "core") return RunCoreCommand(args, jsonOutput);
     if (subcmd == "hosts") return RunHostsCommand(args, jsonOutput);
     if (subcmd == "usage") return RunUsageCommand(args, 2, jsonOutput);
     if (subcmd == "power") return RunPowerCommand(args, jsonOutput);
@@ -7643,12 +8740,19 @@ int RunCli(const std::vector<std::string>& rawArgs) {
             if (args[i] == "--compare-inject" || args[i] == "--compareInject") compareInject = true;
         }
         if (compareInject && args.size() > 2 && args[2] == "stats") {
+            if (HasHelpFlag(args, 2)) {
+                return RunMemoryCli({args[0], "memory", "stats", "--help"}, jsonOutput);
+            }
             return RunMemoryCompareInject(args, jsonOutput);
         }
         return RunMemoryCli(args, jsonOutput);
     }
 
 if (subcmd == "run") {
+        if (HasHelpFlag(args, 2)) {
+            PrintRunHelp();
+            return 0;
+        }
         // `run` is also an alias for `start`; the CI form is recognised by --file,
         // --exit-on-drain or --report (doc/obsoleted/design-v3.md 2.3).
         bool queueRun = false;
@@ -7667,6 +8771,11 @@ if (subcmd == "run") {
     }
 
 if (subcmd == "start" || subcmd == "run") {
+        if (HasHelpFlag(args, 2)) {
+            if (subcmd == "run") PrintRunHelp();
+            else PrintStartHelp();
+            return 0;
+        }
         std::string name;
         std::string cmd;
         std::string cwd;
@@ -7780,6 +8889,10 @@ if (subcmd == "start" || subcmd == "run") {
                 << ",\"allow_chain\":" << (allowChain ? "true" : "false") << "}";
     }
     else if (subcmd == "list" || subcmd == "status") {
+        if (HasHelpFlag(args, 2)) {
+            PrintListHelp();
+            return 0;
+        }
         int id = 0;
         bool full = false;
         for (size_t i = 2; i < args.size(); ++i) {
@@ -7792,6 +8905,10 @@ if (subcmd == "start" || subcmd == "run") {
         subcmd = "list";
     }
     else if (subcmd == "logs" || subcmd == "output") {
+        if (HasHelpFlag(args, 2)) {
+            PrintLogsHelp();
+            return 0;
+        }
         int id = 0;
         int tail = 0;
         int waitMs = 0;
@@ -7811,6 +8928,10 @@ if (subcmd == "start" || subcmd == "run") {
         subcmd = "logs";
     }
     else if (subcmd == "send" || subcmd == "write") {
+        if (HasHelpFlag(args, 2)) {
+            PrintSendHelp();
+            return 0;
+        }
         int id = 0;
         std::string input;
         bool newline = true;
@@ -7831,6 +8952,10 @@ if (subcmd == "start" || subcmd == "run") {
         subcmd = "send";
     }
     else if (subcmd == "wait") {
+        if (HasHelpFlag(args, 2)) {
+            PrintWaitHelp();
+            return 0;
+        }
         int id = 0;
         int waitMs = 30000;
         for (size_t i = 2; i < args.size(); ++i) {
@@ -7842,6 +8967,10 @@ if (subcmd == "start" || subcmd == "run") {
         requestedId = id;
     }
     else if (subcmd == "kill") {
+        if (HasHelpFlag(args, 2)) {
+            PrintKillHelp();
+            return 0;
+        }
         int id = 0;
         for (size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "--id" && i + 1 < args.size()) id = std::stoi(args[++i]);
@@ -7859,6 +8988,10 @@ if (subcmd == "start" || subcmd == "run") {
     }
     else if (subcmd == "mcp") {
         std::string op = (args.size() >= 3) ? args[2] : "";
+        if (op == "help" || HasHelpFlag(args, 2)) {
+            PrintMcpHelp();
+            return 0;
+        }
         if (op != "install" && op != "uninstall") {
             std::string msg = "usage: hancho-cli mcp install|uninstall [--client claude|opencode] [--path <file>] [--name <name>] [--dry-run] [--delete-data-dir]";
             if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"" << JsonEscape(msg) << "\"}\n";
@@ -8317,7 +9450,7 @@ if (subcmd == "start" || subcmd == "run") {
                 if (a[0] == '-') {
                     if (a == "--id" || a == "--task" || a == "--state" || a == "--limit" ||
                         a == "--number" || a == "--title" || a == "--body" || a == "--body-file" ||
-                        a == "--after" || a == "--template" || a == "--params" || a == "--max" ||
+                        a == "--after" || a == "--after-planned" || a == "--template" || a == "--params" || a == "--max" ||
                         a == "--result" || a == "--reason" || a == "--before" || a == "--file" ||
                         a == "--older-than" || a == "--origin-label" || a == "--translate-cards" ||
                         a == "--lang" || a == "--data-dir" || a == "--to") {
@@ -8361,10 +9494,10 @@ if (subcmd == "start" || subcmd == "run") {
                 std::cout
                     << "Usage: hancho-cli direction <subcommand> [options] [--json]\n\n"
                     << "Subcommands:\n"
-                    << "  add       --task <id> --number <num> --title \"...\" [--body \"...\" | --body-file <md>] [--after <n1,n2>] [--template <name>] [--params <json>]\n"
+                    << "  add       --task <id> --number <num> --title \"...\" [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]\n"
                     << "  list      [--task <id>] [--state <state>] [--limit N]\n"
                     << "  show      <number|dir_<id>> [--task <id>]\n"
-                    << "  edit      <number> --task <id> [--title \"...\"] [--body \"...\" | --body-file <md>] [--after <n1,n2>] [--template <name>] [--params <json>]\n"
+                    << "  edit      <number> --task <id> [--title \"...\"] [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]\n"
                     << "  remove    <number> --task <id>\n"
                     << "  run       (<number> | --ready [--max <n>]) --task <id> [--force]\n"
                     << "  redo      <number> --task <id> [--body \"...\" | --body-file <md>] [--params <json>] [--reason \"...\"] [--run] [--force]\n"
@@ -8462,7 +9595,13 @@ if (subcmd == "start" || subcmd == "run") {
             req["number"] = number;
             req["title"] = title;
             req["body"] = body;
-            if (hasFlag("--after")) req["after"] = splitComma(argVal("--after", ""));
+            if (hasFlag("--after-planned")) {
+                req["after"] = splitComma(argVal("--after-planned", ""));
+                req["afterAutoRun"] = false;
+            } else if (hasFlag("--after")) {
+                req["after"] = splitComma(argVal("--after", ""));
+                req["afterAutoRun"] = true;
+            }
             const std::string tmpl = argVal("--template", "");
             if (!tmpl.empty()) req["template"] = tmpl;
             const std::string paramsStr = argVal("--params", "");
@@ -8495,7 +9634,13 @@ if (subcmd == "start" || subcmd == "run") {
             } else if (hasFlag("--body")) {
                 req["body"] = argVal("--body", "");
             }
-            if (hasFlag("--after")) req["after"] = splitComma(argVal("--after", ""));
+            if (hasFlag("--after-planned")) {
+                req["after"] = splitComma(argVal("--after-planned", ""));
+                req["afterAutoRun"] = false;
+            } else if (hasFlag("--after")) {
+                req["after"] = splitComma(argVal("--after", ""));
+                req["afterAutoRun"] = true;
+            }
             if (hasFlag("--template")) req["template"] = argVal("--template", "");
             if (hasFlag("--params")) {
                 const std::string paramsStr = argVal("--params", "");
@@ -8708,8 +9853,12 @@ if (subcmd == "start" || subcmd == "run") {
         }
         reqJson << req.dump();
     }
-    else if (subcmd == "taskqueue") {
+    else if (subcmd == "taskqueue" || subcmd == "tq") {
         std::string op = (args.size() >= 3) ? args[2] : "";
+        if (op == "help" || HasHelpFlag(args, 2)) {
+            PrintTaskQueueHelp();
+            return 0;
+        }
         auto argVal = [&args](const std::string& flag, const std::string& def) -> std::string {
             for (size_t i = 3; i + 1 < args.size(); ++i) {
                 if (args[i] == flag) return args[i + 1];
@@ -9189,7 +10338,7 @@ if (subcmd == "start" || subcmd == "run") {
         };
 
         const std::string op = (args.size() >= 3) ? args[2] : "";
-        if (op.empty() || op == "--help" || op == "-h" || op == "help") {
+        if (op.empty() || op == "--help" || op == "-h" || op == "help" || HasHelpFlag(args, 2)) {
             printRoutineHelp();
             return 0;
         }
@@ -9324,8 +10473,10 @@ if (subcmd == "start" || subcmd == "run") {
                 << "  validate  --file <path> | --bt <json> [--strict]\n"
                 << "                                                     Validate a BT (--strict: warnings are errors)\n"
                 << "  template  [<name>] [--json]                        Show a hang-safe BT template (list when no name)\n"
-                << "  start     --file <path> | --bt <json> [--paused true|false] [--task <id>]\n"
-                << "                                                     Register and start (--paused true: register only)\n"
+                << "  start     --file <path> | --bt <json> [--paused true|false] [--task <id>] [--replace]\n"
+                << "                                                     Register and start (--replace: replace cancelled/finished ID)\n"
+                << "  restart   --id <id> [--paused true|false]          Restart a cancelled/finished behavior tree\n"
+                << "  wake      --id <id> [--node <node>]                Wake waiting BT node(s) immediately\n"
                 << "  register  --file <path> | --bt <json> --task <id>\n"
                 << "                                                     Register as a planned direction without starting it\n"
                 << "  get       --id <id> [--compact]                    Get behavior tree state and node status\n"
@@ -9339,7 +10490,15 @@ if (subcmd == "start" || subcmd == "run") {
                 << "                                                     Retry from failed leaf or specified node\n"
                 << "  update    --id <id> [--node <node>] (--file <path> | --bt <json> | --patch <json>)\n"
                 << "                                                     Replace definition of non-running nodes\n"
+                << "  append    --id <id> [--node <parent>] (--file <path> | --bt <json>)\n"
+                << "                                                     Append a child node to a composite (default: root)\n"
+                << "  insert    --id <id> --after <node> (--file <path> | --bt <json>)\n"
+                << "                                                     Insert a sibling node immediately after <node>\n"
+                << "  replace   [--id <id>] [--node <node>|<node>] (--file <path> | --bt <json>)\n"
+                << "                                                     Replace a non-running node (type/structure may change)\n"
                 << "  cancel    --id <id>                                Cancel a behavior tree and its running jobs\n"
+                << "  prune     [--id <id>] [--node <node>|<node>]\n"
+                << "                                                     Remove a single non-running node from a composite\n"
                 << "  remove    --id <id>                                Remove a tree and its state (alias: rm)\n"
                 << "  pause     --id <id> [--paused true|false]          Pause or resume a behavior tree\n\n"
                 << "See doc/obsoleted/behavior-tree.md for the full JSON format and guide.\n";
@@ -9366,12 +10525,15 @@ if (subcmd == "start" || subcmd == "run") {
         std::string btRaw;
         std::string patchRaw;
         std::string node;
+        std::string afterNode;
+        std::vector<std::string> positional;
         std::string answer;
         std::string rationale;
         std::string varsRaw;
         std::string fromNode;
         std::string taskId;
         bool resetCounters = false;
+        bool replace = false;
         bool compact = false;
         bool strict = false;
         bool paused = true;
@@ -9386,6 +10548,7 @@ if (subcmd == "start" || subcmd == "run") {
             else if (a == "--bt" && i + 1 < args.size()) btRaw = args[++i];
             else if (a == "--patch" && i + 1 < args.size()) patchRaw = args[++i];
             else if (a == "--node" && i + 1 < args.size()) node = args[++i];
+            else if (a == "--after" && i + 1 < args.size()) afterNode = args[++i];
             else if (a == "--answer" && i + 1 < args.size()) answer = args[++i];
             else if (a == "--rationale" && i + 1 < args.size()) rationale = args[++i];
             else if (a == "--vars" && i + 1 < args.size()) varsRaw = args[++i];
@@ -9395,6 +10558,11 @@ if (subcmd == "start" || subcmd == "run") {
                 resetCounters = true;
                 if (i + 1 < args.size() && (args[i + 1] == "true" || args[i + 1] == "false")) {
                     resetCounters = (args[++i] == "true");
+                }
+            } else if (a == "--replace") {
+                replace = true;
+                if (i + 1 < args.size() && (args[i + 1] == "true" || args[i + 1] == "false")) {
+                    replace = (args[++i] == "true");
                 }
             } else if (a == "--compact") {
                 compact = true;
@@ -9421,8 +10589,20 @@ if (subcmd == "start" || subcmd == "run") {
                 try { timeoutMs = std::stoi(args[++i]); } catch (...) {}
             } else if (!a.empty() && a[0] != '-') {
                 if ((op == "validate" || op == "start" || op == "register") && file.empty() && btRaw.empty()) file = a;
-                else if (id.empty()) id = a;
+                else positional.push_back(a);
             }
+        }
+        if (op == "replace" || op == "prune") {
+            if (!id.empty() && node.empty() && !positional.empty()) {
+                node = positional[0];
+            } else if (id.empty() && node.empty() && positional.size() >= 2) {
+                id = positional[0];
+                node = positional[1];
+            } else if (id.empty() && !positional.empty()) {
+                id = positional[0];
+            }
+        } else if (id.empty() && !positional.empty()) {
+            id = positional[0];
         }
 
         if (op == "template") return RunBtTemplateCommand(args, jsonOutput);
@@ -9460,6 +10640,7 @@ if (subcmd == "start" || subcmd == "run") {
             if (op == "validate") jReq["strict"] = strict;
             if (op == "start") {
                 jReq["paused"] = startPaused;
+                if (replace) jReq["replace"] = true;
                 if (!taskId.empty()) jReq["task"] = taskId;
                 jReq["origin"] = nlohmann::json::parse(BuildCallerOriginJson("hancho-cli-cli", ""), nullptr, false);
             }
@@ -9529,11 +10710,56 @@ if (subcmd == "start" || subcmd == "run") {
             jReq["node"] = node;
             jReq["bt"] = text;
             subcmd = "bt_update";
+        } else if (op == "append") {
+            if (id.empty()) return failWith("append requires --id <id>");
+            std::string text;
+            if (!loadBtText(text)) {
+                return failWith(file.empty() ? "append requires --file <path> or --bt <json>"
+                                             : ("cannot read file: " + file));
+            }
+            jReq["action"] = "bt_append";
+            jReq["id"] = id;
+            if (!node.empty()) jReq["node"] = node;
+            jReq["bt"] = text;
+            subcmd = "bt_append";
+        } else if (op == "insert") {
+            if (id.empty()) return failWith("insert requires --id <id>");
+            if (afterNode.empty()) return failWith("insert requires --after <node>");
+            std::string text;
+            if (!loadBtText(text)) {
+                return failWith(file.empty() ? "insert requires --file <path> or --bt <json>"
+                                             : ("cannot read file: " + file));
+            }
+            jReq["action"] = "bt_insert";
+            jReq["id"] = id;
+            jReq["after"] = afterNode;
+            jReq["bt"] = text;
+            subcmd = "bt_insert";
+        } else if (op == "replace") {
+            if (id.empty()) return failWith("replace requires --id <id>");
+            if (node.empty()) return failWith("replace requires --node <node> (or positional <node>)");
+            std::string text;
+            if (!loadBtText(text)) {
+                return failWith(file.empty() ? "replace requires --file <path> or --bt <json>"
+                                             : ("cannot read file: " + file));
+            }
+            jReq["action"] = "bt_replace";
+            jReq["id"] = id;
+            jReq["node"] = node;
+            jReq["bt"] = text;
+            subcmd = "bt_replace";
         } else if (op == "cancel") {
             if (id.empty()) return failWith("cancel requires --id <id>");
             jReq["action"] = "bt_cancel";
             jReq["id"] = id;
             subcmd = "bt_cancel";
+        } else if (op == "prune") {
+            if (id.empty()) return failWith("prune requires --id <id>");
+            if (node.empty()) return failWith("prune requires --node <node> (or positional <node>)");
+            jReq["action"] = "bt_prune";
+            jReq["id"] = id;
+            jReq["node"] = node;
+            subcmd = "bt_prune";
         } else if (op == "remove" || op == "rm") {
             if (id.empty()) return failWith("remove requires --id <id>");
             jReq["action"] = "bt_remove";
@@ -9545,9 +10771,32 @@ if (subcmd == "start" || subcmd == "run") {
             jReq["id"] = id;
             jReq["paused"] = paused;
             subcmd = "bt_pause";
+        } else if (op == "restart") {
+            std::string text;
+            if ((!file.empty() || !btRaw.empty()) && loadBtText(text)) {
+                jReq["action"] = "bt_start";
+                jReq["bt"] = text;
+                jReq["paused"] = startPaused;
+                jReq["replace"] = true;
+                if (!taskId.empty()) jReq["task"] = taskId;
+                jReq["origin"] = nlohmann::json::parse(BuildCallerOriginJson("hancho-cli-cli", ""), nullptr, false);
+                subcmd = "bt_start";
+            } else {
+                if (id.empty()) return failWith("restart requires --id <id> (or --file <path> / --bt <json>)");
+                jReq["action"] = "bt_restart";
+                jReq["id"] = id;
+                jReq["paused"] = startPaused;
+                subcmd = "bt_restart";
+            }
+        } else if (op == "wake") {
+            if (id.empty()) return failWith("wake requires --id <id>");
+            jReq["action"] = "bt_wake";
+            jReq["id"] = id;
+            if (!node.empty()) jReq["node"] = node;
+            subcmd = "bt_wake";
         } else {
             return failWith("unknown bt command: " + op +
-                            " (validate, template, start, register, get, tasks, list, wait, resume, retry, update, cancel, remove, pause)");
+                            " (validate, template, start, restart, wake, register, get, tasks, list, wait, resume, retry, update, cancel, remove, pause)");
         }
         reqJson << jReq.dump();
     }
@@ -9560,11 +10809,19 @@ if (subcmd == "start" || subcmd == "run") {
     else if (subcmd == "worker" || subcmd == "agent") {  // agent: name used up to v2.3.1
         std::string op = (args.size() >= 3 && args[2][0] != '-') ? args[2] : "status";
         size_t startIdx = (args.size() >= 3 && args[2][0] != '-') ? 3 : 2;
+        if (op == "help") {
+            PrintWorkerCommandHelp(subcmd);
+            return 0;
+        }
         // Local file write only: no process ID and no IPC.
         if (op == "install-template") return RunAgentInstallTemplate(args, startIdx, jsonOutput);
         if (op == "uninstall-template") return RunAgentUninstallTemplate(args, startIdx, jsonOutput);
         if (op == "probe") return RunWorkerProbeCommand(args, jsonOutput);
-    if (op == "health") return RunWorkerHealthCommand(args, jsonOutput);
+        if (op == "health") return RunWorkerHealthCommand(args, jsonOutput);
+        if (HasHelpFlag(args, startIdx)) {
+            PrintWorkerCommandHelp(subcmd);
+            return 0;
+        }
         int id = 0;
         int tail = 50;
         std::string typeFilter;
@@ -9652,13 +10909,48 @@ if (subcmd == "start" || subcmd == "run") {
             return 1;
         }
     }
+    else if (subcmd == "quit") {
+        if (HasHelpFlag(args, 2)) {
+            PrintQuitHelp();
+            return 0;
+        }
+        bool cancelJobs = false;
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--cancel-jobs") cancelJobs = true;
+            else {
+                std::string msg = "unknown option for quit: " + args[i] + " (use: hancho-cli quit [--cancel-jobs])";
+                if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"" << JsonEscape(msg) << "\"}\n";
+                else std::cerr << "Error: " << msg << "\n";
+                return 1;
+            }
+        }
+        std::string quitReq = std::string("{\"action\":\"quit\",\"cancel_jobs\":") + (cancelJobs ? "true" : "false") + "}";
+        std::string respJson;
+        std::string err;
+        bool sent = false;
+        bool timedOut = false;
+        const auto quitT0 = std::chrono::steady_clock::now();
+        if (!remoteHost.empty()) {
+            sent = remote::CallHost(remoteHost, quitReq, respJson, err);
+        } else {
+            sent = SendIpcRequest(quitReq, respJson, err, false, 0, &timedOut);
+        }
+        if (!sent) {
+            const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - quitT0).count();
+            if (jsonOutput) std::cout << BuildTransportError(err, elapsedMs, timedOut) << "\n";
+            else std::cerr << "Error: " << FormatTransportErrorText(err, elapsedMs, timedOut) << "\n";
+            return 1;
+        }
+        return PrintResponse("quit", respJson, jsonOutput, 0, false);
+    }
     else {
         if (jsonOutput) {
             std::cout << "{\"ok\":false,\"error\":\"Unknown command: " << JsonEscape(subcmd)
                       << "\",\"hint\":\"Run 'hancho-cli help --json' to list commands and setup instructions.\"}\n";
         } else {
-            std::cerr << "Unknown command: " << subcmd << "\n\n";
-            PrintCliUsage();
+            std::cerr << "Unknown command: " << subcmd << "\n"
+                      << "Run \"hancho-cli --help\" for available commands.\n";
         }
         return 1;
     }
@@ -9666,16 +10958,20 @@ if (subcmd == "start" || subcmd == "run") {
     std::string respJson;
     std::string err;
     bool sent = false;
+    bool timedOut = false;
+    const auto reqT0 = std::chrono::steady_clock::now();
     if (!remoteHost.empty()) {
         sent = remote::CallHost(remoteHost, reqJson.str(), respJson, err);
     } else {
-        sent = SendIpcRequest(reqJson.str(), respJson, err, true);
+        sent = SendIpcRequest(reqJson.str(), respJson, err, true, 0, &timedOut);
     }
     if (!sent) {
+        const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - reqT0).count();
         if (jsonOutput) {
-            std::cout << BuildTransportError(err) << "\n";
+            std::cout << BuildTransportError(err, elapsedMs, timedOut) << "\n";
         } else {
-            std::cerr << "Error: " << err << "\n";
+            std::cerr << "Error: " << FormatTransportErrorText(err, elapsedMs, timedOut) << "\n";
         }
         return 1;
     }

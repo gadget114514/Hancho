@@ -349,11 +349,16 @@ void BehaviorTree::Impl::CheckTimers(BehaviorTree& bt, BtNode& node, int64_t now
     // 091-6: a held leaf wakes when its engine may have recovered. All candidates restart
     // from the original one, so a node that had switched away returns to its first choice.
     if (node.waitingForEngine) {
-        if (nowMs >= node.engineWaitUntilMs) {
-            const bool stillDown = bt.health_ && bt.health_->IsDown(node.lastEngine, node.lastModel);
+        bool stillDown = bt.health_ && bt.health_->IsDown(node.lastEngine, node.lastModel);
+        if (!stillDown || nowMs >= node.engineWaitUntilMs) {
+            if (stillDown && TryRecoverDownEngine(bt, node, node.lastEngine, node.lastModel, nowMs)) {
+                stillDown = false;
+            }
             if (stillDown) {
-                const int64_t next = bt.health_->NextProbeAtMs(node.lastEngine, node.lastModel);
-                node.engineWaitUntilMs = next > nowMs ? next : (nowMs + 1000);
+                const int64_t next = std::max(bt.health_->NextProbeAtMs(node.lastEngine, node.lastModel),
+                                              bt.health_->RetryAtMs(node.lastEngine, node.lastModel));
+                const int64_t cap = nowMs + 2000;
+                node.engineWaitUntilMs = (next > nowMs) ? (next < cap ? next : cap) : (nowMs + 1000);
             } else {
                 node.waitingForEngine = false;
                 node.engineWaitUntilMs = 0;
@@ -366,8 +371,8 @@ void BehaviorTree::Impl::CheckTimers(BehaviorTree& bt, BtNode& node, int64_t now
                 }
                 bt.EmitEvent(nowMs, "engineRecovered", node.nodeKey, node.state,
                              "engine recovered: " + node.lastEngine + "/" + node.lastModel, node.runs);
+                anyFired = true;
             }
-            anyFired = true;
         }
         return;
     }
@@ -801,6 +806,160 @@ int64_t BehaviorTree::NextWakeMs() const {
         if (minWake == 0 || wallDeadline < minWake) minWake = wallDeadline;
     }
     return minWake;
+}
+
+namespace {
+
+bool HasWaitingForEngineNode(const BtNode& node) {
+    if (node.state == "running" && node.waitingForEngine) return true;
+    for (const auto& c : node.children) if (c && HasWaitingForEngineNode(*c)) return true;
+    if (node.condChild && HasWaitingForEngineNode(*node.condChild)) return true;
+    if (node.thenChild && HasWaitingForEngineNode(*node.thenChild)) return true;
+    if (node.elseChild && HasWaitingForEngineNode(*node.elseChild)) return true;
+    if (node.singleChild && HasWaitingForEngineNode(*node.singleChild)) return true;
+    if (node.untilChild && HasWaitingForEngineNode(*node.untilChild)) return true;
+    if (node.otherwiseChild && HasWaitingForEngineNode(*node.otherwiseChild)) return true;
+    for (const auto& h : node.catchHandlers) {
+        if (h.doNode && HasWaitingForEngineNode(*h.doNode)) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+void BehaviorTree::Impl::WakeEngineNodes(BehaviorTree& bt, BtNode& node, const std::string& engine,
+                                         const std::string& model, int64_t nowMs, int& wokenCount) {
+    if (node.state != "running") return;
+
+    if (node.waitingForEngine) {
+        const bool engineMatch = engine.empty() ||
+            (node.lastEngine == engine && (model.empty() || node.lastModel == model));
+        const bool stillDown = bt.health_ && bt.health_->IsDown(node.lastEngine, node.lastModel);
+        if (engineMatch && !stillDown) {
+            node.waitingForEngine = false;
+            node.engineWaitUntilMs = 0;
+            node.state = "idle";
+            node.detail.clear();
+            if (!node.engineCandidates.empty()) {
+                node.engineCandidateIndex = 0;
+                node.switchFailCounts.clear();
+                node.recentFailSignatures.clear();
+            }
+            bt.EmitEvent(nowMs, "engineRecovered", node.nodeKey, node.state,
+                         "engine recovered: " + node.lastEngine + "/" + node.lastModel, node.runs);
+            wokenCount++;
+        }
+        return;
+    }
+
+    for (const auto& c : node.children) if (c) WakeEngineNodes(bt, *c, engine, model, nowMs, wokenCount);
+    if (node.condChild) WakeEngineNodes(bt, *node.condChild, engine, model, nowMs, wokenCount);
+    if (node.thenChild) WakeEngineNodes(bt, *node.thenChild, engine, model, nowMs, wokenCount);
+    if (node.elseChild) WakeEngineNodes(bt, *node.elseChild, engine, model, nowMs, wokenCount);
+    if (node.singleChild) WakeEngineNodes(bt, *node.singleChild, engine, model, nowMs, wokenCount);
+    if (node.untilChild) WakeEngineNodes(bt, *node.untilChild, engine, model, nowMs, wokenCount);
+    if (node.otherwiseChild) WakeEngineNodes(bt, *node.otherwiseChild, engine, model, nowMs, wokenCount);
+    for (const auto& h : node.catchHandlers) {
+        if (h.doNode) WakeEngineNodes(bt, *h.doNode, engine, model, nowMs, wokenCount);
+    }
+}
+
+void BehaviorTree::Impl::WakeWaitingNodes(BehaviorTree& bt, BtNode& node, int64_t nowMs, int& wokenCount) {
+    if (node.state != "running") return;
+
+    if (node.waitingForEngine) {
+        if (bt.health_ && !node.lastEngine.empty() && bt.health_->IsDown(node.lastEngine, node.lastModel)) {
+            bt.health_->MarkHealthy(node.lastEngine, node.lastModel, "manual wake", nowMs);
+        }
+        node.waitingForEngine = false;
+        node.engineWaitUntilMs = 0;
+        node.state = "idle";
+        node.detail.clear();
+        if (!node.engineCandidates.empty()) {
+            node.engineCandidateIndex = 0;
+            node.switchFailCounts.clear();
+            node.recentFailSignatures.clear();
+        }
+        bt.EmitEvent(nowMs, "engineRecovered", node.nodeKey, node.state,
+                     "manual wake: " + node.lastEngine + "/" + node.lastModel, node.runs);
+        wokenCount++;
+        return;
+    }
+
+    if (node.type == "wait" && node.waitDeadlineMs > 0) {
+        node.waitDeadlineMs = 0;
+        node.state = "succeeded";
+        node.detail.clear();
+        bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, "woken", node.runs);
+        wokenCount++;
+        return;
+    }
+
+    if (node.type == "retry" && node.retryDeadlineMs > 0) {
+        node.retryDeadlineMs = 0;
+        bt.EmitEvent(nowMs, "nodeWoken", node.nodeKey, node.state, "manual wake", node.runs);
+        wokenCount++;
+    }
+
+    for (const auto& c : node.children) if (c) WakeWaitingNodes(bt, *c, nowMs, wokenCount);
+    if (node.condChild) WakeWaitingNodes(bt, *node.condChild, nowMs, wokenCount);
+    if (node.thenChild) WakeWaitingNodes(bt, *node.thenChild, nowMs, wokenCount);
+    if (node.elseChild) WakeWaitingNodes(bt, *node.elseChild, nowMs, wokenCount);
+    if (node.singleChild) WakeWaitingNodes(bt, *node.singleChild, nowMs, wokenCount);
+    if (node.untilChild) WakeWaitingNodes(bt, *node.untilChild, nowMs, wokenCount);
+    if (node.otherwiseChild) WakeWaitingNodes(bt, *node.otherwiseChild, nowMs, wokenCount);
+    for (const auto& h : node.catchHandlers) {
+        if (h.doNode) WakeWaitingNodes(bt, *h.doNode, nowMs, wokenCount);
+    }
+}
+
+bool BehaviorTree::HasWaitingForEngine() const {
+    if (!impl_ || !impl_->root) return false;
+    if (state_ != "running" && state_ != "waitingForLlm" && state_ != "waitingForUser") return false;
+    return HasWaitingForEngineNode(*impl_->root);
+}
+
+int BehaviorTree::OnEngineRecovered(const std::string& engine, const std::string& model, int64_t nowMs) {
+    if (!impl_ || !impl_->root) return 0;
+    if (state_ != "running" && state_ != "waitingForLlm" && state_ != "waitingForUser") return 0;
+    int woken = 0;
+    impl_->WakeEngineNodes(*this, *impl_->root, engine, model, nowMs, woken);
+    if (woken > 0) {
+        if (state_ == "waitingForLlm" || state_ == "waitingForUser") state_ = "running";
+        Tick(nowMs);
+    }
+    return woken;
+}
+
+bool BehaviorTree::Wake(const std::string& nodeKey, int64_t nowMs, int& outWoken, std::string& err) {
+    err.clear();
+    outWoken = 0;
+    if (!impl_ || !impl_->root) {
+        err = "behavior tree is not loaded";
+        return false;
+    }
+    if (state_ == "succeeded" || state_ == "failed" || state_ == "cancelled") {
+        err = "cannot wake a finished behavior tree";
+        return false;
+    }
+    if (state_ == "paused") {
+        err = "cannot wake a paused behavior tree";
+        return false;
+    }
+    BtNode* target = impl_->root.get();
+    if (!nodeKey.empty()) {
+        target = impl_->FindNode(nodeKey, id_);
+        if (!target) {
+            err = "node not found: " + nodeKey;
+            return false;
+        }
+    }
+    impl_->WakeWaitingNodes(*this, *target, nowMs, outWoken);
+    if (outWoken > 0) {
+        if (state_ == "waitingForLlm" || state_ == "waitingForUser") state_ = "running";
+        Tick(nowMs);
+    }
+    return true;
 }
 
 void BehaviorTree::Cancel(int64_t nowMs) {

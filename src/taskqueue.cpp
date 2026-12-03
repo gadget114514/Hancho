@@ -4313,7 +4313,9 @@ bool TaskQueueManager::TryEngineSwitchLocked(TaskQueueJob& job, const std::strin
     for (size_t i = currentIndex + 1; i < usable.size(); ++i) {
         const auto& candidate = usable[i];
         if (candidate.engine == engine && candidate.model == model) continue;
-        if (engine_health::IsDown(health, candidate.engine, candidate.model)) continue;
+        if (engine_health::IsDown(health, candidate.engine, candidate.model)) {
+            continue;
+        }
         const std::string oldEngine = engine;
         const std::string oldModel = model;
         ReplaceTextAll(job.command, oldEngine, candidate.engine);
@@ -8114,11 +8116,42 @@ namespace pc {
 
 void TaskQueueManager::ProcessSchedulerTick() {
     PollRemoteJobs();
+
+    // Probe any due down engines OUTSIDE mutex_ so IPC and dashboard never freeze
+    // for up to probeTimeoutSec (60s) during synchronous health probes.
+    bool runDueProbes = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!pm_) return;
+        const int64_t now = static_cast<int64_t>(GetNowTickMs());
+        if (now - lastHealthCheckTickMs_ >= 1000) {
+            lastHealthCheckTickMs_ = now;
+            runDueProbes = true;
+        }
+    }
+    if (!runDueProbes) {
+        engine_health::Store health;
+        std::string healthErr;
+        if (engine_health::Load(engine_health::DefaultPath(), health, healthErr)) {
+            const int64_t nowEpoch = engine_health::NowEpochMs();
+            for (const auto& kv : health.entries) {
+                if (engine_health::ProbeDue(kv.second, nowEpoch)) {
+                    runDueProbes = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (runDueProbes) {
+        engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                          engine_health::NowEpochMs(),
+                                          engine_health::LoadSettings());
+    }
+
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!pm_) return;
         int64_t now = static_cast<int64_t>(GetNowTickMs());
-        RefreshEngineHealthLocked(now);
 
         // 091-6: held jobs keep their pending state and show why they are waiting. If the job
         // can be switched to the next approved worker-list candidate, it is rewritten in place.
@@ -8203,7 +8236,11 @@ void TaskQueueManager::ProcessSchedulerTick() {
             (void)name;
             for (auto& j : tq.jobs) {
                 if (j.state != "pending") continue;
+                const bool wasHeld = !j.holdReason.empty();
                 j.holdReason = JobHoldReasonLocked(j, now);
+                if (wasHeld && j.holdReason.empty()) {
+                    healthChanged = true;
+                }
                 if (!j.holdReason.empty()) {
                     std::string eng, mod;
                     if (JobEngineModel(j, eng, mod)) {
@@ -11376,7 +11413,7 @@ std::string TaskQueueManager::CardAdd(const std::string& taskId, const std::stri
                                       const std::string& title, const std::string& body,
                                       const std::vector<std::string>& after, const std::string& tmpl,
                                       const std::string& paramsJson, const std::string& originJson,
-                                      std::string& outError) {
+                                      std::string& outError, bool afterAutoRun) {
     outError.clear();
     if (!ValidateTaskActive(taskId, outError)) return BuildError(outError);
     if (!DirectionStore::ValidateCardNumber(number, outError)) return BuildError(outError);
@@ -11445,6 +11482,7 @@ std::string TaskQueueManager::CardAdd(const std::string& taskId, const std::stri
         {"closed", nullptr},
         {"removedJobs", nlohmann::json::array()},
         {"after", afterArr},
+        {"afterAutoRun", afterAutoRun},
         {"card", {
             {"number", number},
             {"title", title},
@@ -11642,7 +11680,8 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
                                        bool hasAfter, const std::vector<std::string>& after,
                                        bool hasTemplate, const std::string& tmpl,
                                        bool hasParams, const std::string& paramsJson,
-                                       const std::string& session, std::string& outError) {
+                                       const std::string& session, std::string& outError,
+                                       bool hasAfterAutoRun, bool afterAutoRun) {
     outError.clear();
     if (!ValidateTaskActive(taskId, outError)) return BuildError(outError);
     if (number.empty()) {
@@ -11713,6 +11752,9 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
         for (const auto& dep : dedupAfter) afterArr.push_back(dep);
         record["after"] = afterArr;
     }
+    if (hasAfterAutoRun) {
+        record["afterAutoRun"] = afterAutoRun;
+    }
 
     nlohmann::json card = record["card"];
     if (hasTitle) {
@@ -11773,6 +11815,61 @@ std::string TaskQueueManager::CardRemove(const std::string& taskId, const std::s
         {"taskId", taskId},
         {"number", number}
     }.dump();
+}
+
+std::vector<std::string> TaskQueueManager::GetAutoRunReadyCards(const std::string& taskId) {
+    std::vector<std::string> ready;
+    if (taskId.empty()) return ready;
+    std::lock_guard<std::mutex> lock(mutex_);
+    nlohmann::json taskRec;
+    if (!taskStore_.Get(taskId, taskRec)) return ready;
+    if (!taskRec["closed"].is_null()) return ready;
+
+    std::vector<nlohmann::json> cardRecs;
+    std::unordered_map<std::string, std::string> numberToDirId;
+    for (const auto& rec : directionStore_.All()) {
+        if (rec.value("taskId", std::string()) != taskId) continue;
+        if (!rec.contains("card") || !rec["card"].is_object()) continue;
+        const std::string num = rec["card"].value("number", std::string());
+        const nlohmann::json head = FollowCardHeadLocked(directionStore_, rec);
+        const std::string headId = head.value("id", std::string());
+        if (!num.empty() && !headId.empty()) numberToDirId[num] = headId;
+        if (!rec.value("supersededBy", std::string()).empty()) continue;
+        cardRecs.push_back(rec);
+    }
+    std::sort(cardRecs.begin(), cardRecs.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+        return CompareCardNumberNatural(
+            a["card"].value("number", std::string()),
+            b["card"].value("number", std::string()));
+    });
+
+    for (const auto& rec : cardRecs) {
+        if (rec.value("kind", std::string()) != "card") continue;
+        if (rec.contains("closed") && !rec["closed"].is_null()) continue;
+        if (!rec.value("btId", std::string()).empty()) continue;
+        if (!rec.value("afterAutoRun", true)) continue;
+        if (!rec.contains("after") || !rec["after"].is_array() || rec["after"].empty()) continue;
+
+        const std::string dirId = rec.value("id", std::string());
+        const nlohmann::json status = DirectionStateLocked(dirId);
+        if (status.value("state", std::string("planned")) != "planned") continue;
+
+        bool allSatisfied = true;
+        for (const auto& dep : rec["after"]) {
+            if (!dep.is_string()) { allSatisfied = false; break; }
+            auto it = numberToDirId.find(dep.get<std::string>());
+            if (it == numberToDirId.end()) { allSatisfied = false; break; }
+            const nlohmann::json depStatus = DirectionStateLocked(it->second);
+            if (!IsDirectionSatisfiedForCardDep(depStatus)) {
+                allSatisfied = false;
+                break;
+            }
+        }
+        if (allSatisfied) {
+            ready.push_back(rec["card"].value("number", std::string()));
+        }
+    }
+    return ready;
 }
 
 std::string TaskQueueManager::CardRedo(const std::string& taskId, const std::string& idOrNumber,

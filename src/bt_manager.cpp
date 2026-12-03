@@ -240,6 +240,53 @@ BtProbeResult BtManager::Probe(const std::string& engine, const std::string& mod
     return result;
 }
 
+BtProbeResult BtManager::ProbeUncached(const std::string& engine, const std::string& model,
+                                       int timeoutSec) {
+    engine_health::ScopedProbeGuard guard(engine, model);
+    if (!guard.Acquired()) {
+        BtProbeResult result;
+        result.ok = false;
+        result.failureClass = "probe_in_flight";
+        result.detail = "health probe already in flight";
+        return result;
+    }
+    // Re-check engine-health.json after acquiring the in-flight guard: another thread
+    // (or our own pre-lock RunDueHealthProbes pass) may have just finished probing.
+    {
+        engine_health::Store store;
+        std::string err;
+        if (engine_health::Load(engine_health::DefaultPath(), store, err)) {
+            const engine_health::Entry* e = engine_health::Find(store, engine, model);
+            if (!e || e->status != "down") {
+                BtProbeResult result;
+                result.ok = true;
+                result.detail = "engine already healthy";
+                return result;
+            }
+            if (!engine_health::ProbeDue(*e, engine_health::NowEpochMs())) {
+                BtProbeResult result;
+                result.ok = false;
+                result.failureClass = "probe_not_due";
+                result.detail = "health probe already ran";
+                return result;
+            }
+        }
+    }
+    ProbeOptions opts;
+    opts.timeoutSec = timeoutSec > 0 ? timeoutSec : engine_health::LoadSettings().probeTimeoutSec;
+    opts.noCache = true;
+    opts.ttlSuccessSec = 0;
+    opts.ttlFailureSec = 0;
+    ProbeOutcome out = ProbeEngine(engines_, engine, model, opts);
+    BtProbeResult result;
+    result.ok = out.ok;
+    result.elapsedMs = out.elapsedMs;
+    result.failureClass = out.failureClass;
+    result.detail = out.detail;
+    result.cached = out.cached;
+    return result;
+}
+
 bool BtManager::IsDown(const std::string& engine, const std::string& model) const {
     engine_health::Store store;
     std::string err;
@@ -257,6 +304,14 @@ void BtManager::MarkDown(const std::string& engine, const std::string& model,
 void BtManager::MarkHealthy(const std::string& engine, const std::string& model,
                             const std::string& reason, int64_t nowMs) {
     engine_health::MarkHealthy(engine_health::DefaultPath(), engine, model, reason, nowMs);
+    timerCv_.notify_all();
+}
+
+void BtManager::RecordFailedProbe(const std::string& engine, const std::string& model,
+                                  const std::string& failureClass, const std::string& detail,
+                                  int64_t nowMs) {
+    engine_health::RecordFailedProbe(engine_health::DefaultPath(), engine, model, failureClass,
+                                     detail, nowMs, engine_health::LoadSettings());
 }
 
 int64_t BtManager::NextProbeAtMs(const std::string& engine, const std::string& model) const {
@@ -265,6 +320,14 @@ int64_t BtManager::NextProbeAtMs(const std::string& engine, const std::string& m
     if (!engine_health::Load(engine_health::DefaultPath(), store, err)) return 0;
     const engine_health::Entry* e = engine_health::Find(store, engine, model);
     return e ? e->nextProbeAtMs : 0;
+}
+
+int64_t BtManager::RetryAtMs(const std::string& engine, const std::string& model) const {
+    engine_health::Store store;
+    std::string err;
+    if (!engine_health::Load(engine_health::DefaultPath(), store, err)) return 0;
+    const engine_health::Entry* e = engine_health::Find(store, engine, model);
+    return e ? e->retryAtMs : 0;
 }
 
 bool BtManager::IsDownWorthy(const std::string& failureClass) const {
@@ -504,6 +567,10 @@ void BtManager::PersistEntryLocked(TreeEntry& entry) {
                 !entry.tree->DirectionId().empty()) {
                 tqm_.UnwatchDirectionClient(entry.tree->DirectionId());
             }
+            if (ev.type == "btSucceeded" && !entry.tree->TaskId().empty()) {
+                pendingAutoRunTasks_.insert(entry.tree->TaskId());
+                timerCv_.notify_all();
+            }
             if (!entry.tree->TaskId().empty() && ev.type == "engineSwitched") {
                 tqm_.TaskLog(entry.tree->TaskId(), "engine_switched", "", entry.tree->Id(),
                              ev.detail, "");
@@ -628,6 +695,11 @@ void BtManager::OnTaskQueueJobFinished(const TaskQueueJob& job, const std::strin
         extractedPtr = &extracted;
     }
 
+    // Run any due health probes outside mutex_ so DeliverJobOutcomeLocked never blocks IPC.
+    engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                      engine_health::NowEpochMs(),
+                                      engine_health::LoadSettings());
+
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = trees_.find(job.bt.id);
     if (it == trees_.end() || !it->second || !it->second->tree) return;
@@ -679,6 +751,9 @@ bool BtManager::OnTaskQueueBtRetry(const TaskQueueBtRef& ref, bool resetCounters
         outError = "invalid behavior tree reference";
         return false;
     }
+    engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                      engine_health::NowEpochMs(),
+                                      engine_health::LoadSettings());
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = trees_.find(ref.id);
     if (it == trees_.end() || !it->second || !it->second->tree) {
@@ -752,8 +827,35 @@ void BtManager::LoadPersistedTrees() {
     }
 }
 
+void BtManager::TriggerAutoRun(const std::string& taskId) {
+    if (taskId.empty()) return;
+    const std::vector<std::string> readyCards = tqm_.GetAutoRunReadyCards(taskId);
+    for (const std::string& cardNum : readyCards) {
+        CardRun(taskId, cardNum, false, 0, false, "");
+    }
+}
+
 void BtManager::TimerLoop() {
     while (!stopped_.load()) {
+        bool hasTrees = false;
+        std::set<std::string> autoRunTasks;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            hasTrees = !trees_.empty();
+            autoRunTasks.swap(pendingAutoRunTasks_);
+        }
+        for (const std::string& taskId : autoRunTasks) {
+            if (stopped_.load()) break;
+            TriggerAutoRun(taskId);
+        }
+        if (hasTrees) {
+            // Probe any due down engines OUTSIDE mutex_ so BT IPC and dashboard
+            // never freeze for up to probeTimeoutSec (60s).
+            engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                              engine_health::NowEpochMs(),
+                                              engine_health::LoadSettings());
+            if (stopped_.load()) break;
+        }
         int64_t sleepMs = 500;
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -763,6 +865,18 @@ void BtManager::TimerLoop() {
                 (void)id;
                 if (!entry || !entry->tree) continue;
                 int64_t w = entry->tree->NextWakeMs();
+                const bool waitingEng = entry->tree->HasWaitingForEngine();
+                if (waitingEng) {
+                    activeLaunchingQueueName_ = entry->tree->TaskQueueName();
+                    const int woken = entry->tree->OnEngineRecovered("", "", nowMs);
+                    activeLaunchingQueueName_.clear();
+                    if (woken > 0) {
+                        PersistEntryLocked(*entry);
+                        w = entry->tree->NextWakeMs();
+                    } else if (w == 0 || w > nowMs + 2000) {
+                        w = nowMs + 2000;
+                    }
+                }
                 if (w > 0 && w <= nowMs) {
                     activeLaunchingQueueName_ = entry->tree->TaskQueueName();
                     entry->tree->OnTimer(nowMs);

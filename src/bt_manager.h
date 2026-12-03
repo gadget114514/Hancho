@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,6 +58,8 @@ public:
     // IBtProber
     BtProbeResult Probe(const std::string& engine, const std::string& model,
                          int timeoutSec) override;
+    BtProbeResult ProbeUncached(const std::string& engine, const std::string& model,
+                                int timeoutSec) override;
 
     // IBtEngineHealth (091-6)
     bool IsDown(const std::string& engine, const std::string& model) const override;
@@ -65,7 +68,11 @@ public:
                   int64_t nowMs) override;
     void MarkHealthy(const std::string& engine, const std::string& model,
                      const std::string& reason, int64_t nowMs) override;
+    void RecordFailedProbe(const std::string& engine, const std::string& model,
+                           const std::string& failureClass, const std::string& detail,
+                           int64_t nowMs) override;
     int64_t NextProbeAtMs(const std::string& engine, const std::string& model) const override;
+    int64_t RetryAtMs(const std::string& engine, const std::string& model) const override;
     bool IsDownWorthy(const std::string& failureClass) const override;
     std::vector<std::pair<std::string, std::string>> Candidates(
         const std::string& list) const override;
@@ -82,7 +89,11 @@ public:
     // JSON API (stage 2 & stage 3)
     // strict=true promotes 091-4 lint warnings to errors.
     std::string Validate(const std::string& json, bool strict = false);
-    std::string Start(const std::string& json, bool paused = false, bool triage = true);
+    std::string Start(const std::string& json, bool paused = false, bool triage = true,
+                      bool replace = false);
+    std::string Restart(const std::string& id, bool paused = false);
+    std::string Wake(const std::string& id, const std::string& node = "");
+    int WakeForEngine(const std::string& engine, const std::string& model);
     // Registers a standalone BT as a planned direction under an existing open task.
     // No tree execution and no jobs are created; a later Start reuses the direction.
     std::string Register(const std::string& json, const std::string& taskId, bool triage = true);
@@ -102,6 +113,17 @@ public:
                        const std::string& jsonText);
     std::string Update(const std::string& id,
                        const std::string& jsonText);
+    std::string Append(const std::string& id,
+                       const std::string& parentNode,
+                       const std::string& nodeJsonText);
+    std::string InsertAfter(const std::string& id,
+                            const std::string& afterNode,
+                            const std::string& nodeJsonText);
+    std::string ReplaceNode(const std::string& id,
+                            const std::string& node,
+                            const std::string& nodeJsonText);
+    std::string Prune(const std::string& id,
+                      const std::string& node);
     std::string Cancel(const std::string& id);
     // Stops the tree, then drops it from the manager and deletes its state/events files so
     // its virtual rows (task group and planned leaves) disappear for good.
@@ -113,6 +135,7 @@ public:
                         int maxConcurrent,
                         bool force,
                         const std::string& originJson = "");
+    void TriggerAutoRun(const std::string& taskId);
 
     static int64_t NowEpochMs();
     static std::wstring GetBtDirectoryWide();
@@ -145,6 +168,7 @@ private:
                                  const AgentExtractedResult* preExtracted);
     void PersistEntryLocked(TreeEntry& entry);
     void SaveStateFileLocked(const TreeEntry& entry);
+    std::string StartLocked(const std::string& jsonTextIn, bool paused, bool triage, bool replace);
     std::string LookupQueueNameForBtLocked(const std::string& btId) const;
     std::string LookupTaskIdForBtLocked(const std::string& btId) const;
     std::string LookupDirectionIdForBtLocked(const std::string& btId) const;
@@ -160,6 +184,7 @@ private:
     std::condition_variable waitCv_;
     std::condition_variable timerCv_;
     std::map<std::string, std::unique_ptr<TreeEntry>> trees_;
+    std::set<std::string> pendingAutoRunTasks_;
     std::string activeLaunchingQueueName_;
 
     std::atomic<bool> stopped_{false};

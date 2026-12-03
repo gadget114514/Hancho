@@ -49,7 +49,7 @@ AutoStartMode ResolveAutoStartMode(bool noAutoStartFlag, const char* envValue) {
 // How long a client waits for a starting core's pipe. A core restoring many jobs can
 // take well over the old 4 seconds, and giving up early made every caller spawn yet
 // another `Hancho.exe gui`, which piled up processes until the machine hung.
-static const int kCoreStartWaitMs = 30000;
+static const int kCoreStartWaitMs = 120000;
 // After an auto-start fails, further auto-starts are refused for this long so that
 // callers that retry (MCP clients, hooks, scripts) cannot turn it into a spawn storm.
 static const ULONGLONG kAutoStartCooldownMs = 60000;
@@ -279,7 +279,9 @@ static void LaunchHeadlessOutsideCallerTree() {
 }
 
 // Connects to the core, starting it at most once across all concurrent callers.
-static bool ConnectOrAutoStart(HANDLE& hPipe, std::string& outError, DWORD openFlags) {
+static bool ConnectOrAutoStart(HANDLE& hPipe, std::string& outError, DWORD openFlags,
+                               bool& outAutoStarted) {
+    outAutoStarted = false;
     // A core that already holds the instance mutex is still starting: wait for its
     // pipe and never launch a second one.
     if (IsHanchoRunningForDataDirWide()) {
@@ -324,6 +326,7 @@ static bool ConnectOrAutoStart(HANDLE& hPipe, std::string& outError, DWORD openF
         } else if (IsHanchoRunningForDataDirWide()) {
             connected = WaitForPipe(hPipe, kCoreStartWaitMs, openFlags);
         } else {
+            outAutoStarted = true;
             if (mode == AutoStartMode::Headless) {
                 LaunchHeadlessOutsideCallerTree();
             } else {
@@ -457,21 +460,13 @@ void IpcLogClear() {
     g_ipcLog.clear();
 }
 
-bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::string& outError,
-                    bool autoStartGui, int timeoutMs, bool* outTimedOut) {
+static bool SendIpcRequestOnPipe(HANDLE hPipe, const std::string& reqJson,
+                                 std::string& outRespJson, std::string& outError,
+                                 int timeoutMs, size_t& outWireSent, size_t& outWireRecv,
+                                 bool* outTimedOut) {
+    outWireSent = 0;
+    outWireRecv = 0;
     if (outTimedOut) *outTimedOut = false;
-    IpcLogGuard logGuard(reqJson, outRespJson);
-    // Bounded calls open the pipe in overlapped mode so the answer is awaited on
-    // an event instead of polling PeekNamedPipe with Sleep(10).
-    const DWORD openFlags = (timeoutMs > 0) ? FILE_FLAG_OVERLAPPED : 0;
-    HANDLE hPipe = INVALID_HANDLE_VALUE;
-    if (!TryConnectPipe(hPipe, openFlags)) {
-        if (!autoStartGui) {
-            outError = "Hancho GUI daemon is not running.";
-            return false;
-        }
-        if (!ConnectOrAutoStart(hPipe, outError, openFlags)) return false;
-    }
 
     OVERLAPPED writeOv = {};
     writeOv.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -504,7 +499,7 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
     }
 
     g_ipcTrafficBytes += wireReq.size();
-    logGuard.wireSent = wireReq.size();
+    outWireSent = wireReq.size();
 
     OVERLAPPED readOv = {};
     readOv.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -565,8 +560,7 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
     CloseHandle(readOv.hEvent);
     CloseHandle(hPipe);
     g_ipcTrafficBytes += outRespJson.size();
-    logGuard.wireRecv = outRespJson.size();
-    AppendIpcTrafficLog(reqJson, wireReq.size(), outRespJson.size());
+    outWireRecv = outRespJson.size();
 
     if (outRespJson.empty()) {
         outError = "Named Pipe read returned empty response (GetLastError=" + std::to_string(GetLastError()) + ")";
@@ -576,8 +570,134 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
         outError = "IPC response could not be decoded.";
         return false;
     }
-    logGuard.ok = true;
     return true;
+}
+
+static bool IsCoreStartingResponse(const std::string& respJson) {
+    return JsonGetString(respJson, "status", "") == "starting";
+}
+
+// Polls ping until the core leaves the "starting" phase, exits, or deadline is reached.
+static bool WaitForCoreReady(ULONGLONG deadline, std::string& lastPhase,
+                             std::string& outError, bool* outTimedOut) {
+    while (true) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            outError = "Hancho core is still starting";
+            if (!lastPhase.empty()) outError += " (phase: " + lastPhase + ")";
+            outError += ".";
+            if (outTimedOut) *outTimedOut = true;
+            return false;
+        }
+        const ULONGLONG remaining = deadline - now;
+        Sleep(static_cast<DWORD>(remaining < 100 ? remaining : 100));
+
+        const ULONGLONG probeNow = GetTickCount64();
+        if (probeNow >= deadline) continue;
+        const ULONGLONG probeRem = deadline - probeNow;
+        const int probeTimeoutMs = static_cast<int>(probeRem < 1500 ? probeRem : 1500);
+
+        HANDLE hProbe = INVALID_HANDLE_VALUE;
+        if (!TryConnectPipe(hProbe, FILE_FLAG_OVERLAPPED)) {
+            if (!IsHanchoRunningForDataDirWide()) {
+                outError = "Hancho core exited while starting.";
+                return false;
+            }
+            continue;
+        }
+        std::string probeResp, probeErr;
+        size_t sent = 0, recv = 0;
+        bool probeTimedOut = false;
+        if (!SendIpcRequestOnPipe(hProbe, "{\"action\":\"ping\"}", probeResp, probeErr,
+                                  probeTimeoutMs, sent, recv, &probeTimedOut)) {
+            if (!IsHanchoRunningForDataDirWide()) {
+                outError = "Hancho core exited while starting.";
+                return false;
+            }
+            continue;
+        }
+        if (IsCoreStartingResponse(probeResp)) {
+            const std::string phase = JsonGetString(probeResp, "phase", "");
+            if (!phase.empty()) lastPhase = phase;
+            continue;
+        }
+        return true;
+    }
+}
+
+bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::string& outError,
+                    bool autoStartGui, int timeoutMs, bool* outTimedOut) {
+    if (outTimedOut) *outTimedOut = false;
+    IpcLogGuard logGuard(reqJson, outRespJson);
+    const bool isPing = (IpcActionNameOf(reqJson) == "ping");
+    // Bounded calls open the pipe in overlapped mode so the answer is awaited on
+    // an event instead of polling PeekNamedPipe with Sleep(10).
+    const DWORD openFlags = (timeoutMs > 0) ? FILE_FLAG_OVERLAPPED : 0;
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    bool didAutoStart = false;
+    if (!TryConnectPipe(hPipe, openFlags)) {
+        if (!autoStartGui) {
+            outError = "Hancho GUI daemon is not running.";
+            return false;
+        }
+        if (!ConnectOrAutoStart(hPipe, outError, openFlags, didAutoStart)) return false;
+    }
+
+    const ULONGLONG waitBudgetMs = (timeoutMs > 0)
+        ? static_cast<ULONGLONG>(timeoutMs)
+        : static_cast<ULONGLONG>(kCoreStartWaitMs);
+    const ULONGLONG deadline = GetTickCount64() + waitBudgetMs;
+
+    while (true) {
+        int callTimeoutMs = timeoutMs;
+        if (timeoutMs > 0) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                CloseHandle(hPipe);
+                outRespJson.clear();
+                outError = "The core did not answer within " + std::to_string(timeoutMs) + " ms.";
+                if (outTimedOut) *outTimedOut = true;
+                return false;
+            }
+            const ULONGLONG rem = deadline - now;
+            callTimeoutMs = static_cast<int>(rem > 0 ? rem : 1);
+        }
+
+        size_t wireSent = 0, wireRecv = 0;
+        if (!SendIpcRequestOnPipe(hPipe, reqJson, outRespJson, outError,
+                                  callTimeoutMs, wireSent, wireRecv, outTimedOut)) {
+            return false;
+        }
+        hPipe = INVALID_HANDLE_VALUE;
+        logGuard.wireSent = wireSent;
+        logGuard.wireRecv = wireRecv;
+
+        // Keep CLI / MCP / GUI non-ping requests waiting cleanly while the core loads
+        // TaskQueueManager / BtManager; ping callers receive the starting status directly.
+        if (!isPing && IsCoreStartingResponse(outRespJson)) {
+            std::string lastPhase = JsonGetString(outRespJson, "phase", "");
+            outRespJson.clear();
+            if (!WaitForCoreReady(deadline, lastPhase, outError, outTimedOut)) {
+                if (didAutoStart) MarkAutoStartFailed();
+                return false;
+            }
+            const ULONGLONG now = GetTickCount64();
+            const int reconnBudget = (now < deadline)
+                ? static_cast<int>((deadline - now) < 5000 ? (deadline - now) : 5000)
+                : 0;
+            if (reconnBudget <= 0 || !WaitForPipe(hPipe, reconnBudget, openFlags)) {
+                if (didAutoStart) MarkAutoStartFailed();
+                outError = "Failed to reconnect to Hancho Named Pipe after core startup.";
+                if (reconnBudget <= 0 && outTimedOut) *outTimedOut = true;
+                return false;
+            }
+            continue;
+        }
+
+        AppendIpcTrafficLog(reqJson, wireSent, wireRecv);
+        logGuard.ok = true;
+        return true;
+    }
 }
 
 } // namespace pc

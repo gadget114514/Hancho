@@ -373,6 +373,8 @@ void BehaviorTree::Impl::ResetSubtreeForRun(BehaviorTree& bt, BtNode& node, bool
     node.escalateDeadlineMs = 0;
     node.fallbackDeadlineMs = 0;
     node.fallbackLaunched = false;
+    node.waitingForEngine = false;
+    node.engineWaitUntilMs = 0;
     node.ifBranch = 0;
     node.repeatWaitingUntil = false;
     // Stale decision / diagnostic state must not survive a retry: an answered escalate gate
@@ -457,6 +459,8 @@ void BehaviorTree::Impl::CancelSubtreeJobs(BehaviorTree& bt, BtNode& node, bool 
     node.retryDeadlineMs = 0;
     node.escalateDeadlineMs = 0;
     node.fallbackDeadlineMs = 0;
+    node.waitingForEngine = false;
+    node.engineWaitUntilMs = 0;
 
     if (markSkipped && node.state == "running") {
         node.state = "skipped";

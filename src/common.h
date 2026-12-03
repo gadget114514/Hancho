@@ -210,9 +210,17 @@ bool IpcDecodeResponse(const std::string& wire, std::string& outJson);
 // CLI or dashboard launched without an explicit --data-dir can join the same instance.
 void RegisterActiveCore();
 void UnregisterActiveCore();
+// Reads the live PID recorded in active-cores/core-<tag>.json for the effective data directory.
+// Returns 0 if missing, malformed, or the recorded process is no longer alive.
+DWORD ReadActiveCorePidForDataDir();
 // Returns true when a single live core's data dir was adopted. With several live cores a
 // warning is returned and the caller must pass --data-dir explicitly.
 bool AdoptActiveCoreDataDir(std::string& outWarning);
+
+// Formats a data directory path as a safely quoted `--data-dir "<dir>"` CLI argument,
+// handling trailing backslashes (e.g. drive roots like D:\ -> D:\.) so the closing quote
+// is never escaped on Windows.
+std::wstring FormatDataDirCliArgWide(const std::wstring& dir);
 
 // Dashboard window title. It always carries the effective data directory, including
 // the default one, so a title alone identifies the instance. Matching is tolerant of

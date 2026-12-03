@@ -1930,6 +1930,8 @@ int main() {
         public:
             std::set<std::string> down;
             int64_t nextProbeAt = 0;
+            int64_t retryAt = 0;
+            int failedProbes = 0;
             bool IsDown(const std::string& engine, const std::string& model) const override {
                 return down.count(engine + "/" + model) != 0;
             }
@@ -1941,8 +1943,16 @@ int main() {
                              const std::string&, int64_t) override {
                 down.erase(engine + "/" + model);
             }
+            void RecordFailedProbe(const std::string&, const std::string&,
+                                   const std::string&, const std::string&, int64_t nowMs) override {
+                failedProbes++;
+                nextProbeAt = nowMs + 5000;
+            }
             int64_t NextProbeAtMs(const std::string&, const std::string&) const override {
                 return nextProbeAt;
+            }
+            int64_t RetryAtMs(const std::string&, const std::string&) const override {
+                return retryAt;
             }
             bool IsDownWorthy(const std::string& cls) const override {
                 return cls == "startup_hang" || cls == "probe_failed";
@@ -2074,6 +2084,106 @@ int main() {
                             "exit", R"({"class":"exit_nonzero","summary":"exit 1"})");
             Check(r.startedWorkers.size() == 1 && t.State() == "failed",
                   "up-fail: a non-switchable failure on a healthy engine still fails the node");
+        }
+
+        // Immediate due probe on assignment: when an engine is marked down but
+        // nextProbeAt <= now && retryAt <= now, probe immediately instead of deferring
+        // and mark healthy if it succeeds.
+        {
+            class DueProber : public IBtProber {
+            public:
+                bool ok = true;
+                int calls = 0;
+                BtProbeResult Probe(const std::string&, const std::string&, int) override {
+                    calls++;
+                    BtProbeResult r;
+                    r.ok = ok;
+                    if (!ok) { r.failureClass = "probe_failed"; r.detail = "still down"; }
+                    return r;
+                }
+            };
+
+            // (a) Single down engine with nextProbeAt<=now && retryAt<=now recovers immediately.
+            FakeHealth hOk;
+            hOk.down.insert("opencode/m1");
+            hOk.nextProbeAt = 1000;
+            hOk.retryAt = 900;
+            DueProber pOk;
+            pOk.ok = true;
+            FakeJobRunner rOk;
+            BehaviorTree tOk;
+            Check(tOk.LoadDefinition(singleEngine, &catalogAll, err), "due-probe ok: load BT: " + err);
+            tOk.SetJobRunner(&rOk);
+            tOk.SetEngineHealth(&hOk);
+            tOk.SetProber(&pOk);
+            tOk.Start(1000);
+            Check(pOk.calls == 1, "due-probe ok: probed immediately on assignment");
+            Check(!hOk.IsDown("opencode", "m1"), "due-probe ok: marked healthy after probe succeeded");
+            Check(rOk.startedWorkers.size() == 1 && rOk.startedWorkers[0].engine == "opencode",
+                  "due-probe ok: worker started immediately instead of deferring");
+            Check(tOk.ToStateJson().find("\"waitingForEngine\":true") == std::string::npos,
+                  "due-probe ok: node was not held");
+
+            // (b) Down engine with nextProbeAt<=now but retryAt>now is NOT probed and stays held.
+            FakeHealth hRetry;
+            hRetry.down.insert("opencode/m1");
+            hRetry.nextProbeAt = 900;
+            hRetry.retryAt = 5000;
+            DueProber pRetry;
+            pRetry.ok = true;
+            FakeJobRunner rRetry;
+            BehaviorTree tRetry;
+            Check(tRetry.LoadDefinition(singleEngine, &catalogAll, err), "due-probe retryAt: load BT: " + err);
+            tRetry.SetJobRunner(&rRetry);
+            tRetry.SetEngineHealth(&hRetry);
+            tRetry.SetProber(&pRetry);
+            tRetry.Start(1000);
+            Check(pRetry.calls == 0, "due-probe retryAt: does not probe before retryAt");
+            Check(hRetry.IsDown("opencode", "m1"), "due-probe retryAt: engine remains down");
+            Check(rRetry.startedWorkers.empty() &&
+                  tRetry.ToStateJson().find("waitingForEngine") != std::string::npos,
+                  "due-probe retryAt: worker is held");
+
+            // (c) Failed immediate probe records failure and holds the worker.
+            FakeHealth hFail;
+            hFail.down.insert("opencode/m1");
+            hFail.nextProbeAt = 900;
+            hFail.retryAt = 0;
+            DueProber pFail;
+            pFail.ok = false;
+            FakeJobRunner rFail;
+            BehaviorTree tFail;
+            Check(tFail.LoadDefinition(singleEngine, &catalogAll, err), "due-probe fail: load BT: " + err);
+            tFail.SetJobRunner(&rFail);
+            tFail.SetEngineHealth(&hFail);
+            tFail.SetProber(&pFail);
+            tFail.Start(1000);
+            Check(pFail.calls == 1 && hFail.failedProbes == 1,
+                  "due-probe fail: probed immediately and recorded failed probe");
+            Check(hFail.IsDown("opencode", "m1") && rFail.startedWorkers.empty() &&
+                  tFail.ToStateJson().find("waitingForEngine") != std::string::npos,
+                  "due-probe fail: engine stays down and worker is held");
+
+            // (d) Candidate list: first candidate is down but due; successful probe assigns it
+            // instead of skipping to the second candidate.
+            FakeHealth hCand;
+            hCand.down.insert("opencode/m1");
+            hCand.nextProbeAt = 1000;
+            hCand.retryAt = 1000;
+            DueProber pCand;
+            pCand.ok = true;
+            FakeJobRunner rCand;
+            BehaviorTree tCand;
+            Check(tCand.LoadDefinition(twoCandidates, &catalogAll, err), "due-probe cand: load BT: " + err);
+            tCand.SetJobRunner(&rCand);
+            tCand.SetEngineHealth(&hCand);
+            tCand.SetProber(&pCand);
+            tCand.Start(1000);
+            Check(pCand.calls == 1 && !hCand.IsDown("opencode", "m1"),
+                  "due-probe cand: probed first candidate and marked healthy");
+            Check(rCand.startedWorkers.size() == 1 && rCand.startedWorkers[0].engine == "opencode" &&
+                  rCand.startedWorkers[0].model == "m1",
+                  "due-probe cand: assigned recovered first candidate instead of skipping");
         }
     }
 

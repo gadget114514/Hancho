@@ -17,6 +17,7 @@ struct ProbeOutcome {
     std::string failureClass;  // "", "startup_hang", "auth_error", or "probe_failed"
     std::string detail;
     bool cached = false;
+    int64_t cachedAgeSec = -1;
     std::string engine;
     std::string model;
 

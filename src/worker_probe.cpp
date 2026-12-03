@@ -210,6 +210,7 @@ void SaveCache(const std::wstring& path, json& root) {
 json ProbeOutcome::ToJson() const {
     json o{{"ok", ok}, {"engine", engine}, {"model", model}, {"elapsedMs", elapsedMs},
            {"cached", cached}, {"detail", detail}};
+    if (cached && cachedAgeSec >= 0) o["cachedAgeSec"] = cachedAgeSec;
     if (!failureClass.empty()) o["failureClass"] = failureClass;
     return o;
 }
@@ -230,10 +231,12 @@ ProbeOutcome ProbeEngine(const WorkerEngineRegistry& registry,
         int64_t at = c.value("at", static_cast<int64_t>(0));
         bool cachedOk = c.value("ok", false);
         int ttl = cachedOk ? options.ttlSuccessSec : options.ttlFailureSec;
-        if (ttl > 0 && (NowEpochMs() - at) < static_cast<int64_t>(ttl) * 1000) {
+        const int64_t nowMs = NowEpochMs();
+        if (ttl > 0 && (nowMs - at) < static_cast<int64_t>(ttl) * 1000) {
             ProbeOutcome out;
             out.ok = cachedOk;
             out.cached = true;
+            out.cachedAgeSec = std::max<int64_t>(0, (nowMs - at) / 1000);
             out.engine = engine;
             out.model = model;
             out.elapsedMs = c.value("elapsedMs", 0);

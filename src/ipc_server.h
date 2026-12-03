@@ -178,4 +178,29 @@ private:
 // Format ProcessSnapshot as JSON object
 std::string SnapshotToJson(const ProcessSnapshot& s, bool full = true);
 
+#ifdef _WIN32
+// Lightweight Named Pipe listener opened early in RunCoreHost before
+// ProcessManager / TaskQueueManager / BtManager / IpcServer finish loading.
+// Replies to `ping` with {"ok":true,"status":"starting","phase":...,"elapsedMs":...}
+// and to other actions with {"ok":false,"status":"starting",...} so clients can
+// wait cleanly during startup.
+class StartupIpcPipe {
+public:
+    StartupIpcPipe();
+    ~StartupIpcPipe();
+
+    StartupIpcPipe(const StartupIpcPipe&) = delete;
+    StartupIpcPipe& operator=(const StartupIpcPipe&) = delete;
+
+    bool Start(const std::string& initialPhase, uint64_t startTickMs = 0);
+    void SetPhase(const std::string& phase);
+    void Stop();
+
+private:
+    struct State;
+    std::shared_ptr<State> state_;
+    std::thread acceptThread_;
+};
+#endif
+
 } // namespace pc

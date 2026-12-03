@@ -12,8 +12,10 @@
 #include "screenshot.h"
 #include "nlohmann/json.hpp"
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <io.h>
@@ -31,6 +33,126 @@ namespace pc {
 // stable hancho.event/1 shape read from .events.jsonl. The legacy internal LlmStreamEvent shape
 // was removed in v0.11.0.
 static constexpr const char* kWorkerStreamDefaultSchema = "v1";
+
+// Check if core-autostart-failed.marker exists and return its path and age in seconds.
+static bool CheckMcpAutoStartFailureMarker(std::string& outPathUtf8, int64_t& outAgeSec) {
+    outPathUtf8.clear();
+    outAgeSec = -1;
+    const std::wstring markerW = GetLogsDirectoryWide() + L"\\core-autostart-failed.marker";
+    outPathUtf8 = WideToUtf8(markerW);
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fa = {};
+    if (!GetFileAttributesExW(markerW.c_str(), GetFileExInfoStandard, &fa)) {
+        return false;
+    }
+    FILETIME nowFt = {};
+    GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER then, now;
+    then.LowPart = fa.ftLastWriteTime.dwLowDateTime;
+    then.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+    now.LowPart = nowFt.dwLowDateTime;
+    now.HighPart = nowFt.dwHighDateTime;
+    if (now.QuadPart >= then.QuadPart) {
+        outAgeSec = static_cast<int64_t>((now.QuadPart - then.QuadPart) / 10000000ULL);
+    }
+    return true;
+#else
+    std::error_code ec;
+    const std::filesystem::path p(ToNativePathWide(markerW));
+    if (!std::filesystem::exists(p, ec)) return false;
+    outAgeSec = 0;
+    return true;
+#endif
+}
+
+// Enriches an IPC transport error with Core PID (from quick ping or active-cores registry),
+// elapsed time, startup phase, auto-start failure marker info, and a core status/restart hint.
+static std::string FormatMcpTransportError(const std::string& message, int64_t elapsedMs = -1,
+                                           bool timedOut = false) {
+    const bool mutexHeld = IsHanchoRunningForDataDirWide();
+    std::string markerPath;
+    int64_t markerAgeSec = -1;
+    const bool markerPresent = CheckMcpAutoStartFailureMarker(markerPath, markerAgeSec);
+
+    std::string lower = message;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool looksLikeTimeout = timedOut ||
+        lower.find("timed out") != std::string::npos ||
+        lower.find("timeout") != std::string::npos ||
+        lower.find("did not open its ipc pipe") != std::string::npos ||
+        lower.find("did not answer within") != std::string::npos ||
+        lower.find("failed to connect") != std::string::npos;
+    const bool looksLikeMarker = markerPresent ||
+        lower.find("failed to start recently") != std::string::npos ||
+        lower.find("core-autostart-failed.marker") != std::string::npos;
+
+    int64_t pid = 0;
+    std::string phase;
+    if (mutexHeld || looksLikeTimeout || looksLikeMarker) {
+        std::string pingResp, pingErr;
+        if (SendIpcRequest("{\"action\":\"ping\"}", pingResp, pingErr, false, 500)) {
+            pid = JsonGetInt(pingResp, "pid", 0);
+            const std::string st = JsonGetString(pingResp, "status", "");
+            if (st == "starting") {
+                phase = JsonGetString(pingResp, "phase", "");
+            }
+        }
+        if (pid == 0) {
+            const DWORD activePid = ReadActiveCorePidForDataDir();
+            if (activePid > 0) pid = static_cast<int64_t>(activePid);
+        }
+    }
+
+    std::string hint;
+    if (looksLikeMarker) {
+        hint = "Run 'hancho-cli core restart' to clear the failure marker and restart Core, "
+               "or 'hancho-cli core status' to inspect.";
+    } else if (looksLikeTimeout || mutexHeld) {
+        hint = "Run 'hancho-cli core status' to inspect Core state or 'hancho-cli core restart' "
+               "to restart Core.";
+    } else {
+        hint = "Run 'hancho-cli core status' or 'hancho-cli core restart' to check/start Core.";
+    }
+
+    std::ostringstream detail;
+    bool anyDetail = false;
+    auto addField = [&](const std::string& kv) {
+        if (anyDetail) detail << ", ";
+        detail << kv;
+        anyDetail = true;
+    };
+    if (pid > 0) {
+        addField("pid=" + std::to_string(pid));
+    } else if (mutexHeld) {
+        addField("pid=unknown (core mutex held)");
+    }
+    if (elapsedMs >= 0) {
+        if (elapsedMs >= 1000) {
+            std::ostringstream es;
+            es << std::fixed << std::setprecision(1) << (static_cast<double>(elapsedMs) / 1000.0) << "s";
+            addField("elapsed=" + es.str());
+        } else {
+            addField("elapsed=" + std::to_string(elapsedMs) + "ms");
+        }
+    }
+    if (!phase.empty()) {
+        addField("phase=" + phase);
+    }
+    if (markerPresent) {
+        std::string m = "marker=" + markerPath;
+        if (markerAgeSec >= 0) m += " (age=" + std::to_string(markerAgeSec) + "s)";
+        addField(m);
+    }
+
+    std::string enriched = message;
+    if (anyDetail) {
+        enriched += " [" + detail.str() + "]";
+    }
+    if (!hint.empty()) {
+        enriched += " Hint: " + hint;
+    }
+    return enriched;
+}
 
 // The top-level JSON-RPC fields of one request line. Parsed with nlohmann::json so that keys
 // inside "params" (e.g. a tool argument named "id") are never mistaken for the request's own;
@@ -299,9 +421,13 @@ private:
                 return;
             }
             std::string ipcResp, err;
-            if (!SendIpcRequest(args.dump(), ipcResp, err, true)) {
-                WriteAuditLog("MCP_TOOL_ERR", "tool=" + toolName + " error=" + err);
-                Finish(e, BuildMcpToolResult(e.rpcId, "IPC error: " + err, true));
+            bool ipcTimedOut = false;
+            const uint64_t t0 = GetNowTickMs();
+            if (!SendIpcRequest(args.dump(), ipcResp, err, true, 0, &ipcTimedOut)) {
+                const int64_t elapsedMs = static_cast<int64_t>(GetNowTickMs() - t0);
+                const std::string detailErr = FormatMcpTransportError(err, elapsedMs, ipcTimedOut);
+                WriteAuditLog("MCP_TOOL_ERR", "tool=" + toolName + " error=" + detailErr);
+                Finish(e, BuildMcpToolResult(e.rpcId, "IPC error: " + detailErr, true));
                 return;
             }
             const bool ok = JsonGetBool(ipcResp, "ok", false);
@@ -335,9 +461,13 @@ private:
             args[timeoutKey] = slice;
 
             std::string ipcResp, err;
-            if (!SendIpcRequest(args.dump(), ipcResp, err, true)) {
-                WriteAuditLog("MCP_TOOL_ERR", "tool=" + toolName + " error=" + err);
-                Finish(e, BuildMcpToolResult(e.rpcId, "IPC error: " + err, true));
+            bool ipcTimedOut = false;
+            const uint64_t t0 = GetNowTickMs();
+            if (!SendIpcRequest(args.dump(), ipcResp, err, true, 0, &ipcTimedOut)) {
+                const int64_t elapsedMs = static_cast<int64_t>(GetNowTickMs() - t0);
+                const std::string detailErr = FormatMcpTransportError(err, elapsedMs, ipcTimedOut);
+                WriteAuditLog("MCP_TOOL_ERR", "tool=" + toolName + " error=" + detailErr);
+                Finish(e, BuildMcpToolResult(e.rpcId, "IPC error: " + detailErr, true));
                 return;
             }
             const bool ok = JsonGetBool(ipcResp, "ok", false);
@@ -1209,6 +1339,44 @@ int RunMcpServer() {
                 << "},\"required\":[\"id\"]}"
                 << "},"
                 << "{"
+                << "\"name\":\"bt_append\","
+                << "\"description\":\"Append a child node to a composite node in a behavior tree.\","
+                << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                << "\"id\":{\"type\":\"string\",\"description\":\"Behavior tree id\"},"
+                << "\"node\":{\"type\":\"string\",\"description\":\"Optional parent composite node id or path (default: root)\"},"
+                << "\"bt\":{\"type\":\"object\",\"description\":\"Node JSON object to append\"},"
+                << "\"file\":{\"type\":\"string\",\"description\":\"Path to node JSON file\"}"
+                << "},\"required\":[\"id\"]}"
+                << "},"
+                << "{"
+                << "\"name\":\"bt_insert\","
+                << "\"description\":\"Insert a sibling node immediately after a target node in its parent composite.\","
+                << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                << "\"id\":{\"type\":\"string\",\"description\":\"Behavior tree id\"},"
+                << "\"after\":{\"type\":\"string\",\"description\":\"Target sibling node id or path\"},"
+                << "\"bt\":{\"type\":\"object\",\"description\":\"Node JSON object to insert\"},"
+                << "\"file\":{\"type\":\"string\",\"description\":\"Path to node JSON file\"}"
+                << "},\"required\":[\"id\",\"after\"]}"
+                << "},"
+                << "{"
+                << "\"name\":\"bt_replace\","
+                << "\"description\":\"Replace a non-running node in a behavior tree (node type and subtree structure may change).\","
+                << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                << "\"id\":{\"type\":\"string\",\"description\":\"Behavior tree id\"},"
+                << "\"node\":{\"type\":\"string\",\"description\":\"Target node id or path to replace\"},"
+                << "\"bt\":{\"type\":\"object\",\"description\":\"Replacement node JSON object\"},"
+                << "\"file\":{\"type\":\"string\",\"description\":\"Path to replacement node JSON file\"}"
+                << "},\"required\":[\"id\",\"node\"]}"
+                << "},"
+                << "{"
+                << "\"name\":\"bt_prune\","
+                << "\"description\":\"Prune (remove) a single non-running child node from a composite node without removing the whole tree.\","
+                << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                << "\"id\":{\"type\":\"string\",\"description\":\"Behavior tree id\"},"
+                << "\"node\":{\"type\":\"string\",\"description\":\"Target child node id or path to prune\"}"
+                << "},\"required\":[\"id\",\"node\"]}"
+                << "},"
+                << "{"
                 << "\"name\":\"bt_cancel\","
                 << "\"description\":\"Cancel a behavior tree and kill any running jobs it launched.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
@@ -1757,10 +1925,27 @@ int RunMcpServer() {
                     std::wstring enginesPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"engines.json");
                     std::string engErr;
                     if (PathExistsWide(enginesPath)) registry.LoadFromJson(ReadFileUtf8Wide(enginesPath), engErr);
+                    const std::wstring healthPath = engine_health::DefaultPath();
                     ProbeOptions opts;
                     opts.timeoutSec = static_cast<int>(JsonGetInt(argsJson, "timeout", 60));
-                    opts.noCache = JsonGetBool(argsJson, "no_cache", false);
+                    opts.noCache = JsonGetBool(argsJson, "no_cache", false) ||
+                                   engine_health::IsEngineDown(healthPath, engine, model);
                     ProbeOutcome out = ProbeEngine(registry, engine, model, opts);
+                    if (!out.cached) {
+                        engine_health::SyncManualProbe(healthPath, out.engine, out.model, out.ok,
+                                                       out.failureClass, out.detail,
+                                                       engine_health::NowEpochMs(),
+                                                       engine_health::LoadSettings());
+                        if (out.ok) {
+                            nlohmann::json wakeReq = {
+                                {"action", "bt_wake"},
+                                {"engine", out.engine},
+                                {"model", out.model}
+                            };
+                            std::string wakeResp, wakeErr;
+                            SendIpcRequest(wakeReq.dump(), wakeResp, wakeErr, false, 2000);
+                        }
+                    }
                     res.ok = out.ok;
                     res.data = out.ToJson();
                     if (!out.ok) res.error = out.failureClass.empty() ? "probe_failed" : out.failureClass;
@@ -1773,6 +1958,15 @@ int RunMcpServer() {
                         } else {
                             res.ok = engine_health::Reset(healthPath, engine, model,
                                                           engine_health::NowEpochMs());
+                            if (res.ok) {
+                                nlohmann::json wakeReq = {
+                                    {"action", "bt_wake"},
+                                    {"engine", engine},
+                                    {"model", model}
+                                };
+                                std::string wakeResp, wakeErr;
+                                SendIpcRequest(wakeReq.dump(), wakeResp, wakeErr, false, 2000);
+                            }
                             res.data = nlohmann::json{{"status", "healthy"},
                                                       {"key", engine_health::Key(engine, model)}};
                         }
@@ -2516,7 +2710,13 @@ int RunMcpServer() {
                                 BuildCallerOriginJson(mcpClient, originLabel), nullptr, false);
                         }
                         std::string raw;
-                        if (!SendIpcRequest(sent.dump(), raw, outErr, true)) return false;
+                        bool timedOut = false;
+                        const uint64_t t0 = GetNowTickMs();
+                        if (!SendIpcRequest(sent.dump(), raw, outErr, true, 0, &timedOut)) {
+                            const int64_t elapsedMs = static_cast<int64_t>(GetNowTickMs() - t0);
+                            outErr = FormatMcpTransportError(outErr, elapsedMs, timedOut);
+                            return false;
+                        }
                         outResp = nlohmann::json::parse(raw, nullptr, false);
                         if (outResp.is_discarded() || !outResp.is_object()) {
                             outErr = "invalid response from hancho: " + raw;
@@ -2644,9 +2844,13 @@ int RunMcpServer() {
             }
 
             std::string ipcResp, err;
-            if (!SendIpcRequest(ipcReq.str(), ipcResp, err, true)) {
-                WriteAuditLog("MCP_TOOL_ERR", "tool=" + toolName + " error=" + err);
-                EmitLine(BuildMcpToolResult(rpcId, "IPC error: " + err, true));
+            bool timedOut = false;
+            const uint64_t t0 = GetNowTickMs();
+            if (!SendIpcRequest(ipcReq.str(), ipcResp, err, true, 0, &timedOut)) {
+                const int64_t elapsedMs = static_cast<int64_t>(GetNowTickMs() - t0);
+                const std::string detailErr = FormatMcpTransportError(err, elapsedMs, timedOut);
+                WriteAuditLog("MCP_TOOL_ERR", "tool=" + toolName + " error=" + detailErr);
+                EmitLine(BuildMcpToolResult(rpcId, "IPC error: " + detailErr, true));
             } else {
                 bool ok = JsonGetBool(ipcResp, "ok", false);
                 if (ok) AttachTaskQueueDiagnosis(toolName, ipcResp);

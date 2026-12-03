@@ -494,7 +494,7 @@ int main() {
             h.tqm.CardAdd(taskId, "104-a", "Card A", "Implement A", {}, "card", "", "", tErr),
             nullptr, false);
         const json cbResp = json::parse(
-            h.tqm.CardAdd(taskId, "104-b", "Card B", "Implement B", {"104-a"}, "card", "", "", tErr),
+            h.tqm.CardAdd(taskId, "104-b", "Card B", "Implement B", {"104-a"}, "card", "", "", tErr, false),
             nullptr, false);
         const json ccResp = json::parse(
             h.tqm.CardAdd(taskId, "104-c", "Card C", "Implement C", {}, "card", "", "", tErr),

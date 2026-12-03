@@ -328,6 +328,8 @@ struct BehaviorTree::Impl {
     bool TrySwitchFromDownEngine(BehaviorTree& bt, BtNode& node, const std::string& failureClass,
                                  const std::string& detail, int64_t nowMs, const json& handoff);
     // 091-6: hold a leaf while its engine is down instead of failing it.
+    bool TryRecoverDownEngine(BehaviorTree& bt, const BtNode& node, const std::string& engine,
+                              const std::string& model, int64_t nowMs);
     bool HoldForEngine(BehaviorTree& bt, BtNode& node, const std::string& engine,
                        const std::string& model, int64_t nowMs);
     void RunProbeLeaf(BehaviorTree& bt, BtNode& node, int64_t nowMs);
@@ -335,6 +337,9 @@ struct BehaviorTree::Impl {
     std::string WaitingTreeState() const;
     void CollectNextWakeMs(const BtNode& node, int64_t& minWakeMs) const;
     void CheckTimers(BehaviorTree& bt, BtNode& node, int64_t nowMs, bool& anyFired);
+    void WakeEngineNodes(BehaviorTree& bt, BtNode& node, const std::string& engine,
+                         const std::string& model, int64_t nowMs, int& wokenCount);
+    void WakeWaitingNodes(BehaviorTree& bt, BtNode& node, int64_t nowMs, int& wokenCount);
 };
 
 // Path resolution relative to BT cwd

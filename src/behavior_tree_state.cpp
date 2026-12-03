@@ -150,6 +150,35 @@ json DefaultsToJson(const BtDefaults& d) {
     return out;
 }
 
+void StripRuntimeFieldsFromNode(json& node) {
+    if (!node.is_object()) return;
+    node.erase("status");
+    if (node.value("type", std::string()) == "foreach" && node.contains("do") && node["do"].is_object()) {
+        node.erase("children");
+        StripRuntimeFieldsFromNode(node["do"]);
+    }
+    for (const char* slot : {"cond", "then", "else", "child", "until", "otherwise"}) {
+        auto it = node.find(slot);
+        if (it != node.end() && it->is_object()) {
+            StripRuntimeFieldsFromNode(*it);
+        }
+    }
+    auto hs = node.find("handlers");
+    if (hs != node.end() && hs->is_array()) {
+        for (auto& h : *hs) {
+            if (h.is_object() && h.contains("do") && h["do"].is_object()) {
+                StripRuntimeFieldsFromNode(h["do"]);
+            }
+        }
+    }
+    auto kids = node.find("children");
+    if (kids != node.end() && kids->is_array()) {
+        for (auto& c : *kids) {
+            StripRuntimeFieldsFromNode(c);
+        }
+    }
+}
+
 } // namespace
 
 void BehaviorTree::Impl::RestoreNodeStatus(BehaviorTree& bt,
@@ -383,6 +412,17 @@ std::string BehaviorTree::ToStateJson() const {
     json defaults = DefaultsToJson(defaults_);
     if (!defaults.empty()) out["defaults"] = std::move(defaults);
 
+    if (impl_->rawRootDoc.contains("vars") && impl_->rawRootDoc["vars"].is_object()) {
+        out["initialVars"] = impl_->rawRootDoc["vars"];
+    } else if (!vars_.empty()) {
+        out["initialVars"] = json::object();
+    } else {
+        out.erase("initialVars");
+    }
+    if (hasTriage_ && (!triage_ || out.contains("triage"))) {
+        out["triage"] = triage_;
+    }
+
     json varsJson = json::object();
     for (const auto& [k, v] : vars_) {
         varsJson[k] = v;
@@ -393,6 +433,26 @@ std::string BehaviorTree::ToStateJson() const {
     out["updatedAt"] = updatedAt_.empty() ? out["createdAt"].get<std::string>() : updatedAt_;
     out["root"] = NodeToJson(*impl_->root);
 
+    return out.dump(2, ' ', false, json::error_handler_t::replace);
+}
+
+std::string BehaviorTree::DefinitionJson() const {
+    if (!impl_ || !impl_->rawRootDoc.is_object()) return "{}";
+
+    json out = impl_->rawRootDoc;
+    out.erase("state");
+    out.erase("detail");
+    out.erase("nodeRuns");
+    out.erase("createdAt");
+    out.erase("updatedAt");
+    out.erase("directionId");
+    out.erase("initialVars");
+    if (hasTriage_ && (!triage_ || out.contains("triage"))) {
+        out["triage"] = triage_;
+    }
+    if (out.contains("root") && out["root"].is_object()) {
+        StripRuntimeFieldsFromNode(out["root"]);
+    }
     return out.dump(2, ' ', false, json::error_handler_t::replace);
 }
 
@@ -410,6 +470,19 @@ bool BehaviorTree::LoadFromStateJson(const std::string& jsonText,
     updatedAt_ = doc.value("updatedAt", std::string());
     int64_t baseMs = nowMs > 0 ? nowMs : 1000;
     startMs_ = baseMs;
+
+    if (doc.contains("triage") && doc["triage"].is_boolean()) {
+        triage_ = doc["triage"].get<bool>();
+        hasTriage_ = true;
+    }
+    if (impl_ && doc.contains("initialVars")) {
+        if (doc["initialVars"].is_object() && !doc["initialVars"].empty()) {
+            impl_->rawRootDoc["vars"] = doc["initialVars"];
+        } else {
+            impl_->rawRootDoc.erase("vars");
+        }
+        impl_->rawRootDoc.erase("initialVars");
+    }
 
     if (doc.contains("vars") && doc["vars"].is_object()) {
         vars_.clear();
@@ -868,6 +941,313 @@ bool BehaviorTree::UpdateDefinition(const std::string& jsonText,
                                     int64_t nowMs,
                                     std::string& err) {
     return UpdateDefinition(jsonText, "", nowMs, err);
+}
+
+namespace {
+
+bool IsCompositeChildrenType(const std::string& type) {
+    return type == "sequence" || type == "fallback" || type == "parallel" || type == "and";
+}
+
+bool HasActiveSubtreeState(const BtNode& n) {
+    if (n.state == "running" || n.state == "waitingForLlm" || n.state == "waitingForUser") {
+        return true;
+    }
+    for (const auto& c : n.children) {
+        if (c && HasActiveSubtreeState(*c)) return true;
+    }
+    if (n.condChild && HasActiveSubtreeState(*n.condChild)) return true;
+    if (n.thenChild && HasActiveSubtreeState(*n.thenChild)) return true;
+    if (n.elseChild && HasActiveSubtreeState(*n.elseChild)) return true;
+    if (n.singleChild && HasActiveSubtreeState(*n.singleChild)) return true;
+    if (n.untilChild && HasActiveSubtreeState(*n.untilChild)) return true;
+    if (n.doChild && HasActiveSubtreeState(*n.doChild)) return true;
+    if (n.otherwiseChild && HasActiveSubtreeState(*n.otherwiseChild)) return true;
+    for (const auto& h : n.catchHandlers) {
+        if (h.doNode && HasActiveSubtreeState(*h.doNode)) return true;
+    }
+    return false;
+}
+
+void RefreshPathKeys(BtNode& n, const std::string& pathKey) {
+    n.pathKey = pathKey;
+    n.nodeKey = n.id.empty() ? n.pathKey : n.id;
+    for (size_t i = 0; i < n.children.size(); ++i) {
+        if (n.children[i]) {
+            RefreshPathKeys(*n.children[i], pathKey + ".children[" + std::to_string(i) + "]");
+        }
+    }
+    if (n.condChild) RefreshPathKeys(*n.condChild, pathKey + ".cond");
+    if (n.thenChild) RefreshPathKeys(*n.thenChild, pathKey + ".then");
+    if (n.elseChild) RefreshPathKeys(*n.elseChild, pathKey + ".else");
+    if (n.singleChild) RefreshPathKeys(*n.singleChild, pathKey + ".child");
+    if (n.untilChild) RefreshPathKeys(*n.untilChild, pathKey + ".until");
+    if (n.doChild) RefreshPathKeys(*n.doChild, pathKey + ".do");
+    if (n.otherwiseChild) RefreshPathKeys(*n.otherwiseChild, pathKey + ".otherwise");
+    for (size_t i = 0; i < n.catchHandlers.size(); ++i) {
+        if (n.catchHandlers[i].doNode) {
+            RefreshPathKeys(*n.catchHandlers[i].doNode,
+                            pathKey + ".handlers[" + std::to_string(i) + "].do");
+        }
+    }
+}
+
+json RebuildRawDef(const BtNode& n) {
+    json j = n.rawDef.is_object() ? n.rawDef : json::object();
+    if (IsCompositeChildrenType(n.type)) {
+        json arr = json::array();
+        for (const auto& c : n.children) {
+            if (c) arr.push_back(RebuildRawDef(*c));
+        }
+        j["children"] = std::move(arr);
+    }
+    if (n.condChild) j["cond"] = RebuildRawDef(*n.condChild);
+    if (n.thenChild) j["then"] = RebuildRawDef(*n.thenChild);
+    if (n.elseChild) j["else"] = RebuildRawDef(*n.elseChild);
+    if (n.singleChild) j["child"] = RebuildRawDef(*n.singleChild);
+    if (n.untilChild) j["until"] = RebuildRawDef(*n.untilChild);
+    if (n.doChild) j["do"] = RebuildRawDef(*n.doChild);
+    if (n.otherwiseChild) j["otherwise"] = RebuildRawDef(*n.otherwiseChild);
+    if (!n.catchHandlers.empty() && j.contains("handlers") && j["handlers"].is_array()) {
+        for (size_t i = 0; i < n.catchHandlers.size() && i < j["handlers"].size(); ++i) {
+            if (n.catchHandlers[i].doNode && j["handlers"][i].is_object()) {
+                j["handlers"][i]["do"] = RebuildRawDef(*n.catchHandlers[i].doNode);
+            }
+        }
+    }
+    return j;
+}
+
+std::unique_ptr<BtNode>* FindNodeSlot(std::unique_ptr<BtNode>& cur,
+                                      const BtNode* target,
+                                      BtNode** outParent,
+                                      size_t* outChildIndex) {
+    if (!cur) return nullptr;
+    if (cur.get() == target) return &cur;
+    for (size_t i = 0; i < cur->children.size(); ++i) {
+        if (auto* found = FindNodeSlot(cur->children[i], target, outParent, outChildIndex)) {
+            if (cur->children[i].get() == target) {
+                if (outParent) *outParent = cur.get();
+                if (outChildIndex) *outChildIndex = i;
+            }
+            return found;
+        }
+    }
+    auto checkSlot = [&](std::unique_ptr<BtNode>& childSlot) -> std::unique_ptr<BtNode>* {
+        if (auto* found = FindNodeSlot(childSlot, target, outParent, outChildIndex)) {
+            if (childSlot.get() == target && outParent) {
+                *outParent = nullptr;
+            }
+            return found;
+        }
+        return nullptr;
+    };
+    if (auto* f = checkSlot(cur->condChild)) return f;
+    if (auto* f = checkSlot(cur->thenChild)) return f;
+    if (auto* f = checkSlot(cur->elseChild)) return f;
+    if (auto* f = checkSlot(cur->singleChild)) return f;
+    if (auto* f = checkSlot(cur->untilChild)) return f;
+    if (auto* f = checkSlot(cur->doChild)) return f;
+    if (auto* f = checkSlot(cur->otherwiseChild)) return f;
+    for (auto& h : cur->catchHandlers) {
+        if (auto* f = checkSlot(h.doNode)) return f;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+bool BehaviorTree::AppendNode(const std::string& parentNodeKey,
+                              const std::string& nodeJsonText,
+                              int64_t nowMs,
+                              std::string& err) {
+    if (!impl_ || !impl_->root) {
+        err = "behavior tree is not initialized";
+        return false;
+    }
+    json nodeJson = json::parse(nodeJsonText, nullptr, false);
+    if (nodeJson.is_discarded() || !nodeJson.is_object()) {
+        err = "invalid JSON object";
+        return false;
+    }
+    BtNode* parent = parentNodeKey.empty()
+        ? impl_->root.get()
+        : impl_->FindNode(parentNodeKey, id_);
+    if (!parent) {
+        err = "node not found: " + parentNodeKey;
+        return false;
+    }
+    if (!IsCompositeChildrenType(parent->type)) {
+        err = "node '" + parent->nodeKey + "' (type: " + parent->type + ") does not accept appended children";
+        return false;
+    }
+    if (parent->state == "running" && parent->type != "sequence") {
+        err = "cannot append to running " + parent->type + " node: " + parent->nodeKey;
+        return false;
+    }
+
+    std::vector<std::string> usedIds;
+    int totalCount = 0;
+    CollectOutsideTarget(*impl_->root, nullptr, usedIds, totalCount);
+
+    const std::string childPath = parent->pathKey + ".children[" + std::to_string(parent->children.size()) + "]";
+    auto parsed = ParseSingleNodeJson(
+        nodeJson, childPath, "child", parent->depth + 1,
+        catalog_, defaults_, cwd_, usedIds, totalCount,
+        taskqueue_, parent->queueName, err);
+    if (!parsed) return false;
+
+    parent->children.push_back(std::move(parsed));
+    RefreshPathKeys(*impl_->root, "root");
+    impl_->rawRootDoc["root"] = RebuildRawDef(*impl_->root);
+    BumpVersion(nowMs);
+    return true;
+}
+
+bool BehaviorTree::InsertNodeAfter(const std::string& afterNodeKey,
+                                   const std::string& nodeJsonText,
+                                   int64_t nowMs,
+                                   std::string& err) {
+    if (!impl_ || !impl_->root) {
+        err = "behavior tree is not initialized";
+        return false;
+    }
+    if (afterNodeKey.empty()) {
+        err = "after node key is required";
+        return false;
+    }
+    json nodeJson = json::parse(nodeJsonText, nullptr, false);
+    if (nodeJson.is_discarded() || !nodeJson.is_object()) {
+        err = "invalid JSON object";
+        return false;
+    }
+    BtNode* anchor = impl_->FindNode(afterNodeKey, id_);
+    if (!anchor) {
+        err = "node not found: " + afterNodeKey;
+        return false;
+    }
+    BtNode* parent = nullptr;
+    size_t anchorIdx = 0;
+    if (!FindNodeSlot(impl_->root, anchor, &parent, &anchorIdx) || !parent ||
+        !IsCompositeChildrenType(parent->type)) {
+        err = "node '" + anchor->nodeKey + "' is not a child of a composite node";
+        return false;
+    }
+    for (size_t i = anchorIdx + 1; i < parent->children.size(); ++i) {
+        if (parent->children[i] && HasActiveSubtreeState(*parent->children[i])) {
+            err = "cannot insert before running sibling: " + parent->children[i]->nodeKey;
+            return false;
+        }
+    }
+
+    std::vector<std::string> usedIds;
+    int totalCount = 0;
+    CollectOutsideTarget(*impl_->root, nullptr, usedIds, totalCount);
+
+    const std::string childPath = parent->pathKey + ".children[" + std::to_string(anchorIdx + 1) + "]";
+    auto parsed = ParseSingleNodeJson(
+        nodeJson, childPath, "child", parent->depth + 1,
+        catalog_, defaults_, cwd_, usedIds, totalCount,
+        taskqueue_, parent->queueName, err);
+    if (!parsed) return false;
+
+    parent->children.insert(parent->children.begin() + static_cast<ptrdiff_t>(anchorIdx + 1), std::move(parsed));
+    RefreshPathKeys(*impl_->root, "root");
+    impl_->rawRootDoc["root"] = RebuildRawDef(*impl_->root);
+    BumpVersion(nowMs);
+    return true;
+}
+
+bool BehaviorTree::ReplaceNode(const std::string& targetNodeKey,
+                               const std::string& nodeJsonText,
+                               int64_t nowMs,
+                               std::string& err) {
+    if (!impl_ || !impl_->root) {
+        err = "behavior tree is not initialized";
+        return false;
+    }
+    if (targetNodeKey.empty()) {
+        err = "target node key is required";
+        return false;
+    }
+    json nodeJson = json::parse(nodeJsonText, nullptr, false);
+    if (nodeJson.is_discarded() || !nodeJson.is_object()) {
+        err = "invalid JSON object";
+        return false;
+    }
+    BtNode* target = impl_->FindNode(targetNodeKey, id_);
+    if (!target) {
+        err = "node not found: " + targetNodeKey;
+        return false;
+    }
+    if (HasActiveSubtreeState(*target)) {
+        err = "cannot replace running node: " + target->nodeKey;
+        return false;
+    }
+    if (!nodeJson.contains("id") && !target->id.empty()) {
+        nodeJson["id"] = target->id;
+    }
+
+    std::vector<std::string> outsideIds;
+    int outsideCount = 0;
+    CollectOutsideTarget(*impl_->root, target, outsideIds, outsideCount);
+
+    auto parsed = ParseSingleNodeJson(
+        nodeJson, target->pathKey, target->role, target->depth,
+        catalog_, defaults_, cwd_, outsideIds, outsideCount,
+        taskqueue_, target->queueName, err);
+    if (!parsed) return false;
+
+    auto* slot = FindNodeSlot(impl_->root, target, nullptr, nullptr);
+    if (!slot) {
+        err = "internal error locating node slot: " + targetNodeKey;
+        return false;
+    }
+    *slot = std::move(parsed);
+    RefreshPathKeys(*impl_->root, "root");
+    impl_->rawRootDoc["root"] = RebuildRawDef(*impl_->root);
+    BumpVersion(nowMs);
+    return true;
+}
+
+bool BehaviorTree::PruneNode(const std::string& targetNodeKey,
+                             int64_t nowMs,
+                             std::string& err) {
+    if (!impl_ || !impl_->root) {
+        err = "behavior tree is not initialized";
+        return false;
+    }
+    if (targetNodeKey.empty()) {
+        err = "target node key is required";
+        return false;
+    }
+    BtNode* target = impl_->FindNode(targetNodeKey, id_);
+    if (!target) {
+        err = "node not found: " + targetNodeKey;
+        return false;
+    }
+    BtNode* parent = nullptr;
+    size_t idx = 0;
+    if (!FindNodeSlot(impl_->root, target, &parent, &idx) || !parent ||
+        !IsCompositeChildrenType(parent->type)) {
+        err = "node '" + target->nodeKey + "' cannot be pruned (only composite children can be pruned)";
+        return false;
+    }
+    if (HasActiveSubtreeState(*target)) {
+        err = "cannot prune running node: " + target->nodeKey;
+        return false;
+    }
+    for (size_t i = idx + 1; i < parent->children.size(); ++i) {
+        if (parent->children[i] && HasActiveSubtreeState(*parent->children[i])) {
+            err = "cannot prune node before running sibling: " + parent->children[i]->nodeKey;
+            return false;
+        }
+    }
+    parent->children.erase(parent->children.begin() + static_cast<ptrdiff_t>(idx));
+    RefreshPathKeys(*impl_->root, "root");
+    impl_->rawRootDoc["root"] = RebuildRawDef(*impl_->root);
+    BumpVersion(nowMs);
+    return true;
 }
 
 } // namespace pc
