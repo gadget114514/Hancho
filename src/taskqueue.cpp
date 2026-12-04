@@ -1,4 +1,5 @@
 #include "taskqueue.h"
+#include "llm_stream.h"
 #include "parse_util.h"
 #include "common.h"
 #include "chain_guard.h"
@@ -364,7 +365,8 @@ static std::string NormalizeJobJsonKeys(const std::string& in) {
         {"taskId", "task_id"},
         {"directionId", "direction_id"},
         {"supersededBy", "superseded_by"},
-        {"supersedeReason", "supersede_reason"}
+        {"supersedeReason", "supersede_reason"},
+        {"requiredTools", "required_tools"}
     };
     std::string out = in;
     for (const auto& pair : kPairs) {
@@ -710,10 +712,23 @@ static bool ParseCommandEngineModel(const std::string& command, const std::strin
     return !engine.empty() && !model.empty();
 }
 
+static std::string PickReportRelPath(const TaskQueueJob& job) {
+    if (!job.success.contentFile.empty()) return job.success.contentFile;
+    std::string firstMd;
+    for (const auto& f : job.success.filesNewer) {
+        if (f.size() < 3 || f.compare(f.size() - 3, 3, ".md") != 0) continue;
+        if (f.find("reports/") != std::string::npos || f.find("reports\\") != std::string::npos) {
+            return f;
+        }
+        if (firstMd.empty()) firstMd = f;
+    }
+    return firstMd;
+}
+
 static std::string ReadReportStatusLine(const TaskQueueJob& job, const TaskQueueAttempt& attempt) {
-    if (job.success.contentFile.empty()) return "";
     if (!job.host.empty()) return "";
-    const std::string& rel = job.success.contentFile;
+    const std::string rel = PickReportRelPath(job);
+    if (rel.empty()) return "";
     const std::wstring pathW = ResolveJobPathWide(job, rel);
     uint64_t fileTime = 0;
     if (!GetFileMtimeWide(pathW, fileTime)) return "";
@@ -1751,7 +1766,20 @@ TaskQueueFailureDiagnostic ClassifyTaskQueueFailure(const TaskQueueFailureInput&
         }
     }
 
-    // 14. success_check_failed: exit was fine but filesNewer/outputRegex/exitCode failed.
+    // 14. missing_required_tool: a job declared required_tools that were never called.
+    if (completed && !in.success && in.checkDetail.rfind("required tool not used:", 0) == 0) {
+        d.failureClass = "missing_required_tool";
+        d.confidence = "high";
+        d.summary = "Required tool was not used by the worker: " + in.checkDetail;
+        d.detail["rule"] = "builtin.missing_required_tool";
+        d.detail["detail"] = in.checkDetail;
+        if (!in.reportStatus.empty()) d.detail["reportStatus"] = in.reportStatus;
+        d.suggestedAction = "fix_spec";
+        EnsureEvidence(d, in);
+        return d;
+    }
+
+    // 15. success_check_failed: exit was fine but filesNewer/outputRegex/exitCode failed.
     if (completed && !in.success) {
         std::string condition = SuccessConditionOf(in.checkDetail);
         d.failureClass = "success_check_failed";
@@ -2115,6 +2143,16 @@ static std::string AttemptToJson(const TaskQueueAttempt& a) {
             << ",\"failed_names\":" << StrArrayToJson(a.testReportSummary.failedNames) << "}";
     }
     if (!a.memoryRefs.empty()) oss << ",\"memory_refs\":" << StrArrayToJson(a.memoryRefs);
+    if (!a.toolCounts.empty()) {
+        oss << ",\"tool_counts\":{";
+        bool firstTool = true;
+        for (const auto& kv : a.toolCounts) {
+            if (!firstTool) oss << ",";
+            firstTool = false;
+            oss << "\"" << JsonEscape(kv.first) << "\":" << kv.second;
+        }
+        oss << "}";
+    }
     if (!a.failure.Empty()) oss << ",\"failure\":" << TaskQueueFailureDiagnosticToJson(a.failure);
     oss << "}";
     return oss.str();
@@ -2370,6 +2408,19 @@ static TaskQueueAttempt ParseAttempt(const std::string& j) {
         a.testReportSummary.failedNames = JsonFieldStrArray(summaryObj, "failed_names");
     }
     a.memoryRefs = JsonFieldStrArray(j, "memory_refs");
+    {
+        const std::string tcObj = JsonFieldObj(j, "tool_counts", "");
+        if (!tcObj.empty()) {
+            const nlohmann::json tc = nlohmann::json::parse(tcObj, nullptr, false);
+            if (tc.is_object()) {
+                for (auto it = tc.begin(); it != tc.end(); ++it) {
+                    if (it.value().is_number_integer()) {
+                        a.toolCounts[it.key()] = it.value().get<int>();
+                    }
+                }
+            }
+        }
+    }
     std::string failureObj = JsonFieldObj(j, "failure", "");
     if (!failureObj.empty()) a.failure = ParseFailureDiagnostic(failureObj);
     return a;
@@ -2502,6 +2553,7 @@ static TaskQueueJob ParseJob(const std::string& j) {
     std::string deferErr;
     if (!ParseDeferChecked(j, job.success.exitCode, job.defer, deferErr)) job.defer = TaskQueueDefer();
     job.killExclude = JsonFieldStrArray(j, "kill_exclude");
+    job.requiredTools = JsonFieldStrArray(j, "required_tools");
     job.resources = ParseResources(JsonFieldObj(j, "resources"));
     job.memory = ParseMemory(JsonFieldObj(j, "memory", ""));
     job.priority = static_cast<int>(JsonFieldInt(j, "priority", 0));
@@ -3544,7 +3596,8 @@ static std::string TimingFeedbackToJson(const TaskQueueJob& job) {
         std::ostringstream adv;
         adv << "Actual duration (" << durationSec << "s) was far below estimate ("
             << job.estimateSec << "s) (" << std::fixed << std::setprecision(1) << (ratio * 100.0) << "% of estimate). "
-            << "Supervisor should tighten future estimates to optimize queue throughput.";
+            << "Verify the output/report (such a fast finish can indicate skipped work or missing tools), "
+            << "or tighten future estimates to optimize queue throughput.";
         advice = adv.str();
     } else {
         std::ostringstream adv;
@@ -3607,8 +3660,9 @@ std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeIns
         << ",\"retry_delay_sec\":" << job.retryDelaySec;
     if (job.retry.configured) oss << ",\"retry\":" << RetryToJson(job.retry);
     oss << ",\"defer\":" << DeferToJson(job.defer)
-        << ",\"success\":" << SuccessToJson(job.success)
-        << ",\"kill_exclude\":" << StrArrayToJson(job.killExclude)
+        << ",\"success\":" << SuccessToJson(job.success);
+    if (!job.requiredTools.empty()) oss << ",\"required_tools\":" << StrArrayToJson(job.requiredTools);
+    oss << ",\"kill_exclude\":" << StrArrayToJson(job.killExclude)
         << ",\"resources\":" << ResourcesToJson(job.resources)
         << ",\"memory\":" << MemoryToJson(job.memory)
         << ",\"priority\":" << job.priority
@@ -4659,6 +4713,7 @@ static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue
         }
     }
     job.killExclude = JsonFieldStrArray(j, "kill_exclude");
+    job.requiredTools = JsonFieldStrArray(j, "required_tools");
     std::string resErr;
     if (!ParseResourcesChecked(j, job.resources, resErr)) {
         err = "job '" + job.id + "': " + resErr;
@@ -5946,6 +6001,9 @@ std::string TaskQueueManager::TaskQueueUpdate(const std::string& id, const std::
     if (HasJsonKey(patchJson, "suspend_when_done")) {
         job->suspendWhenDone = JsonFieldBool(patchJson, "suspend_when_done", false);
     }
+    if (HasJsonKey(patchJson, "required_tools")) {
+        job->requiredTools = JsonFieldStrArray(patchJson, "required_tools");
+    }
     if (HasJsonKey(patchJson, "suspend_delay_sec")) {
         int d = static_cast<int>(JsonFieldInt(patchJson, "suspend_delay_sec", job->suspendDelaySec));
         if (d < 0 || d > 86400) {
@@ -6259,6 +6317,9 @@ std::string TaskQueueManager::TaskQueueSupersede(const std::string& id, const st
             return BuildError(outError);
         }
         newJob.defer = d;
+    }
+    if (HasJsonKey(patchJson, "required_tools")) {
+        newJob.requiredTools = JsonFieldStrArray(patchJson, "required_tools");
     }
     if (HasJsonKey(patchJson, "suspend_when_done")) {
         newJob.suspendWhenDone = JsonFieldBool(patchJson, "suspend_when_done", false);
@@ -7346,6 +7407,28 @@ static bool EngineResultReportedError(const std::string& text, std::string& deta
     return false;
 }
 
+static std::map<std::string, int> CollectToolCountsFromLog(const std::string& logFile) {
+    std::map<std::string, int> counts;
+    if (logFile.empty()) return counts;
+    const std::string content = ReadFileUtf8Wide(Utf8ToWide(logFile));
+    if (content.empty()) return counts;
+    std::istringstream iss(content);
+    std::string line;
+    std::vector<LlmStreamEvent> events;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        events.clear();
+        if (!ParseLlmStreamLines(line, "", events)) continue;
+        for (const auto& ev : events) {
+            if (ev.type == "tool_call" && !ev.toolName.empty()) {
+                counts[ev.toolName]++;
+            }
+        }
+    }
+    return counts;
+}
+
 bool TaskQueueManager::EvaluateSuccess(const TaskQueueJob& job, TaskQueueAttempt& attempt,
                                        const std::string& endKind, int exitCode,
                                        const std::string& logFile, std::string& detail) {
@@ -7508,6 +7591,23 @@ bool TaskQueueManager::EvaluateSuccess(const TaskQueueJob& job, TaskQueueAttempt
             }
             if (static_cast<int>(reportSummary.failedNames.size()) < reportSummary.failed) detail += ", ...";
             return false;
+        }
+    }
+    if (!job.requiredTools.empty()) {
+        if (attempt.toolCounts.empty() && !logFile.empty()) {
+            attempt.toolCounts = CollectToolCountsFromLog(logFile);
+        }
+        for (const auto& req : job.requiredTools) {
+            const std::string want = LowerAscii(req);
+            if (want.empty()) continue;
+            int count = 0;
+            for (const auto& kv : attempt.toolCounts) {
+                if (LowerAscii(kv.first) == want) count += kv.second;
+            }
+            if (count <= 0) {
+                detail = "required tool not used: " + req;
+                return false;
+            }
         }
     }
     detail = "ok";
@@ -9078,6 +9178,17 @@ void TaskQueueManager::OnProcessFinished(int processId, int exitCode, const std:
                     return;
                 }
 
+                if (pm_) {
+                    LlmAgentState agentState;
+                    std::vector<LlmStreamEvent> unusedEvents;
+                    if (pm_->GetAgentStream(processId, 0, "", 0, unusedEvents, agentState) &&
+                        !agentState.toolCounts.empty()) {
+                        a.toolCounts = std::move(agentState.toolCounts);
+                    }
+                }
+                if (a.toolCounts.empty() && !logPath.empty()) {
+                    a.toolCounts = CollectToolCountsFromLog(WideToUtf8(logPath));
+                }
                 std::string detail;
                 bool ok = EvaluateSuccess(job, a, endKind, exitCode, WideToUtf8(logPath), detail);
                 fin.success = ok;

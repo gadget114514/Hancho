@@ -766,7 +766,7 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
             BtJobSpec spec{bt.id_, node.id, node.nodeKey, node.runs, proposedId, node.queueName,
                            expCmd, expSummary,
                            expCwd, node.timeoutSec, node.estimateSec, std::move(expEnv), expSuccess, node.idle,
-                           std::move(expRes), expInstr, node.maxAttempts};
+                           std::move(expRes), expInstr, node.maxAttempts, node.requiredTools};
             if (bt.runner_) jobId = bt.runner_->StartJob(spec);
         } else {
             std::string rawPrompt = node.prompt;
@@ -864,7 +864,7 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                                effEng, effMod,
                                 expPrompt, expSummary, expCwd, node.timeoutSec, node.estimateSec, std::move(expEnv),
                                 expSuccess, node.idle, std::move(expRes), node.outputSchema,
-                                node.maxAttempts};
+                                node.maxAttempts, node.requiredTools};
             node.isWorkerJob = true;
             node.lastEngine = effEng;
             node.lastModel = effMod;

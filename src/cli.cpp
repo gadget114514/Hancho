@@ -3007,7 +3007,7 @@ SETUP FOR LLM AGENTS:
 "      - Result file format: the first line of a result/report file is exactly\n"
 "        `Status: DONE`, `Status: BLOCKED` or `Status: FAILED` (DONE only when every\n"
 "        requirement is met and verified). The last line is `<!-- hancho:report-complete -->`.\n"
-"        Example success.contentRegex: ^Status:\\s*DONE\\b[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])\n"
+"        Example success.contentRegex: ^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])\n"
 "      - Optional LLM review of a successful job: add a review job with\n"
 "        dependsOn [{id: <job>, on: \"success\"}] that asks a reviewer LLM whether the\n"
 "        report's claims are backed by the card's Done-when items. Its result file\n"

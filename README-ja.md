@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.12）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.13）。
 
 ### 対象ユーザー
 
@@ -173,6 +173,12 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 アプリアイコンには、くまみねのキャラクター「電話猫」をモデルに用いました。くまみねのキャラクター「電話猫」を顔部分に使っています。
 
 ## リリースノート
+
+### v0.10.13
+- **レポート 1 行目 `Status: DONE` の厳格化**: `tools/ww-unity/ww-enqueue.ps1` や CLI / BT 例示の正規表現（`^Status:\s*DONE\b`）で単語境界 `\b` により `Status: DONE (partly: ...)` が通過してしまう不具合を修正し、行末まで余計な文字列を許さない厳格な一致に変更しました。`ww-run.ps1` のプロンプトでも 1 行目への追記・括弧書きを禁止しました。
+- **必須ツール検証（`requiredTools` / `required_tools`）とツール呼び出し回数記録**: `LlmAgentState` と `TaskQueueAttempt`（`tool_counts`）にワーカーのツール別呼び出し回数を記録するようにしました。ジョブおよび BT ノードに `required_tools`（例: `["bash"]`）を指定でき、対象ツールが 0 回の場合は `EvaluateSuccess` で失敗させ、`missing_required_tool`（`fix_spec`）として診断します。
+- **BT テンプレート改善と連続同一失敗での停止**: `card-sequence` テンプレート（`src/bt_templates.h`）に `estimateSec`、`requiredTools: ["bash"]`、`success.contentFile` + 厳格 `contentRegex`、`maxConsecutiveSameFailures: 2` を標準搭載しました。`BehaviorTree` で同じ失敗理由が `maxConsecutiveSameFailures` 回連続したときに後続ノードを停止します。
+- **失敗診断のレポート状態フォールバックと早期終了警告**: `ReadReportStatusLine` が `content_file` 未設定時でも `files_newer` 内の `.md` ファイルを鮮度チェック付きで参照して `reportStatus` を拾うようにし、`diverged_under` のアドバイスにも作業未実施・ツール欠如の確認を促す文言を追加しました。
 
 ### v0.10.12
 - **既定データディレクトリのパイプ・ミューテックス名とアクティブコア採用の修正**: `--data-dir` や `HANCHO_LOG_DIR` に既定の `logs` ディレクトリと同じパスを指定した場合（大文字・小文字や末尾スラッシュの差異を含む）でも、ハッシュ付きのカスタム名ではなく既定の IPC パイプ名と GUI ミューテックス名を使うようにしました。`AdoptActiveCoreDataDir` も既定パイプを使うアクティブコア（別インストール先を含む）を正しく判別して `default` 扱いを維持し、正規化パスで重複排除します。POSIX 実装（`src/common_posix.cpp`）にも同様の既定パス比較を反映し、回帰テスト `data_dir_smoke` を追加しました。

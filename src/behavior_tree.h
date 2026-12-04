@@ -65,6 +65,7 @@ struct BtJobSpec {
     BtJobResources resources;
     std::string instructionsText;
     int maxAttempts = 1;
+    std::vector<std::string> requiredTools;
 };
 
 struct BtWorkerSpec {
@@ -87,6 +88,7 @@ struct BtWorkerSpec {
     BtJobResources resources;
     std::string outputSchema;
     int maxAttempts = 1;
+    std::vector<std::string> requiredTools;
 };
 
 class IBtJobRunner {
@@ -470,6 +472,9 @@ private:
     std::string detail_;
     int nodeRuns_ = 0;
     int nextJobSeq_ = 1;
+    int maxConsecutiveSameFailures_ = 0;
+    int consecutiveSameFailures_ = 0;
+    std::string lastFailureReason_;
     int64_t startMs_ = 0;
     std::string createdAt_;
     std::string updatedAt_;

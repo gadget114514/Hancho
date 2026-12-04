@@ -2814,6 +2814,10 @@ void LlmStreamTracker::ApplyEvent(LlmStreamEvent& ev, const std::string& line) {
         }
     }
 
+    if (ev.type == "tool_call" && !ev.toolName.empty()) {
+        state_.toolCounts[ev.toolName]++;
+    }
+
     if (childLine) {
         // Only the sub-agent's own counts and what it is doing now.
         LlmSubagentState& sub = SubagentEntryLocked(ev.agentId, ev.parentToolUseId, ev.recvEpochMs);
