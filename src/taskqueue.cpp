@@ -11493,7 +11493,8 @@ std::string TaskQueueManager::CardAdd(const std::string& taskId, const std::stri
         {"rev", BumpRevLocked()}
     };
     if (!directionStore_.Create(record, outError)) return BuildError(outError);
-    nlohmann::json extra = {{"directionId", newId}, {"cardNumber", number}, {"title", title}};
+    nlohmann::json extra = {{"directionId", newId}, {"cardNumber", number}, {"title", title},
+                            {"after", afterArr}};
     TaskLog(taskId, "card_added", "", "", number + ": " + title, origin.session, &extra);
     return nlohmann::json{
         {"ok", true},
@@ -11770,7 +11771,10 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
 
     if (!directionStore_.Save(record, outError)) return BuildError(outError);
     const std::string newTitle = record.value("title", std::string());
-    nlohmann::json extra = {{"directionId", dirId}, {"cardNumber", number}, {"title", newTitle}};
+    nlohmann::json logAfter = nlohmann::json::array();
+    if (record.contains("after") && record["after"].is_array()) logAfter = record["after"];
+    nlohmann::json extra = {{"directionId", dirId}, {"cardNumber", number}, {"title", newTitle},
+                            {"after", logAfter}};
     TaskLog(taskId, "card_edited", "", "", number + ": " + newTitle, session, &extra);
     return nlohmann::json{
         {"ok", true},

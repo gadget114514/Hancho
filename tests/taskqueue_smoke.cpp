@@ -5428,14 +5428,31 @@ int main() {
             // Task log has card_added, card_edited, card_removed.
             const nlohmann::json tShow = parse(cTm.TaskShow(taskA, 50, err));
             bool hasAdded = false, hasEdited = false, hasRemoved = false;
+            bool addedAfter = false, editedAfter = false;
             for (const auto& entry : tShow["log"]) {
                 const std::string k = entry.value("kind", std::string());
-                if (k == "card_added") hasAdded = true;
-                if (k == "card_edited") hasEdited = true;
+                if (k == "card_added") {
+                    hasAdded = true;
+                    if (entry.value("cardNumber", std::string()) == "102-3" &&
+                        entry.contains("after") && entry["after"].size() == 1 &&
+                        entry["after"][0] == "102-2") {
+                        addedAfter = true;
+                    }
+                }
+                if (k == "card_edited") {
+                    hasEdited = true;
+                    if (entry.value("cardNumber", std::string()) == "102-10" &&
+                        entry.contains("after") && entry["after"].size() == 1 &&
+                        entry["after"][0] == "102-3") {
+                        editedAfter = true;
+                    }
+                }
                 if (k == "card_removed") hasRemoved = true;
             }
             Check(hasAdded && hasEdited && hasRemoved,
                   "104-1: task log records card_added, card_edited, card_removed");
+            Check(addedAfter, "104-1: card_added log records after dependencies");
+            Check(editedAfter, "104-1: card_edited log records after dependencies");
 
             // Closed task rejects CardAdd.
             Check(parse(cTm.TaskClose(taskB, "succeeded", "done", err)).value("ok", false),
