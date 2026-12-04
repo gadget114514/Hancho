@@ -376,6 +376,8 @@ struct TaskQueueAttempt {
     TestReportSummary testReportSummary;
     // Memory ids handed to this attempt (memory_brief). Empty when injection is off.
     std::vector<std::string> memoryRefs;
+    // Per-tool call counts parsed from the worker's stream events (populated on completion).
+    std::map<std::string, int> toolCounts;
     // Per-attempt diagnosis (doc/obsoleted/design-v3.md 4.3). Empty for a succeeded attempt.
     TaskQueueFailureDiagnostic failure;
     // Transient (not persisted): launch wall clock used by filesNewer checks.
@@ -657,6 +659,9 @@ struct TaskQueueJob {
     TaskQueueDefer defer;
     TaskQueueMemory memory;
     TaskQueueSuccess success;
+    // Optional list of tool names (case-insensitive, e.g. ["bash"]) that must be called at least
+    // once during an attempt for the job to succeed.
+    std::vector<std::string> requiredTools;
     std::vector<std::string> killExclude;
     TaskQueueResources resources;
     int priority = 0;

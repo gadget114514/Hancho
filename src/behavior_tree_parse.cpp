@@ -163,6 +163,18 @@ void ParseJobCommonFields(const json& j, const std::string& path, BtNode& node, 
             }
         }
     }
+    {
+        const char* rtKey = j.contains("requiredTools") ? "requiredTools" : (j.contains("required_tools") ? "required_tools" : nullptr);
+        if (rtKey) {
+            if (!j[rtKey].is_array()) ctx.AddError(std::string(path) + "." + rtKey, "must be an array of strings");
+            else {
+                for (const auto& rt : j[rtKey]) {
+                    if (rt.is_string() && !rt.get<std::string>().empty()) node.requiredTools.push_back(rt.get<std::string>());
+                    else ctx.AddError(std::string(path) + "." + rtKey, "entries must be non-empty strings");
+                }
+            }
+        }
+    }
     if (j.contains("resources")) {
         if (!j["resources"].is_object()) ctx.AddError(path + ".resources", "must be an object");
         else {
@@ -1269,6 +1281,11 @@ bool ParseTreeDocument(const std::string& jsonText, const IBtEngineCatalog* cata
     if (!doc.contains("id") || !doc["id"].is_string() || doc["id"].get<std::string>().empty())
         ctx.AddError("id", "missing required non-empty string 'id'");
 
+    if (doc.contains("maxConsecutiveSameFailures")) {
+        if (!doc["maxConsecutiveSameFailures"].is_number_integer() || doc["maxConsecutiveSameFailures"].get<int>() < 0) {
+            ctx.AddError("maxConsecutiveSameFailures", "must be a non-negative integer");
+        }
+    }
     if (doc.contains("limits")) {
         if (!doc["limits"].is_object()) ctx.AddError("limits", "must be an object");
         else {
@@ -1436,6 +1453,9 @@ bool BehaviorTree::LoadDefinition(const std::string& jsonText,
     detail_.clear();
     nodeRuns_ = 0;
     nextJobSeq_ = 1;
+    maxConsecutiveSameFailures_ = doc.value("maxConsecutiveSameFailures", 0);
+    consecutiveSameFailures_ = 0;
+    lastFailureReason_.clear();
     startMs_ = 0;
     createdAt_ = doc.value("createdAt", std::string());
     updatedAt_ = doc.value("updatedAt", std::string());

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <functional>
 #include <unordered_map>
+#include <map>
 #include <cstdint>
 
 namespace pc {
@@ -99,6 +100,7 @@ struct LlmAgentState {
     std::string cwd;
     int toolCalls = 0;
     int toolErrors = 0;
+    std::map<std::string, int> toolCounts;
     uint64_t toolsOffered = 0;
     uint64_t numTurns = 0;
     uint64_t apiDurationMs = 0;

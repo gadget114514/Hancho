@@ -117,7 +117,7 @@ constexpr int64_t kWindowsToUnixEpochSec = 11644473600LL;
 
 std::wstring g_dataDirOverride;
 
-std::wstring GetDefaultLogsDirectoryWide() {
+std::wstring ComputeDefaultLogsDirectoryWide() {
     fs::path exe(GetExecutablePathUtf8());
     fs::path dir = exe.parent_path();
     const std::string leaf = dir.filename().string();
@@ -126,8 +126,13 @@ std::wstring GetDefaultLogsDirectoryWide() {
         if (buildDir.filename().string() == "build") dir = buildDir.parent_path();
     }
     fs::path logs = dir / "logs";
-    EnsureDirectoryWide(FromPath(logs));
-    return FromPath(logs);
+    return ResolveAbsolutePathWide(FromPath(logs));
+}
+
+std::wstring GetDefaultLogsDirectoryWide() {
+    std::wstring logs = ComputeDefaultLogsDirectoryWide();
+    EnsureDirectoryWide(logs);
+    return logs;
 }
 
 std::wstring DataDirectoryTag() {
@@ -707,9 +712,16 @@ bool DashboardTitleMatches(const std::wstring& title, const std::wstring& dataDi
 }
 
 bool HasCustomDataDirectory() {
-    if (!g_dataDirOverride.empty()) return true;
-    const char* env = std::getenv("HANCHO_LOG_DIR");
-    return env && *env;
+    std::wstring custom;
+    if (!g_dataDirOverride.empty()) {
+        custom = g_dataDirOverride;
+    } else {
+        const char* env = std::getenv("HANCHO_LOG_DIR");
+        if (env && *env) custom = ResolveAbsolutePathWide(Utf8ToWide(env));
+    }
+    if (custom.empty()) return false;
+    return NormalizeDashboardTitle(ResolveAbsolutePathWide(custom)) !=
+           NormalizeDashboardTitle(ComputeDefaultLogsDirectoryWide());
 }
 
 std::wstring GetLogsDirectoryWide() {

@@ -107,6 +107,7 @@ inline const char* const kCardSequenceTemplate = R"JSON({
   "id": "card-sequence",
   "summary": "Two ww cards in order, each hang-protected, with a build after each card",
   "intent": "Run ww cards with engine switching; replace <...> placeholders before validation",
+  "maxConsecutiveSameFailures": 2,
   "defaults": {
     "agent": {
       "idle": { "firstEventSec": 180, "outputSec": 600 },
@@ -124,7 +125,15 @@ inline const char* const kCardSequenceTemplate = R"JSON({
           "id": "card_<card-id-1>",
           "summary": "Run ww card <card-id-1>",
           "command": "tools\\ww\\ww-run.cmd <card-id-1> -Main -Engine {engine} -Model {model} -Root <root> -JsonStdout",
+          "estimateSec": 2700,
           "timeoutSec": 5400,
+          "requiredTools": ["bash"],
+          "success": {
+            "exitCode": 0,
+            "contentFile": "<report-path>",
+            "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])",
+            "engineResult": true
+          },
           "engines": [
             { "engine": "opencode", "model": "<primary-model>" },
             { "engine": "agy", "model": "<backup-model>" }
@@ -180,7 +189,15 @@ inline const char* const kCardSequenceTemplate = R"JSON({
           "id": "card_<card-id-2>",
           "summary": "Run ww card <card-id-2>",
           "command": "tools\\ww\\ww-run.cmd <card-id-2> -Main -Engine {engine} -Model {model} -Root <root> -JsonStdout",
+          "estimateSec": 2700,
           "timeoutSec": 5400,
+          "requiredTools": ["bash"],
+          "success": {
+            "exitCode": 0,
+            "contentFile": "<report-path>",
+            "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])",
+            "engineResult": true
+          },
           "engines": [
             { "engine": "opencode", "model": "<primary-model>" },
             { "engine": "agy", "model": "<backup-model>" }

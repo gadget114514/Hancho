@@ -480,13 +480,6 @@ build-*/
 # Temporary image drops
 grok-image-*.jpg
 
-# Vendored third-party libraries (override Visual Studio arm/, debug/, win32/, *.log rules)
-!thirdparty/msgpack-c/include/msgpack/predef/hardware/simd/arm/
-!thirdparty/msgpack-c/include/msgpack/predef/hardware/simd/arm/**
-!thirdparty/msgpack-c/include/msgpack/preprocessor/debug/
-!thirdparty/msgpack-c/include/msgpack/preprocessor/debug/**
-!thirdparty/zlib-ng/arch/arm/
-!thirdparty/zlib-ng/arch/arm/**
-!thirdparty/zlib-ng/win32/
-!thirdparty/zlib-ng/win32/**
-!thirdparty/zlib-ng/test/data/dnf5.log
+# Vendored thirdparty sources (contain arm/, debug/, win32/ and test *.log files)
+!thirdparty/**/
+!thirdparty/**

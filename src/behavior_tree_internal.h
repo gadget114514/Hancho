@@ -104,6 +104,7 @@ struct BtNode {
     BtJobResources resources;
     std::string instructionsText;
     std::string instructionsFile;
+    std::vector<std::string> requiredTools;
     int maxAttempts = 1;
     bool maxAttemptsConfigured = false;
     bool probe = false;
