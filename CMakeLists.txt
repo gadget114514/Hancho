@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Hancho VERSION 0.10.11 LANGUAGES CXX)
+project(Hancho VERSION 0.10.12 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -776,6 +776,28 @@ target_include_directories(win_command_smoke PRIVATE
 if(MSVC)
     target_compile_options(win_command_smoke PRIVATE /W4 /utf-8 /EHsc)
 endif()
+
+# Headless test for default vs custom data directory pipe/mutex naming and AdoptActiveCoreDataDir (src/common.cpp).
+add_executable(data_dir_smoke
+    tests/data_dir_smoke.cpp
+    src/common.cpp
+)
+
+target_include_directories(data_dir_smoke PRIVATE
+    src
+    include
+)
+
+if(MSVC)
+    target_compile_options(data_dir_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(data_dir_smoke PRIVATE
+    user32
+    shell32
+    advapi32
+    crypt32
+)
 
 # Headless test for the worker engine registry and output schema validator (src/worker_engines.cpp).
 add_executable(worker_engines_smoke

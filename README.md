@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.11).
+Check the version with `hancho-cli.exe --version` (current: 0.10.12).
 
 ### Who is this for?
 
@@ -177,6 +177,10 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 The application icons are modeled on the character "Telephone Cat" (電話猫, Denwa Neko) by Kumamine. The face portion uses Kumamine's character "Telephone Cat".
 
 ## Release Notes
+
+### v0.10.12
+- **Default data-dir pipe/mutex & active-core adoption fix**: passing `--data-dir` or `HANCHO_LOG_DIR` equal to the default `logs` directory (including case or trailing-slash differences) now keeps the unhashed default IPC pipe and GUI mutex names instead of treating it as a custom hashed instance. `AdoptActiveCoreDataDir` now recognizes active cores using the unhashed default pipe (including across install locations), preserves the `default` source, and deduplicates `active-cores` entries by normalized path. Applied the same normalized default-path check to POSIX (`src/common_posix.cpp`) and added the `data_dir_smoke` regression test.
+- **Vendored thirdparty tracking**: updated `.gitignore` with `!thirdparty/**/` and `!thirdparty/**` and added previously ignored vendored files under `thirdparty/msgpack-c` and `thirdparty/zlib-ng` (`arm/`, `debug/`, `win32/`, and test data) so fresh clones build cleanly.
 
 ### v0.10.11
 - **Direction `--after` auto-run & `--after-planned`**: `direction add` / `direction edit` with `--after <n1,n2>` now automatically start independent `planned` cards once all dependencies in `after` become `succeeded` (AND-join). Cards already belonging to a sequence/parent BT are never auto-started. Use `--after-planned <n1,n2>` to preserve manual waiting (`planned` until `direction run`).

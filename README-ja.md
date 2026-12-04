@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.11）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.12）。
 
 ### 対象ユーザー
 
@@ -173,6 +173,10 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 アプリアイコンには、くまみねのキャラクター「電話猫」をモデルに用いました。くまみねのキャラクター「電話猫」を顔部分に使っています。
 
 ## リリースノート
+
+### v0.10.12
+- **既定データディレクトリのパイプ・ミューテックス名とアクティブコア採用の修正**: `--data-dir` や `HANCHO_LOG_DIR` に既定の `logs` ディレクトリと同じパスを指定した場合（大文字・小文字や末尾スラッシュの差異を含む）でも、ハッシュ付きのカスタム名ではなく既定の IPC パイプ名と GUI ミューテックス名を使うようにしました。`AdoptActiveCoreDataDir` も既定パイプを使うアクティブコア（別インストール先を含む）を正しく判別して `default` 扱いを維持し、正規化パスで重複排除します。POSIX 実装（`src/common_posix.cpp`）にも同様の既定パス比較を反映し、回帰テスト `data_dir_smoke` を追加しました。
+- **同梱サードパーティソースの追跡修正**: `.gitignore` に `!thirdparty/**/` と `!thirdparty/**` を追加し、`thirdparty/msgpack-c` と `thirdparty/zlib-ng` 配下で従来無視されていたファイル（`arm/`、`debug/`、`win32/`、テストデータ）をリポジトリに含め、新規 clone からそのままビルドできるようにしました。
 
 ### v0.10.11
 - **`direction --after` 自動起動と `--after-planned`**: `direction add` / `direction edit` の `--after <n1,n2>` は、すべての依存カードが `succeeded` になった時点（AND-join）で独立した `planned` カードを自動起動します（すでにシーケンスや親 BT に属するカードは自動起動しません）。従来の手動待機（`direction run` まで `planned` 維持）が必要な場合は `--after-planned <n1,n2>` を使います。
