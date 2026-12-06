@@ -739,7 +739,8 @@ int RunMcpServer() {
                 << "\"notifyFile\":{\"type\":\"string\",\"description\":\"Optional file updated on jobFailed / taskqueueStalled / taskqueueDrained\"},"
                 << "\"originLabel\":{\"type\":\"string\",\"description\":\"Optional short name for the work these jobs belong to (e.g. 'release v2.9.2'), shown in the dashboard's Origin column. Your session id and working folder are recorded automatically.\"},"
                 << "\"task\":{\"type\":\"string\",\"description\":\"Optional task id to attach these jobs to (must exist and not be closed).\"},"
-                << "\"triage\":{\"type\":\"boolean\",\"description\":\"Set false to suppress triage cards for this direction (failed jobs are closed without a card).\"}"
+                << "\"triage\":{\"type\":\"boolean\",\"description\":\"Set false to suppress triage cards for this direction (failed jobs are closed without a card).\"},"
+                << "\"dryRun\":{\"type\":\"boolean\",\"description\":\"Validate only: return normalized jobs, errors (code/job/detail/fix), warnings and estimateSec without registering jobs or creating a direction.\"}"
                 << "},\"required\":[\"taskqueue\",\"jobs\"]}"
                 << "},"
                 << "{"
@@ -2287,6 +2288,7 @@ int RunMcpServer() {
                        << ",\"notify_file\":\"" << JsonEscape(notifyFile) << "\""
                        << ",\"task\":\"" << JsonEscape(JsonGetString(argsJson, "task", "")) << "\""
                        << ",\"triage\":" << (JsonGetBool(argsJson, "triage", true) ? "true" : "false")
+                       << ",\"dryRun\":" << (JsonGetBool(argsJson, "dryRun", false) ? "true" : "false")
                        << ",\"origin\":" << BuildCallerOriginJson(mcpClient, JsonGetString(argsJson, "originLabel", "")) << "}";
             }
             else if (toolName == "taskqueue_list") {

@@ -36,7 +36,7 @@ Hand Hancho one command, a queue of ordered jobs, or a whole behavior tree. It r
 In Hancho 0.10.0, work is organized in four distinct hierarchical layers:
 1. **`task`**: High-level goal or user request grouping multiple directions, jobs, and execution logs (`task create/update/show/list/note/close/reopen/delete/purge/wait`, MCP `task_*`).
 2. **`direction` (`指示`)**: Work packages within a task, including behavior trees and planned task cards (`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`, MCP `direction_*`).
-3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`).
+3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`). Validate a queue without registering it with `taskqueue add --dry-run`.
 4. **`attempt`**: A single runtime execution of a job with isolated logs, events, and failure analysis records.
 
 ### Direction & Task Card Workflow
@@ -177,6 +177,11 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 The application icons are modeled on the character "Telephone Cat" (電話猫, Denwa Neko) by Kumamine. The face portion uses Kumamine's character "Telephone Cat".
 
 ## Release Notes
+
+### v0.10.14 (unreleased)
+- **Preflight validation for the task queue**: `hancho-cli taskqueue add --file jobs.json --dry-run --json` (MCP `taskqueue_add` with `dryRun: true`) validates the jobs and returns the normalized plan, errors (`code` / `job` / `detail` / `fix`), warnings (`missing-success-check`, `summary-not-english`) and `estimateSec` without registering jobs, creating a direction, assigning ids or writing events. The command exits 1 when the plan is not valid. `taskqueue add` still rejects a chained command at registration.
+- **Behavior-tree leaves are checked before start**: `bt validate`, `bt register`, `bt start` and `routine save` now apply the same one-command ChainGuard to `exec` (alias `job`) leaf commands and report the node id, so a chained leaf is rejected before a job is launched. The PowerShell verify idiom `if (...) { exit 1 }; Write-Output ...` remains allowed because the trailing statements only write output.
+- **Regression coverage**: new `tests/regression` scenarios `taskqueue.add-dry-run` and `bt.chain-guard` run the dry run and leaf validation through core IPC, `hancho-cli` and both MCP configurations.
 
 ### v0.10.13
 - **Strict `Status: DONE` report regex**: fixed the `\b` word-boundary bug in `tools/ww-unity/ww-enqueue.ps1` and CLI/BT examples (`^Status:\s*DONE\b`) so partial reports such as `Status: DONE (partly: ...)` are no longer accepted as `succeeded`. `ww-run.ps1` prompts also explicitly forbid extra text on line 1.

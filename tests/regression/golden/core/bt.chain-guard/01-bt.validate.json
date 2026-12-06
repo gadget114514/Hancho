@@ -1,0 +1,9 @@
+{
+  "error": "root.command: ChainGuard (node 'verify-hello'): Chained command detected: operator ';' at position 35. Split the steps into separate exec nodes.",
+  "errors": [
+    "root.command: ChainGuard (node 'verify-hello'): Chained command detected: operator ';' at position 35. Split the steps into separate exec nodes."
+  ],
+  "ok": false,
+  "valid": false,
+  "warnings": []
+}

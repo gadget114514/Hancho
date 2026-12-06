@@ -998,8 +998,11 @@ public:
     // Task queue operations. Each returns a complete JSON response string
     // ({"ok":true,...} or {"ok":false,"error":"..."}).
     // originJson: optional {"label","client","session","hostSession","cwd","pid"} recorded on every added job.
+    // dryRun validates the request and returns a preview (jobs, errors, warnings,
+    // estimateSec) without registering jobs, creating a direction or writing events.
     std::string TaskQueueAdd(const std::string& taskqueue, const std::string& jobsJson, int64_t concurrency, const std::string& notifyFile, std::string& outError,
-                             const std::string& originJson = "", const std::string& taskId = "", bool triage = true);
+                             const std::string& originJson = "", const std::string& taskId = "", bool triage = true,
+                             bool dryRun = false);
     // Internal entry point used only by the BT layer to add a BT-managed job.
     // The job inherits the origin recorded for its tree with SetBtOrigin.
     std::string AddBtJob(const std::string& taskqueue, const std::string& jobJson, const TaskQueueBtRef& ref, std::string& outError);

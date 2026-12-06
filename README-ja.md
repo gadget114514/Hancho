@@ -33,7 +33,7 @@ Hancho には、1 コマンドだけ、順番のあるジョブのキュー、�
 Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 1. **`task`**: 複数の direction、ジョブ、進捗ログを束ねる上位の依頼・目標（`task create/update/show/list/note/close/reopen/delete/purge/wait`、MCP `task_*`）。
 2. **`direction`（`指示`）**: タスク内の作業パッケージ、ビヘイビアツリー計画、またはタスクカード（`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`、MCP `direction_*`）。
-3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。
+3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。登録せずに検証するときは `taskqueue add --dry-run` を使います。
 4. **`attempt`**: 独立したログ、イベント、失敗診断を持つジョブの 1 回の実行試行。
 
 ### Direction とタスクカードのワークフロー
@@ -173,6 +173,11 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 アプリアイコンには、くまみねのキャラクター「電話猫」をモデルに用いました。くまみねのキャラクター「電話猫」を顔部分に使っています。
 
 ## リリースノート
+
+### v0.10.14（未リリース）
+- **タスクキューの投入前検証**: `hancho-cli taskqueue add --file jobs.json --dry-run --json`（MCP の `taskqueue_add` は `dryRun: true`）で、ジョブを登録せずに正規化した計画・エラー（`code` / `job` / `detail` / `fix`）・警告（`missing-success-check`、`summary-not-english`）・`estimateSec` を返します。direction の作成、ID 採番、イベント出力も行いません。計画が不正なら終了コード 1 です。通常の `taskqueue add` は従来どおり連結コマンドを登録時に拒否します。
+- **ビヘイビアツリーの葉を起動前に検証**: `bt validate` / `bt register` / `bt start` / `routine save` が、`exec`（別名 `job`）の `command` にタスクキューと同じ 1 ジョブ 1 コマンドの ChainGuard を適用し、ノード ID 付きで返すようになりました。連結した葉はジョブ起動前に拒否されます。`if (...) { exit 1 }; Write-Output ...` のような検証イディオムは、末尾が出力だけなので引き続き許可します。
+- **回帰テスト**: `tests/regression` に `taskqueue.add-dry-run` と `bt.chain-guard` を追加し、コア IPC・`hancho-cli`・Claude/opencode 両方の MCP 設定で dry-run と葉の検証を確認します。
 
 ### v0.10.13
 - **レポート 1 行目 `Status: DONE` の厳格化**: `tools/ww-unity/ww-enqueue.ps1` や CLI / BT 例示の正規表現（`^Status:\s*DONE\b`）で単語境界 `\b` により `Status: DONE (partly: ...)` が通過してしまう不具合を修正し、行末まで余計な文字列を許さない厳格な一致に変更しました。`ww-run.ps1` のプロンプトでも 1 行目への追記・括弧書きを禁止しました。

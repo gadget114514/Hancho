@@ -98,6 +98,9 @@ def base_env(demo_now):
     env["HANCHO_AUTOSTART"] = "off"  # clients must never start a second core
     env["HANCHO_DEMO"] = "1"
     env["HANCHO_DEMO_NOW"] = demo_now
+    # tools/list goldens cover the complete advertised tool set; without this the MCP
+    # server advertises only its small starter set (see doc/mcp-tools.md).
+    env["HANCHO_MCP_TOOLS"] = "*"
     # The core is a child of Hancho.exe and does not receive --dummy-llm; its demo jobs
     # read this variable to find the Python dummy.
     env["HANCHO_DUMMY_LLM"] = str(DUMMY_CMD)
@@ -296,9 +299,10 @@ class CliLayer:
             return _NOT_APPLICABLE, _NOT_APPLICABLE
         spec = entry
         argv = substitute(spec["argv"], variables)
-        if op == "taskqueue.add":
+        if op.startswith("taskqueue.add"):
+            jobs_var = spec.get("jobs_var", "jobs")
             jobs_file = self.ctx["tmp"] / "jobs.json"
-            jobs_file.write_text(json.dumps({"jobs": variables["jobs"], "triage": variables["triage"]},
+            jobs_file.write_text(json.dumps({"jobs": variables[jobs_var], "triage": variables["triage"]},
                                             ensure_ascii=False), encoding="utf-8")
             argv = [str(jobs_file) if a == "{jobs_file}" else a for a in argv]
         cmd = [str(self.cli), "--json", "--data-dir", str(self.ctx["data"])] + [str(a) for a in argv]
@@ -374,8 +378,6 @@ class McpLayer:
         spec = entry
         args = substitute(spec["args"], variables)
         result = self._request("tools/call", {"name": spec["tool"], "arguments": args})
-        if result.get("isError"):
-            raise RunnerError("%s: tool returned isError" % op)
         payload = mcp_result_payload(result)
         content = payload.get("content") or [{}]
         inner = content[0].get("json", {}) if isinstance(content[0], dict) else {}
@@ -500,8 +502,29 @@ def execute(layer, scenario, variables):
             obs, inner = layer.invoke(op, variables)
             if obs is _NOT_APPLICABLE:
                 continue
-            if step.get("expect", "ok") == "ok":
+            expect = step.get("expect", "ok")
+            if expect == "ok":
                 check_ok(inner, op)
+            elif expect == "invalid":
+                if not (isinstance(inner, dict) and inner.get("ok") is True and
+                        inner.get("valid") is False):
+                    raise RunnerError("%s: expected ok=true with valid=false, got %s"
+                                      % (op, json.dumps(inner, ensure_ascii=False)[:400]))
+            elif expect == "error":
+                if not (isinstance(inner, dict) and inner.get("ok") is False):
+                    raise RunnerError("%s: expected ok=false, got %s"
+                                      % (op, json.dumps(inner, ensure_ascii=False)[:400]))
+            elif expect != "any":
+                raise RunnerError("%s: unknown expect %r" % (op, expect))
+            text = json.dumps(inner, ensure_ascii=False, sort_keys=True)
+            for needle in step.get("contains", []):
+                if needle not in text:
+                    raise RunnerError("%s: response does not contain %r: %s"
+                                      % (op, needle, text[:400]))
+            for needle in step.get("not_contains", []):
+                if needle in text:
+                    raise RunnerError("%s: response contains %r: %s"
+                                      % (op, needle, text[:400]))
         for var, spec in step.get("capture", {}).items():
             if isinstance(spec, str):
                 variables[var] = value_at(inner, spec)

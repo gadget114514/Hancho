@@ -1,0 +1,50 @@
+{
+  "id": "taskqueue.add-dry-run",
+  "description": "Dry-run validates a plan and rejects a chained command without registering jobs; the queue stays empty.",
+  "covers": {
+    "core": ["taskqueue_add", "taskqueue_list"],
+    "cli": ["taskqueue add", "taskqueue list"],
+    "mcp": ["taskqueue_add", "taskqueue_list"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "queue": "regress-dry",
+    "triage": false,
+    "jobs": [
+      {
+        "id": "dry-a",
+        "summary": "dry run job",
+        "command": "{dummy} --scenario usage --seed 1",
+        "cwd": "{data}",
+        "timeoutSec": 60,
+        "maxAttempts": 1
+      },
+      {
+        "id": "dry-b",
+        "summary": "dry run verify",
+        "command": "cmd /c echo done",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "dependsOn": ["dry-a"],
+        "success": {"filesNewer": ["out.txt"]}
+      }
+    ],
+    "bad_jobs": [
+      {
+        "id": "dry-bad",
+        "summary": "chained command",
+        "command": "cmd /c exit 0 && cmd /c exit 0",
+        "timeoutSec": 30
+      }
+    ]
+  },
+  "operations": [
+    {"op": "taskqueue.add_dry_run", "expect": "ok", "keep": true, "contains": ["missing-success-check"]},
+    {"op": "taskqueue.list", "expect": "ok", "keep": true},
+    {"op": "taskqueue.add_dry_run_invalid", "expect": "invalid", "keep": true, "contains": ["chained-command"]},
+    {"op": "taskqueue.list", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session"]
+}

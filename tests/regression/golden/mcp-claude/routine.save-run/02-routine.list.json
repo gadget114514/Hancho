@@ -46,6 +46,7 @@
               "tests/bt_integration_smoke.cpp",
               "tests/bt_integration_smoke_part2.cpp",
               "tests/bt_ipc_smoke.cpp",
+              "tests/bt_regression_smoke.cpp",
               "tests/cli_top_smoke.cpp",
               "tests/event_pipe_smoke.cpp",
               "tests/gui_platform.h",

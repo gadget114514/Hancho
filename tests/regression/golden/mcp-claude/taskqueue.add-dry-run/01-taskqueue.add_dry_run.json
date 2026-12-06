@@ -1,0 +1,47 @@
+{
+  "content": [
+    {
+      "json": {
+        "concurrency": 1,
+        "data_dir": "<data>",
+        "dryRun": true,
+        "errors": [],
+        "estimateSec": 90,
+        "jobs": [
+          {
+            "command": "<dummy> --scenario usage --seed 1",
+            "estimateSec": 60,
+            "id": "dry-a",
+            "summary": "dry run job",
+            "timeoutSec": 60
+          },
+          {
+            "command": "cmd /c echo done",
+            "dependsOn": [
+              "dry-a"
+            ],
+            "estimateSec": 30,
+            "id": "dry-b",
+            "success": {
+              "filesNewer": [
+                "out.txt"
+              ]
+            },
+            "summary": "dry run verify",
+            "timeoutSec": 30
+          }
+        ],
+        "ok": true,
+        "taskqueue": "regress-dry",
+        "valid": true,
+        "warnings": [
+          {
+            "code": "missing-success-check",
+            "fix": "Add success.filesNewer, success.contentFile + success.contentRegex, success.outputRegex or success.testReport so a wrong result is not reported as success.",
+            "job": "dry-a"
+          }
+        ]
+      }
+    }
+  ]
+}

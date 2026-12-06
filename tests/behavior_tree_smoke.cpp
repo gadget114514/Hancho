@@ -143,6 +143,37 @@ int main() {
               "worker outputSchema failure fails node with outputInvalid: " + bt2.NodeDetail("w1"));
     }
 
+    // 1b. ChainGuard is part of BT validation: a chained exec/job command is rejected
+    // before the tree starts, not only when the job is added at runtime.
+    {
+        std::string chainedBt = R"JSON({
+            "id": "cg-chain",
+            "root": { "type": "exec", "id": "e1", "summary": "s", "command": "A && B", "timeoutSec": 60 }
+        })JSON";
+        std::vector<std::string> cgErrs;
+        Check(!BehaviorTree::ValidateJson(chainedBt, &catalog, cgErrs) &&
+                  !cgErrs.empty() && cgErrs[0].find("ChainGuard") != std::string::npos,
+              "BT validation rejects a chained exec command");
+
+        std::string psChainBt = R"JSON({
+            "id": "cg-ps-chain",
+            "root": { "type": "exec", "id": "e1", "summary": "s",
+                      "command": "powershell -Command \"a; b\"", "timeoutSec": 60 }
+        })JSON";
+        Check(!BehaviorTree::ValidateJson(psChainBt, &catalog, cgErrs) &&
+                  !cgErrs.empty() && cgErrs[0].find("ChainGuard") != std::string::npos,
+              "BT validation rejects a PowerShell semicolon chain");
+
+        std::string psVerifyBt = R"JSON({
+            "id": "cg-ps-verify",
+            "root": { "type": "exec", "id": "e1", "summary": "s",
+                      "command": "powershell -NoProfile -Command \"if (Test-Path X) { exit 1 }; Write-Output verified\"",
+                      "timeoutSec": 60 }
+        })JSON";
+        Check(BehaviorTree::ValidateJson(psVerifyBt, &catalog, cgErrs) && cgErrs.empty(),
+              "BT validation allows a trailing output-only statement");
+    }
+
     // 2. Composites & Decorators: sequence, fallback/selector, retry (recovery + exhaustion), invert, forceSuccess, forceFailure
     {
         std::string compBt = R"({
@@ -2322,9 +2353,9 @@ int main() {
             "root": {
                 "type": "sequence",
                 "children": [
-                    { "type": "exec", "id": "c1", "command": "cmd /c echo 1", "timeoutSec": 60, "requiredTools": ["bash"] },
-                    { "type": "exec", "id": "c2", "command": "cmd /c echo 2", "timeoutSec": 60, "requiredTools": ["bash"] },
-                    { "type": "exec", "id": "c3", "command": "cmd /c echo 3", "timeoutSec": 60 }
+                    { "type": "exec", "id": "c1", "summary": "step 1", "command": "cmd /c echo 1", "timeoutSec": 60, "requiredTools": ["bash"] },
+                    { "type": "exec", "id": "c2", "summary": "step 2", "command": "cmd /c echo 2", "timeoutSec": 60, "requiredTools": ["bash"] },
+                    { "type": "exec", "id": "c3", "summary": "step 3", "command": "cmd /c echo 3", "timeoutSec": 60 }
                 ]
             }
         })JSON";
@@ -2350,13 +2381,13 @@ int main() {
                 "children": [
                     {
                         "type": "forceSuccess",
-                        "child": { "type": "exec", "id": "c1", "command": "cmd /c echo 1", "timeoutSec": 60 }
+                        "child": { "type": "exec", "id": "c1", "summary": "step 1", "command": "cmd /c echo 1", "timeoutSec": 60 }
                     },
                     {
                         "type": "forceSuccess",
-                        "child": { "type": "exec", "id": "c2", "command": "cmd /c echo 2", "timeoutSec": 60 }
+                        "child": { "type": "exec", "id": "c2", "summary": "step 2", "command": "cmd /c echo 2", "timeoutSec": 60 }
                     },
-                    { "type": "exec", "id": "c3", "command": "cmd /c echo 3", "timeoutSec": 60 }
+                    { "type": "exec", "id": "c3", "summary": "step 3", "command": "cmd /c echo 3", "timeoutSec": 60 }
                 ]
             }
         })JSON";

@@ -268,6 +268,8 @@ EXAMPLES:
   hancho-cli.exe logs --id 1 --tail 80
   hancho-cli.exe send --id 1 --input "status"
   hancho-cli.exe taskqueue add --file jobs.json --taskqueue main
+  hancho-cli.exe taskqueue add --file jobs.json --dry-run --json
+  hancho-cli.exe bt validate --file tree.json --json
   hancho-cli.exe mcp install --client opencode
 
 COMMANDS:
@@ -397,8 +399,10 @@ TASK QUEUE:
       --count-superseded to include all jobs.
 
   taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>]
-                [--origin-label <text>] [--task <id>]
+                [--origin-label <text>] [--task <id>] [--dry-run]
       Register jobs (array, or an object with "jobs"/"taskqueue"/"concurrency").
+      --dry-run validates the jobs and prints the normalized plan, errors, warnings
+      and estimated seconds without registering anything or creating a direction.
       Each job records its origin: the caller's session id (CLAUDE_CODE_SESSION_ID
       or PC_ORIGIN_SESSION), working folder and pid, plus --origin-label (or
       PC_ORIGIN_LABEL). The dashboard shows it in the Origin column.
@@ -465,6 +469,7 @@ CARDS (task cards stored as planned directions inside a task):
 
 BEHAVIOR TREES (for LLM agents; next step depends on results):
   bt validate|start --file <bt.json> [--task <id>]    Check / register and run a behavior tree
+      exec leaf commands are checked with the same one-command rule as taskqueue add.
   bt validate --file <bt.json> [--strict]
       Check a tree without running it. warnings[] are returned as warnings;
       --strict turns every warning into an error (ok/valid = false).
