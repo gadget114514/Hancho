@@ -36,6 +36,26 @@ Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。登録せずに検証するときは `taskqueue add --dry-run` を使います。
 4. **`attempt`**: 独立したログ、イベント、失敗診断を持つジョブの 1 回の実行試行。
 
+### Supervisor 向けステータスダイジェスト
+
+`hancho-cli status --brief --json` は、監督役の LLM が 4 つの一覧を毎回読む代わりに使える 1 ブロックの要約です:
+
+```text
+{
+  "counts": {"tasks_open": 1, "jobs_running": 1, "jobs_failed": 1, "triage_pending": 1},
+  "tasks": [{"id": "task_...", "state": "running", "title": "...", "jobs": {"total": 3, "running": 1, "failed": 1, "blocked": 0}}],
+  "jobs": {"running": [...], "blocked": [...], "failed": [...], "waiting": [...]},
+  "trees": [{"id": "bt-...", "state": "waitingForLlm", "current_node": "ask-user", "summary": "..."}],
+  "triage": {"counts": {"pendingTask": 1}, "cards": [...]},
+  "last_failure": {"job": "...", "failure_class": "exit_nonzero", "summary": "...", "suggested_action": "retry"}
+}
+```
+
+- `--limit <n>` は各一覧の件数上限（既定 20、`--brief` では 5）。`--brief` は ID・状態・1 行要約だけを残し、通常版は日時・詳細・見積もりも含みます。省略した件数は `truncated` で分かります。
+- `--fields counts,jobs.running,last_failure` は必要な JSON 項目だけを残します（ドットパス可。`ok`・`error`・`hint` は常に残ります）。
+- `status` は独立したコマンドで、`list` は従来どおりプロセス一覧です。
+- 長い待機は変更内容も返します。`taskqueue wait` は `timedOut`・`rev`・待機開始後に変わったジョブと削除 ID（`changes`）を追加。`bt wait` は `eventSeq` と直近のツリーイベント（`changes`）を追加し、`--since-event-seq <n>` で前回の続きから取得できます。
+
 ### Direction とタスクカードのワークフロー
 
 大きな依頼は、タスク内のカード（planned な direction）に分割して進めます:

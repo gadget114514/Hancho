@@ -2299,6 +2299,8 @@ void PrintCliUsage() {
 "  hancho-cli [--json] [--data-dir <path>] <command> [options]\n\n"
 "GLOBAL OPTIONS:\n"
 "  --json, -j               Print machine-readable JSON\n"
+"  --brief                  JSON: shrink list responses, or produce the compact status digest\n"
+"  --fields <a,b,...>       JSON: keep only these fields (dot paths allowed; ok/error/hint kept)\n"
 "  --data-dir <path>        Use <path> as the data directory for this call\n"
 "  --host <host[:port]>     Send IPC request to a remote Hancho host\n"
 "  --no-autostart           Fail instead of auto-starting Hancho core\n"
@@ -2323,6 +2325,14 @@ void PrintCliUsage() {
 "  core                     Inspect Core status or restart Core (status, restart)\n"
 "  mcp / translate / power  MCP setup, translation cache, and power control\n"
 "  reset / quit             Reset project state or stop the running core\n\n"
+"SUPERVISOR DIGEST:\n"
+"  hancho-cli status --brief --json   Tasks, jobs, behavior trees, triage and the last failure\n"
+"                                     in one small block; --limit <n> caps each list.\n"
+"  --fields counts,jobs.running,last_failure\n"
+"                                     Keep only the JSON fields you need (dot paths allowed).\n"
+"  hancho-cli taskqueue wait <name>   Returns timedOut, rev and changes since the wait started.\n"
+"  hancho-cli bt wait --id <id>       Returns eventSeq and changes (recent tree events);\n"
+"                                     --since-event-seq <n> continues from a previous reply.\n\n"
 "MORE HELP:\n"
 "  hancho-cli help <command> [sub]   Show command-specific options\n"
 "  hancho-cli --help all / help topics   Show full guide, concepts, and MCP reference\n";
@@ -2337,8 +2347,25 @@ USAGE:
 
 GLOBAL OPTIONS:
   --json, -j               Print machine-readable JSON instead of human-friendly text.
+  --brief                  JSON: shrink known list responses, or produce the compact
+                           status digest (ids, states and one-line summaries).
+  --fields <a,b,...>       JSON: keep only these fields (dot paths allowed, e.g.
+                           counts,jobs.running). ok, error and hint are always kept.
   -h, --help, --list       Show this help / list CLI commands.
   -V, --version            Show the version (also: hancho-cli version).
+
+SUPERVISOR DIGEST:
+  hancho-cli status --brief --json
+      One block with open tasks, running/blocked/failed jobs, active behavior trees
+      (state and current node), pending triage cards and the latest failure class.
+      --limit <n> caps each list (20 by default, 5 with --brief); --fields keeps
+      only the JSON fields you need.
+  hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]
+      Long-poll; the reply also carries timedOut, rev and changes (jobs that
+      changed or were removed since the wait started).
+  hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>]
+      Long-poll; the reply also carries eventSeq and changes (recent tree events).
+      Pass the previous eventSeq to --since-event-seq to continue from there.
 
 DATA DIRECTORY (per invocation):
   --data-dir <path>        Store logs, state, task queues and config in <path> for
@@ -3088,7 +3115,7 @@ void PrintCliUsageJson() {
   "global_options": [
     {"name": "--json", "alias": "-j", "description": "Print the raw machine-readable JSON response. May be placed before or after the command."},
     {"name": "--brief", "description": "JSON: shrink known list responses (taskqueue, task, bt, direction, triage, processes) to ids, states and one-line fields. For status, produces the compact supervisor digest."},
-    {"name": "--fields", "value": "<a,b,...>", "description": "JSON: keep only these top-level response fields (dot paths allowed, e.g. counts,jobs.running). 'ok' is always kept."},
+    {"name": "--fields", "value": "<a,b,...>", "description": "JSON: keep only these top-level response fields (dot paths allowed, e.g. counts,jobs.running). ok, error and hint are always kept."},
     {"name": "--help", "alias": "-h", "description": "Show usage. Combine with --json to get this machine-readable help."},
     {"name": "--list", "description": "List commands and usage (alias for --help; supports '--list cli --json')."},
     {"name": "--version", "alias": "-V", "description": "Show the version. Combine with --json for {\"ok\":true,\"version\":...}."}
@@ -3106,6 +3133,9 @@ void PrintCliUsageJson() {
   },
   "concepts": {
     "process_vs_task": "A process started with 'start' is not a task: it has no job id, task history, success checks, retries or per-model usage. Register work with 'taskqueue add', 'run --file' or 'bt start' to make it a task. Only taskqueue/behavior-tree jobs appear in task lists and count toward per-engine/model LLM usage. A worker records usage only when it emits a JSON stream and receives --model (opencode: 'opencode run --format json --model <provider/model>'). Use 'start --pty' only to host an interactive TUI.",
+    "status_digest": "hancho-cli status --brief --json is one compact supervisor digest: counts, open tasks, running/blocked/failed/waiting jobs, active behavior trees with current_node, pending triage cards and last_failure. --limit caps each list; --brief keeps ids, states and one-line summaries. 'status' is its own command; 'list' is the process list.",
+    "output_narrowing": "Pass --brief to shrink known list responses (taskqueue list/wait/changes, task list, bt list, direction list, triage list, list) to ids, states and one-line fields. Pass --fields a,b.c to keep only the JSON fields you need; dot paths work. ok, error and hint are always kept.",
+    "wait_changes": "taskqueue wait also returns timedOut, rev and changes (jobs that changed or were removed since the wait started). bt wait also returns eventSeq and changes (recent tree events); pass eventSeq back as --since-event-seq / sinceEventSeq to continue from a previous reply.",
     "process_ids": "Numeric IDs assigned by the dashboard (#1, #2, ...); use them with list/logs/send/wait/kill.",
     "data_dir": "Logs, state, task queues and config live in one data directory. Pass --data-dir <path> on every hancho-cli invocation (or embed it with hancho-cli mcp install --data-dir) to keep that data inside the current project for git. Each data directory has its own dashboard instance and Named Pipe.",
     "modes": {
@@ -3326,7 +3356,7 @@ void PrintCliUsageJson() {
         {"name": "link", "usage": "hancho-cli taskqueue link --job <id> --depends-on <id> [--on success|done]", "description": "Add a dependency edge: job waits for depends-on. --on controls which outcomes unblock it (default: succeeded)."},
         {"name": "unlink", "usage": "hancho-cli taskqueue unlink --job <id> --depends-on <id>", "description": "Remove a dependency edge between two jobs."},
         {"name": "graph", "usage": "hancho-cli taskqueue graph [<name>] [--root <id>]", "description": "Dependency graph with ready, waiting_for, resource_wait, retry_in_sec, blocked and dependents."},
-        {"name": "wait", "usage": "hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]", "description": "Long-poll until the queue version changes."},
+        {"name": "wait", "usage": "hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]", "description": "Long-poll until the queue version changes. The reply also carries timedOut, rev and changes: the jobs that changed or were removed since the wait started."},
         {"name": "purge", "usage": "hancho-cli taskqueue purge <name> [--states succeeded,failed,cancelled]", "description": "Remove finished jobs."},
         {"name": "update", "usage": "hancho-cli taskqueue update --id <id> --patch <json> [--approve-model-change --reason <text>]", "description": "Update a pending/failed/blocked job. Changing --model in the command requires human approval: pass --approve-model-change --reason. The change is recorded in the job notes."}
       ],
@@ -3413,7 +3443,7 @@ void PrintCliUsageJson() {
         {"name": "template", "usage": "hancho-cli bt template [<name>] [--json]", "description": "Show a hang-safe BT template; omit the name to list them."},
         {"name": "start", "usage": "hancho-cli bt start --file <bt.json> | --bt <json> [--paused true|false] [--task <id>]", "description": "Register and start a tree. --paused true registers it paused without creating any jobs. --task attaches the tree and its jobs to an open task."},
         {"name": "register", "usage": "hancho-cli bt register --file <bt.json> | --bt <json> --task <id>", "description": "Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction."},
-        {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitingForLlm, with the decision packet)."},
+        {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitingForLlm, with the decision packet). The reply also carries eventSeq and changes (recent tree events); pass eventSeq back as sinceEventSeq to continue."},
         {"name": "resume", "usage": "hancho-cli bt resume --id <id> --node <node> --answer <answer> --rationale <text> [--vars <json>]", "description": "Answer an escalate node; rationale is required."},
         {"name": "get", "usage": "hancho-cli bt get --id <id> [--compact]", "description": "Node states, runs, variables and jobs; --compact prints one line per node."},
         {"name": "tasks", "usage": "hancho-cli bt tasks --id <id> [--json]", "description": "List every task-queue job of the tree across its parallel branch queues."},
@@ -5991,7 +6021,8 @@ static void PrintTaskQueueHelp() {
 "  pause-job|resume-job  Pause or resume a single job (<id>)\n"
 "  link|unlink  Add or remove a dependency (--job <id> --depends-on <id> [--on success|done])\n"
 "  graph        Show dependency graph ([<name>] [--root <id>])\n"
-"  wait         Long-poll for queue changes (<name> [--since <version>] [--timeout-ms <ms>])\n"
+"  wait         Long-poll for queue changes; returns timedOut, rev and changes\n"
+"               (<name> [--since <version>] [--timeout-ms <ms>])\n"
 "  purge        Remove finished jobs (<name> [--states ...] | --older-than-days <N>)\n"
 "  remove       Remove a job (<id>)\n"
 "  update       Update a job's fields (<id> [--patch <json>])\n"
@@ -10886,8 +10917,8 @@ if (subcmd == "start" || subcmd == "run") {
                 << "  get       --id <id> [--compact]                    Get behavior tree state and node status\n"
                 << "  tasks     --id <id>                                All of the tree's jobs across branch queues\n"
                 << "  list                                               List behavior trees\n"
-                << "  wait      --id <id> [--since-version <n>] [--timeout-ms <ms>]\n"
-                << "                                                     Wait for completion or escalation\n"
+                << "  wait      --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]\n"
+                << "                                                     Wait for completion or escalation; returns eventSeq and changes\n"
                 << "  resume    --id <id> --node <node> --answer <ans> --rationale <text> [--vars <json>]\n"
                 << "                                                     Answer an active escalate node\n"
                 << "  retry     --id <id> [--from <node>] [--reset-counters]\n"
