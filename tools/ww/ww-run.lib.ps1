@@ -563,7 +563,8 @@ function New-HanchoCliJob {
         [int]$EstimateSec = 0,
         [switch]$Worktree,
         $Edits = @(),
-        $Reads = @()
+        $Reads = @(),
+        [string[]]$DependsOn = @()
     )
     $title = if ($CardName) { [System.IO.Path]::GetFileNameWithoutExtension($CardName) } else { $Task }
     $parts = @((Format-CmdArg $RunCmd), $Task, $(if ($Worktree) { "-Worktree" } else { "-Shared" }), "-Engine", $Engine)
@@ -580,6 +581,10 @@ function New-HanchoCliJob {
         engine_switch = $true
     }
     if ($EstimateSec -gt 0) { $job.estimateSec = $EstimateSec }
+    $deps = @(@($DependsOn) | Where-Object { $_ })
+    if ($deps.Count -gt 0) {
+        $job.dependsOn = @($deps | ForEach-Object { [pscustomobject][ordered]@{ id = "ww-$_"; on = "done" } })
+    }
     if (-not $Worktree) {
         $w = @(@($Edits) | Where-Object { $_ } | ForEach-Object { ConvertTo-WwPattern $_ })
         $r = @(@($Reads) | Where-Object { $_ } | ForEach-Object { ConvertTo-WwPattern $_ })
@@ -587,6 +592,47 @@ function New-HanchoCliJob {
         $job.resources = [pscustomobject][ordered]@{ write = $w; read = $r }
     }
     return [pscustomobject]$job
+}
+
+# Card ids this card depends on, from 'Depends on: 012, 013' (also 'Requires:', '依存:', '前提:')
+# lines. '-', '—' and 'none' mean no dependency.
+function Get-CardDependsOn {
+    param([Parameter(Mandatory = $true)][string]$CardPath)
+    if (-not $CardPath -or -not (Test-Path -LiteralPath $CardPath)) { return @() }
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @(Get-Content -LiteralPath $CardPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        $m = [regex]::Match([string]$line, '^\s*(?:Depends on|Requires|依存|前提)\s*[:：]\s*(.*)$', 'IgnoreCase')
+        if (-not $m.Success) { continue }
+        foreach ($part in @($m.Groups[1].Value -split '[,、\s]+')) {
+            $id = $part.Trim().Trim('`')
+            if (-not $id -or $id -match '^(?:-|—|none|なし)$') { continue }
+            if ($id -match '^[A-Za-z0-9][A-Za-z0-9._-]*$' -and -not $out.Contains($id)) { $out.Add($id) }
+        }
+    }
+    return @($out)
+}
+
+# The last job when the jobs belong to a Hancho task: closes the task as succeeded once every
+# card (and ww-verify) is done. A failed card leaves it blocked, so the task stays open.
+function New-HanchoCliCloseJob {
+    param(
+        [Parameter(Mandatory = $true)][string]$HanchoTask,
+        [Parameter(Mandatory = $true)][string]$HanchoCli,
+        [Parameter(Mandatory = $true)][string]$Root,
+        [string]$HanchoDataDir = "",
+        [string[]]$After = @()
+    )
+    $parts = @((Format-CmdArg $HanchoCli))
+    if ($HanchoDataDir) { $parts += @("--data-dir", (Format-CmdArg $HanchoDataDir)) }
+    $parts += @("task", "close", $HanchoTask, "--result", "succeeded", "--reason", '"All ww cards and the verify job succeeded"')
+    return [pscustomobject][ordered]@{
+        id         = "ww-close"
+        summary    = "close task $HanchoTask after the ww cards"
+        timeoutSec = 120
+        cwd        = $Root
+        dependsOn  = @($After | ForEach-Object { [pscustomobject][ordered]@{ id = $_; on = "done" } })
+        command    = ($parts -join ' ')
+    }
 }
 
 # The final build/test job: locks the whole checkout and waits until every card job is done.
