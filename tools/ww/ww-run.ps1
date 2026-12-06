@@ -37,6 +37,7 @@ param(
     [int]$TimeoutSec = 7200,
     [string]$Queue = "",
     [int]$Concurrency = 3,
+    [string]$HanchoTask = "",
     [string]$HanchoDataDir = $env:HANCHO_LOG_DIR,
     [string]$Resume = $(if ($env:HANCHO_RESUME_SESSION) { $env:HANCHO_RESUME_SESSION } else { "" }),
     [switch]$Help
@@ -51,7 +52,7 @@ ww-run - run one task card (ww-data\tasks\<id>-*.md) with an LLM engine, safely 
 USAGE
   ww-run.cmd <id> [-Shared | -Main | -Worktree [-Base main]] [-Engine agy|opencode|claude|codex]
              [-Model <name>] [-Extra "<text>"] [-Root <checkout>] [-JsonStdout] [-DryRun]
-  ww-run.cmd -Jobs <id>,<id>,... [-Queue <name> [-Concurrency <n>]] [-Out <file>]
+  ww-run.cmd -Jobs <id>,<id>,... [-Queue <name> [-Concurrency <n>]] [-Out <file>] [-HanchoTask <taskId>]
              [-Verify "<command>"] [-TimeoutSec <sec>] [-Worktree] [-Engine ...] [-Model ...] [-Root ...]
   ww-run.cmd -Help
 
@@ -95,6 +96,11 @@ HANCHO-CLI JOBS (-Jobs)
   -Verify      add job ww-verify running this command after all cards are done, locking
                the whole checkout (build + tests)
   -TimeoutSec  timeoutSec of every job (default 7200)
+  -HanchoTask  Hancho task id (from hancho-cli task create): -Queue adds the jobs with --task <id>,
+               and a last job ww-close closes the task as succeeded once every card (and
+               ww-verify) is done. A failed card blocks ww-close, so the task stays open.
+  Card dependencies: a card line 'Depends on: 012, 013' (or 'Requires:', '依存:', '前提:')
+               makes the job wait for ww-012 and ww-013. Each listed card must be in -Jobs.
   Without -Queue:  hancho-cli.exe taskqueue add --file <file> --taskqueue ww --concurrency 3
   Watch:           hancho-cli.exe taskqueue graph ww   (resource_wait shows who holds what)
 
@@ -177,8 +183,14 @@ if ($Jobs) {
         }
         $estMin = Get-EstimateMinutes -CardPath $c.FullName
         $estSec = if ($estMin) { [int]$estMin * 60 } else { 0 }
+        $deps = @(Get-CardDependsOn -CardPath $c.FullName)
+        $missing = @($deps | Where-Object { $ids -notcontains $_ })
+        if ($missing.Count -gt 0) {
+            [Console]::Error.WriteLine("[ww-run] $($c.Name) depends on card(s) $($missing -join ', ') that are not in -Jobs; add them to -Jobs")
+            exit 1
+        }
         $list.Add((New-HanchoCliJob -Task $id -CardName $c.Name -Root $root -RunCmd $runCmd -Engine $Engine -Provider $Provider -Model $Model -Agent $Agent `
-            -TimeoutSec $TimeoutSec -EstimateSec $estSec -Worktree:$Worktree -Edits $e -Reads $r))
+            -TimeoutSec $TimeoutSec -EstimateSec $estSec -Worktree:$Worktree -Edits $e -Reads $r -DependsOn $deps))
         $declared += [pscustomobject]@{ Task = $id; Locks = (Get-RunLocks ([pscustomobject]@{ Shared = $true; Edits = $e; Reads = $r })) }
     }
     if (-not $Worktree) {
@@ -195,6 +207,15 @@ if ($Jobs) {
     if ($Verify) {
         $list.Add((New-HanchoCliVerifyJob -Command $Verify -Root $root -After @($list | ForEach-Object { $_.id }) -TimeoutSec $TimeoutSec))
     }
+    $hanchoCli = if ($env:HANCHO_CLI) { $env:HANCHO_CLI } else { (Get-Command hancho-cli.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+    if ($HanchoTask) {
+        if (-not $hanchoCli) {
+            [Console]::Error.WriteLine("[ww-run] -HanchoTask needs hancho-cli.exe (set HANCHO_CLI or add it to PATH)")
+            exit 1
+        }
+        $list.Add((New-HanchoCliCloseJob -HanchoTask $HanchoTask -HanchoCli $hanchoCli -Root $root -HanchoDataDir $HanchoDataDir `
+            -After @($list | ForEach-Object { $_.id })))
+    }
     $json = ConvertTo-Json -InputObject $list.ToArray() -Depth 6   # @($list) fails in PowerShell 5.1
     if ($Queue -and -not $Out) {
         $Out = Join-Path (Join-Path $data "jobs") ("ww-jobs-{0}.json" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
@@ -204,11 +225,13 @@ if ($Jobs) {
     New-Item -ItemType Directory -Force (Split-Path -Parent $outPath) | Out-Null
     [System.IO.File]::WriteAllText($outPath, $json, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "[ww-run] wrote $($list.Count) job(s) to $outPath"
+    $taskArgs = @()
+    if ($HanchoTask) { $taskArgs = @('--task', $HanchoTask) }
     if (-not $Queue) {
-        Write-Host "[ww-run] add them: hancho-cli.exe taskqueue add --file `"$outPath`" --taskqueue ww --concurrency $Concurrency"
+        $taskHint = if ($HanchoTask) { " --task $HanchoTask" } else { "" }
+        Write-Host "[ww-run] add them: hancho-cli.exe taskqueue add --file `"$outPath`" --taskqueue ww --concurrency $Concurrency$taskHint"
         exit 0
     }
-    $hanchoCli = if ($env:HANCHO_CLI) { $env:HANCHO_CLI } else { (Get-Command hancho-cli.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
     if (-not $hanchoCli) {
         Write-Host "[ww-run] hancho-cli.exe not found (set HANCHO_CLI or add it to PATH); add the file by hand" -ForegroundColor Red
         exit 1
@@ -217,7 +240,7 @@ if ($Jobs) {
     # (or set HANCHO_LOG_DIR) when the dashboard uses a project-local --data-dir.
     $hanchoDataArgs = @()
     if ($HanchoDataDir) { $hanchoDataArgs = @('--data-dir', $HanchoDataDir) }
-    & $hanchoCli @hanchoDataArgs taskqueue add --file $outPath --taskqueue $Queue --concurrency $Concurrency
+    & $hanchoCli @hanchoDataArgs taskqueue add --file $outPath --taskqueue $Queue --concurrency $Concurrency @taskArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host "[ww-run] queued in '$Queue'. Wait: hancho-cli.exe taskqueue wait $Queue   Graph: hancho-cli.exe taskqueue graph $Queue"
     exit 0
