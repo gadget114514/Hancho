@@ -1,0 +1,95 @@
+### ビヘイビアツリー（結果で分岐）
+
+```powershell
+hancho-cli.exe bt validate --file plan.json
+hancho-cli.exe bt start --file plan.json
+hancho-cli.exe bt wait --id <btid> --timeout-ms 600000
+hancho-cli.exe bt get --id <btid> --compact
+hancho-cli.exe bt retry --id <btid> --from <node>
+```
+
+test → 失敗なら修正 → 再ビルド → 再テスト、の例:
+
+```json
+{ "id": "test-fix-retest", "cwd": "D:/repo",
+  "root": { "type": "fallback", "children": [
+    { "type": "job", "id": "initial_test", "command": "ctest --test-dir build --output-on-failure",
+      "summary": "Run tests", "timeoutSec": 300 },
+    { "type": "sequence", "children": [
+      { "type": "worker", "id": "fix", "engine": "claude",
+        "prompt": "Tests failed (exit ${initial_test.exitCode}, log ${initial_test.logFile}). Fix the bug without changing test expectations.",
+        "summary": "Fix failing tests", "timeoutSec": 900 },
+      { "type": "job", "id": "rebuild", "command": "cmake --build build --config Release",
+        "summary": "Rebuild after fix", "timeoutSec": 600 },
+      { "type": "job", "id": "retest", "command": "ctest --test-dir build --output-on-failure",
+        "summary": "Re-run tests", "timeoutSec": 300 }
+    ]}
+  ]}
+}
+```
+
+ノード: `job` / `worker` / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`。複合: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`**（glob のファイルごとに `do` を展開、`exclude` 対応）。装飾: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`。条件: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`。変数: `${name}`、`${<node>.state|exitCode|logFile|jobId|runs}`、`${<worker>.result}`、`${<escalate>.answer}`、失敗診断の `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`。詳細は `doc/obsoleted/behavior-tree.md` / `doc/obsoleted/behavior-tree-ja.md`。
+
+#### BT を書くときはハング対策を最初から入れる
+
+ハングしてから気付くのではなく、BT を書く時点で監視・退避・エスカレーションを組み込む。手順:
+
+1. **`bt template resilient-agent` から始める**（ww カード列なら `card-sequence`）。 `<...>` プレースホルダを実値に置き換える。テンプレートには `defaults.agent.idle` / `probe: true` / `engines` + `switchEngineOn` / `catch` / `escalate` が最初から入っている。`hancho-cli.exe bt template resilient-agent --json` で実物を取得できる。
+2. **`bt validate --strict` で警告ゼロにする。** `bt validate` の `warnings[]` はそのままでは検証成功なので、`--strict`（MCP `bt_validate` の `strict: true`）でエラーに昇格させてから直す。`no_hang_watch` / `opencode_without_model` / `unguarded_worker` / `engines_without_switch` / `switch_without_engines` / `engine_not_permitted` / `unswitchable_command` / `escalate_without_takeover` / `permit_not_approved` / `fix_class_without_blame` / `blame_before_worker` が主な警告。
+   - **修正失敗の切り替えも最初から組む**: `switchEngineOn` に `{"class":"fix_no_progress","after":1}`・`{"class":"fix_failed","after":2}`・`{"class":"root_cause_not_found","after":1}` を入れ、テスト `job` に `"blame": "<worker id>"` を付ける（`fix_*` があるのに `blame` がないと `fix_class_without_blame` 警告になる）。
+   - worker には `switchLimits`（既定 `maxCandidates: 3`, `stopOnSameSymptom: true`）で切り替え上限を設け、プロンプトには原因不明時の `HANCHO-RESULT: root_cause_not_found` と `PC_BT_RESULT_FILE` への `handoff` 出力を指示しておく。
+3. **候補は承認済みのリストから選ぶ。** worker の候補は `llm list --list worker`、escalate の代理回答 (`fallback`) は `llm list --list consult` にあるものだけを使う。足りなければ `llm add --list <l> --engine <e> --model <m> --reason "..."` で提案し、ユーザーに承認をもらってから使う（ダッシュボードの LLM ページで承認してもらうか、チャットで確認して `llm approve --list <l> --engine <e> --model <m> --user-said "<ユーザーの言葉>"` で記録する）。MCP は `llm_list` / `llm_add` / `llm_remove` / `llm_set_enabled` / `llm_approve`。
+4. **必要なら事前確認する。** `worker probe`（1 行、`hancho-cli.exe worker probe --engine <e> --model <m> --json`。MCP `worker_probe`）で「1 行返すだけ」の最小プロンプトを走らせ、共有の故障状態は `worker health`（MCP `worker_health`）で見る。本番起動前に壊れたエンジンを除外できる。
+5. そのうえで `bt start` → `bt wait --id <btid> --timeout-ms 600000` → `bt get --id <btid> --compact` で監視する。
+
+worker ノードの `engines` / `switchEngineOn`、`probe` 葉、`{engine}` / `{model}` プレースホルダ、`needs` による権限宣言の詳細は `doc/obsoleted/behavior-tree.md` の 5.3 / 5.4 と 11 章を参照。
+
+### ルーチン（名前付き BT）
+
+```powershell
+hancho-cli.exe routine list
+hancho-cli.exe routine show smoke-all
+hancho-cli.exe routine check smoke-all
+hancho-cli.exe routine run smoke-all --wait --timeout-ms 3600000
+hancho-cli.exe routine run smoke-all --task 123 --wait --timeout-ms 3600000  # 既存タスクに追加（--task なしなら新規タスクを作る）
+
+# LLM に作らせる／直させる（結果は提案。承認するまで run できない）
+hancho-cli.exe routine ask "全スモークを流して" --name smoke-all
+hancho-cli.exe routine show smoke-all            # 提案・差分・ドライラン・rationale を確認
+hancho-cli.exe routine approve smoke-all --user-said "承認する"
+hancho-cli.exe routine reject smoke-all --reason "不要になった"
+
+# 過去の BT から登録（人手は承認済み）
+hancho-cli.exe routine save --name from-past --from-bt <btId>
+```
+
+定義は `<cwd>/.hancho/routines/<name>.json`（project）または `<data-dir>/routines/<name>.json`（data）。実行ごとに `<name>-<yyyymmdd-hhmmss>` の ID が付き、ジョブ ID は衝突しない。実行は `--task` / `task` のタスクにぶら下がる 1 つの direction で、省略時はタスクを自動生成し、応答と実行記録に `taskId` が入る。MCP は `routine_list` / `routine_show` / `routine_run` / `routine_save` / `routine_check` / `routine_ask` / `routine_approve` / `routine_reject`。入力ファイルの変更で `stale` になっても実行は止まらないが、失敗した場合は triage の `routine_stale_failure` カード（`update_routine` 推奨）が出る。`update_routine` を選ぶと `routine ask`（直す）が起動し、結果は承認待ちの提案になる。
+
+`routine ask` の依頼は `routine-ask` キューの worker ジョブとして登録され、`worker` LLM リスト（rank 順、故障中はスキップ、空なら既定エンジン＋警告）で実行される。 worker の出力は厳格 BT 検証・`foreach` ドライラン・ChainGuard で検査され、不合格なら 1 回だけ直させる。合格した定義は `<dir>/.proposals/<name>.json` に `status: proposed` で保存され、更新提案の間も承認済みの旧版で `run` できる。人手の `routine save`（CLI／ダッシュボード）は承認済み、MCP の `routine_save` は提案になる。詳細は `doc/obsoleted/routines.md` / `doc/obsoleted/routines-ja.md`。
+
+### `escalate`（supervisor が呼ばれる唯一の場所）
+
+枝を止め、`waitingForLlm` にして自己完結の判断パケットを返す（`intent`、question、guidance、expect、ノード位置、`include` で指定したログ・変数・ファイル）。`bt_resume` で答えると、回答と理由がノードに記録される。
+
+```json
+{ "type": "escalate", "id": "pick-fix",
+  "question": "Build failed twice with the same error. Which recovery should I take?",
+  "guidance": "Prefer the smallest change that keeps public APIs stable.",
+  "expect": ["pin-dependency", "revert-last-commit", "stop"],
+  "include": { "logs": ["build"], "vars": ["attempt"], "lines": 80, "maxBytes": 8192 },
+  "timeoutSec": 1200,
+  "fallback": { "afterSec": 900, "engine": "claude", "model": "sonnet" } }
+```
+
+```powershell
+hancho-cli.exe bt wait --id <btid> --timeout-ms 600000   # waitingForLlm + escalation packet
+hancho-cli.exe bt resume --id <btid> --node pick-fix --answer "pin-dependency" --rationale "Keeps API, isolates the regression."
+```
+
+- 機械的に決まることは conditions に任せ、escalate は本当に判断が必要なときだけ使う。
+- `expect` で回答を制限できる。`fallback` は無回答時に worker が代わりに決める。`timeoutSec` は待ち上限。
+- `--rationale` は必須。「止める」と判断したらそう答え、無理に成功させない。
+
+### `run_agent`（agent LLM に1件任せる）
+
+MCP `run_agent`（別名: `run_worker`）は agent を1つ起動し、終了までブロックして最終結果だけを返す（`result`、`success`、`exit_code`、`state`、`total_tokens`、`cost_usd`、`stream_file`、`log_file`）。引数は `cmd`、`name`、`cwd`、`timeout_sec`、`engine`（別名: `agent_type`。`claude` / `agy` / `opencode` / `auto`）。`wait_ms` で待ち切れなければ `wait_agent <id>`（別名: `wait_worker`）で続きを待つ。複数ステップならキューか BT を使う。

@@ -133,7 +133,14 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\hanc
 # Claude Code: project scope
 New-Item -ItemType Directory -Force .claude\skills | Out-Null
 New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path skills\hancho)
+
+# FreeHand: project scope (.agents\skills is one of the folders FreeHand reads)
+Remove-Item -Recurse -Force .agents\skills\hancho -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force .agents\skills | Out-Null
+New-Item -ItemType Junction -Path .agents\skills\hancho -Target (Resolve-Path skills\hancho)
 ```
+
+FreeHand reads skills from `~/.freehand/skills` and, in a trusted repository, `.agents/skills` and `.freehand/skills`. This repository ships a small pointer at `.agents/skills/hancho/SKILL.md`; the junction above replaces it when you want a single source of truth.
 
 A plain copy of the `hancho` folder works too; a junction keeps one source of truth. On opencode, adding `"skills": ["./skills"]` to `opencode.json` is an alternative to linking.
 

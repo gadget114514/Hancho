@@ -1,0 +1,123 @@
+## リファレンス
+
+### `start`（単発プロセス）
+
+```powershell
+hancho-cli.exe start --name build --cwd D:\work\proj --close-stdin --timeout 3600 `
+  --wait --wait-ms 0 --json --cmd "cmake --build build --config Release"
+hancho-cli.exe list --json
+hancho-cli.exe logs --id 3 --tail 80
+hancho-cli.exe wait --id 3 --wait-ms 30000
+hancho-cli.exe kill --id 3
+```
+
+`start` は**タスクではない**: 成功判定・リトライ・使用量集計はない。本気の仕事はキューに登録する。interactive TUI だけ `--pty`。
+
+### クイック修正（1文字・単純置換）
+
+```powershell
+hancho-cli.exe quickfix --file src/Foo.cs --find "Retun" --replace "Return"
+hancho-cli.exe quickfix --file src/Foo.cs --find "old" --replace "new" --all --check "new"
+```
+
+`--find` が見つからない、または `--check`（正規表現）に一致しないとジョブは失敗します。`--check-literal` でリテラル一致。ローカル PowerShell で実行し、LLM は使いません。大きな変更だけ worker ジョブにしてください。
+
+### タスク（作業単位・経過ログ）
+
+```powershell
+hancho-cli.exe task create --title "Fix auth bug" --intent "..." --card-defaults '{"build":"cmake --build build","test":"ctest --test-dir build"}' --json
+hancho-cli.exe task update <taskId> --card-defaults '{"build":"...","test":"..."}'
+hancho-cli.exe taskqueue add --file jobs.json --taskqueue main --task <taskId>
+hancho-cli.exe bt start --file plan.json --task <taskId>
+hancho-cli.exe task note <taskId> --text "判断と理由をここに残す"
+hancho-cli.exe task show <taskId> --json
+hancho-cli.exe task show <taskId> --why
+hancho-cli.exe task wait <taskId> --timeout-ms 300000
+hancho-cli.exe task close <taskId> --result succeeded --reason "..."
+```
+
+- 作業を始める前に `task create` でタスクを作り、以降の `taskqueue add` / `bt start` には `--task <taskId>` を付ける（MCP は `task_create` / `task_note` / `task_close`、`taskqueue_add` / `bt_start` の `task`）。
+- 方針の切り替えや調査結果など、判断と理由は `task note` に書く（セッションが消えてもタスクの経過ログに残る）。
+- タスクがなぜ `open` のままかは `task show <taskId> --why` で調べる。ブロッカーを `kind` / `id` / `detail` の機械的な一覧で表示し、`task_` の id は `taskId`、それ以外は `jobId` として出す（LLM は呼ばない）。同じ一覧は `--json`、MCP `task_show`、`task_wait` の `why` 配列にも入る。状況の解釈を LLM に頼む前にまずこれを見る。
+- 失敗ジョブを**同じ内容**で再実行するときは `taskqueue retry <id>`、**内容を変えて**やり直すときは `taskqueue supersede <id> --reason "..."`（MCP `taskqueue_supersede`）を使う。
+- 作業が終わったら `task close` で結果（`succeeded` / `failed`）と理由を記録する。
+
+### 指示（direction）とタスクカード（大きな依頼の分割・実行・救済）
+
+UI の表示名は `指示`。大きな依頼を 1 本の BT に詰めず、カード（`planned` な direction）として task に登録し、依存を満たしたものから `direction run --ready` で流す。失敗したカードは `direction redo` で救済する。`card` コマンドは廃止したので、カード操作はすべて `direction` のサブコマンドを使う。
+
+```powershell
+hancho-cli.exe direction add --task <taskId> --number 102-3 --title "Add card list" --body-file card.md --after 102-2
+hancho-cli.exe direction list --task <taskId>
+hancho-cli.exe direction show 102-3 --task <taskId>              # dir_<id> も指定できる
+hancho-cli.exe direction edit 102-3 --task <taskId> --body-file card_v2.md   # planned の間だけ
+hancho-cli.exe direction run --ready --task <taskId>             # 依存を満たしたカードを流す（既定 --max 1）
+hancho-cli.exe direction run 102-3 --task <taskId>               # 指定したカードだけ流す
+hancho-cli.exe direction redo 102-3 --task <taskId> --reason "Fix test" --run
+hancho-cli.exe direction move dir_12 --to <taskId>               # 指示とそのジョブを別の open タスクへ移す
+hancho-cli.exe direction remove 102-3 --task <taskId>            # planned の間だけ
+```
+
+- カードは `card` テンプレート（`hancho-cli.exe bt template card --json`）で BT（agent → build → test → 失敗なら fix ループ）に展開される。`build` / `test` / `engines` は `--params` またはタスクの `--card-defaults` から補われる。
+- `direction move` は指示（id またはカード番号）とそのジョブをすべて指定タスクへ移す。実行中のジョブも一緒に移り、BT の状態ファイルの `taskId` が更新され、両タスクに `direction_moved` ログが残る。暗黙の `job:<id>` 指示は移動できない。
+- `hancho-cli.exe taskqueue move <jobId> --to <taskId>`（MCP は `taskqueue_move`、`id` と `task` を指定）は、`--task` なしで投入したジョブや別タスクに属するジョブを open なタスクへ移す。ジョブの状態・キュー・依存・系譜・試行履歴は変わらず、タスクの所属だけが変わる。BT 管理のジョブは拒否されるので、その場合は `direction move` を使う。移動先タスクには `job_moved` ログが残り、同じタスクへの移動は何もしない。
+- MCP は `direction_add` / `direction_show` / `direction_list` / `direction_edit` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate`（および `direction_close` / `direction_reopen` / `direction_purge`）。`card_*` ツールはない。
+- Markdown からの一括取り込み・書き出し: `direction import --task <taskId> --file doc/xxx-cards.md [--dry-run]`、`direction export --task <taskId> [--file <md>] [--lang <en|ja|es>]`。`--dry-run` は書き込まずに確認だけする。
+- `direction translate --task <taskId> [--translate-cards <all|title|off>]` で、タスクのカードの英語以外のタイトル・本文を英語に訳す。`direction import` も同じ `--translate-cards` を取る。
+
+### 翻訳（保存は英語、表示は好みの言語）
+
+要約・自動メモ・カード本文は英語で保存し、元の文面も残す。翻訳は表示と書き出しの時だけ行う。
+
+```powershell
+hancho-cli.exe translate get --lang ja --field card.title "Add card list"   # キャッシュ済みの訳。無ければバックグラウンドで訳を依頼
+hancho-cli.exe translate status                                             # 翻訳ワーカーの進み具合
+hancho-cli.exe translate clear --lang ja                                    # 指定言語のキャッシュを捨てる
+```
+
+- 言語は `en` / `ja` / `es`。ダッシュボードと Web UI は、タイトルとジョブ要約を訳して表示する。
+- CLI の `--lang` はキャッシュを読むだけ（CLI から新しい翻訳は走らない）。
+- MCP は `translate_get` / `translate_status` / `translate_clear`。
+- 要約とタイトルは作成時に英語で書く。英語以外の要約・タイトルが保存されると core が警告する。
+
+### タスクキュー（順番・依存）
+
+```powershell
+hancho-cli.exe taskqueue add --file jobs.json --taskqueue main --task <taskId>
+hancho-cli.exe taskqueue list main --json
+hancho-cli.exe taskqueue graph main
+hancho-cli.exe taskqueue wait main --since 0 --timeout-ms 300000
+hancho-cli.exe taskqueue get build --json
+hancho-cli.exe taskqueue why build
+hancho-cli.exe taskqueue retry build
+hancho-cli.exe taskqueue retry --failed --since 6h
+hancho-cli.exe taskqueue supersede build --reason "timeout was too short" --timeout-sec 3600
+
+# 実行を止める: pause は再開できる。停止（取り消し）は cancel。
+hancho-cli.exe taskqueue pause-job build
+hancho-cli.exe taskqueue resume-job build
+hancho-cli.exe taskqueue cancel build
+```
+
+便利なジョブ項目: `dependsOn`、`maxAttempts`、`retryDelaySec`、`idle`、`resources`（write/read ロック）、`defer`（exit 75 =「何も実行できず後で再試行」）、`priority`、`instructionsFile`、`memory`。
+
+状態: `waiting`（実行可能・空き待ち）、`pending`（依存未達）、`blocked`（依存失敗）、`running`、`planned`（BT の暫定行）、`succeeded`、`failed`、`cancelled`。ジョブの `paused: true` は待機中なら起動しない、実行中ならプロセスツリーを suspend して timeout / idle の時計を凍結する（`taskqueue pause-job` / `resume-job`）。タスクグループは `bt pause --id <id> [--paused true|false]`（実行中の葉は止まらない）、停止は `bt cancel --id <id>`。
+
+`taskqueue list` は既定で `planned` 行（実行中の BT が後で起動する未起動葉）と `group:<id>` のタスクグループ行を含み、`--no-planned` で両方外せます（MCP は `includePlanned: false`）。タスクグループの状態は `running` / `waitingForLlm` / `paused`。どちらも保存されたジョブではないので、`taskqueue get` せず `bt_get` / `bt_resume` を使います。待機中のグループはダッシュボードのタスク一覧で右クリック →「回答して進める」からも再開できます。
+
+`taskqueue add` の応答には `data_dir` が入ります。登録したジョブ ID と `data_dir` をセットで報告してください。ダッシュボードにジョブが見えない場合は、まずダッシュボードのタイトルに表示されたデータディレクトリと照合します（LLM が別のコア／データディレクトリに登録した場合は、そのダッシュボードには出ません）。`hidden: true` は尊重され、既定では一覧に出ません。ただし `hidden` は Hancho 内部のジョブ用なので、外部（CLI / MCP / LLM）から登録するジョブには付けないでください。見えないときは設定の「hidden タスクも表示」を有効にするか、`hidden` を付けずに登録し直します。
+
+### 電源（タスク終了後にサスペンド / シャットダウン）
+
+```powershell
+hancho-cli.exe power suspend  --after-job <id> [--delay-sec 30] [--hibernate] [--dry-run]
+hancho-cli.exe power shutdown --after-job <id> [--delay-sec 30] [--dry-run]
+hancho-cli.exe power cancel
+hancho-cli.exe power status
+```
+
+- `--after-job <id>` を省くと、指定秒後にすぐ実行（既定 3 秒）。
+- 対象ジョブと、他の全ジョブ（running / waiting / pending）・Hancho 管理プロセスがアイドルになってから猶予（既定 10 秒）が始まる。新しい仕事が始まるとカウントダウンは取り消される。
+- `--dry-run` で実行内容だけ確認できる。
+- ジョブ登録時の `"suspendWhenDone"` / `"shutdownWhenDone"` でも同じ。両方 armed なら shutdown が勝つ。`--hibernate` は suspend のみ。
+- シャットダウンには OS のシャットダウン権限が要る。拒否されたら Hancho を管理者として起動する。

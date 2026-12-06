@@ -1,0 +1,95 @@
+### Behavior tree (branching on results)
+
+```powershell
+hancho-cli.exe bt validate --file plan.json
+hancho-cli.exe bt start --file plan.json
+hancho-cli.exe bt wait --id <btid> --timeout-ms 600000
+hancho-cli.exe bt get --id <btid> --compact
+hancho-cli.exe bt retry --id <btid> --from <node>
+```
+
+Example: test → on failure, fix → rebuild → re-test:
+
+```json
+{ "id": "test-fix-retest", "cwd": "D:/repo",
+  "root": { "type": "fallback", "children": [
+    { "type": "exec", "id": "initial_test", "command": "ctest --test-dir build --output-on-failure",
+      "summary": "Run tests", "timeoutSec": 300 },
+    { "type": "sequence", "children": [
+      { "type": "agent", "id": "fix", "engine": "claude",
+        "prompt": "Tests failed (exit ${initial_test.exitCode}, log ${initial_test.logFile}). Fix the bug without changing test expectations.",
+        "summary": "Fix failing tests", "timeoutSec": 900 },
+      { "type": "exec", "id": "rebuild", "command": "cmake --build build --config Release",
+        "summary": "Rebuild after fix", "timeoutSec": 600 },
+      { "type": "exec", "id": "retest", "command": "ctest --test-dir build --output-on-failure",
+        "summary": "Re-run tests", "timeoutSec": 300 }
+    ]}
+  ]}
+}
+```
+
+Nodes: `exec` / `agent` / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`. Composites: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`** (expands `do` for each file matching a glob, with `exclude` support). Decorators: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`. Conditions: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`. Variables: `${name}`, `${<node>.state|exitCode|logFile|jobId|runs}`, `${<agent>.result}`, `${<escalate>.answer}`, and the failure diagnostics `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`. For details see `doc/obsoleted/behavior-tree.md` / `doc/obsoleted/behavior-tree-ja.md`.
+
+#### Build in hang guards from the start when writing a BT
+
+Do not notice a hang only after it happens; build monitoring, fallback, and escalation into the BT when you write it. Steps:
+
+1. **Start from `bt template resilient-agent`** (for a ww card sequence, `card-sequence`). Replace the `<...>` placeholders with real values. The template already includes `defaults.agent.idle` / `probe: true` / `engines` + `switchEngineOn` / `catch` / `escalate`. You can get the actual template with `hancho-cli.exe bt template resilient-agent --json`.
+2. **Make `bt validate --strict` report zero warnings.** The `warnings[]` of `bt validate` still passes validation as is, so promote them to errors with `--strict` (MCP `bt_validate` with `strict: true`), then fix them. The main warnings are `no_hang_watch` / `opencode_without_model` / `unguarded_worker` / `engines_without_switch` / `switch_without_engines` / `engine_not_permitted` / `unswitchable_command` / `escalate_without_takeover` / `permit_not_approved` / `fix_class_without_blame` / `blame_before_worker`.
+   - **Build in the switch on fix failure from the start**: put `{"class":"fix_no_progress","after":1}`, `{"class":"fix_failed","after":2}`, and `{"class":"root_cause_not_found","after":1}` in `switchEngineOn`, and add `"blame": "<agent id>"` to the test `exec` node (if `fix_*` exists without `blame`, you get the `fix_class_without_blame` warning).
+   - Give the agent `switchLimits` (default `maxCandidates: 3`, `stopOnSameSymptom: true`) to cap switching, and in the prompt instruct it to answer `HANCHO-RESULT: root_cause_not_found` and to write a `handoff` to `PC_BT_RESULT_FILE` when the cause is unknown.
+3. **Choose candidates from the approved list.** Agent candidates must come from `llm list --list agent`, and the escalate proxy answer (`fallback`) must come from `llm list --list consult`. If something is missing, propose it with `llm add --list <l> --engine <e> --model <m> --reason "..."`, get the user's approval before using it (either approve on the LLM page of the dashboard, or confirm in chat and record with `llm approve --list <l> --engine <e> --model <m> --user-said "<the user's words>"`). MCP: `llm_list` / `llm_add` / `llm_remove` / `llm_set_enabled` / `llm_approve`.
+4. **Check in advance if needed.** `agent probe` (one line, `hancho-cli.exe agent probe --engine <e> --model <m> --json`; MCP `agent_probe`) runs a minimal prompt that returns one line. Check the shared failure state with `agent health` (MCP `agent_health`). This lets you exclude a broken engine before the real launch.
+5. Then monitor with `bt start` → `bt wait --id <btid> --timeout-ms 600000` → `bt get --id <btid> --compact`.
+
+For details on the `engines` / `switchEngineOn` of agent nodes, the `probe` leaf, the `{engine}` / `{model}` placeholders, and permission declarations with `needs`, see sections 5.3 / 5.4 and chapter 11 of `doc/obsoleted/behavior-tree.md`.
+
+### Routines (named BTs)
+
+```powershell
+hancho-cli.exe routine list
+hancho-cli.exe routine show smoke-all
+hancho-cli.exe routine check smoke-all
+hancho-cli.exe routine run smoke-all --wait --timeout-ms 3600000
+hancho-cli.exe routine run smoke-all --task 123 --wait --timeout-ms 3600000  # existing task (without --task, a new task is created)
+
+# Have an LLM create / fix one (the result is a proposal. It cannot run until approved)
+hancho-cli.exe routine ask "Run all smoke tests" --name smoke-all
+hancho-cli.exe routine show smoke-all            # check the proposal, diff, dry run, and rationale
+hancho-cli.exe routine approve smoke-all --user-said "Approved"
+hancho-cli.exe routine reject smoke-all --reason "No longer needed"
+
+# Register from a past BT (manual saves are approved)
+hancho-cli.exe routine save --name from-past --from-bt <btId>
+```
+
+A definition lives at `<cwd>/.hancho/routines/<name>.json` (project) or `<data-dir>/routines/<name>.json` (data). Each run gets an ID `<name>-<yyyymmdd-hhmmss>`, so job IDs do not collide. Each run is one direction attached to the task given by `--task` / `task`, or to a new task created automatically when omitted; the response and run record carry `taskId`. MCP: `routine_list` / `routine_show` / `routine_run` / `routine_save` / `routine_check` / `routine_ask` / `routine_approve` / `routine_reject`. A change to an input file makes a routine `stale`, but execution does not stop; if it fails, a triage card `routine_stale_failure` (recommending `update_routine`) appears. Choosing `update_routine` starts `routine ask` (the fix), and the result is a proposal waiting for approval.
+
+A `routine ask` request is registered as a worker job in the `routine-ask` queue, and runs on the `agent` LLM list (in rank order; failing ones are skipped; if empty, the default engine is used with a warning). The worker's output is checked by strict BT validation, a `foreach` dry run, and ChainGuard, and if it fails, it is asked to fix it once. An accepted definition is saved as `<dir>/.proposals/<name>.json` with `status: proposed`, and while an update is pending, `run` still uses the approved older version. A manual `routine save` (CLI / dashboard) is approved; the MCP `routine_save` becomes a proposal. For details see `doc/obsoleted/routines.md` / `doc/obsoleted/routines-ja.md`.
+
+### `escalate` (the only place the supervisor is called)
+
+It stops the branch, moves to `waitingForLlm`, and returns a self-contained decision packet (`intent`, question, guidance, expect, node position, and logs, variables, or files specified with `include`). When you answer with `bt resume`, the answer and reason are recorded on the node.
+
+```json
+{ "type": "escalate", "id": "pick-fix",
+  "question": "Build failed twice with the same error. Which recovery should I take?",
+  "guidance": "Prefer the smallest change that keeps public APIs stable.",
+  "expect": ["pin-dependency", "revert-last-commit", "stop"],
+  "include": { "logs": ["build"], "vars": ["attempt"], "lines": 80, "maxBytes": 8192 },
+  "timeoutSec": 1200,
+  "fallback": { "afterSec": 900, "engine": "claude", "model": "sonnet" } }
+```
+
+```powershell
+hancho-cli.exe bt wait --id <btid> --timeout-ms 600000   # waitingForLlm + escalation packet
+hancho-cli.exe bt resume --id <btid> --node pick-fix --answer "pin-dependency" --rationale "Keeps API, isolates the regression."
+```
+
+- Leave mechanical decisions to conditions, and use escalate only when a real judgment is needed.
+- `expect` limits the allowed answers. `fallback` lets a worker decide instead if there is no answer. `timeoutSec` is the upper wait limit.
+- `--rationale` is required. If you decide to stop, answer that way; do not force a success.
+
+### `run_agent` (have an agent LLM do one task)
+
+MCP `run_agent` (alias: `run_worker`) starts one agent, blocks until it finishes, and returns only the final result (`result`, `success`, `exit_code`, `state`, `total_tokens`, `cost_usd`, `stream_file`, `log_file`). Arguments: `cmd`, `name`, `cwd`, `timeout_sec`, `engine` (alias: `agent_type`; `claude` / `agy` / `opencode` / `auto`). If it is not done by `wait_ms`, use `wait_agent <id>` (alias: `wait_worker`) to keep waiting. For multiple steps, use a queue or a BT.

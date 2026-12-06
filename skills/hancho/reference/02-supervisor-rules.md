@@ -1,0 +1,54 @@
+## The first rules to learn (keep these)
+
+- **1 job = 1 command.** `&&`, `||`, `&`, PowerShell `;`, joining with newlines, and polling loops are forbidden (ChainGuard rejects them). Split them into separate jobs and connect them with `dependsOn`.
+- **`id` / `command` / `summary` (within 200 characters) / `timeoutSec` are required.** Timeouts are per job and are not added together.
+- **Write `summary` / `title` / cards / reasons in English (do not match the language of the conversation with the user).** Hancho translates them for display. A `summary` written in a language other than English gets a warning in the result.
+- **Result file format.** Result file format (use for every report or result file that a job checks): the first line is exactly `Status: DONE`, `Status: BLOCKED` or `Status: FAILED` (DONE only when every requirement is met and verified); the last line is `<!-- hancho:report-complete -->`. Example success: `contentFile` = the report, `contentRegex` = `^Status:\s*DONE[\s\S]*<!--\s*hancho:report-complete\s*-->\s*(?![\s\S])`.
+- **Do not fake success.** Hancho verifies with `success.exitCode` (default 0) and `filesNewer` / `outputRegex` / `testReport` / `contentFile` + `contentRegex`. For a report, `contentFile` requires `contentRegex` (for example a completion marker); `contentFile` without `contentRegex` is refused unless `content_file_only: true`, which judges by the file alone. When exit 0 alone cannot guarantee the artifact, add `filesNewer`.
+- **Wait; do not poll.** Use `taskqueue wait` / `bt wait` / `wait_process`.
+- **Make routine work a routine. Do not write a BT every time.** Run a named BT with `routine run <name>`. A run is one direction under a task: pass `--task <id>` (MCP `routine_run`: `task`) to add it to an existing open task, or omit it and Hancho creates a new task (`Routine: <name>`) automatically. Only when it fails with `stale`, look at `routine show` and the differences, then fix it. If an LLM created it, always check the `routine ask` result with `routine show`, then approve it with the user's words via `routine approve` before running (a proposal is not executed until approved). If a person fixes it by hand, use `routine save --reason "..."` (saving without a reason is not allowed).
+- **Pausing does not fix the cause.** `taskqueue pause-job` / `taskqueue pause` / `bt pause` only stop execution (and the clock of locally running jobs). LLM response waits (`waitingForLlm`, rate limits, auth, provider outages, hangs) are not resolved by pausing. For an escalate, answer with `bt resume` or use `bt retry`. For an LLM-side failure, fix the cause and use `taskqueue retry`. If that is not possible, use `taskqueue cancel` / `bt cancel`. Resuming a paused running job continues the same request.
+- **Keep the supervisor's context small.** Pass the detailed instructions to the worker, and read only the artifacts and the end of the log.
+- **Do not start a coding agent for a one-character fix.** Use `quickfix --file <path> --find <text> --replace <text>`. It is deterministic and finishes in seconds to tens of seconds.
+- **The supervisor does not write code itself.** The supervisor issues patches, replacements, or jobs. Application is done by `quickfix` or a worker job.
+- **Group work into tasks and cards.** For a large request: `task create` → add cards with `direction add` (or `direction import`) → `direction run --ready` → after each finishes, the next `--ready`. Record decisions and reasons with `task note <id> --text "..."`, and do not pack cards into one BT (a failed card can be rescued with `direction redo`). When finished, close with `task close <id> --result succeeded|failed --reason "..."`. Attach single jobs and BTs to a task with `--task <id>`, and for a redo with changed content use `taskqueue supersede <jobId> --reason "..."`.
+- **When asked to "start a task", create the task first and then submit. Never submit without a task.** Get an id with `task create --title "..." --intent "..."`, then attach it to every submission: `routine run <name> --task <id>`, `bt start --file <bt> --task <id>`, `taskqueue add --file <jobs> --task <id>` (MCP: `task`). Calling `taskqueue add` without `--task` creates an implicit task: no task record, no direction, and the list shows the rows as "Job". Finish with `task close <id> --result succeeded|failed --reason "..."`.
+- **Do not change the model / provider on your own.** To change `--model` with `taskqueue update`, `--approve-model-change --reason "..."` is required. The supervisor does not change it; it leaves the card waiting for a decision.
+- **Fix one data-dir.** For example, `<project>/.hancho`. Pass `--data-dir` every time, or embed it with `hancho-cli.exe mcp install --data-dir .hancho`. Without an explicit `--data-dir` or `HANCHO_LOG_DIR`, Hancho uses `.hancho` in the current (project) folder only; parent folders are not searched. A running core publishes its data directory; a later CLI or dashboard adopts it, so a headless core started by an LLM and a dashboard opened later stay on the same instance. Use `hancho-cli dashboard [show|status]` to ask the core to open its own dashboard; when several cores are running, pass `--data-dir` explicitly.
+
+## When a worker fails or hangs
+
+**This is an after-the-fact procedure.** It is for handling a case where the hang guard could not be set up in advance. For the steps that should be built in when writing the BT, see "Build in hang guards from the start when writing a BT" below.
+
+A hang before the first normalized event is stopped early by the worker job's first-event watch (`idle.firstEventSec`, default 180 seconds) and the idle watch, and remains on the job as `class: "startup_hang"` (end reason `startup_timed_out`). A process tree snapshot taken just before the kill is in `detail.processTree`. Handle it in this order:
+
+1. **Do not kill it with your own shell timeout.** Leave it to Hancho's first-event watch and idle watch.
+2. Read `taskqueue why <id>` and check `likelyCauses` (`[{id, why}]`; for example `no_model`, `same_engine_nesting`, `waiting_for_input`) and `nextSteps` (`[{action, change?, needsApproval?, question?}]`). The same failure record is also in `failure` in `taskqueue get --json`.
+3. Try the `nextSteps` in order. First attempt: `taskqueue retry` with the same settings. Second attempt: add `change` to change the settings (a model or engine change needs the approval `taskqueue update --approve-model-change --reason "..."`). Third attempt: escalate. Candidates in a triage card can also include `retry_with_change`.
+4. **If you implement it yourself, record it first.** For a single job, take it over with `taskqueue takeover --id <id> --reason "..."` (this leaves `takenOver` and `takeover` records). When finished, return the result with `taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]`. For a BT, record it on the escalate node with `bt resume --id <btid> --node <node> --answer takeover --rationale "..."` (accepted even if it is not in `expect`).
+5. **Do not quietly give up on delegation.** A report in chat is supplementary. The primary record stays in the job.
+
+## Tips for the supervisor
+
+- Decide the success condition first ("`build/Release/app.exe` is updated", not "the build passes").
+- Be specific in instructions to a worker. Put long instructions in `instructionsFile` and pass only the file path in the job.
+- Read results with `taskqueue get` / the end of the log / `agent stream --summary`. Do not paste the full text into the supervisor.
+- When something fails, fix the cause before `taskqueue retry`. Fixing a dependency automatically re-queues the blocked downstream jobs.
+- Leave the mechanical judgments in a BT (exit code, file existence, regex) to conditions. Only `escalate` wakes the supervisor.
+- Keep the `include` of `escalate` to a minimum (`logs`, `vars`, `files`, `lines`, `maxBytes`). Pass only what is needed for the decision.
+
+## How to write a worker
+
+Hancho auto-detects `claude` / `opencode` / `codex` / `agy` and parses their JSON streams. In a BT `agent` node, specifying the engine name is enough (do not hand-write the command).
+
+```json
+{ "type": "agent", "id": "fixer", "engine": "claude", "model": "sonnet",
+  "prompt": "Fix the build error using ${build.logFile}. Write JSON to PC_BT_RESULT_FILE.",
+  "summary": "Fix compiler errors", "timeoutSec": 900 }
+```
+
+- The launch command of a built-in engine can be overridden or added in `<data-dir>/engines.json` (example: `claude -p {prompt} --output-format stream-json --verbose --model {model} {permissionArgs}`).
+- Permission flags (such as `--dangerously-skip-permissions`) go in **`permissionArgs` in `engines.json`**. Do not put them in the node's `prompt`.
+- If you add `outputSchema`, Hancho validates the JSON the worker writes to `PC_BT_RESULT_FILE`, and fails the node if it is invalid. You can extract values with `${<agent>.output.<path>}`.
+- When running a worker CLI directly with `start`, do not forget `--close-stdin` (`opencode run` and similar wait for EOF and stop otherwise). For a TUI, use `--pty`.
+- For the stream, use `hancho-cli agent stream <id> --tail 50 --summary`; for probes, `agent probe`; for health, `agent health`; for state, `worker status <id>`.

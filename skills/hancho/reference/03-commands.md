@@ -1,0 +1,123 @@
+## Reference
+
+### `start` (a single process)
+
+```powershell
+hancho-cli.exe start --name build --cwd D:\work\proj --close-stdin --timeout 3600 `
+  --wait --wait-ms 0 --json --cmd "cmake --build build --config Release"
+hancho-cli.exe list --json
+hancho-cli.exe logs --id 3 --tail 80
+hancho-cli.exe wait --id 3 --wait-ms 30000
+hancho-cli.exe kill --id 3
+```
+
+`start` is **not a task**: there are no success checks, retries, or usage aggregation. Put serious work in the queue. Use `--pty` only for an interactive TUI.
+
+### Quick fix (one character / simple replacement)
+
+```powershell
+hancho-cli.exe quickfix --file src/Foo.cs --find "Retun" --replace "Return"
+hancho-cli.exe quickfix --file src/Foo.cs --find "old" --replace "new" --all --check "new"
+```
+
+If `--find` is not found, or if the result does not match `--check` (a regex), the job fails. Use `--check-literal` for a literal match. It runs in local PowerShell and does not use an LLM. Use a worker job only for large changes.
+
+### Tasks (units of work and progress log)
+
+```powershell
+hancho-cli.exe task create --title "Fix auth bug" --intent "..." --card-defaults '{"build":"cmake --build build","test":"ctest --test-dir build"}' --json
+hancho-cli.exe task update <taskId> --card-defaults '{"build":"...","test":"..."}'
+hancho-cli.exe taskqueue add --file jobs.json --taskqueue main --task <taskId>
+hancho-cli.exe bt start --file plan.json --task <taskId>
+hancho-cli.exe task note <taskId> --text "Record decisions and reasons here"
+hancho-cli.exe task show <taskId> --json
+hancho-cli.exe task show <taskId> --why
+hancho-cli.exe task wait <taskId> --timeout-ms 300000
+hancho-cli.exe task close <taskId> --result succeeded --reason "..."
+```
+
+- Before starting work, create a task with `task create`, and add `--task <taskId>` to later `taskqueue add` / `bt start` calls (MCP: `task_create` / `task_note` / `task_close`, and the `task` argument of `taskqueue_add` / `bt_start`).
+- Write decisions and reasons, such as a change of direction or research findings, in `task note` (they stay in the task's progress log even if the session ends).
+- To see **why a task is still open**, run `task show <taskId> --why`. It prints a deterministic list of blockers (`kind` / `id` / `detail`); a `task_` blocker is reported as `taskId`, otherwise `jobId`. No LLM is called. The same list is in the `why` array of `--json`, MCP `task_show` and `task_wait`. Use it before asking a supervisor LLM to interpret the situation.
+- To re-run a failed job with the **same** content, use `taskqueue retry <id>`. To redo it with **changed** content, use `taskqueue supersede <id> --reason "..."` (MCP `taskqueue_supersede`).
+- When the work is done, record the result (`succeeded` / `failed`) and the reason with `task close`.
+
+### Directions and task cards (指示; splitting, running, and rescuing large requests)
+
+Do not pack a large request into one BT. Register it as cards (planned directions, shown as `指示` in the Japanese UI) on a task, and run whichever cards have their dependencies met with `direction run --ready`. Rescue a failed card with `direction redo`. There is no `card` command; every card operation is a `direction` subcommand.
+
+```powershell
+hancho-cli.exe direction add --task <taskId> --number 102-3 --title "Add card list" --body-file card.md --after 102-2
+hancho-cli.exe direction list --task <taskId>
+hancho-cli.exe direction show 102-3 --task <taskId>              # also accepts dir_<id>
+hancho-cli.exe direction edit 102-3 --task <taskId> --body-file card_v2.md   # only while planned
+hancho-cli.exe direction run --ready --task <taskId>             # run cards whose dependencies are met (default --max 1)
+hancho-cli.exe direction run 102-3 --task <taskId>               # run only the specified card
+hancho-cli.exe direction redo 102-3 --task <taskId> --reason "Fix test" --run
+hancho-cli.exe direction move dir_12 --to <taskId>               # move a direction and its jobs to another open task
+hancho-cli.exe direction remove 102-3 --task <taskId>            # only while planned
+```
+
+- `direction move` reassigns a direction (by id or card number) and every job in it to the target task. Running jobs move with it, the BT state file's `taskId` is updated, and both tasks log `direction_moved`. Implicit `job:<id>` directions cannot be moved.
+- `hancho-cli.exe taskqueue move <jobId> --to <taskId>` (MCP: `taskqueue_move` with `id` and `task`) puts a standalone job — one added without `--task`, or belonging to a different task — into an open task. The job's state, queue, dependencies, lineage and attempts are unchanged; only its task assignment changes. BT-managed jobs are rejected: use `direction move` for those. The target task logs `job_moved`; moving to the same task is a no-op.
+- A card is expanded into a BT (agent → build → test → fix loop on failure) by the `card` template (`hancho-cli.exe bt template card --json`). `build` / `test` / `engines` are filled in from `--params` or the task's `--card-defaults`.
+- MCP: `direction_add` / `direction_show` / `direction_list` / `direction_edit` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate` (plus `direction_close` / `direction_reopen` / `direction_purge`). There are no `card_*` tools.
+- Batch import / export of Markdown card files: `direction import --task <taskId> --file doc/xxx-cards.md [--dry-run]`, `direction export --task <taskId> [--file <md>] [--lang <en|ja|es>]`. `--dry-run` checks the file without writing.
+- `direction translate --task <taskId> [--translate-cards <all|title|off>]` translates the non-English titles and bodies of the task's cards to English. `direction import` takes the same `--translate-cards` option.
+
+### Translation (stored in English, shown in your language)
+
+Stored data (summaries, auto-notes, card text) is kept in English, and the original text is kept too. Translation happens only for display or export.
+
+```powershell
+hancho-cli.exe translate get --lang ja --field card.title "Add card list"   # cached translation; queues a miss in the background
+hancho-cli.exe translate status                                             # progress of the translation worker
+hancho-cli.exe translate clear --lang ja                                    # drop the cached translations for one language
+```
+
+- Languages are `en`, `ja`, `es`. The dashboard and Web UI show translated titles and job summaries.
+- The CLI `--lang` option only reads the cache (no new translation runs in the CLI).
+- MCP: `translate_get` / `translate_status` / `translate_clear`.
+- Write summaries and titles in English when you create them. The core warns when a non-English summary or title is stored.
+
+### Task queue (order and dependencies)
+
+```powershell
+hancho-cli.exe taskqueue add --file jobs.json --taskqueue main --task <taskId>
+hancho-cli.exe taskqueue list main --json
+hancho-cli.exe taskqueue graph main
+hancho-cli.exe taskqueue wait main --since 0 --timeout-ms 300000
+hancho-cli.exe taskqueue get build --json
+hancho-cli.exe taskqueue why build
+hancho-cli.exe taskqueue retry build
+hancho-cli.exe taskqueue retry --failed --since 6h
+hancho-cli.exe taskqueue supersede build --reason "timeout was too short" --timeout-sec 3600
+
+# Stopping execution: pause can be resumed. cancel stops it for good.
+hancho-cli.exe taskqueue pause-job build
+hancho-cli.exe taskqueue resume-job build
+hancho-cli.exe taskqueue cancel build
+```
+
+Useful job fields: `dependsOn`, `maxAttempts`, `retryDelaySec`, `idle`, `resources` (write/read locks), `defer` (exit 75 = "nothing could run; retry later"), `priority`, `instructionsFile`, `memory`.
+
+States: `waiting` (can run, waiting for a free slot), `pending` (dependencies not yet met), `blocked` (a dependency failed), `running`, `planned` (a placeholder row for a BT that has not started yet), `succeeded`, `failed`, `cancelled`. A job's `paused: true` means: if waiting, it does not start; if running, its process tree is suspended and the timeout / idle clocks are frozen (`taskqueue pause-job` / `resume-job`). A task group is paused with `bt pause --id <id> [--paused true|false]` (running leaves do not stop), and stopped with `bt cancel --id <id>`.
+
+`taskqueue list` includes `planned` rows by default (unstarted leaves of a running BT that will start later) and `group:<id>` task group rows. `--no-planned` removes both (MCP: `includePlanned: false`). Task group states are `running` / `waitingForLlm` / `paused`. Neither is a saved job, so do not use `taskqueue get` on them; use `bt_get` / `bt_resume`. A waiting group can also be resumed from the dashboard's task list by right-clicking → "Answer and continue".
+
+The response of `taskqueue add` includes `data_dir`. Report the registered job ID together with `data_dir`. If a job is not visible on the dashboard, first compare with the data directory shown in the dashboard title (if the LLM registered it with a different core / data directory, it will not appear on that dashboard). `hidden: true` is respected and by default is not listed. However, `hidden` is for Hancho's internal jobs, so do not attach it to jobs registered from outside (CLI / MCP / LLM). If a job is invisible, enable "Show hidden tasks" in settings, or register it again without `hidden`.
+
+### Power (suspend or shut down after the task ends)
+
+```powershell
+hancho-cli.exe power suspend  --after-job <id> [--delay-sec 30] [--hibernate] [--dry-run]
+hancho-cli.exe power shutdown --after-job <id> [--delay-sec 30] [--dry-run]
+hancho-cli.exe power cancel
+hancho-cli.exe power status
+```
+
+- If `--after-job <id>` is omitted, it runs after the given seconds (default 3 seconds).
+- The target job and all other jobs (running / waiting / pending) and Hancho-managed processes must be idle, and then the grace period (default 10 seconds) starts. If new work starts, the countdown is cancelled.
+- `--dry-run` shows what would be done without doing it.
+- The same applies to `"suspendWhenDone"` / `"shutdownWhenDone"` at job registration. If both are armed, shutdown wins. `--hibernate` applies to suspend only.
+- Shutdown requires the OS shutdown privilege. If it is refused, start Hancho as administrator.

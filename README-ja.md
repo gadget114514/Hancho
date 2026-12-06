@@ -130,7 +130,14 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\hanc
 # Claude Code: プロジェクト単位
 New-Item -ItemType Directory -Force .claude\skills | Out-Null
 New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path skills\hancho)
+
+# FreeHand: プロジェクト単位（.agents\skills は FreeHand が読む場所のひとつ）
+Remove-Item -Recurse -Force .agents\skills\hancho -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force .agents\skills | Out-Null
+New-Item -ItemType Junction -Path .agents\skills\hancho -Target (Resolve-Path skills\hancho)
 ```
+
+FreeHand は `~/.freehand/skills` と、信頼したリポジトリの `.agents/skills` / `.freehand/skills` を読みます。このリポジトリには `.agents/skills/hancho/SKILL.md` の案内が入っているので、実体を 1 つにしたい場合は上のジャンクションで置き換えてください。
 
 `hancho` フォルダをそのままコピーしてもかまいません（ジャンクションなら実体を 1 つに保てます）。opencode では `opencode.json` に `"skills": ["./skills"]` を追加する方法もあります。
 
