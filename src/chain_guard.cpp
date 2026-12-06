@@ -120,13 +120,15 @@ bool PowerShellTailIsOutputOnly(const std::string& script, size_t start) {
         }
         if (inStr) {
             if (escaped) escaped = false;
-            else if (c == '\\') escaped = true;
+            else if (c == '`') escaped = true;
             else if (c == '"') inStr = false;
             continue;
         }
         if (c == '\'') { inSingle = true; continue; }
         if (c == '"') { inStr = true; continue; }
-        if (c == ';') {
+        if (c == '&') return false;
+        if (c == '|' && i + 1 < script.size() && script[i + 1] == '|') return false;
+        if (c == ';' || c == '\n' || c == '\r') {
             if (!IsPowerShellOutputStatement(script.substr(segStart, i - segStart))) return false;
             segStart = i + 1;
         }
@@ -185,7 +187,7 @@ bool CheckChainGuard(const std::string& command, std::string& outError) {
         }
         if (inStr) {
             if (escaped) escaped = false;
-            else if (c == '\\') escaped = true;
+            else if (isPowerShell ? (c == '`') : (c == '\\')) escaped = true;
             else if (c == '"') inStr = false;
             continue;
         }

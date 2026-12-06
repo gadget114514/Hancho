@@ -4925,6 +4925,7 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
         nlohmann::json warnings = nlohmann::json::array();
         nlohmann::json jobsOut = nlohmann::json::array();
         std::vector<TaskQueueJob> parsed;
+        std::vector<std::string> failedJobIds;
         auto addError = [&errors](const std::string& code, const std::string& jobId,
                                   const std::string& detail, const std::string& fix) {
             nlohmann::json e = {{"code", code}, {"job", jobId}, {"detail", detail}};
@@ -4960,6 +4961,7 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
                     code = "content-file-without-regex";
                 }
                 addError(code, jobId, detail, fix);
+                if (!jobId.empty()) failedJobIds.push_back(jobId);
                 continue;
             }
             // Same external-add restrictions as the real path.
@@ -4969,10 +4971,12 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
             if (job.id.rfind("task_", 0) == 0) {
                 addError("reserved-id", job.id,
                          "ids starting with 'task_' are reserved for tasks", "");
+                failedJobIds.push_back(job.id);
                 continue;
             }
             if (!taskId.empty() && job.hidden) {
                 addError("hidden-task", job.id, "a hidden job cannot belong to a task", "");
+                failedJobIds.push_back(job.id);
                 continue;
             }
             if (FindJob(job.id, nullptr) != nullptr) {
@@ -5010,7 +5014,8 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
                 for (const auto& mj : merged.jobs) {
                     if (mj.id == dep.id) { exists = true; break; }
                 }
-                if (!exists) {
+                if (!exists &&
+                    std::find(failedJobIds.begin(), failedJobIds.end(), dep.id) == failedJobIds.end()) {
                     addError("unknown-dependency", job.id,
                              "unknown dependency '" + dep.id + "'", "");
                 }
@@ -5056,7 +5061,7 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
 
         int64_t totalEstimate = 0;
         for (const auto& row : jobsOut) {
-            totalEstimate += row.value("estimateSec", 0);
+            totalEstimate += row.value("estimateSec", int64_t{0});
         }
         nlohmann::json out;
         out["ok"] = true;
