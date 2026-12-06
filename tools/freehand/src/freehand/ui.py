@@ -1668,7 +1668,10 @@ class Interactive:
     def loop(self, patch_stdout: Any) -> int:
         assert self.prompt is not None
         # inline, output from the working thread appears above the input; on the full screen it goes to the log
-        with patch_stdout(raw=True) if self.log is None else contextlib.nullcontext():
+        # With an output the caller supplied (tests, an embedding), patch_stdout would open the real console
+        # and fail on Windows; print to the supplied output instead.
+        inline = self.log is None and self.pt_output is None
+        with patch_stdout(raw=True) if inline else contextlib.nullcontext():
             while True:
                 if self.setup_due:                      # nothing to sign a request with: offer the ways to get it
                     self.setup_due = False

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -112,15 +113,60 @@ def shell_argv(command: str) -> list[str]:
         shell = shutil.which("bash") or shutil.which("sh") or "bash"
         return [shell, "-lc", command]
 
-    ps = shutil.which("pwsh") or shutil.which("powershell.exe") or shutil.which("powershell")
-    if ps:
-        utf8_prefix = (
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-            "$OutputEncoding = [Console]::OutputEncoding; "
-        )
-        return [ps, "-NoProfile", "-NonInteractive", "-Command", utf8_prefix + command]
-    comspec = os.environ.get("COMSPEC") or "cmd.exe"
-    return [comspec, "/c", command]
+    ps = find_pwsh()
+    if not ps:
+        seen = _pwsh_choice.get("seen") or []
+        detail = ", ".join(f"{p} (major {v})" for p, v in seen) if seen else "not found"
+        raise RuntimeError("PowerShell 7 or later (pwsh) is required: " + detail
+                           + ". Install it (winget install Microsoft.PowerShell) or put pwsh.exe on PATH.")
+    # PowerShell 7 writes UTF-8 without a BOM by default; pin it for redirection (> and >>) too.
+    utf8_prefix = (
+        "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8NoBOM'; "
+        "$PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8NoBOM'; "
+        "$PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8NoBOM'; "
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "$OutputEncoding = [Console]::OutputEncoding; "
+    )
+    return [ps, "-NoProfile", "-NonInteractive", "-Command", utf8_prefix + command]
+
+
+_pwsh_choice: dict[str, Any] = {}
+
+
+def pwsh_major(path: str) -> int | None:
+    """The major version *path* reports, or None when it cannot be asked."""
+    try:
+        done = subprocess.run([path, "-NoProfile", "-NonInteractive", "-Command",
+                               "$PSVersionTable.PSVersion.Major"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"\d+", done.stdout or "")
+    return int(match.group()) if match else None
+
+
+def find_pwsh() -> str | None:
+    """PowerShell 7 or later, on PATH or where its installers put it. PowerShell 5.1 is never used.
+
+    The answer is checked once per process: each shell call must not pay for a version probe."""
+    if "path" in _pwsh_choice:
+        return _pwsh_choice["path"]
+    seen: list[tuple[str, int | None]] = []
+    candidates = [shutil.which("pwsh")]
+    candidates += [
+        str(Path(os.environ.get("LOCALAPPDATA") or "") / "Programs" / "pwsh" / "pwsh.exe"),
+        str(Path(os.environ.get("ProgramFiles") or "") / "PowerShell" / "7" / "pwsh.exe"),
+        str(Path(os.environ.get("ProgramW6432") or "") / "PowerShell" / "7" / "pwsh.exe"),
+    ]
+    for candidate in candidates:
+        if not candidate or not Path(candidate).is_file():
+            continue
+        major = pwsh_major(candidate)
+        seen.append((candidate, major))
+        if major is not None and major >= 7:
+            _pwsh_choice.update(path=candidate, version=major)
+            return candidate
+    _pwsh_choice.update(path=None, seen=seen)
+    return None
 
 
 def popen_new_group_kwargs() -> dict[str, Any]:

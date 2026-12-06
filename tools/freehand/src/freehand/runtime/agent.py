@@ -31,7 +31,6 @@ import os
 import random
 import re
 import shutil
-import signal
 import socket
 import ssl
 import subprocess
@@ -542,6 +541,18 @@ def dev_message(text: str) -> dict[str, Any]:
 
 def user_message(parts: list[dict[str, Any]]) -> dict[str, Any]:
     return {"type": "message", "role": "user", "content": parts}
+
+
+def decode_shell_output(raw: bytes, cmd: str) -> str:
+    """The output file as text. Windows PowerShell 5.1 writes redirected *cmdlet* output as UTF-16LE
+    (with a BOM), while native programs keep UTF-8: decode by the BOM, after our own ASCII header."""
+    prefix = f"$ {cmd}\n".encode("utf-8")
+    body = raw[len(prefix):] if raw.startswith(prefix) else raw
+    if body.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = body.decode("utf-16", errors="replace")
+    else:
+        text = body.decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n")          # Windows shells end lines with CRLF; the model sees LF
 
 
 def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
@@ -1519,7 +1530,10 @@ class Agent:
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
-        argv = _wincompat.shell_argv(cmd)
+        try:
+            argv = _wincompat.shell_argv(cmd)
+        except RuntimeError as exc:
+            return str(exc)
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
@@ -1560,9 +1574,7 @@ class Agent:
                 raw = f.read(2_000_000) + f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode()
                 f.seek(size - 2_000_000)
                 raw += f.read()
-        text = raw.decode("utf-8", errors="replace")
-        prefix = f"$ {cmd}\n"
-        text = text[len(prefix):] if text.startswith(prefix) else text
+        text = decode_shell_output(raw, cmd)
         text = self.redact(text)               # the model and the journal never see a common secret format
         self.meta["bash_calls"] += 1
         self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))

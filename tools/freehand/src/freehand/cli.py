@@ -814,18 +814,248 @@ def cmd_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+def _stdin_text() -> str:
+    """Read standard input as UTF-8 text, dropping a BOM (PowerShell redirects tend to add one)."""
+    buffer = getattr(sys.stdin, "buffer", None)
+    if buffer is not None:
+        try:
+            return buffer.read().decode("utf-8-sig")
+        except (OSError, ValueError):
+            pass
+    return sys.stdin.read().lstrip("\ufeff")
+
+
+def _parse_arguments(text: str) -> Any:
+    """Parse tool arguments as JSON, allowing the bare keys PowerShell 5.1 leaves when it drops double quotes."""
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        import re
+        repaired = re.sub(r'(?<=[{,])(\s*)([A-Za-z_][A-Za-z0-9_.-]*)(\s*:)', r'\1"\2"\3', text)
+        if repaired != text:
+            try:
+                return json.loads(repaired)
+            except ValueError:
+                pass
+        raise exc
+
+
+def _progress_printer(name: str):
+    def show(params: dict) -> None:
+        message = str(params.get("message") or "").strip()
+        done, total = params.get("progress"), params.get("total")
+        if message and done is not None and total:
+            print(f"[mcp {name}] {message} ({done}/{total})", file=sys.stderr, flush=True)
+        elif message:
+            print(f"[mcp {name}] {message}", file=sys.stderr, flush=True)
+    return show
+
+
+def _render_result(result: dict, args: argparse.Namespace) -> str:
+    """A tool result as text, optionally as pretty JSON, with only *--fields* kept, and capped by *--max-bytes*."""
+    from freehand import mcp
+    text = mcp.result_text(result)
+    data = None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        pass
+    fields = getattr(args, "fields", None)
+    if fields and data is not None:
+        picked = {}
+        for path in [f.strip() for f in str(fields).split(",") if f.strip()]:
+            node, found = data, True
+            for part in path.split("."):
+                if isinstance(node, dict) and part in node:
+                    node = node[part]
+                else:
+                    found = False
+                    break
+            if found:
+                picked[path] = node
+        text = json.dumps(picked, ensure_ascii=False, indent=1)
+    elif getattr(args, "json", False) and data is not None:
+        text = json.dumps(data, ensure_ascii=False, indent=1)
+    limit = int(getattr(args, "max_bytes", 0) or 0)
+    if limit and len(text.encode("utf-8")) > limit:
+        text = text.encode("utf-8")[:limit].decode("utf-8", "ignore") + "\n...[truncated]"
+    return text
+
+
+def _mcp_call(name: str, spec: dict, tool: str, arguments: dict, timeout: float | None, retries: int,
+              progress: bool) -> dict:
+    """One tools/call, retried on transport failures; a fresh client is used when progress must be visible."""
+    from freehand import mcp
+    timeout = mcp.resolve_timeout(name, spec, timeout)
+    attempts = max(1, int(retries) + 1)
+    last: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            if progress:
+                with mcp.Client(name, spec, timeout=timeout) as client:
+                    client.on_progress = _progress_printer(name)
+                    return client.call(tool, arguments)
+            with mcp.open_client(name, spec, timeout=timeout) as client:
+                return client.call(tool, arguments)
+        except mcp.McpError as exc:
+            last = exc
+            if attempt + 1 >= attempts:
+                break
+            time.sleep(min(2.0, 0.3 * (2 ** attempt)))
+    assert last is not None
+    raise last
+
+
+def _mcp_call_many(args: argparse.Namespace) -> int:
+    from concurrent.futures import ThreadPoolExecutor
+    from freehand import mcp, session
+    settings = session.read_settings()
+    known = mcp.servers(settings, Path.cwd())
+    try:
+        data = json.loads(Path(args.file).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        print(f"Could not read {args.file}: {exc}", file=sys.stderr)
+        return 2
+    calls = data.get("calls") if isinstance(data, dict) else data
+    if not isinstance(calls, list) or not calls:
+        print('Give a JSON list of calls, or {"calls": [...]}.', file=sys.stderr)
+        return 2
+    prepared = []
+    for i, call in enumerate(calls):
+        if not isinstance(call, dict):
+            print(f"Call {i + 1} is not an object.", file=sys.stderr)
+            return 2
+        name, tool = str(call.get("server") or ""), str(call.get("tool") or "")
+        spec = known.get(name)
+        if spec is None:
+            print(f"Call {i + 1}: no MCP server is called {name!r}.", file=sys.stderr)
+            return 2
+        arguments = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+        prepared.append((str(call.get("name") or f"{name}:{tool}#{i + 1}"), name, spec, tool, arguments,
+                         float(call.get("timeout") or args.timeout)))
+
+    def one(item):
+        label, name, spec, tool, arguments, timeout = item
+        try:
+            with mcp.Client(name, spec, timeout=timeout) as client:
+                client.on_progress = _progress_printer(name) if args.progress else None
+                result = client.call(tool, arguments)
+            text = mcp.result_text(result)
+            return {"name": label, "ok": not result.get("isError"), "output": text}
+        except Exception as exc:  # noqa: BLE001  (each call reports its own failure)
+            return {"name": label, "ok": False, "error": str(exc)}
+
+    with ThreadPoolExecutor(max_workers=max(1, int(args.parallel))) as pool:
+        results = list(pool.map(one, prepared))
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=1))
+    else:
+        for r in results:
+            print(f"== {r['name']} ({'ok' if r['ok'] else 'failed'}) ==")
+            print(r.get("output") or r.get("error") or "")
+            print()
+    return 0 if all(r["ok"] for r in results) else 1
+
+
+def _roots() -> list[dict]:
+    cwd = Path.cwd()
+    return [{"uri": cwd.as_uri(), "name": cwd.name or str(cwd)}]
+
+
+def _mcp_resources(args: argparse.Namespace, spec: dict, timeout: float | None) -> int:
+    """resources / templates / read / prompts, as the person sees them."""
+    from freehand import mcp
+    action = args.action
+    limit = int(getattr(args, "max_bytes", 0) or 0)
+    with mcp.Client(args.server, spec, timeout=timeout) as client:
+        client.roots = _roots()
+        if action == "resources":
+            items = client.resources()
+            if args.json:
+                print(json.dumps(items, ensure_ascii=False, indent=1))
+            else:
+                for item in items:
+                    print(f"{item.get('uri', '')}  {item.get('name', '')}  {item.get('mimeType', '')}".rstrip())
+                if not items:
+                    print(f"{args.server} offers no resources.")
+            return 0
+        if action == "templates":
+            items = client.resource_templates()
+            if args.json:
+                print(json.dumps(items, ensure_ascii=False, indent=1))
+            else:
+                for item in items:
+                    print(f"{item.get('uriTemplate', '')}  {item.get('name', '')}".rstrip())
+                if not items:
+                    print(f"{args.server} offers no resource templates.")
+            return 0
+        if action == "read":
+            result = client.read_resource(args.uri)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=1))
+                return 0
+            for part in result.get("contents") or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("text") is not None:
+                    text = str(part["text"])
+                    if limit and len(text.encode("utf-8")) > limit:
+                        text = text.encode("utf-8")[:limit].decode("utf-8", "ignore") + "\n...[truncated]"
+                    print(text, end="" if text.endswith("\n") else "\n")
+                elif part.get("blob"):
+                    print(f"[binary {part.get('mimeType') or 'application/octet-stream'}, "
+                          f"{len(str(part['blob']))} base64 bytes]")
+                else:
+                    print(json.dumps(part, ensure_ascii=False))
+            return 0
+        # prompts
+        if not args.prompt:
+            items = client.prompts()
+            if args.json:
+                print(json.dumps(items, ensure_ascii=False, indent=1))
+            else:
+                for item in items:
+                    first = (str(item.get("description") or "").strip().splitlines() or [""])[0]
+                    print(f"{item.get('name', '')}  {first[:160]}".rstrip())
+                if not items:
+                    print(f"{args.server} offers no prompts.")
+            return 0
+        arguments = {}
+        for pair in args.arg or []:
+            if "=" not in pair:
+                print(f"--arg must be KEY=VALUE, not {pair!r}.", file=sys.stderr)
+                return 2
+            key, value = pair.split("=", 1)
+            arguments[key] = value
+        result = client.get_prompt(args.prompt, arguments)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=1))
+            return 0
+        if result.get("description"):
+            print(str(result["description"]).strip())
+            print()
+        for message in result.get("messages") or []:
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            text = content.get("text") if isinstance(content, dict) else content
+            print(f"{message.get('role', 'user')}: {text}")
+        return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
-    """The person's MCP servers: list, add, remove; and what the model runs from bash: tools, call."""
+    """The person's MCP servers: list, add, remove, ping; and what the model runs from bash: tools, call."""
     import re
 
     from freehand import mcp, session
     settings = session.read_settings()
     raw = settings.get("mcp_servers") if isinstance(settings.get("mcp_servers"), dict) else {}
-    known = mcp.servers(settings)
+    known = mcp.servers(settings, Path.cwd())
     action = args.action or "list"
     if action == "list":
         for name, spec in known.items():
-            tag = " (persistent)" if spec.get("persistent") else ""
+            reused = spec.get("persistent") or (spec.get("persistent") is not False and mcp.is_hancho(name, spec))
+            tag = " (persistent)" if reused else ""
             print(f"{name}  {mcp.describe(spec)}{tag}")
         if not known:
             print("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or "
@@ -845,9 +1075,11 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         if bool(args.url) == bool(args.argv):
             print("Give either --url URL or, after `--`, the command that starts the server.", file=sys.stderr)
             return 2
-        spec = ({"url": args.url, **({"headers": pairs["headers"]} if pairs["headers"] else {})} if args.url else
+        spec = ({"url": args.url, **({"headers": pairs["headers"]} if pairs["headers"] else {}),
+                 **({"timeout": args.timeout} if args.timeout is not None else {})} if args.url else
                 {"command": args.argv[0], "args": args.argv[1:], **({"env": pairs["env"]} if pairs["env"] else {}),
-                 **({"persistent": True} if getattr(args, "persistent", False) else {})})
+                 **({"persistent": True} if getattr(args, "persistent", False) else {}),
+                 **({"timeout": args.timeout} if args.timeout is not None else {})})
         session.save_setting("mcp_servers", {**raw, args.server: spec})
         print(f"Added {args.server}: {mcp.describe(spec)}\nNew sessions are told about it; "
               f"`freehand mcp tools {args.server}` checks that it answers.")
@@ -859,6 +1091,35 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         session.save_setting("mcp_servers", {k: v for k, v in raw.items() if k != args.server})
         print(f"Removed {args.server}.")
         return 0
+    if action == "ping":
+        names = [args.server] if args.server else list(known)
+        if not names:
+            print("No MCP servers are set up (`freehand mcp add`).", file=sys.stderr)
+            return 1
+        timeout = getattr(args, "timeout", None)
+        if timeout is not None and not mcp.MIN_TIMEOUT_S <= timeout <= mcp.MAX_TIMEOUT_S:
+            print(f"The timeout must be between {mcp.MIN_TIMEOUT_S:g} and {mcp.MAX_TIMEOUT_S:g} seconds.",
+                  file=sys.stderr)
+            return 2
+        failed = 0
+        for name in names:
+            server = known.get(name)
+            if server is None:
+                print(f"No MCP server is called {name!r}" +
+                      (f"; there are: {', '.join(known)}." if known else "."), file=sys.stderr)
+                failed += 1
+                continue
+            try:
+                with mcp.open_client(name, server, timeout=timeout) as client:
+                    client.ping()
+            except mcp.McpError as exc:
+                print(f"{name}: {exc}", file=sys.stderr)
+                failed += 1
+            else:
+                print(f"{name}: ok")
+        return 1 if failed else 0
+    if action == "call-many":
+        return _mcp_call_many(args)
     spec = known.get(args.server)
     if spec is None:
         print(f"No MCP server is called {args.server!r}" + (f"; there are: {', '.join(known)}." if known else
@@ -866,23 +1127,58 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 2
     if action == "_daemon":
         return mcp.serve_daemon(args.server, spec)
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None and not mcp.MIN_TIMEOUT_S <= timeout <= mcp.MAX_TIMEOUT_S:
+        print(f"The timeout must be between {mcp.MIN_TIMEOUT_S:g} and {mcp.MAX_TIMEOUT_S:g} seconds.",
+              file=sys.stderr)
+        return 2
     try:
         if action == "call":
-            text = sys.stdin.read() if args.arguments == "-" else args.arguments
+            text = None
+            path = None
+            if getattr(args, "json_file", None):
+                path = Path(args.json_file)
+            elif args.arguments == "-":
+                text = _stdin_text()
+            elif args.arguments:
+                if args.arguments.startswith("@"):
+                    path = Path(args.arguments[1:])
+                else:
+                    text = args.arguments
+            if path is not None:
+                try:
+                    text = path.read_text(encoding="utf-8-sig")
+                except OSError as exc:
+                    print(f"Could not read {path} ({exc.strerror or exc}).", file=sys.stderr)
+                    return 2
             try:
-                arguments = json.loads(text or "{}")
+                arguments = _parse_arguments((text or "").strip() or "{}")
             except ValueError as exc:
                 print(f"The arguments are not valid JSON ({exc}).", file=sys.stderr)
                 return 2
             if not isinstance(arguments, dict):
                 print("The arguments must be a JSON object, e.g. '{\"path\": \"README.md\"}'.", file=sys.stderr)
                 return 2
-        with mcp.open_client(args.server, spec, timeout=args.timeout) as client:
-            if action == "call":
-                result = client.call(args.tool, arguments)
-                print(mcp.result_text(result))
-                return 1 if result.get("isError") else 0
-            tools = client.tools()
+            for pair in getattr(args, "arg", []) or []:
+                if "=" not in pair or not pair.split("=", 1)[0]:
+                    print(f"--arg must be KEY=VALUE, not {pair!r}.", file=sys.stderr)
+                    return 2
+                key, value = pair.split("=", 1)
+                try:
+                    arguments[key] = json.loads(value)
+                except ValueError:
+                    arguments[key] = value
+        if action == "call":
+            result = _mcp_call(args.server, spec, args.tool, arguments, timeout, args.retries, args.progress)
+            print(_render_result(result, args))
+            return 1 if result.get("isError") else 0
+        if action in ("resources", "templates", "read", "prompts"):
+            return _mcp_resources(args, spec, timeout)
+        fresh = bool(getattr(args, "refresh", False))       # the daemon keeps its own cached list
+        client_ctx = (mcp.Client(args.server, spec, timeout=timeout) if fresh else
+                      mcp.open_client(args.server, spec, timeout=timeout))
+        with client_ctx as client:
+            tools = client.tools(use_cache=not fresh)
             if args.json:
                 print(json.dumps(tools, ensure_ascii=False, indent=1))
             elif args.tool:
@@ -1114,6 +1410,74 @@ def cmd_update(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def _supervise_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    return {k: v for k, v in (
+        ("model", getattr(args, "sv_model", None) or getattr(args, "session_model", None)),
+        ("reasoning_effort", getattr(args, "sv_effort", None) or getattr(args, "session_effort", None)),
+        ("provider", getattr(args, "sv_provider", None) or getattr(args, "provider", None)),
+        ("api_base", getattr(args, "sv_api_base", None) or getattr(args, "api_base", None)),
+        ("api_key_env", getattr(args, "sv_api_key_env", None) or getattr(args, "api_key_env", None)),
+    ) if v}
+
+
+def cmd_supervise(args: argparse.Namespace) -> int:
+    """Stay alive and run a FreeHand turn whenever Hancho changes: a job finished or failed, a BT wants a decision,
+    a new triage card appears. Waits with the existing taskqueue wait / bt wait; no Hancho change is needed."""
+    from freehand import hancho_brief, session
+    cwd = Path.cwd()
+    cli = hancho_brief.find_cli(args.hancho)
+    if not cli:
+        print("hancho-cli.exe was not found. Pass --hancho <path>, put it on PATH, or set HANCHO_CLI.", file=sys.stderr)
+        return 2
+    data_dir = Path(args.data_dir).expanduser()
+    if not data_dir.is_absolute():
+        data_dir = cwd / data_dir
+    overrides = _supervise_overrides(args)
+    cfg = session.new_config(cwd, interactive=False, overrides=overrides)
+    problem = session.credentials_problem(cfg)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    trusted = session.trust(cwd) is True
+    if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
+        print(UNTRUSTED_HEADLESS, file=sys.stderr)
+    d = session.create(cwd, interactive=False, overrides=overrides)
+    supervisor = hancho_brief.Supervisor(cli, data_dir, args.task, cwd=cwd, session_dir=d,
+                                         wait_ms=args.wait_ms, poll_seconds=args.poll_seconds,
+                                         max_digest_bytes=args.max_digest_bytes)
+    try:
+        return supervisor.run(once=args.once, max_turns=args.max_turns)
+    except KeyboardInterrupt:
+        print("\nsupervise: interrupted.", file=sys.stderr)
+        return 130
+
+
+def cmd_hancho(args: argparse.Namespace) -> int:
+    """`freehand hancho brief`: the compact digest of Hancho's current state, without starting a session."""
+    if getattr(args, "action", None) != "brief":
+        print("Usage: freehand hancho brief --data-dir <dir> [--task <id>] [--max-bytes N]", file=sys.stderr)
+        return 2
+    from freehand import hancho_brief
+    cli = hancho_brief.find_cli(args.hancho)
+    if not cli:
+        print("hancho-cli.exe was not found. Pass --hancho <path>, put it on PATH, or set HANCHO_CLI.", file=sys.stderr)
+        return 2
+    data_dir = Path(args.data_dir).expanduser()
+    if not data_dir.is_absolute():
+        data_dir = Path.cwd() / data_dir
+    state = hancho_brief.collect(cli, data_dir, args.task)
+    if state["errors"] and not (state["jobs"] or state["tasks"] or state["trees"]):
+        print("; ".join(f"{k}: {v}" for k, v in state["errors"].items()), file=sys.stderr)
+        return 1
+    text = hancho_brief.digest(state, args.max_bytes)
+    if args.json:
+        print(json.dumps({"ok": True, "data_dir": str(data_dir), "bytes": len(text.encode("utf-8")),
+                          "digest": text}, ensure_ascii=False))
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
@@ -1183,7 +1547,35 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")
     p.set_defaults(func=cmd_trace)
     sub.add_parser("skills", help="list the skills a session here is told about").set_defaults(func=cmd_skills)
-    p = sub.add_parser("mcp", help="MCP servers: list, add, remove; `tools` and `call` reach one from a command")
+    p = sub.add_parser("supervise", help="stay alive and supervise Hancho: wait for a change, then run a FreeHand turn")
+    p.add_argument("--data-dir", required=True, metavar="DIR", help="Hancho data directory to watch")
+    p.add_argument("--task", metavar="ID", help="watch only this task id")
+    p.add_argument("--hancho", metavar="PATH", help="hancho-cli.exe to run (default: HANCHO_CLI or PATH)")
+    p.add_argument("--wait-ms", type=int, default=2000,
+                   help="how long each taskqueue wait / bt wait blocks (default 2000)")
+    p.add_argument("--poll-seconds", type=float, default=1.0,
+                   help="fallback interval when there is nothing to wait on (default 1)")
+    p.add_argument("--max-turns", type=int, default=100, help="stop after this many supervisor turns (default 100)")
+    p.add_argument("--max-digest-bytes", type=int, default=4096,
+                   help="cap on the injected digest (default 4096)")
+    p.add_argument("--once", action="store_true", help="run one turn on the current state and exit")
+    p.add_argument("--model", dest="sv_model", help="model for the supervisor session")
+    p.add_argument("--effort", dest="sv_effort", choices=["none", "low", "medium", "high", "xhigh", "max"])
+    p.add_argument("--provider", dest="sv_provider", choices=list(providers.PROVIDERS),
+                   help="the model API for the supervisor session")
+    p.add_argument("--api-base", dest="sv_api_base", help="API base URL for the supervisor session")
+    p.add_argument("--api-key-env", dest="sv_api_key_env", help="environment variable holding the API key")
+    p.set_defaults(func=cmd_supervise)
+    p = sub.add_parser("hancho", help="Hancho helpers: `hancho brief` prints the compact state digest")
+    p.set_defaults(func=cmd_hancho)
+    h = p.add_subparsers(dest="action")
+    b = h.add_parser("brief", help="print the compact digest of tasks, jobs, BTs, triage and usage")
+    b.add_argument("--data-dir", required=True, metavar="DIR", help="Hancho data directory")
+    b.add_argument("--task", metavar="ID", help="only this task id")
+    b.add_argument("--hancho", metavar="PATH", help="hancho-cli.exe to run (default: HANCHO_CLI or PATH)")
+    b.add_argument("--max-bytes", type=int, default=4096, help="cap on the digest (default 4096)")
+    b.set_defaults(func=cmd_hancho, action="brief")
+    p = sub.add_parser("mcp", help="MCP servers: list, add, remove, ping; `tools` and `call` reach one from a command")
     p.set_defaults(func=cmd_mcp)
     m = p.add_subparsers(dest="action")
     m.add_parser("list", help="the servers in config.json")
@@ -1196,8 +1588,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="a variable for the server's process; ${VAR} is taken from the environment at each call")
     a.add_argument("--persistent", action="store_true",
                    help="keep a stdio server running in the background across calls (idle timeout 5 min)")
+    a.add_argument("--timeout", type=float, metavar="SECONDS",
+                   help="seconds a call to this server may wait (default: 600 for Hancho, 120 otherwise)")
     a.add_argument("argv", nargs="*", metavar="COMMAND", help="after `--`: the command that starts the server")
     m.add_parser("remove", help="remove a server").add_argument("server", metavar="NAME")
+    ping = m.add_parser("ping", help="check that a server answers; with no name, check every server")
+    ping.add_argument("server", nargs="?")
+    ping.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS",
+                      help="seconds to wait for each server (default 15)")
     d_mcp = m.add_parser("_daemon", help=argparse.SUPPRESS)
     d_mcp.add_argument("server", metavar="NAME")
     t = m.add_parser("tools", help="a server's tools; with a tool's name, its description and input schema")
@@ -1205,12 +1603,48 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("tool", nargs="?")
     t.add_argument("--json", action="store_true", help="every tool with its schema, as JSON")
     c = m.add_parser("call",
-                     help="call a tool: `call NAME TOOL '{\"key\": \"value\"}'` (`-` reads the JSON from stdin)")
+                     help="call a tool: `call NAME TOOL '{\"key\": \"value\"}'`, `@file`, or `--arg key=value` "
+                          "(`-` reads the JSON from stdin)")
     c.add_argument("server", metavar="NAME")
     c.add_argument("tool")
-    c.add_argument("arguments", nargs="?", default="{}")
+    c.add_argument("arguments", nargs="?", default=None,
+                   help="the JSON arguments (a name starting with @ reads them from that file)")
+    c.add_argument("--arg", action="append", default=[], metavar="KEY=VALUE",
+                   help="one argument; repeatable. A value that is valid JSON is used as it is, else as a string")
+    c.add_argument("--json-file", metavar="PATH",
+                   help="read the JSON arguments from this file (UTF-8, a BOM is fine); use this in PowerShell, "
+                        "where an inline JSON argument loses its quotes")
+    c.add_argument("--json", action="store_true", help="print a JSON result as pretty JSON")
+    c.add_argument("--fields", metavar="A,B.C", help="keep only these paths of a JSON result")
+    c.add_argument("--max-bytes", type=int, default=0, metavar="N", help="cap the printed result (0 = no cap)")
+    c.add_argument("--retries", type=int, default=2, metavar="N",
+                   help="retry transport failures this many times (default 2)")
+    c.add_argument("--progress", action="store_true", help="print the server's progress notifications")
     for x in (t, c):
-        x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
+        x.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                       help="seconds to wait for the server (default: the server's timeout, 600 for Hancho)")
+    t.add_argument("--refresh", action="store_true", help="ignore the cached tool list")
+    for name, text in (("resources", "a server's resources"), ("templates", "a server's resource templates")):
+        r = m.add_parser(name, help=text)
+        r.add_argument("server", metavar="NAME")
+        r.add_argument("--json", action="store_true")
+    rd = m.add_parser("read", help="read a resource (URI)")
+    rd.add_argument("server", metavar="NAME")
+    rd.add_argument("uri")
+    rd.add_argument("--json", action="store_true")
+    rd.add_argument("--max-bytes", type=int, default=0, metavar="N")
+    pr = m.add_parser("prompts", help="a server's prompts, or one rendered with --arg")
+    pr.add_argument("server", metavar="NAME")
+    pr.add_argument("prompt", nargs="?")
+    pr.add_argument("--arg", action="append", default=[], metavar="KEY=VALUE")
+    pr.add_argument("--json", action="store_true")
+    many = m.add_parser("call-many", help="run several tool calls at once (one fresh server process each)")
+    many.add_argument("--file", required=True, metavar="PATH",
+                      help='JSON: [{"name","server","tool","arguments","timeout"}] or {"calls": [...]}')
+    many.add_argument("--parallel", type=int, default=4, metavar="N", help="calls at once (default 4)")
+    many.add_argument("--timeout", type=float, default=600.0, help="seconds per call (default 600)")
+    many.add_argument("--json", action="store_true", help="print one JSON list")
+    many.add_argument("--progress", action="store_true", help="print the servers' progress notifications")
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")
