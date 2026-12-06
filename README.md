@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.13).
+Check the version with `hancho-cli.exe --version` (current: 0.10.14).
 
 ### Who is this for?
 
@@ -178,7 +178,7 @@ The application icons are modeled on the character "Telephone Cat" (電話猫, D
 
 ## Release Notes
 
-### v0.10.14 (unreleased)
+### v0.10.14
 - **Preflight validation for the task queue**: `hancho-cli taskqueue add --file jobs.json --dry-run --json` (MCP `taskqueue_add` with `dryRun: true`) validates the jobs and returns the normalized plan, errors (`code` / `job` / `detail` / `fix`), warnings (`missing-success-check`, `summary-not-english`) and `estimateSec` without registering jobs, creating a direction, assigning ids or writing events. The command exits 1 when the plan is not valid. `taskqueue add` still rejects a chained command at registration.
 - **Behavior-tree leaves are checked before start**: `bt validate`, `bt register`, `bt start` and `routine save` now apply the same one-command ChainGuard to `exec` (alias `job`) leaf commands and report the node id, so a chained leaf is rejected before a job is launched. The PowerShell verify idiom `if (...) { exit 1 }; Write-Output ...` remains allowed because the trailing statements only write output.
 - **Regression coverage**: new `tests/regression` scenarios `taskqueue.add-dry-run` and `bt.chain-guard` run the dry run and leaf validation through core IPC, `hancho-cli` and both MCP configurations.
