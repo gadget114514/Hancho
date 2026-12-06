@@ -943,6 +943,14 @@ int main() {
           "chain guard rejects when a later statement is work");
     Check(CheckChainGuard("powershell -Command \"Write-Output 'a;b'\"", guardMsg),
           "chain guard allows a semicolon inside a single-quoted string");
+    Check(!CheckChainGuard("powershell -Command \"a; Write-Output b && Remove-Item c\"", guardMsg),
+          "chain guard rejects && after trailing output statement");
+    Check(!CheckChainGuard("powershell -Command \"a; Write-Output b\nRemove-Item c\"", guardMsg),
+          "chain guard rejects newline work after trailing output statement");
+    Check(!CheckChainGuard("powershell -Command \"Write-Output \\\"C:\\dir\\\\\"; Remove-Item x\"", guardMsg),
+          "chain guard does not treat backslash before quote as escape in PowerShell");
+    Check(!CheckChainGuard("powershell -Command \"if (Test-Path X) { exit 1 }; Write-Output \\\"C:\\dir\\\\\"; Remove-Item x\"", guardMsg),
+          "chain guard tail check does not treat backslash before quote as escape in PowerShell");
 
     // --- dry-run validates the plan and leaves no state behind --------------------------------------
     {
@@ -981,6 +989,27 @@ int main() {
                   bad["errors"][0].value("code", std::string()) == "chained-command",
               "dry-run error carries the chained-command code");
         Check(GetState(tqm, "dry_c").empty(), "invalid dry-run registers no job");
+
+        const std::string cascadeDry = R"([
+          {"id":"dry_bad_dep","command":"cmd /c exit 0 && cmd /c exit 0","summary":"chain","timeoutSec":10},
+          {"id":"dry_child","command":"cmd /c exit 0","summary":"child","timeoutSec":10,"dependsOn":["dry_bad_dep"]}
+        ])";
+        const std::string cascadeResp = tqm.TaskQueueAdd("dryq", cascadeDry, 0, "", dryErr, "", "", true, true);
+        nlohmann::json cascade = nlohmann::json::parse(cascadeResp, nullptr, false);
+        bool hasChainErr = false;
+        bool hasSpuriousDepErr = false;
+        for (const auto& e : cascade.value("errors", nlohmann::json::array())) {
+            if (e.value("code", std::string()) == "chained-command" &&
+                e.value("job", std::string()) == "dry_bad_dep") {
+                hasChainErr = true;
+            }
+            if (e.value("code", std::string()) == "unknown-dependency" &&
+                e.value("job", std::string()) == "dry_child") {
+                hasSpuriousDepErr = true;
+            }
+        }
+        Check(hasChainErr && !hasSpuriousDepErr,
+              "dry-run does not emit spurious unknown-dependency when dependency failed in same request");
     }
 
     // --- Failure classifier (doc/obsoleted/design-v3.md 4.2-4.4) -------------------------------------
