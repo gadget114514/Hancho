@@ -4,6 +4,7 @@
 #include "engine_health.h"
 #include "nlohmann/json.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 namespace pc {
@@ -169,6 +170,52 @@ std::string FormatCompactTreeText(const json& bt) {
     std::string res = ss.str();
     if (!res.empty() && res.back() == '\n') res.pop_back();
     return res;
+}
+
+void CollectRunningNodeKeys(const json& n, int depth, std::string& current, int& bestDepth,
+                            std::vector<std::string>& running) {
+    if (!n.is_object() || depth > 64) return;
+    const json status = n.value("status", json());
+    const std::string state = status.is_object() ? StrField(status, "state") : "";
+    if (state == "running") {
+        const std::string id = StrField(n, "id");
+        if (!id.empty()) {
+            running.push_back(id);
+            if (depth >= bestDepth) {
+                bestDepth = depth;
+                current = id;
+            }
+        }
+    }
+    for (const char* slot : {"cond", "then", "else", "child", "until", "otherwise"}) {
+        auto it = n.find(slot);
+        if (it != n.end() && it->is_object()) CollectRunningNodeKeys(*it, depth + 1, current, bestDepth, running);
+    }
+    auto hs = n.find("handlers");
+    if (hs != n.end() && hs->is_array()) {
+        for (const auto& h : *hs) {
+            if (h.is_object() && h.contains("do") && h["do"].is_object())
+                CollectRunningNodeKeys(h["do"], depth + 1, current, bestDepth, running);
+        }
+    }
+    auto kids = n.find("children");
+    if (kids != n.end() && kids->is_array()) {
+        for (const auto& c : *kids) CollectRunningNodeKeys(c, depth + 1, current, bestDepth, running);
+    }
+}
+
+json BtEventToJson(const BtEvent& e) {
+    json item;
+    item["seq"] = e.seq;
+    item["type"] = e.type;
+    if (!e.nodeKey.empty()) item["node"] = e.nodeKey;
+    if (!e.state.empty()) item["state"] = e.state;
+    if (!e.detail.empty()) item["detail"] = CompactOneLine(e.detail, 200);
+    if (e.run > 0) item["run"] = e.run;
+    if (!e.varName.empty()) item["var"] = e.varName;
+    if (!e.varValue.empty()) item["value"] = CompactOneLine(e.varValue, 120);
+    item["at_ms"] = e.timestampMs;
+    return item;
 }
 
 void FindWaitingEscalationNodeKey(const json& node, const std::string& btId, std::string& outKey) {
@@ -637,9 +684,80 @@ std::string BtManager::List() {
     return out.dump();
 }
 
-std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int timeoutMs, bool compact) {
+std::string BtManager::StatusDigest(bool brief, int maxItems) {
+    if (maxItems < 1) maxItems = 1;
+    if (maxItems > 100) maxItems = 100;
+    std::lock_guard<std::mutex> lock(mutex_);
+    json rows = json::array();
+    std::vector<std::pair<std::string, json>> ordered;
+    int active = 0;
+    int waiting = 0;
+    int running = 0;
+    int planned = 0;
+    for (const auto& [id, entry] : trees_) {
+        (void)id;
+        if (!entry || !entry->tree) continue;
+        const BehaviorTree& tree = *entry->tree;
+        const std::string state = tree.State();
+        if (state == "planned") ++planned;
+        if (state == "succeeded" || state == "failed" || state == "cancelled") continue;
+        ++active;
+        if (state == "waitingForLlm" || state == "waitingForUser") ++waiting;
+        if (state == "running") ++running;
+
+        json item;
+        item["id"] = tree.Id();
+        if (!tree.TaskId().empty()) item["task_id"] = tree.TaskId();
+        if (!tree.DirectionId().empty()) item["direction_id"] = tree.DirectionId();
+        item["state"] = state;
+        item["summary"] = brief ? CompactOneLine(tree.Summary(), 120) : tree.Summary();
+        if (!tree.Detail().empty())
+            item["detail"] = brief ? CompactOneLine(tree.Detail(), 160) : tree.Detail();
+        item["version"] = tree.Version();
+        item["node_runs"] = tree.NodeRuns();
+        item["updated_at"] = tree.UpdatedAt();
+        if (!brief) item["pending_estimate_sec"] = tree.PendingEstimateSec();
+
+        json stateDoc = json::parse(tree.ToStateJson(), nullptr, false);
+        std::string currentNode;
+        int bestDepth = -1;
+        std::vector<std::string> runningNodes;
+        if (stateDoc.is_object() && stateDoc.contains("root") && stateDoc["root"].is_object()) {
+            CollectRunningNodeKeys(stateDoc["root"], 0, currentNode, bestDepth, runningNodes);
+        }
+        if (!currentNode.empty()) item["current_node"] = currentNode;
+        if (!runningNodes.empty()) {
+            json nodes = json::array();
+            for (size_t i = 0; i < runningNodes.size() && i < 5; ++i) nodes.push_back(runningNodes[i]);
+            item["running_nodes"] = std::move(nodes);
+        }
+        ordered.emplace_back(tree.UpdatedAt(), std::move(item));
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second.value("id", std::string()) > b.second.value("id", std::string());
+    });
+    int truncated = 0;
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (i < static_cast<size_t>(maxItems)) rows.push_back(ordered[i].second);
+        else ++truncated;
+    }
+    json out;
+    out["ok"] = true;
+    out["brief"] = brief;
+    out["trees"] = std::move(rows);
+    out["counts"] = {{"active", active}, {"running", running}, {"waiting", waiting},
+                     {"planned", planned}};
+    out["truncated"] = truncated;
+    return out.dump();
+}
+
+std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int timeoutMs, bool compact,
+                            int64_t sinceEventSeq) {
     uint64_t startTick = GetNowTickMs();
     bool timedOut = false;
+    uint64_t startEventSeq = 0;
+    bool capturedEventSeq = false;
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stopped_.load()) {
         auto it = trees_.find(id);
@@ -647,6 +765,10 @@ std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int ti
             return MakeErrorJson("behavior tree not found: " + id);
         }
         const BehaviorTree& tree = *it->second->tree;
+        if (!capturedEventSeq) {
+            startEventSeq = tree.LastEventSeq();
+            capturedEventSeq = true;
+        }
         const std::string st = tree.State();
         const uint64_t ver = tree.Version();
 
@@ -681,11 +803,23 @@ std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int ti
         if (!tree.Detail().empty()) out["detail"] = tree.Detail();
         out["version"] = tree.Version();
         out["nodeRuns"] = tree.NodeRuns();
+        out["eventSeq"] = tree.LastEventSeq();
         out["timedOut"] = true;
         out["hint"] = "Still running; call bt_wait again with this version. Use bt_get for node details.";
         return out.dump();
     }
-    return BuildTreeResponseJson(tree, compact ? TreeView::Summary : TreeView::TrimmedVars).dump();
+    json out = BuildTreeResponseJson(tree, compact ? TreeView::Summary : TreeView::TrimmedVars);
+    out["eventSeq"] = tree.LastEventSeq();
+    const uint64_t baseSeq = sinceEventSeq >= 0 ? static_cast<uint64_t>(sinceEventSeq)
+                                                : startEventSeq;
+    const std::vector<BtEvent> changes = tree.GetEventsSince(baseSeq);
+    const size_t limit = 50;
+    const size_t first = changes.size() > limit ? changes.size() - limit : 0;
+    json events = json::array();
+    for (size_t i = first; i < changes.size(); ++i) events.push_back(BtEventToJson(changes[i]));
+    out["changes"] = std::move(events);
+    if (first > 0) out["changesTruncated"] = first;
+    return out.dump();
 }
 
 std::string BtManager::Resume(const std::string& id,

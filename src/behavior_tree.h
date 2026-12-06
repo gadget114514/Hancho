@@ -444,6 +444,8 @@ public:
 
     const std::vector<BtEvent>& Events() const { return events_; }
     std::vector<BtEvent> GetEventsSince(uint64_t sinceSeq) const;
+    // Highest event sequence emitted so far (0 when nothing has been emitted yet).
+    uint64_t LastEventSeq() const { return nextEventSeq_ == 0 ? 0 : nextEventSeq_ - 1; }
     uint64_t Version() const { return version_; }
 
 private:

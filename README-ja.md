@@ -174,6 +174,12 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 
 ## リリースノート
 
+### v0.10.15（未リリース）
+- **Supervisor 向けステータスダイジェスト**: `hancho-cli status [--brief] [--json]` を追加しました。open なタスク、running/blocked/failed のジョブ、実行中のビヘイビアツリー（現在のノード付き）、未処理のトリアージカード、直近の失敗クラスを 1 ブロックで返します。`--limit <n>` は各一覧の件数上限、`--brief` は ID・状態・1 行要約だけに絞り、毎ターンの LLM への注入に向きます。`status` は独立したコマンドになり、`list` は従来どおりプロセス一覧です。
+- **JSON を必要な分だけに絞る**: `--brief` は主要な一覧応答（`taskqueue list` / `wait` / `changes`、`task list`、`bt list`、`direction list`、`triage list`、`list`）を必要な項目だけに縮め、`--fields <a,b,...>` は指定したトップレベルの項目だけを残します（`counts,jobs.running,last_failure` のようなドットパスも可）。`ok` は常に残すため、成功判定は変わりません。
+- **待機結果に変更内容を追加**: `taskqueue wait` は `timedOut`、`rev`、待機開始後に変わったジョブと削除された ID（`changes`）も返します。`bt wait` は `eventSeq` と直近のツリーイベント（`changes`）を返し、`--since-event-seq <n>` で前回の続きから取得できます。
+- **回帰テスト**: コア IPC と `hancho-cli` でダイジェストを確認する `status.basic` シナリオを追加しました。
+
 ### v0.10.14
 - **タスクキューの投入前検証**: `hancho-cli taskqueue add --file jobs.json --dry-run --json`（MCP の `taskqueue_add` は `dryRun: true`）で、ジョブを登録せずに正規化した計画・エラー（`code` / `job` / `detail` / `fix`）・警告（`missing-success-check`、`summary-not-english`）・`estimateSec` を返します。direction の作成、ID 採番、イベント出力も行いません。計画が不正なら終了コード 1 です。通常の `taskqueue add` は従来どおり連結コマンドを登録時に拒否します。
 - **ビヘイビアツリーの葉を起動前に検証**: `bt validate` / `bt register` / `bt start` / `routine save` が、`exec`（別名 `job`）の `command` にタスクキューと同じ 1 ジョブ 1 コマンドの ChainGuard を適用し、ノード ID 付きで返すようになりました。連結した葉はジョブ起動前に拒否されます。`if (...) { exit 1 }; Write-Output ...` のような検証イディオムは、末尾が出力だけなので引き続き許可します。

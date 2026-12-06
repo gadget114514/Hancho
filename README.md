@@ -178,6 +178,12 @@ The application icons are modeled on the character "Telephone Cat" (電話猫, D
 
 ## Release Notes
 
+### v0.10.15 (unreleased)
+- **Supervisor status digest**: new `hancho-cli status [--brief] [--json]` returns one compact block with open tasks, running/blocked/failed jobs, active behavior trees (including the current node), pending triage cards and the latest failure class. `--limit <n>` caps each list; `--brief` keeps ids, states and one-line summaries for injecting into an LLM each turn. `status` is now its own command; `list` remains the process list.
+- **Narrow JSON without losing the payload**: `--brief` shrinks known list responses (`taskqueue list` / `wait` / `changes`, `task list`, `bt list`, `direction list`, `triage list`, `list`) to the useful fields, and `--fields <a,b,...>` keeps only the requested top-level fields (dot paths such as `counts,jobs.running,last_failure` work). `ok` is always kept so callers can still check success.
+- **Waits report what changed**: `taskqueue wait` now also returns `timedOut`, `rev` and `changes` (changed jobs plus removed ids since the wait started). `bt wait` returns `eventSeq` and `changes` (recent tree events); pass `--since-event-seq <n>` to continue from the previous `eventSeq`.
+- **Regression coverage**: new `status.basic` scenario runs the digest through the core IPC and `hancho-cli`.
+
 ### v0.10.14
 - **Preflight validation for the task queue**: `hancho-cli taskqueue add --file jobs.json --dry-run --json` (MCP `taskqueue_add` with `dryRun: true`) validates the jobs and returns the normalized plan, errors (`code` / `job` / `detail` / `fix`), warnings (`missing-success-check`, `summary-not-english`) and `estimateSec` without registering jobs, creating a direction, assigning ids or writing events. The command exits 1 when the plan is not valid. `taskqueue add` still rejects a chained command at registration.
 - **Behavior-tree leaves are checked before start**: `bt validate`, `bt register`, `bt start` and `routine save` now apply the same one-command ChainGuard to `exec` (alias `job`) leaf commands and report the node id, so a chained leaf is rejected before a job is launched. The PowerShell verify idiom `if (...) { exit 1 }; Write-Output ...` remains allowed because the trailing statements only write output.
