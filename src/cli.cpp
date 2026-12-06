@@ -2391,6 +2391,9 @@ HOW TO USE HANCHO (process vs task):
     hancho-cli.exe taskqueue add --file jobs.json --taskqueue main
     hancho-cli.exe run --file queue.json --exit-on-drain
     hancho-cli.exe bt start --file tree.json
+  Validate before submitting (nothing is registered or created):
+    hancho-cli.exe taskqueue add --file jobs.json --dry-run --json
+    hancho-cli.exe bt validate --file tree.json --json
   Only taskqueue / behavior-tree jobs appear in the task list and count toward
   per-engine/model LLM usage. Workers must emit a JSON stream and receive
   --model (opencode: `opencode run --format json --model <provider/model>`).
@@ -2438,7 +2441,9 @@ EXAMPLES:
   hancho-cli.exe logs --id 1 --tail 80
   hancho-cli.exe send --id 1 --input "status"
   hancho-cli.exe taskqueue add --file jobs.json --taskqueue main
+  hancho-cli.exe taskqueue add --file jobs.json --dry-run --json
   hancho-cli.exe run --file queue.json --exit-on-drain --report junit.xml
+  hancho-cli.exe bt validate --file tree.json --json
   hancho-cli.exe bt start --file tree.json
   hancho-cli.exe power suspend --after-job final-build --delay-sec 30
   hancho-cli.exe power shutdown --after-job final-build --delay-sec 30
@@ -2756,8 +2761,10 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
       fails the job. --all replaces every occurrence.
 
   taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>]
-                [--origin-label <text>] [--task <id>]
+                [--origin-label <text>] [--task <id>] [--dry-run]
       Register jobs (array, or an object with "jobs"/"taskqueue"/"concurrency").
+      --dry-run validates the jobs and prints the normalized plan, errors, warnings
+      and estimated seconds without registering anything or creating a direction.
       Each job records its origin: the caller's session id (CLAUDE_CODE_SESSION_ID
       or PC_ORIGIN_SESSION), working folder and pid, plus --origin-label (or
       PC_ORIGIN_LABEL). The dashboard shows it in the Origin column.
@@ -3007,7 +3014,7 @@ SETUP FOR LLM AGENTS:
 "      - Result file format: the first line of a result/report file is exactly\n"
 "        `Status: DONE`, `Status: BLOCKED` or `Status: FAILED` (DONE only when every\n"
 "        requirement is met and verified). The last line is `<!-- hancho:report-complete -->`.\n"
-"        Example success.contentRegex: ^Status:\\s*DONE\\b[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])\n"
+"        Example success.contentRegex: ^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])\n"
 "      - Optional LLM review of a successful job: add a review job with\n"
 "        dependsOn [{id: <job>, on: \"success\"}] that asks a reviewer LLM whether the\n"
 "        report's claims are backed by the card's Done-when items. Its result file\n"
@@ -3289,7 +3296,7 @@ void PrintCliUsageJson() {
       "description": "Manage the persistent task queue: ordered jobs, dependencies, per-job timeouts, success checks and automatic retries.",
       "usage": "hancho-cli taskqueue <add|list|get|why|retry|supersede|move|cancel|takeover|complete|pause|resume|pause-job|resume-job|link|unlink|graph|wait|purge|update> ...",
       "subcommands": [
-        {"name": "add", "usage": "hancho-cli taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>] [--origin-label <text>] [--task <id>]", "description": "Register jobs. Each job needs id, command, summary and timeoutSec; dependsOn replaces shell chaining. The caller's session id, working folder and --origin-label are recorded as the job's origin. --task attaches the jobs to an open task record. suspendWhenDone/suspendDelaySec/suspendHibernate arm the PC to suspend, and shutdownWhenDone/shutdownDelaySec arm it to shut down, after that job and all other work is idle. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on."},
+        {"name": "add", "usage": "hancho-cli taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>] [--origin-label <text>] [--task <id>] [--dry-run]", "description": "Register jobs. Each job needs id, command, summary and timeoutSec; dependsOn replaces shell chaining. --dry-run validates the jobs and returns the normalized jobs, errors (code/job/detail/fix), warnings and estimateSec without registering anything, creating a direction or writing events. The caller's session id, working folder and --origin-label are recorded as the job's origin. --task attaches the jobs to an open task record. suspendWhenDone/suspendDelaySec/suspendHibernate arm the PC to suspend, and shutdownWhenDone/shutdownDelaySec arm it to shut down, after that job and all other work is idle. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on."},
         {"name": "list", "usage": "hancho-cli taskqueue list [<name>] [--state <state>] [--since <period>] [--origin <self|label|session>] [--bt <id>] [--task <id>] [--no-planned] [--limit <n>] [--all] [--before <cursor>] [--query <text>]", "description": "List jobs with state, queue, summary and blockedBy. --since keeps only jobs updated within the period (e.g. 30m, 6h, 2d). --origin self keeps only the jobs this session added. --bt <id> lists every job of a behavior tree across its parallel branch queues. --task <id> keeps only jobs belonging to that task. --limit <n> caps finished jobs (default from config.json task_list_recent_count, 30); --all shows all; --before <cursor> paginates older finished jobs; --query <text> searches case-insensitively. Provisional 'planned' rows for idle BT leaves are included by default; --no-planned hides them and the direction row. The active BT direction is a virtual row with id 'direction:<id>' (legacy 'group:<btId>' accepted as an alias) and state running, waitingForLlm or paused. Neither row is a stored job. Each job also carries resource_wait and, once succeeded with estimateSec, timing_feedback (see audit)."},
         {"name": "record-plain", "usage": "hancho-cli taskqueue record-plain --cmd <cmd> [--name <name>] [--exit-code <n>] [--log <path>] [--summary <text>]", "description": "Record a plain execution outside a queue into logs/taskqueues/plain.json."},
         {"name": "get", "usage": "hancho-cli taskqueue get <id> [--rev <n>] [--no-instructions]", "description": "Show one job with attempts and instructions."},
@@ -3390,7 +3397,7 @@ void PrintCliUsageJson() {
       "description": "Behavior trees: submit a whole multi-step workflow (branches, fix loops, checks, worker LLM steps, escalations) as one JSON document; Hancho runs it and each leaf becomes an ordinary task-queue job. See agent.behavior_tree and doc/obsoleted/behavior-tree.md.",
       "usage": "hancho-cli bt <validate|template|start|get|tasks|list|wait|resume|retry|update|append|insert|replace|prune|cancel|remove|pause> ...",
       "subcommands": [
-        {"name": "validate", "usage": "hancho-cli bt validate --file <bt.json> | --bt <json>", "description": "Check a tree without running it."},
+        {"name": "validate", "usage": "hancho-cli bt validate --file <bt.json> | --bt <json>", "description": "Check a tree without running it. exec leaf commands go through the same one-command ChainGuard as taskqueue add, and an error names the node id."},
         {"name": "template", "usage": "hancho-cli bt template [<name>] [--json]", "description": "Show a hang-safe BT template; omit the name to list them."},
         {"name": "start", "usage": "hancho-cli bt start --file <bt.json> | --bt <json> [--paused true|false] [--task <id>]", "description": "Register and start a tree. --paused true registers it paused without creating any jobs. --task attaches the tree and its jobs to an open task."},
         {"name": "register", "usage": "hancho-cli bt register --file <bt.json> | --bt <json> --task <id>", "description": "Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction."},
@@ -3782,7 +3789,9 @@ void PrintCliUsageJson() {
       "single_command": "start_process",
       "multiple_commands_or_dependencies": "taskqueue_add",
       "next_step_depends_on_results": "bt_start + bt_wait (+ bt_resume): branches, build-fix loops, test-fix-retest, result checks, worker LLM steps or decisions you must make mid-way. Do not watch and add jobs by hand.",
-      "never": ["&&", "||", "single &", "powershell ;", "newline chains", "polling loops such as Test-Path or goto"],
+      "preflight": "Validate without side effects before submitting: hancho-cli taskqueue add --file jobs.json --dry-run --json (or MCP taskqueue_add with dryRun:true) returns the normalized jobs, errors (code/job/detail/fix), warnings and estimateSec and registers nothing; hancho-cli bt validate --file tree.json --json applies the same one-command rule to exec leaves and reports the node id. routine save validates as bt validate does.",
+      "never": ["&&", "||", "single &", "powershell ; between real commands", "newline chains", "polling loops such as Test-Path or goto"],
+      "allowed": "A single pipe is allowed. A PowerShell verify idiom whose trailing statements only write output (for example `if (Test-Path X) { exit 1 }; Write-Output verified`) counts as one command.",
       "reason": "One job = one command, so each job keeps its own timeout, success check and retry; chains are rejected."
     },
     "taskqueue_job": {
@@ -4479,6 +4488,7 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
         std::cout << JsonWithDisplayFields(respJson) << "\n";
         bool ok = JsonGetBool(respJson, "ok", false);
         if (!ok) return 1;
+        if (JsonGetBool(respJson, "dryRun", false) && !JsonGetBool(respJson, "valid", true)) return 1;
         std::string proc = ExtractJsonObject(respJson, "process");
         if (action == "start" && waitForCompletion && !proc.empty()) {
             return CompletionExitCode(proc);
@@ -5204,6 +5214,37 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
                 std::cout << ".\n";
             }
             return 0;
+        }
+        if (action == "taskqueue_add") {
+            const nlohmann::json r = nlohmann::json::parse(respJson, nullptr, false);
+            if (r.is_object() && r.value("dryRun", false)) {
+                std::cout << "--dry-run: nothing was registered.\n";
+                const nlohmann::json jobs = r.value("jobs", nlohmann::json::array());
+                std::cout << "Jobs: " << jobs.size()
+                          << "  estimate: " << r.value("estimateSec", 0) << "s\n";
+                for (const auto& j : jobs) {
+                    std::cout << "  " << j.value("id", std::string()) << ": "
+                              << j.value("command", std::string())
+                              << "  (timeout " << j.value("timeoutSec", 0) << "s";
+                    const nlohmann::json deps = j.value("dependsOn", nlohmann::json::array());
+                    if (!deps.empty()) std::cout << ", after " << deps.dump();
+                    std::cout << ")\n";
+                }
+                for (const auto& e : r.value("errors", nlohmann::json::array())) {
+                    std::cerr << "ERROR [" << e.value("code", std::string()) << "] "
+                              << e.value("job", std::string()) << ": "
+                              << e.value("detail", std::string()) << "\n";
+                    const std::string fix = e.value("fix", std::string());
+                    if (!fix.empty()) std::cerr << "  fix: " << fix << "\n";
+                }
+                for (const auto& w : r.value("warnings", nlohmann::json::array())) {
+                    std::cout << "WARNING [" << w.value("code", std::string()) << "] "
+                              << w.value("job", std::string()) << "\n";
+                    const std::string fix = w.value("fix", std::string());
+                    if (!fix.empty()) std::cout << "  fix: " << fix << "\n";
+                }
+                return r.value("valid", true) ? 0 : 1;
+            }
         }
         std::cout << respJson << "\n";
         return 0;
@@ -9893,6 +9934,10 @@ if (subcmd == "start" || subcmd == "run") {
         if (op == "add") {
             std::string file = argVal("--file", "");
             std::string tqName = argVal("--taskqueue", "main");
+            bool dryRun = false;
+            for (size_t i = 3; i < args.size(); ++i) {
+                if (args[i] == "--dry-run") dryRun = true;
+            }
             int concurrency = 0;
             std::string concStr = argVal("--concurrency", "");
             if (!concStr.empty()) {
@@ -9931,6 +9976,7 @@ if (subcmd == "start" || subcmd == "run") {
                     << ",\"notify_file\":\"" << JsonEscape(notifyFile) << "\""
                     << ",\"task\":\"" << JsonEscape(argVal("--task", "")) << "\""
                     << ",\"triage\":" << (JsonGetBool(content, "triage", true) ? "true" : "false")
+                    << ",\"dryRun\":" << (dryRun ? "true" : "false")
                     << ",\"origin\":" << BuildCallerOriginJson("hancho-cli-cli", argVal("--origin-label", "")) << "}";
             subcmd = "taskqueue_add";
         } else if (op == "record-plain") {

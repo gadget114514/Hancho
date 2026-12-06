@@ -11,9 +11,24 @@
     "summary": "regression routine BT",
     "triage": false
   },
-  "cwd": "D:\\wsgit\\Hancho",
+  "cwd": "D:\\wsgit\\Hancho-stable\\Hancho",
   "foreachSnapshot": [],
   "history": [
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
+    {
+      "at": "2026-11-21 15:00:00",
+      "by": "hancho-cli",
+      "reason": ""
+    },
     {
       "at": "2026-11-21 15:00:00",
       "by": "hancho-cli",

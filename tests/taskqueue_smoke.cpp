@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <map>
+#include <regex>
 #include <set>
 #include <string>
 
@@ -930,6 +931,57 @@ int main() {
     Check(CheckChainGuard("run.exe \"x && y\"", guardMsg), "chain guard allows quoted operator");
     Check(!CheckChainGuard("while(-not (Test-Path X)){Start-Sleep 20}", guardMsg), "chain guard rejects wait loop");
     Check(!CheckChainGuard("powershell -Command \"a; b\"", guardMsg), "chain guard rejects powershell semicolon");
+    Check(CheckChainGuard("powershell -Command \"Start-Sleep -Seconds 1; Write-Output x\"", guardMsg),
+          "chain guard allows a trailing output statement");
+    Check(CheckChainGuard("powershell -NoProfile -Command \"if (Test-Path X) { exit 1 }; Write-Output verified\"", guardMsg),
+          "chain guard allows a block plus trailing output");
+    Check(CheckChainGuard("powershell -Command \"a; Write-Output b; Write-Host c\"", guardMsg),
+          "chain guard allows output-only statements after semicolons");
+    Check(!CheckChainGuard("powershell -Command \"if (Test-Path X) { exit 1 }; Remove-Item Y\"", guardMsg),
+          "chain guard rejects real work after a semicolon");
+    Check(!CheckChainGuard("powershell -Command \"a; Write-Output b; c\"", guardMsg),
+          "chain guard rejects when a later statement is work");
+    Check(CheckChainGuard("powershell -Command \"Write-Output 'a;b'\"", guardMsg),
+          "chain guard allows a semicolon inside a single-quoted string");
+
+    // --- dry-run validates the plan and leaves no state behind --------------------------------------
+    {
+        std::string dryErr;
+        const std::string dryJobs = R"([
+          {"id":"dry_a","command":"cmd /c exit 0","summary":"first step","timeoutSec":30,"estimateSec":10},
+          {"id":"dry_b","command":"cmd /c exit 0","summary":"second step","timeoutSec":30,"estimateSec":20,
+           "dependsOn":["dry_a"],"success":{"filesNewer":["out.txt"]}}
+        ])";
+        const std::string dryResp = tqm.TaskQueueAdd("dryq", dryJobs, 0, "", dryErr, "", "", true, true);
+        Check(JsonGetBool(dryResp, "ok", false) && JsonGetBool(dryResp, "dryRun", false) &&
+                  JsonGetBool(dryResp, "valid", true),
+              "dry-run accepts a valid plan: " + dryErr);
+        Check(GetState(tqm, "dry_a").empty(), "dry-run registers no job");
+        nlohmann::json dry = nlohmann::json::parse(dryResp, nullptr, false);
+        Check(dry.contains("jobs") && dry["jobs"].is_array() && dry["jobs"].size() == 2,
+              "dry-run returns the normalized jobs");
+        Check(dry.value("estimateSec", 0) == 30, "dry-run sums estimateSec");
+        bool missingSuccess = false;
+        for (const auto& w : dry.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == "missing-success-check" &&
+                w.value("job", std::string()) == "dry_a") {
+                missingSuccess = true;
+            }
+        }
+        Check(missingSuccess, "dry-run warns about a job with only the exit-code success check");
+
+        const std::string chainedDry =
+            R"([{"id":"dry_c","command":"cmd /c exit 0 && cmd /c exit 0","summary":"chain","timeoutSec":10}])";
+        const std::string badDry = tqm.TaskQueueAdd("dryq", chainedDry, 0, "", dryErr, "", "", true, true);
+        Check(JsonGetBool(badDry, "ok", false) && JsonGetBool(badDry, "dryRun", false) &&
+                  !JsonGetBool(badDry, "valid", true),
+              "dry-run reports a chained command as invalid");
+        nlohmann::json bad = nlohmann::json::parse(badDry, nullptr, false);
+        Check(bad.contains("errors") && bad["errors"].is_array() && !bad["errors"].empty() &&
+                  bad["errors"][0].value("code", std::string()) == "chained-command",
+              "dry-run error carries the chained-command code");
+        Check(GetState(tqm, "dry_c").empty(), "invalid dry-run registers no job");
+    }
 
     // --- Failure classifier (doc/obsoleted/design-v3.md 4.2-4.4) -------------------------------------
     // Rules are ordered and deterministic; every record must point at an event seq or log line.
@@ -5428,14 +5480,31 @@ int main() {
             // Task log has card_added, card_edited, card_removed.
             const nlohmann::json tShow = parse(cTm.TaskShow(taskA, 50, err));
             bool hasAdded = false, hasEdited = false, hasRemoved = false;
+            bool addedAfter = false, editedAfter = false;
             for (const auto& entry : tShow["log"]) {
                 const std::string k = entry.value("kind", std::string());
-                if (k == "card_added") hasAdded = true;
-                if (k == "card_edited") hasEdited = true;
+                if (k == "card_added") {
+                    hasAdded = true;
+                    if (entry.value("cardNumber", std::string()) == "102-3" &&
+                        entry.contains("after") && entry["after"].size() == 1 &&
+                        entry["after"][0] == "102-2") {
+                        addedAfter = true;
+                    }
+                }
+                if (k == "card_edited") {
+                    hasEdited = true;
+                    if (entry.value("cardNumber", std::string()) == "102-10" &&
+                        entry.contains("after") && entry["after"].size() == 1 &&
+                        entry["after"][0] == "102-3") {
+                        editedAfter = true;
+                    }
+                }
                 if (k == "card_removed") hasRemoved = true;
             }
             Check(hasAdded && hasEdited && hasRemoved,
                   "104-1: task log records card_added, card_edited, card_removed");
+            Check(addedAfter, "104-1: card_added log records after dependencies");
+            Check(editedAfter, "104-1: card_edited log records after dependencies");
 
             // Closed task rejects CardAdd.
             Check(parse(cTm.TaskClose(taskB, "succeeded", "done", err)).value("ok", false),
@@ -6636,6 +6705,93 @@ int main() {
     TestCardMarkdownTranslation();
     TestVirtualRowDeltaTracking();
     TestDashboardVirtualRowMergingAndIncrementalRefresh();
+
+    // 2026-12-04 review fixes: strict Status: DONE regex, required_tools / tool_counts,
+    // and ReadReportStatusLine fallback for files_newer-only report jobs.
+    {
+        const std::wstring dir = GetEffectiveDataDirectoryWide();
+        const std::wstring tmpDir = dir + L"\\review_20261204";
+        CreateDirectoryW(tmpDir.c_str(), nullptr);
+        SetDataDirectoryOverride(tmpDir);
+
+        TaskQueueManager reviewTm;
+        std::string err;
+        const std::string tqName = "review20261204";
+        const std::string cwdUtf8 = WideToUtf8(tmpDir);
+        const std::string reportRel = "reports/913.md";
+        CreateDirectoryW((tmpDir + L"\\reports").c_str(), nullptr);
+
+        // 1. Strict contentRegex rejects "Status: DONE (partly: ...)" and accepts "Status: DONE".
+        const std::string strictRegex = R"(^Status:\s*DONE[ \t]*(\r?\n|(?![\s\S]))[\s\S]*<!--\s*hancho:report-complete\s*-->\s*(?![\s\S]))";
+        const nlohmann::json strictJobs = nlohmann::json::array({
+            {
+                {"id", "strict-1"},
+                {"summary", "strict report check"},
+                {"command", "cmd /c exit 0"},
+                {"cwd", cwdUtf8},
+                {"timeout_sec", 60},
+                {"max_attempts", 1},
+                {"success", {
+                    {"exit_code", 0},
+                    {"content_file", reportRel},
+                    {"content_regex", strictRegex}
+                }}
+            }
+        });
+        Check(JsonGetBool(reviewTm.TaskQueueAdd(tqName, strictJobs.dump(), 1, "", err), "ok", false),
+              "20261204: strict-1 added");
+
+        // Write partial report and run EvaluateSuccess via ProcessManager-less check? Wait:
+        // Use a real TaskQueueJob + EvaluateSuccess via TaskQueueManager? EvaluateSuccess is private,
+        // so test through ClassifyTaskQueueFailure / regex + required_tools / TaskQueueAdd + LoadQueue.
+        {
+            std::regex re(strictRegex);
+            const std::string partly = "Status: DONE (partly: no bash)\nbody\n<!-- hancho:report-complete -->\n";
+            const std::string clean = "Status: DONE\nbody\n<!-- hancho:report-complete -->\n";
+            Check(!std::regex_search(partly, re),
+                  "20261204: strict contentRegex rejects Status: DONE (partly: ...)");
+            Check(std::regex_search(clean, re),
+                  "20261204: strict contentRegex accepts exact Status: DONE");
+        }
+
+        // 2. required_tools round-trip in TaskQueueAdd -> JobToJson -> ParseJob.
+        const nlohmann::json reqJobs = nlohmann::json::array({
+            {
+                {"id", "req-bash-1"},
+                {"summary", "requires bash"},
+                {"command", "cmd /c exit 0"},
+                {"cwd", cwdUtf8},
+                {"timeout_sec", 60},
+                {"max_attempts", 1},
+                {"requiredTools", nlohmann::json::array({"bash"})}
+            }
+        });
+        Check(JsonGetBool(reviewTm.TaskQueueAdd(tqName, reqJobs.dump(), 1, "", err), "ok", false),
+              "20261204: req-bash-1 with requiredTools added");
+        const nlohmann::json gotReq = nlohmann::json::parse(reviewTm.TaskQueueGet("req-bash-1", false, 0, err), nullptr, false);
+        Check(gotReq.value("ok", false) &&
+              gotReq.contains("job") &&
+              gotReq["job"].contains("required_tools") &&
+              gotReq["job"]["required_tools"] == nlohmann::json::array({"bash"}),
+              "20261204: required_tools persisted and returned in TaskQueueGet");
+
+        // 3. ClassifyTaskQueueFailure classifies "required tool not used: bash" as missing_required_tool.
+        {
+            TaskQueueFailureInput fin;
+            fin.jobId = "req-bash-1";
+            fin.endKind = "completed";
+            fin.exitCode = 0;
+            fin.expectedExitCode = 0;
+            fin.success = false;
+            fin.checkDetail = "required tool not used: bash";
+            const TaskQueueFailureDiagnostic diag = ClassifyTaskQueueFailure(fin);
+            Check(diag.failureClass == "missing_required_tool" && diag.suggestedAction == "fix_spec",
+                  "20261204: missing_required_tool classified with fix_spec");
+        }
+
+        reviewTm.ShutdownTaskQueueManager();
+        SetDataDirectoryOverride(dir);
+    }
 
     std::printf("%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILURES", g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -3214,7 +3214,9 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                      JsonGetString(reqJson, "notify_file", ""), err,
                                      ExtractRawJsonValue(reqJson, "origin"),
                                      JsonGetString(reqJson, "task", ""),
-                                     JsonGetBool(reqJson, "triage", true));
+                                     JsonGetBool(reqJson, "triage", true),
+                                     JsonGetBool(reqJson, "dryRun",
+                                                 JsonGetBool(reqJson, "dry_run", false)));
             if (err.empty() && JsonGetBool(reqJson, "cancel_on_client_exit", false)) {
                 const uint32_t clientPid = static_cast<uint32_t>(JsonGetInt(reqJson, "client_pid", 0));
                 if (clientPid > 0) {

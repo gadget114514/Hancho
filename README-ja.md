@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.11）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.13）。
 
 ### 対象ユーザー
 
@@ -33,7 +33,7 @@ Hancho には、1 コマンドだけ、順番のあるジョブのキュー、�
 Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 1. **`task`**: 複数の direction、ジョブ、進捗ログを束ねる上位の依頼・目標（`task create/update/show/list/note/close/reopen/delete/purge/wait`、MCP `task_*`）。
 2. **`direction`（`指示`）**: タスク内の作業パッケージ、ビヘイビアツリー計画、またはタスクカード（`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`、MCP `direction_*`）。
-3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。
+3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。登録せずに検証するときは `taskqueue add --dry-run` を使います。
 4. **`attempt`**: 独立したログ、イベント、失敗診断を持つジョブの 1 回の実行試行。
 
 ### Direction とタスクカードのワークフロー
@@ -180,6 +180,22 @@ FreeHand は `~/.freehand/skills` と、信頼したリポジトリの `.agents/
 アプリアイコンには、くまみねのキャラクター「電話猫」をモデルに用いました。くまみねのキャラクター「電話猫」を顔部分に使っています。
 
 ## リリースノート
+
+### v0.10.14（未リリース）
+- **タスクキューの投入前検証**: `hancho-cli taskqueue add --file jobs.json --dry-run --json`（MCP の `taskqueue_add` は `dryRun: true`）で、ジョブを登録せずに正規化した計画・エラー（`code` / `job` / `detail` / `fix`）・警告（`missing-success-check`、`summary-not-english`）・`estimateSec` を返します。direction の作成、ID 採番、イベント出力も行いません。計画が不正なら終了コード 1 です。通常の `taskqueue add` は従来どおり連結コマンドを登録時に拒否します。
+- **ビヘイビアツリーの葉を起動前に検証**: `bt validate` / `bt register` / `bt start` / `routine save` が、`exec`（別名 `job`）の `command` にタスクキューと同じ 1 ジョブ 1 コマンドの ChainGuard を適用し、ノード ID 付きで返すようになりました。連結した葉はジョブ起動前に拒否されます。`if (...) { exit 1 }; Write-Output ...` のような検証イディオムは、末尾が出力だけなので引き続き許可します。
+- **回帰テスト**: `tests/regression` に `taskqueue.add-dry-run` と `bt.chain-guard` を追加し、コア IPC・`hancho-cli`・Claude/opencode 両方の MCP 設定で dry-run と葉の検証を確認します。
+
+### v0.10.13
+- **レポート 1 行目 `Status: DONE` の厳格化**: `tools/ww-unity/ww-enqueue.ps1` や CLI / BT 例示の正規表現（`^Status:\s*DONE\b`）で単語境界 `\b` により `Status: DONE (partly: ...)` が通過してしまう不具合を修正し、行末まで余計な文字列を許さない厳格な一致に変更しました。`ww-run.ps1` のプロンプトでも 1 行目への追記・括弧書きを禁止しました。
+- **必須ツール検証（`requiredTools` / `required_tools`）とツール呼び出し回数記録**: `LlmAgentState` と `TaskQueueAttempt`（`tool_counts`）にワーカーのツール別呼び出し回数を記録するようにしました。ジョブおよび BT ノードに `required_tools`（例: `["bash"]`）を指定でき、対象ツールが 0 回の場合は `EvaluateSuccess` で失敗させ、`missing_required_tool`（`fix_spec`）として診断します。
+- **BT テンプレート改善と連続同一失敗での停止**: `card-sequence` テンプレート（`src/bt_templates.h`）に `estimateSec`、`requiredTools: ["bash"]`、`success.contentFile` + 厳格 `contentRegex`、`maxConsecutiveSameFailures: 2` を標準搭載しました。`BehaviorTree` で同じ失敗理由が `maxConsecutiveSameFailures` 回連続したときに後続ノードを停止します。
+- **失敗診断のレポート状態フォールバックと早期終了警告**: `ReadReportStatusLine` が `content_file` 未設定時でも `files_newer` 内の `.md` ファイルを鮮度チェック付きで参照して `reportStatus` を拾うようにし、`diverged_under` のアドバイスにも作業未実施・ツール欠如の確認を促す文言を追加しました。
+
+### v0.10.12
+- **既定データディレクトリのパイプ・ミューテックス名とアクティブコア採用の修正**: `--data-dir` や `HANCHO_LOG_DIR` に既定の `logs` ディレクトリと同じパスを指定した場合（大文字・小文字や末尾スラッシュの差異を含む）でも、ハッシュ付きのカスタム名ではなく既定の IPC パイプ名と GUI ミューテックス名を使うようにしました。`AdoptActiveCoreDataDir` も既定パイプを使うアクティブコア（別インストール先を含む）を正しく判別して `default` 扱いを維持し、正規化パスで重複排除します。POSIX 実装（`src/common_posix.cpp`）にも同様の既定パス比較を反映し、回帰テスト `data_dir_smoke` を追加しました。
+- **同梱サードパーティソースの追跡修正**: `.gitignore` に `!thirdparty/**/` と `!thirdparty/**` を追加し、`thirdparty/msgpack-c` と `thirdparty/zlib-ng` 配下で従来無視されていたファイル（`arm/`、`debug/`、`win32/`、テストデータ）をリポジトリに含め、新規 clone からそのままビルドできるようにしました。
+- **タスクログへのカード依存関係の記録**: タスクの `log` にある `card_added` / `card_edited` エントリに、カードの `after` 依存関係（例: `"after": ["P1-01"]`）を含めるようにしました。これまでは依存関係が direction／カードレコードと `why` 表示にしか残らず、時系列ログでは失われていました。`--after` と `--after-planned` の追加・編集の両方に対応します。
 
 ### v0.10.11
 - **`direction --after` 自動起動と `--after-planned`**: `direction add` / `direction edit` の `--after <n1,n2>` は、すべての依存カードが `succeeded` になった時点（AND-join）で独立した `planned` カードを自動起動します（すでにシーケンスや親 BT に属するカードは自動起動しません）。従来の手動待機（`direction run` まで `planned` 維持）が必要な場合は `--after-planned <n1,n2>` を使います。

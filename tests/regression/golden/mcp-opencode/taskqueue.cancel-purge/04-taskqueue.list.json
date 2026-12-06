@@ -13,6 +13,7 @@
                   "class": "killed",
                   "confidence": "high",
                   "detail": {
+                    "exitCode": 1,
                     "reason": "cancelled",
                     "rule": "builtin.killed"
                   },
@@ -57,6 +58,7 @@
               "class": "killed",
               "confidence": "high",
               "detail": {
+                "exitCode": 1,
                 "reason": "cancelled",
                 "rule": "builtin.killed"
               },

@@ -658,16 +658,18 @@ std::string GetFileTimestampStr() {
 }
 
 static std::wstring g_dataDirOverride;
+static bool g_adoptedDefaultCore = false;
 
 void SetDataDirectoryOverride(const std::wstring& dir) {
     g_dataDirOverride = dir.empty() ? L"" : ResolveAbsolutePathWide(dir);
+    g_adoptedDefaultCore = false;
 }
 
 std::wstring GetDataDirectoryOverride() {
     return g_dataDirOverride;
 }
 
-std::wstring GetDefaultLogsDirectoryWide() {
+static std::wstring ComputeDefaultLogsDirectoryWide() {
     wchar_t exePath[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     std::wstring dir = exePath;
@@ -693,7 +695,11 @@ std::wstring GetDefaultLogsDirectoryWide() {
         }
     }
 
-    std::wstring logsDir = dir + L"\\logs";
+    return ResolveAbsolutePathWide(dir + L"\\logs");
+}
+
+std::wstring GetDefaultLogsDirectoryWide() {
+    std::wstring logsDir = ComputeDefaultLogsDirectoryWide();
     CreateDirectoryW(logsDir.c_str(), nullptr);
     return logsDir;
 }
@@ -725,7 +731,7 @@ std::wstring DetectProjectDataDir() {
 
 std::wstring GetEffectiveDataDirectoryWide() {
     if (!g_dataDirOverride.empty()) {
-        g_dataDirSource = DataDirSource::Explicit;
+        g_dataDirSource = g_adoptedDefaultCore ? DataDirSource::Default : DataDirSource::Explicit;
         return g_dataDirOverride;
     }
 
@@ -778,13 +784,35 @@ bool DashboardTitleMatches(const std::wstring& title, const std::wstring& dataDi
                                 NormalizeDashboardTitle(GetDefaultLogsDirectoryWide()));
 }
 
+static std::wstring NormalizeDirPathForCompare(const std::wstring& s) {
+    if (s.empty()) return s;
+    std::wstring out = ResolveAbsolutePathWide(s);
+    for (wchar_t& ch : out) {
+        if (ch == L'/') ch = L'\\';
+    }
+    while (out.size() > 3 && out.back() == L'\\') out.pop_back();
+    return out;
+}
+
 bool HasCustomDataDirectory() {
-    if (!g_dataDirOverride.empty()) return true;
-    wchar_t buf[2] = {};
-    if (GetEnvironmentVariableW(L"HANCHO_LOG_DIR", buf, 2) > 0) return true;
-    // An auto-detected project .hancho is just as custom as an explicit --data-dir: the
-    // pipe and mutex names must match those of a core that chose the same directory.
-    return !DetectProjectDataDir().empty();
+    if (g_adoptedDefaultCore) return false;
+    std::wstring custom;
+    if (!g_dataDirOverride.empty()) {
+        custom = g_dataDirOverride;
+    } else {
+        wchar_t envBuf[MAX_PATH] = {};
+        DWORD envLen = GetEnvironmentVariableW(L"HANCHO_LOG_DIR", envBuf, MAX_PATH);
+        if (envLen > 0 && envLen < MAX_PATH) {
+            custom = ResolveAbsolutePathWide(envBuf);
+        } else {
+            // An auto-detected project .hancho is just as custom as an explicit --data-dir: the
+            // pipe and mutex names must match those of a core that chose the same directory.
+            custom = DetectProjectDataDir();
+        }
+    }
+    if (custom.empty()) return false;
+    return !WideEqualsIgnoreCase(NormalizeDirPathForCompare(custom),
+                                 NormalizeDirPathForCompare(ComputeDefaultLogsDirectoryWide()));
 }
 
 std::wstring GetLogsDirectoryWide() {
@@ -896,8 +924,11 @@ bool AdoptActiveCoreDataDir(std::string& outWarning) {
     if (GetEnvironmentVariableW(L"HANCHO_LOG_DIR", buf, 2) > 0) return false;
 
     const std::wstring dir = ActiveCoresDirectory();
-    std::vector<std::wstring> found;
-    std::set<std::string> dirs;
+    struct ActiveCoreEntry {
+        std::wstring dataDir;
+        bool usesDefaultPipe = false;
+    };
+    std::map<std::wstring, ActiveCoreEntry> cores;
     for (const auto& path : ListDirectoryWide(dir, L"core-*.json")) {
         const nlohmann::json doc = nlohmann::json::parse(ReadFileUtf8Wide(path), nullptr, false);
         if (!doc.is_object()) {
@@ -912,15 +943,33 @@ bool AdoptActiveCoreDataDir(std::string& outWarning) {
             continue;
         }
         const std::string dataDir = doc.value("dataDir", std::string());
-        if (!dataDir.empty()) dirs.insert(dataDir);
-        found.push_back(path);
+        if (dataDir.empty()) continue;
+        const std::wstring dataDirW = Utf8ToWide(dataDir);
+        std::wstring key = NormalizeDirPathForCompare(dataDirW);
+        for (wchar_t& ch : key) {
+            ch = static_cast<wchar_t>(towlower(ch));
+        }
+        const std::string pipeUtf8 = doc.value("pipe", std::string());
+        const std::string source = doc.value("source", std::string());
+        const bool usesDefaultPipe = !pipeUtf8.empty()
+            ? WideEqualsIgnoreCase(Utf8ToWide(pipeUtf8), kPipeName)
+            : (source == "default");
+        auto& entry = cores[key];
+        if (entry.dataDir.empty()) {
+            entry.dataDir = dataDirW;
+            entry.usesDefaultPipe = usesDefaultPipe;
+        } else if (usesDefaultPipe) {
+            entry.usesDefaultPipe = true;
+        }
     }
-    if (dirs.empty()) return false;
-    if (dirs.size() > 1) {
+    if (cores.empty()) return false;
+    if (cores.size() > 1) {
         outWarning = "multiple Hancho cores are running; pass --data-dir explicitly";
         return false;
     }
-    SetDataDirectoryOverride(Utf8ToWide(*dirs.begin()));
+    const auto& chosen = cores.begin()->second;
+    SetDataDirectoryOverride(chosen.dataDir);
+    g_adoptedDefaultCore = chosen.usesDefaultPipe;
     return true;
 }
 

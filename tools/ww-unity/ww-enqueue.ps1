@@ -1,4 +1,4 @@
-# ww-enqueue.ps1 — register task cards as hancho-cli taskqueue jobs (card 287).
+﻿# ww-enqueue.ps1 — register task cards as hancho-cli taskqueue jobs (card 287).
 # Usage:  Tools\ww-unity\ww-enqueue.cmd 285c 284f                  (add both to queue "cards")
 #         Tools\ww-unity\ww-enqueue.cmd 285c -After card-287        (first job waits for card-287)
 #         Tools\ww-unity\ww-enqueue.cmd 285c 284f -Parallel         (no chaining: jobs run side by side)
@@ -140,7 +140,7 @@ function New-CardJob {
             # Result format: line 1 is "Status: DONE" (see ww-run prompt). "^" is the start of the
             # file for std::regex without multiline. (?![\\s\\S]) is a true end-of-file: std::regex
             # treats "$" as end-of-line.
-            contentRegex = '^Status:\s*DONE\b[\s\S]*<!--\s*hancho:report-complete\s*-->\s*(?![\s\S])'
+            contentRegex = '^Status:\s*DONE[ \t]*(\r?\n|(?![\s\S]))[\s\S]*<!--\s*hancho:report-complete\s*-->\s*(?![\s\S])'
             engineResult = $true
         }
         resources  = [ordered]@{ write = @($write); read = @($read) }
@@ -204,7 +204,7 @@ foreach ($cardId in $Card) {
                 exitCode     = 0
                 contentFile  = $reviewRel
                 # Only CORRECT passes; INCORRECT and a missing verdict fail (see ww-review.ps1).
-                contentRegex = '^Status:\s*CORRECT\b[\s\S]*<!--\s*hancho:review-complete:\s*CORRECT\s*-->\s*(?![\s\S])'
+                contentRegex = '^Status:\s*CORRECT[ \t]*(\r?\n|(?![\s\S]))[\s\S]*<!--\s*hancho:review-complete:\s*CORRECT\s*-->\s*(?![\s\S])'
             }
             resources   = [ordered]@{ write = @($reviewRel); read = @($reportRel) }
         }

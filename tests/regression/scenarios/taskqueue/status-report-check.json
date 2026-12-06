@@ -1,0 +1,63 @@
+{
+  "id": "taskqueue.status-report-check",
+  "description": "Verify strict Status: DONE regex rejects 'Status: DONE (partly: ...)', accepts exact 'Status: DONE', and ReadReportStatusLine falls back to .md files in filesNewer.",
+  "covers": {
+    "core": ["taskqueue_add", "taskqueue_wait", "taskqueue_list"],
+    "cli": ["taskqueue add", "taskqueue wait", "taskqueue list"],
+    "mcp": ["taskqueue_add", "taskqueue_wait", "taskqueue_list"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "queue": "regress-status",
+    "triage": false,
+    "timeout_ms": 60000,
+    "jobs": [
+      {
+        "id": "status-partly",
+        "summary": "partial status must fail strict regex",
+        "command": "python -c \"open('rep1.md','w',encoding='utf-8').write('Status: DONE (partly: no shell)\\nbody\\n<!-- hancho:report-complete -->\\n')\"",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "maxAttempts": 1,
+        "success": {
+          "exitCode": 0,
+          "contentFile": "rep1.md",
+          "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+        }
+      },
+      {
+        "id": "status-exact",
+        "summary": "exact Status: DONE succeeds",
+        "command": "python -c \"open('rep2.md','w',encoding='utf-8').write('Status: DONE\\nbody\\n<!-- hancho:report-complete -->\\n')\"",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "maxAttempts": 1,
+        "success": {
+          "exitCode": 0,
+          "contentFile": "rep2.md",
+          "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+        }
+      },
+      {
+        "id": "status-files-newer-fallback",
+        "summary": "filesNewer-only job still surfaces reportStatus on failure",
+        "command": "python -c \"import sys; open('rep3.md','w',encoding='utf-8').write('Status: DONE (partly: no shell)\\n'); sys.exit(1)\"",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "maxAttempts": 1,
+        "success": {
+          "exitCode": 0,
+          "filesNewer": ["rep3.md"]
+        }
+      }
+    ]
+  },
+  "operations": [
+    {"op": "taskqueue.add", "expect": "ok", "keep": false},
+    {"op": "taskqueue.wait", "expect": "ok", "keep": false},
+    {"op": "taskqueue.list", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "startedAt", "finishedAt", "updatedAt", "createdAt"]
+}

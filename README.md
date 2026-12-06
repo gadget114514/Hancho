@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.11).
+Check the version with `hancho-cli.exe --version` (current: 0.10.13).
 
 ### Who is this for?
 
@@ -36,7 +36,7 @@ Hand Hancho one command, a queue of ordered jobs, or a whole behavior tree. It r
 In Hancho 0.10.0, work is organized in four distinct hierarchical layers:
 1. **`task`**: High-level goal or user request grouping multiple directions, jobs, and execution logs (`task create/update/show/list/note/close/reopen/delete/purge/wait`, MCP `task_*`).
 2. **`direction` (`指示`)**: Work packages within a task, including behavior trees and planned task cards (`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`, MCP `direction_*`).
-3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`).
+3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`). Validate a queue without registering it with `taskqueue add --dry-run`.
 4. **`attempt`**: A single runtime execution of a job with isolated logs, events, and failure analysis records.
 
 ### Direction & Task Card Workflow
@@ -184,6 +184,22 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 The application icons are modeled on the character "Telephone Cat" (電話猫, Denwa Neko) by Kumamine. The face portion uses Kumamine's character "Telephone Cat".
 
 ## Release Notes
+
+### v0.10.14 (unreleased)
+- **Preflight validation for the task queue**: `hancho-cli taskqueue add --file jobs.json --dry-run --json` (MCP `taskqueue_add` with `dryRun: true`) validates the jobs and returns the normalized plan, errors (`code` / `job` / `detail` / `fix`), warnings (`missing-success-check`, `summary-not-english`) and `estimateSec` without registering jobs, creating a direction, assigning ids or writing events. The command exits 1 when the plan is not valid. `taskqueue add` still rejects a chained command at registration.
+- **Behavior-tree leaves are checked before start**: `bt validate`, `bt register`, `bt start` and `routine save` now apply the same one-command ChainGuard to `exec` (alias `job`) leaf commands and report the node id, so a chained leaf is rejected before a job is launched. The PowerShell verify idiom `if (...) { exit 1 }; Write-Output ...` remains allowed because the trailing statements only write output.
+- **Regression coverage**: new `tests/regression` scenarios `taskqueue.add-dry-run` and `bt.chain-guard` run the dry run and leaf validation through core IPC, `hancho-cli` and both MCP configurations.
+
+### v0.10.13
+- **Strict `Status: DONE` report regex**: fixed the `\b` word-boundary bug in `tools/ww-unity/ww-enqueue.ps1` and CLI/BT examples (`^Status:\s*DONE\b`) so partial reports such as `Status: DONE (partly: ...)` are no longer accepted as `succeeded`. `ww-run.ps1` prompts also explicitly forbid extra text on line 1.
+- **Required tool enforcement (`requiredTools` / `required_tools`) & tool call counts**: `LlmAgentState` and `TaskQueueAttempt` (`tool_counts`) now record per-tool call counts from worker stream events. Jobs and BT nodes can specify `required_tools` (e.g., `["bash"]`); if a required tool is never called, `EvaluateSuccess` fails the attempt and classifies it as `missing_required_tool` (`fix_spec`).
+- **BT template & repeated-failure stop**: `card-sequence` (`src/bt_templates.h`) now includes `estimateSec`, `requiredTools: ["bash"]`, `success.contentFile` + strict `contentRegex`, and `maxConsecutiveSameFailures: 2`. `BehaviorTree` stops executing remaining nodes when `maxConsecutiveSameFailures` consecutive failures share the same failure reason.
+- **Fallback report status & under-estimate guidance**: `ReadReportStatusLine` now falls back to `.md` files in `files_newer` (with attempt start-time freshness check) so failed `files_newer`-only jobs still surface `reportStatus` in diagnostics; `diverged_under` timing feedback also warns to check for skipped work or missing tools.
+
+### v0.10.12
+- **Default data-dir pipe/mutex & active-core adoption fix**: passing `--data-dir` or `HANCHO_LOG_DIR` equal to the default `logs` directory (including case or trailing-slash differences) now keeps the unhashed default IPC pipe and GUI mutex names instead of treating it as a custom hashed instance. `AdoptActiveCoreDataDir` now recognizes active cores using the unhashed default pipe (including across install locations), preserves the `default` source, and deduplicates `active-cores` entries by normalized path. Applied the same normalized default-path check to POSIX (`src/common_posix.cpp`) and added the `data_dir_smoke` regression test.
+- **Vendored thirdparty tracking**: updated `.gitignore` with `!thirdparty/**/` and `!thirdparty/**` and added previously ignored vendored files under `thirdparty/msgpack-c` and `thirdparty/zlib-ng` (`arm/`, `debug/`, `win32/`, and test data) so fresh clones build cleanly.
+- **Card dependency history in the task log**: `card_added` and `card_edited` entries in a task's `log` now record the card's `after` dependencies (for example `"after": ["P1-01"]`). Previously the dependency was kept only on the direction/card record and shown through `why`, so the chronological log lost it. Both `--after` and `--after-planned` add/edit operations are covered.
 
 ### v0.10.11
 - **Direction `--after` auto-run & `--after-planned`**: `direction add` / `direction edit` with `--after <n1,n2>` now automatically start independent `planned` cards once all dependencies in `after` become `succeeded` (AND-join). Cards already belonging to a sequence/parent BT are never auto-started. Use `--after-planned <n1,n2>` to preserve manual waiting (`planned` until `direction run`).

@@ -1,4 +1,4 @@
-# ww-run.ps1 — run one task card (ww-data\tasks\<id>-*.md) with agy, opencode, claude or codex, safely and visibly.
+﻿# ww-run.ps1 — run one task card (ww-data\tasks\<id>-*.md) with agy, opencode, claude or codex, safely and visibly.
 # The checkout root is detected (see Resolve-WwPaths); pass -Root when the current directory is
 # not inside the project.
 # Usage:  Tools\ww\ww-run.cmd 012                     (main checkout)
@@ -325,7 +325,7 @@ if ($Worktree) {
     $prompt += " WORKTREE RUN: work only inside the worktree $($plan.Path). Do NOT run uloop (it targets the main checkout). Skip compile/tests; list them under 'Verification pending' in the report. Write the report to $($paths.RelUrl)/reports/$Task.md inside the worktree and commit it with git add -f; do not merge to main. The copied task card is for reading only; do not commit it."
 }
 # The task queue checks the report content, not only its mtime, so the worker has to finish it.
-$prompt += " The first line of the report must be exactly one of: Status: DONE, Status: BLOCKED or Status: FAILED (DONE only when every Done-when item is finished and verified). Write the report in one pass, not as headings you fill in later, and make the exact line <!-- hancho:report-complete --> the last line of the report."
+$prompt += " The first line of the report must be exactly one of: Status: DONE, Status: BLOCKED or Status: FAILED (with no extra text or parenthetical notes on line 1; DONE only when every Done-when item is finished and verified, otherwise use BLOCKED or FAILED). Write the report in one pass, not as headings you fill in later, and make the exact line <!-- hancho:report-complete --> the last line of the report."
 
 if ($DryRun) {
     $cardDisplay = $promptCard

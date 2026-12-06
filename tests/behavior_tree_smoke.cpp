@@ -143,6 +143,37 @@ int main() {
               "worker outputSchema failure fails node with outputInvalid: " + bt2.NodeDetail("w1"));
     }
 
+    // 1b. ChainGuard is part of BT validation: a chained exec/job command is rejected
+    // before the tree starts, not only when the job is added at runtime.
+    {
+        std::string chainedBt = R"JSON({
+            "id": "cg-chain",
+            "root": { "type": "exec", "id": "e1", "summary": "s", "command": "A && B", "timeoutSec": 60 }
+        })JSON";
+        std::vector<std::string> cgErrs;
+        Check(!BehaviorTree::ValidateJson(chainedBt, &catalog, cgErrs) &&
+                  !cgErrs.empty() && cgErrs[0].find("ChainGuard") != std::string::npos,
+              "BT validation rejects a chained exec command");
+
+        std::string psChainBt = R"JSON({
+            "id": "cg-ps-chain",
+            "root": { "type": "exec", "id": "e1", "summary": "s",
+                      "command": "powershell -Command \"a; b\"", "timeoutSec": 60 }
+        })JSON";
+        Check(!BehaviorTree::ValidateJson(psChainBt, &catalog, cgErrs) &&
+                  !cgErrs.empty() && cgErrs[0].find("ChainGuard") != std::string::npos,
+              "BT validation rejects a PowerShell semicolon chain");
+
+        std::string psVerifyBt = R"JSON({
+            "id": "cg-ps-verify",
+            "root": { "type": "exec", "id": "e1", "summary": "s",
+                      "command": "powershell -NoProfile -Command \"if (Test-Path X) { exit 1 }; Write-Output verified\"",
+                      "timeoutSec": 60 }
+        })JSON";
+        Check(BehaviorTree::ValidateJson(psVerifyBt, &catalog, cgErrs) && cgErrs.empty(),
+              "BT validation allows a trailing output-only statement");
+    }
+
     // 2. Composites & Decorators: sequence, fallback/selector, retry (recovery + exhaustion), invert, forceSuccess, forceFailure
     {
         std::string compBt = R"({
@@ -2313,6 +2344,72 @@ int main() {
     }
 
     RunPart2Tests(tempDirUtf8, tempDirW);
+
+    // 2026-12-04: maxConsecutiveSameFailures stops the BT after N consecutive failures with the same reason.
+    {
+        const std::string def = R"JSON({
+            "id": "bt-consec-stop",
+            "maxConsecutiveSameFailures": 2,
+            "root": {
+                "type": "sequence",
+                "children": [
+                    { "type": "exec", "id": "c1", "summary": "step 1", "command": "cmd /c echo 1", "timeoutSec": 60, "requiredTools": ["bash"] },
+                    { "type": "exec", "id": "c2", "summary": "step 2", "command": "cmd /c echo 2", "timeoutSec": 60, "requiredTools": ["bash"] },
+                    { "type": "exec", "id": "c3", "summary": "step 3", "command": "cmd /c echo 3", "timeoutSec": 60 }
+                ]
+            }
+        })JSON";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "20261204: load maxConsecutiveSameFailures BT: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(runner.startedJobs.size() == 1, "20261204: c1 started");
+        bt.OnJobFinished("bt-consec-stop-c1-1", false, 0, "", "", 1100,
+                         "", "", "required tool not used: bash",
+                         R"({"class":"missing_required_tool","summary":"bash missing"})");
+        Check(bt.State() == "failed",
+              "20261204: sequence fails on c1 (wait: sequence stops unless inside catch, so test inside catch/mode:all or forceSuccess!)");
+    }
+    {
+        const std::string def = R"JSON({
+            "id": "bt-consec-stop-2",
+            "maxConsecutiveSameFailures": 2,
+            "root": {
+                "type": "sequence",
+                "children": [
+                    {
+                        "type": "forceSuccess",
+                        "child": { "type": "exec", "id": "c1", "summary": "step 1", "command": "cmd /c echo 1", "timeoutSec": 60 }
+                    },
+                    {
+                        "type": "forceSuccess",
+                        "child": { "type": "exec", "id": "c2", "summary": "step 2", "command": "cmd /c echo 2", "timeoutSec": 60 }
+                    },
+                    { "type": "exec", "id": "c3", "summary": "step 3", "command": "cmd /c echo 3", "timeoutSec": 60 }
+                ]
+            }
+        })JSON";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "20261204: load forceSuccess consecutive-stop BT: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(runner.startedJobs.size() == 1, "20261204: forceSuccess c1 started");
+        bt.OnJobFinished("bt-consec-stop-2-c1-1", false, 0, "", "", 1100,
+                         "", "", "required tool not used: bash",
+                         R"({"class":"missing_required_tool","summary":"bash missing"})");
+        Check(bt.State() == "running" && runner.startedJobs.size() == 2,
+              "20261204: first failure advances to c2");
+        bt.OnJobFinished("bt-consec-stop-2-c2-1", false, 0, "", "", 1200,
+                         "", "", "required tool not used: bash",
+                         R"({"class":"missing_required_tool","summary":"bash missing"})");
+        Check(bt.State() == "failed" && runner.startedJobs.size() == 2 &&
+              bt.Detail().find("consecutive failures") != std::string::npos,
+              "20261204: 2nd consecutive same-reason failure stops BT before c3 (detail=" + bt.Detail() + ")");
+    }
 
     RemoveTempDirRecursive(tempDirW);
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);

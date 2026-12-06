@@ -403,6 +403,7 @@ std::string BtManager::StartJob(const BtJobSpec& spec) {
     if (!taskId.empty()) jobJson["task_id"] = taskId;
     const std::string directionId = LookupDirectionIdForBtLocked(spec.btId);
     if (!directionId.empty()) jobJson["direction_id"] = directionId;
+    if (!spec.requiredTools.empty()) jobJson["required_tools"] = spec.requiredTools;
 
     TaskQueueBtRef ref;
     ref.id = spec.btId;
@@ -477,6 +478,7 @@ std::string BtManager::StartWorker(const BtWorkerSpec& spec) {
     if (!taskId.empty()) jobJson["task_id"] = taskId;
     const std::string directionId = LookupDirectionIdForBtLocked(spec.btId);
     if (!directionId.empty()) jobJson["direction_id"] = directionId;
+    if (!spec.requiredTools.empty()) jobJson["required_tools"] = spec.requiredTools;
 
     TaskQueueBtRef ref;
     ref.id = spec.btId;

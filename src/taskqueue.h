@@ -376,6 +376,8 @@ struct TaskQueueAttempt {
     TestReportSummary testReportSummary;
     // Memory ids handed to this attempt (memory_brief). Empty when injection is off.
     std::vector<std::string> memoryRefs;
+    // Per-tool call counts parsed from the worker's stream events (populated on completion).
+    std::map<std::string, int> toolCounts;
     // Per-attempt diagnosis (doc/obsoleted/design-v3.md 4.3). Empty for a succeeded attempt.
     TaskQueueFailureDiagnostic failure;
     // Transient (not persisted): launch wall clock used by filesNewer checks.
@@ -657,6 +659,9 @@ struct TaskQueueJob {
     TaskQueueDefer defer;
     TaskQueueMemory memory;
     TaskQueueSuccess success;
+    // Optional list of tool names (case-insensitive, e.g. ["bash"]) that must be called at least
+    // once during an attempt for the job to succeed.
+    std::vector<std::string> requiredTools;
     std::vector<std::string> killExclude;
     TaskQueueResources resources;
     int priority = 0;
@@ -993,8 +998,11 @@ public:
     // Task queue operations. Each returns a complete JSON response string
     // ({"ok":true,...} or {"ok":false,"error":"..."}).
     // originJson: optional {"label","client","session","hostSession","cwd","pid"} recorded on every added job.
+    // dryRun validates the request and returns a preview (jobs, errors, warnings,
+    // estimateSec) without registering jobs, creating a direction or writing events.
     std::string TaskQueueAdd(const std::string& taskqueue, const std::string& jobsJson, int64_t concurrency, const std::string& notifyFile, std::string& outError,
-                             const std::string& originJson = "", const std::string& taskId = "", bool triage = true);
+                             const std::string& originJson = "", const std::string& taskId = "", bool triage = true,
+                             bool dryRun = false);
     // Internal entry point used only by the BT layer to add a BT-managed job.
     // The job inherits the origin recorded for its tree with SetBtOrigin.
     std::string AddBtJob(const std::string& taskqueue, const std::string& jobJson, const TaskQueueBtRef& ref, std::string& outError);

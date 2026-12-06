@@ -26,6 +26,7 @@
       "text": "regression task for direction test"
     },
     {
+      "after": [],
       "at": "2026-11-21 15:00:00",
       "cardNumber": "1",
       "directionId": "dir_1",

@@ -482,6 +482,10 @@
             "description": "Max jobs running at the same time for this queue (default 1)",
             "type": "integer"
           },
+          "dryRun": {
+            "description": "Validate only: return normalized jobs, errors (code/job/detail/fix), warnings and estimateSec without registering jobs or creating a direction.",
+            "type": "boolean"
+          },
           "jobs": {
             "description": "Job objects: id, command, summary, timeoutSec (required); cwd, env, dependsOn (['id'] or [{id,on}]), idle {outputSec,cpuSec}, maxAttempts, retryDelaySec, success {exitCode,filesNewer,outputRegex,testReport (JUnit/NUnit XML path: newer than the attempt, >=1 test, none failed),contentFile+contentRegex (one file such as a report must be newer and match the regex; its first line must be `Status: DONE`, `Status: BLOCKED` or `Status: FAILED`, and the last line `<!-- hancho:report-complete -->`; a headings-only file is not success; contentRegex is required with contentFile unless contentFileOnly:true, which also takes minBytes for the file alone),engineResult (the engine's final result must not report an error even if the exit code is 0)}, killExclude, resources {write:[...],read:[...]} (paths/globs relative to cwd or @name locks; @name:{root} is one lock per git checkout/worktree of cwd, @name:{cwd} one per cwd; a bare file name such as Foo.cs means **/Foo.cs; jobs with overlapping write/write or write/read never run together, read/read may), defer {exitCodes,delaySec,limit} (default [75],60,60: an attempt exiting with one of exitCodes means nothing ran; the job is re-run after delaySec without using up maxAttempts; {exitCodes:[]} turns it off), priority, suspendWhenDone, suspendDelaySec, suspendHibernate, instructionsFile or instructionsText. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on.",
             "items": {
@@ -2097,6 +2101,97 @@
         "type": "object"
       },
       "name": "bt_update"
+    },
+    {
+      "description": "Append a child node to a composite node in a behavior tree.",
+      "inputSchema": {
+        "properties": {
+          "bt": {
+            "description": "Node JSON object to append",
+            "type": "object"
+          },
+          "file": {
+            "description": "Path to node JSON file",
+            "type": "string"
+          },
+          "node": {
+            "description": "Optional parent composite node id or path (default: root)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "bt_append"
+    },
+    {
+      "description": "Insert a sibling node immediately after a target node in its parent composite.",
+      "inputSchema": {
+        "properties": {
+          "after": {
+            "description": "Target sibling node id or path",
+            "type": "string"
+          },
+          "bt": {
+            "description": "Node JSON object to insert",
+            "type": "object"
+          },
+          "file": {
+            "description": "Path to node JSON file",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "after"
+        ],
+        "type": "object"
+      },
+      "name": "bt_insert"
+    },
+    {
+      "description": "Replace a non-running node in a behavior tree (node type and subtree structure may change).",
+      "inputSchema": {
+        "properties": {
+          "bt": {
+            "description": "Replacement node JSON object",
+            "type": "object"
+          },
+          "file": {
+            "description": "Path to replacement node JSON file",
+            "type": "string"
+          },
+          "node": {
+            "description": "Target node id or path to replace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "node"
+        ],
+        "type": "object"
+      },
+      "name": "bt_replace"
+    },
+    {
+      "description": "Prune (remove) a single non-running child node from a composite node without removing the whole tree.",
+      "inputSchema": {
+        "properties": {
+          "node": {
+            "description": "Target child node id or path to prune",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "node"
+        ],
+        "type": "object"
+      },
+      "name": "bt_prune"
     },
     {
       "description": "Cancel a behavior tree and kill any running jobs it launched.",

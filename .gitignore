@@ -479,3 +479,7 @@ build-*/
 
 # Temporary image drops
 grok-image-*.jpg
+
+# Vendored thirdparty sources (contain arm/, debug/, win32/ and test *.log files)
+!thirdparty/**/
+!thirdparty/**
