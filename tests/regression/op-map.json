@@ -20,6 +20,11 @@
     "cli": {"argv": ["taskqueue", "wait", "{queue}", "--since", "{since_version}", "--timeout-ms", "{timeout_ms}"]},
     "mcp": {"tool": "taskqueue_wait", "args": {"taskqueue": "{queue}", "sinceVersion": "{since_version}", "timeoutMs": "{timeout_ms}"}}
   },
+  "status": {
+    "core": {"action": "status", "args": {"brief": true, "fields": ["counts.jobs_failed", "counts.tasks_open", "tasks", "jobs.failed", "last_failure"]}},
+    "cli": {"argv": ["status", "--brief", "--fields", "counts.jobs_failed,counts.tasks_open,tasks,jobs.failed,last_failure"]},
+    "mcp": "not-applicable"
+  },
   "taskqueue.list": {
     "core": {"action": "taskqueue_list", "args": {"taskqueue": "{queue}"}},
     "cli": {"argv": ["taskqueue", "list", "{queue}"]},

@@ -1832,6 +1832,7 @@ bool IsHighFreqPollingAction(const std::string& action) {
            action == "get_process_output" || action == "get_agent_stream" || action == "get_worker_stream" ||
            action == "taskqueue_counts" || action == "taskqueue_changes" ||
            action == "taskqueue_list" || action == "taskqueue_get" ||
+           action == "status" || action == "status_digest" ||
            action == "task_list" || action == "task_show" ||
            action == "direction_list" || action == "direction_show" ||
            action == "bt_list" || action == "bt_get" ||
@@ -1999,6 +2000,181 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
     else if (action == "triage_get") {
         return triageManager_ ? triageManager_->Get(JsonGetString(reqJson, "id", ""))
                               : "{\"ok\":false,\"error\":\"triage manager is unavailable\"}";
+    }
+    else if (action == "status" || action == "status_digest") {
+        const bool brief = JsonGetBool(reqJson, "brief", false);
+        int maxItems = brief ? 5 : 20;
+        const int64_t requestedLimit = JsonGetInt(reqJson, "limit", 0);
+        if (requestedLimit > 0) maxItems = static_cast<int>(std::min<int64_t>(requestedLimit, 100));
+        nlohmann::json out = nlohmann::json::parse(tqm_.StatusDigest(maxItems, brief), nullptr, false);
+        if (!out.is_object()) out = nlohmann::json{{"ok", false}, {"error", "status digest failed"}};
+        out["ok"] = true;
+        out["brief"] = brief;
+        out["generated_at"] = GetCurrentTimestampStr();
+        if (!out.contains("counts") || !out["counts"].is_object()) out["counts"] = nlohmann::json::object();
+        if (!out.contains("truncated") || !out["truncated"].is_object()) out["truncated"] = nlohmann::json::object();
+
+        if (btm_) {
+            nlohmann::json bt = nlohmann::json::parse(btm_->StatusDigest(brief, maxItems), nullptr, false);
+            if (bt.is_object()) {
+                out["trees"] = bt.value("trees", nlohmann::json::array());
+                const nlohmann::json bc = bt.value("counts", nlohmann::json::object());
+                out["counts"]["trees_active"] = bc.value("active", 0);
+                out["counts"]["trees_running"] = bc.value("running", 0);
+                out["counts"]["trees_waiting"] = bc.value("waiting", 0);
+                out["counts"]["trees_planned"] = bc.value("planned", 0);
+                out["truncated"]["trees"] = bt.value("truncated", 0);
+            }
+        } else {
+            out["trees"] = nlohmann::json::array();
+            out["counts"]["trees_active"] = 0;
+        }
+
+        auto clip = [](std::string text, size_t maxChars) {
+            if (text.size() <= maxChars) return text;
+            size_t cut = maxChars;
+            while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+            return text.substr(0, cut) + "...";
+        };
+
+        nlohmann::json triage = nlohmann::json::object();
+        triage["cards"] = nlohmann::json::array();
+        triage["counts"] = nlohmann::json::object();
+        triage["truncated"] = 0;
+        int triagePending = 0;
+        if (triageManager_) {
+            nlohmann::json tl = nlohmann::json::parse(triageManager_->List("pending", -1, false), nullptr, false);
+            if (tl.is_object()) {
+                if (tl.contains("counts") && tl["counts"].is_object()) triage["counts"] = tl["counts"];
+                triage["mode"] = tl.value("mode", std::string());
+                triage["llmMode"] = tl.value("llmMode", std::string());
+                const nlohmann::json cards = tl.value("cards", nlohmann::json::array());
+                triagePending = static_cast<int>(cards.size());
+                int shown = 0;
+                for (const auto& card : cards) {
+                    if (!card.is_object()) continue;
+                    if (shown >= maxItems) {
+                        triage["truncated"] = triage["truncated"].get<int>() + 1;
+                        continue;
+                    }
+                    ++shown;
+                    nlohmann::json item;
+                    item["id"] = card.value("id", std::string());
+                    item["kind"] = card.value("kind", std::string());
+                    item["state"] = card.value("state", std::string());
+                    const nlohmann::json target = card.value("target", nlohmann::json::object());
+                    if (target.is_object()) {
+                        nlohmann::json t;
+                        for (const char* key : {"jobId", "processId", "btId", "directionId",
+                                                "taskId", "queue", "name"}) {
+                            auto it = target.find(key);
+                            if (it != target.end() && it->is_string() && !it->get<std::string>().empty())
+                                t[key] = *it;
+                        }
+                        if (!t.is_null()) item["target"] = std::move(t);
+                    }
+                    if (card.contains("candidates") && card["candidates"].is_array())
+                        item["candidates"] = static_cast<int>(card["candidates"].size());
+                    std::string summary;
+                    const nlohmann::json info = card.value("info", nlohmann::json::object());
+                    if (info.is_object()) {
+                        auto pickSummary = [&](const char* section) {
+                            if (!summary.empty()) return;
+                            auto sit = info.find(section);
+                            if (sit == info.end() || !sit->is_array()) return;
+                            for (const auto& entry : *sit) {
+                                if (!entry.is_object()) continue;
+                                const std::string k = entry.value("k", std::string());
+                                if (k != "summary" && k != "direction") continue;
+                                summary = entry.value("text", std::string());
+                                if (summary.empty() && entry.contains("v") && entry["v"].is_string())
+                                    summary = entry["v"].get<std::string>();
+                                if (!summary.empty()) return;
+                            }
+                        };
+                        pickSummary("intent");
+                        pickSummary("cause");
+                    }
+                    if (!summary.empty()) item["summary"] = clip(summary, 160);
+                    const nlohmann::json rec = card.value("recommendation", nlohmann::json::object());
+                    if (rec.is_object()) {
+                        nlohmann::json r;
+                        if (rec.contains("candidateId") && rec["candidateId"].is_string())
+                            r["candidate"] = rec["candidateId"];
+                        if (rec.contains("confidence") && rec["confidence"].is_string())
+                            r["confidence"] = rec["confidence"];
+                        if (!r.is_null()) item["recommendation"] = std::move(r);
+                    }
+                    item["created_at"] = card.value("createdAt", std::string());
+                    triage["cards"].push_back(std::move(item));
+                }
+            }
+        }
+        out["triage"] = std::move(triage);
+        out["counts"]["triage_pending"] = triagePending;
+
+        std::vector<std::string> fieldPaths;
+        nlohmann::json reqObj = nlohmann::json::parse(reqJson, nullptr, false);
+        if (reqObj.is_object() && reqObj.contains("fields")) {
+            const nlohmann::json& fields = reqObj["fields"];
+            auto addPath = [&](const std::string& text) {
+                size_t pos = 0;
+                while (pos <= text.size()) {
+                    size_t comma = text.find(',', pos);
+                    std::string item = text.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                    size_t begin = 0;
+                    while (begin < item.size() && std::isspace(static_cast<unsigned char>(item[begin]))) ++begin;
+                    size_t end = item.size();
+                    while (end > begin && std::isspace(static_cast<unsigned char>(item[end - 1]))) --end;
+                    item = item.substr(begin, end - begin);
+                    if (!item.empty()) fieldPaths.push_back(item);
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            };
+            if (fields.is_array()) {
+                for (const auto& entry : fields) {
+                    if (entry.is_string()) addPath(entry.get<std::string>());
+                }
+            } else if (fields.is_string()) {
+                addPath(fields.get<std::string>());
+            }
+        }
+        if (!fieldPaths.empty()) {
+            nlohmann::json filtered = nlohmann::json::object();
+            if (out.contains("ok")) filtered["ok"] = out["ok"];
+            if (out.contains("error")) filtered["error"] = out["error"];
+            if (out.contains("hint")) filtered["hint"] = out["hint"];
+            for (const std::string& path : fieldPaths) {
+                std::vector<std::string> parts;
+                size_t pos = 0;
+                while (pos <= path.size()) {
+                    size_t dot = path.find('.', pos);
+                    std::string item = path.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+                    if (!item.empty()) parts.push_back(item);
+                    if (dot == std::string::npos) break;
+                    pos = dot + 1;
+                }
+                if (parts.empty()) continue;
+                const nlohmann::json* cur = &out;
+                for (const std::string& part : parts) {
+                    if (!cur->is_object()) { cur = nullptr; break; }
+                    auto it = cur->find(part);
+                    if (it == cur->end()) { cur = nullptr; break; }
+                    cur = &*it;
+                }
+                if (!cur) continue;
+                nlohmann::json* dst = &filtered;
+                for (size_t i = 0; i + 1 < parts.size(); ++i) {
+                    if (!dst->contains(parts[i]) || !(*dst)[parts[i]].is_object())
+                        (*dst)[parts[i]] = nlohmann::json::object();
+                    dst = &(*dst)[parts[i]];
+                }
+                (*dst)[parts.back()] = *cur;
+            }
+            out = std::move(filtered);
+        }
+        return out.dump();
     }
     else if (action == "permit_draft") {
         return permitDraft_ ? permitDraft_->Start(JsonGetString(reqJson, "request", ""))
@@ -3946,7 +4122,13 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 timeoutMs = req["timeout_ms"].get<int>();
             }
             bool compact = req.value("compact", false);
-            resp = btm_->Wait(id, sinceVer, timeoutMs, compact);
+            int64_t sinceEventSeq = -1;
+            if (req.contains("sinceEventSeq") && req["sinceEventSeq"].is_number_integer()) {
+                sinceEventSeq = req["sinceEventSeq"].get<int64_t>();
+            } else if (req.contains("since_event_seq") && req["since_event_seq"].is_number_integer()) {
+                sinceEventSeq = req["since_event_seq"].get<int64_t>();
+            }
+            resp = btm_->Wait(id, sinceVer, timeoutMs, compact, sinceEventSeq);
         } else if (action == "bt_resume") {
             std::string id = req.value("id", std::string());
             std::string node = req.value("node", std::string());

@@ -1,0 +1,36 @@
+{
+  "id": "status.basic",
+  "description": "Run the supervisor status digest after a job fails and check the counts, failed job and last failure (core IPC and hancho-cli).",
+  "covers": {
+    "core": ["status", "task_create", "taskqueue_add", "taskqueue_wait"],
+    "cli": ["status", "task create", "taskqueue add", "taskqueue wait"],
+    "mcp": []
+  },
+  "layers": ["core", "cli"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "queue": "regress-status-digest",
+    "triage": false,
+    "timeout_ms": 60000,
+    "task_id": "task_regress-status-digest",
+    "task_title": "status digest regression task",
+    "jobs": [
+      {
+        "id": "digest-fail",
+        "summary": "fail on purpose for the status digest",
+        "command": "cmd /c exit 1",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "maxAttempts": 1
+      }
+    ]
+  },
+  "operations": [
+    {"op": "task.create", "expect": "ok", "keep": false},
+    {"op": "taskqueue.add", "expect": "ok", "keep": false},
+    {"op": "taskqueue.wait", "expect": "ok", "keep": false},
+    {"op": "status", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "generated_at", "process_id", "pid", "host_session", "session", "created_at", "updated_at", "start", "end"]
+}

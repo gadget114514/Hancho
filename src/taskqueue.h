@@ -1019,6 +1019,10 @@ public:
                               int64_t finishedLimit = 0, const std::string& before = "",
                               const std::string& query = "");
     std::string TaskQueueChanges(uint64_t since, bool includeHidden, std::string& outError);
+    // Compact supervisor digest: open tasks, running/blocked/failed jobs, counts and the
+    // latest failure. maxItems caps each list; brief keeps only ids, states and one-line
+    // summaries. Built under one lock so the sections describe the same moment.
+    std::string StatusDigest(int maxItems, bool brief) const;
     uint64_t GetCurrentRev() const;
     void SetMaxTombstonesForTest(size_t maxTombstones);
     static TaskQueueOrigin ParseOriginJson(const std::string& json);

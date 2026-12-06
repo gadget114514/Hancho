@@ -2299,6 +2299,8 @@ void PrintCliUsage() {
 "  hancho-cli [--json] [--data-dir <path>] <command> [options]\n\n"
 "GLOBAL OPTIONS:\n"
 "  --json, -j               Print machine-readable JSON\n"
+"  --brief                  JSON: shrink list responses, or produce the compact status digest\n"
+"  --fields <a,b,...>       JSON: keep only these fields (dot paths allowed; ok/error/hint kept)\n"
 "  --data-dir <path>        Use <path> as the data directory for this call\n"
 "  --host <host[:port]>     Send IPC request to a remote Hancho host\n"
 "  --no-autostart           Fail instead of auto-starting Hancho core\n"
@@ -2306,6 +2308,7 @@ void PrintCliUsage() {
 "  -V, --version            Show version\n\n"
 "COMMANDS:\n"
 "  start / run              Launch a process or run a one-shot taskqueue\n"
+"  status                   Supervisor digest: open tasks, active jobs/trees, triage, last failure\n"
 "  list / logs / send / wait / kill   Inspect or control running processes\n"
 "  agent / worker           Agent stream, state, probe, and health commands\n"
 "  task                     Create, inspect, note, close, and wait on tasks\n"
@@ -2322,6 +2325,14 @@ void PrintCliUsage() {
 "  core                     Inspect Core status or restart Core (status, restart)\n"
 "  mcp / translate / power  MCP setup, translation cache, and power control\n"
 "  reset / quit             Reset project state or stop the running core\n\n"
+"SUPERVISOR DIGEST:\n"
+"  hancho-cli status --brief --json   Tasks, jobs, behavior trees, triage and the last failure\n"
+"                                     in one small block; --limit <n> caps each list.\n"
+"  --fields counts,jobs.running,last_failure\n"
+"                                     Keep only the JSON fields you need (dot paths allowed).\n"
+"  hancho-cli taskqueue wait <name>   Returns timedOut, rev and changes since the wait started.\n"
+"  hancho-cli bt wait --id <id>       Returns eventSeq and changes (recent tree events);\n"
+"                                     --since-event-seq <n> continues from a previous reply.\n\n"
 "MORE HELP:\n"
 "  hancho-cli help <command> [sub]   Show command-specific options\n"
 "  hancho-cli --help all / help topics   Show full guide, concepts, and MCP reference\n";
@@ -2336,8 +2347,25 @@ USAGE:
 
 GLOBAL OPTIONS:
   --json, -j               Print machine-readable JSON instead of human-friendly text.
+  --brief                  JSON: shrink known list responses, or produce the compact
+                           status digest (ids, states and one-line summaries).
+  --fields <a,b,...>       JSON: keep only these fields (dot paths allowed, e.g.
+                           counts,jobs.running). ok, error and hint are always kept.
   -h, --help, --list       Show this help / list CLI commands.
   -V, --version            Show the version (also: hancho-cli version).
+
+SUPERVISOR DIGEST:
+  hancho-cli status --brief --json
+      One block with open tasks, running/blocked/failed jobs, active behavior trees
+      (state and current node), pending triage cards and the latest failure class.
+      --limit <n> caps each list (20 by default, 5 with --brief); --fields keeps
+      only the JSON fields you need.
+  hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]
+      Long-poll; the reply also carries timedOut, rev and changes (jobs that
+      changed or were removed since the wait started).
+  hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>]
+      Long-poll; the reply also carries eventSeq and changes (recent tree events).
+      Pass the previous eventSeq to --since-event-seq to continue from there.
 
 DATA DIRECTORY (per invocation):
   --data-dir <path>        Store logs, state, task queues and config in <path> for
@@ -2899,7 +2927,7 @@ DIRECTIONS (指示; a task card is a planned direction inside a task):
 BEHAVIOR TREES (for LLM agents; next step depends on results):
   bt validate|start --file <bt.json> [--task <id>]    Check / register and run a behavior tree
   bt register --file <bt.json> --task <id>            Register a standalone BT as a planned direction (no jobs)
-  bt wait --id <id> [--since-version <n>] [--timeout-ms <ms>]
+  bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]
       Long-poll until the tree finishes or waits for your decision (escalate).
   bt resume --id <id> --node <node> --answer <a> --rationale <why> [--vars <json>]
   bt get --id <id> [--compact]  |  bt list
@@ -3086,6 +3114,8 @@ void PrintCliUsageJson() {
   "dataDirSource": ")" << GetDataDirSourceName() << R"(",
   "global_options": [
     {"name": "--json", "alias": "-j", "description": "Print the raw machine-readable JSON response. May be placed before or after the command."},
+    {"name": "--brief", "description": "JSON: shrink known list responses (taskqueue, task, bt, direction, triage, processes) to ids, states and one-line fields. For status, produces the compact supervisor digest."},
+    {"name": "--fields", "value": "<a,b,...>", "description": "JSON: keep only these top-level response fields (dot paths allowed, e.g. counts,jobs.running). ok, error and hint are always kept."},
     {"name": "--help", "alias": "-h", "description": "Show usage. Combine with --json to get this machine-readable help."},
     {"name": "--list", "description": "List commands and usage (alias for --help; supports '--list cli --json')."},
     {"name": "--version", "alias": "-V", "description": "Show the version. Combine with --json for {\"ok\":true,\"version\":...}."}
@@ -3103,6 +3133,9 @@ void PrintCliUsageJson() {
   },
   "concepts": {
     "process_vs_task": "A process started with 'start' is not a task: it has no job id, task history, success checks, retries or per-model usage. Register work with 'taskqueue add', 'run --file' or 'bt start' to make it a task. Only taskqueue/behavior-tree jobs appear in task lists and count toward per-engine/model LLM usage. A worker records usage only when it emits a JSON stream and receives --model (opencode: 'opencode run --format json --model <provider/model>'). Use 'start --pty' only to host an interactive TUI.",
+    "status_digest": "hancho-cli status --brief --json is one compact supervisor digest: counts, open tasks, running/blocked/failed/waiting jobs, active behavior trees with current_node, pending triage cards and last_failure. --limit caps each list; --brief keeps ids, states and one-line summaries. 'status' is its own command; 'list' is the process list.",
+    "output_narrowing": "Pass --brief to shrink known list responses (taskqueue list/wait/changes, task list, bt list, direction list, triage list, list) to ids, states and one-line fields. Pass --fields a,b.c to keep only the JSON fields you need; dot paths work. ok, error and hint are always kept.",
+    "wait_changes": "taskqueue wait also returns timedOut, rev and changes (jobs that changed or were removed since the wait started). bt wait also returns eventSeq and changes (recent tree events); pass eventSeq back as --since-event-seq / sinceEventSeq to continue from a previous reply.",
     "process_ids": "Numeric IDs assigned by the dashboard (#1, #2, ...); use them with list/logs/send/wait/kill.",
     "data_dir": "Logs, state, task queues and config live in one data directory. Pass --data-dir <path> on every hancho-cli invocation (or embed it with hancho-cli mcp install --data-dir) to keep that data inside the current project for git. Each data directory has its own dashboard instance and Named Pipe.",
     "modes": {
@@ -3144,8 +3177,17 @@ void PrintCliUsageJson() {
   ],
   "commands": [
     {
+      "name": "status",
+      "description": "One compact supervisor digest: open tasks, running/blocked/failed jobs, active behavior trees, pending triage cards and the latest failure class.",
+      "usage": "hancho-cli status [--brief] [--fields <a,b,...>] [--limit <n>] [--json]",
+      "options": [
+        {"name": "--brief", "description": "Compact digest: fewer items, no timestamps or long detail."},
+        {"name": "--fields", "value": "<a,b,...>", "description": "Keep only these top-level JSON fields (dot paths allowed)."},
+        {"name": "--limit", "value": "<n>", "description": "Max items per list (default 20; 5 with --brief)."}
+      ]
+    },
+    {
       "name": "list",
-      "aliases": ["status"],
       "description": "List managed processes and their live metrics.",
       "usage": "hancho-cli list [--id <id>]",
       "options": [
@@ -3314,7 +3356,7 @@ void PrintCliUsageJson() {
         {"name": "link", "usage": "hancho-cli taskqueue link --job <id> --depends-on <id> [--on success|done]", "description": "Add a dependency edge: job waits for depends-on. --on controls which outcomes unblock it (default: succeeded)."},
         {"name": "unlink", "usage": "hancho-cli taskqueue unlink --job <id> --depends-on <id>", "description": "Remove a dependency edge between two jobs."},
         {"name": "graph", "usage": "hancho-cli taskqueue graph [<name>] [--root <id>]", "description": "Dependency graph with ready, waiting_for, resource_wait, retry_in_sec, blocked and dependents."},
-        {"name": "wait", "usage": "hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]", "description": "Long-poll until the queue version changes."},
+        {"name": "wait", "usage": "hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]", "description": "Long-poll until the queue version changes. The reply also carries timedOut, rev and changes: the jobs that changed or were removed since the wait started."},
         {"name": "purge", "usage": "hancho-cli taskqueue purge <name> [--states succeeded,failed,cancelled]", "description": "Remove finished jobs."},
         {"name": "update", "usage": "hancho-cli taskqueue update --id <id> --patch <json> [--approve-model-change --reason <text>]", "description": "Update a pending/failed/blocked job. Changing --model in the command requires human approval: pass --approve-model-change --reason. The change is recorded in the job notes."}
       ],
@@ -3401,7 +3443,7 @@ void PrintCliUsageJson() {
         {"name": "template", "usage": "hancho-cli bt template [<name>] [--json]", "description": "Show a hang-safe BT template; omit the name to list them."},
         {"name": "start", "usage": "hancho-cli bt start --file <bt.json> | --bt <json> [--paused true|false] [--task <id>]", "description": "Register and start a tree. --paused true registers it paused without creating any jobs. --task attaches the tree and its jobs to an open task."},
         {"name": "register", "usage": "hancho-cli bt register --file <bt.json> | --bt <json> --task <id>", "description": "Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction."},
-        {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitingForLlm, with the decision packet)."},
+        {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitingForLlm, with the decision packet). The reply also carries eventSeq and changes (recent tree events); pass eventSeq back as sinceEventSeq to continue."},
         {"name": "resume", "usage": "hancho-cli bt resume --id <id> --node <node> --answer <answer> --rationale <text> [--vars <json>]", "description": "Answer an escalate node; rationale is required."},
         {"name": "get", "usage": "hancho-cli bt get --id <id> [--compact]", "description": "Node states, runs, variables and jobs; --compact prints one line per node."},
         {"name": "tasks", "usage": "hancho-cli bt tasks --id <id> [--json]", "description": "List every task-queue job of the tree across its parallel branch queues."},
@@ -4015,6 +4057,192 @@ std::vector<std::string> ExtractJsonObjectArray(const std::string& json, const s
         }
     }
     return objects;
+}
+
+std::vector<std::string> SplitCommaList(const std::string& text) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t comma = text.find(',', pos);
+        std::string item = text.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        size_t begin = 0;
+        while (begin < item.size() && std::isspace(static_cast<unsigned char>(item[begin]))) ++begin;
+        size_t end = item.size();
+        while (end > begin && std::isspace(static_cast<unsigned char>(item[end - 1]))) --end;
+        item = item.substr(begin, end - begin);
+        if (!item.empty()) out.push_back(item);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+std::vector<std::string> SplitDotPath(const std::string& path) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= path.size()) {
+        size_t dot = path.find('.', pos);
+        std::string item = path.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+        if (!item.empty()) out.push_back(item);
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    return out;
+}
+
+// Keeps only the requested top-level (or dotted) fields. "ok" is always kept so callers can
+// still tell success from failure after narrowing.
+std::string SelectJsonFields(const std::string& respJson, const std::vector<std::string>& fields) {
+    nlohmann::json src = nlohmann::json::parse(respJson, nullptr, false);
+    if (src.is_discarded() || !src.is_object() || fields.empty()) return respJson;
+    nlohmann::json out = nlohmann::json::object();
+    if (src.contains("ok")) out["ok"] = src["ok"];
+    if (src.contains("error")) out["error"] = src["error"];
+    if (src.contains("hint")) out["hint"] = src["hint"];
+    for (const std::string& field : fields) {
+        const std::vector<std::string> parts = SplitDotPath(field);
+        if (parts.empty()) continue;
+        const nlohmann::json* cur = &src;
+        for (const std::string& part : parts) {
+            if (!cur->is_object()) { cur = nullptr; break; }
+            auto it = cur->find(part);
+            if (it == cur->end()) { cur = nullptr; break; }
+            cur = &*it;
+        }
+        if (!cur) continue;
+        nlohmann::json* dst = &out;
+        for (size_t i = 0; i + 1 < parts.size(); ++i) {
+            if (!dst->contains(parts[i]) || !(*dst)[parts[i]].is_object()) (*dst)[parts[i]] = nlohmann::json::object();
+            dst = &(*dst)[parts[i]];
+        }
+        (*dst)[parts.back()] = *cur;
+    }
+    return out.dump();
+}
+
+void BriefJobJson(nlohmann::json& job) {
+    if (!job.is_object()) return;
+    nlohmann::json out = nlohmann::json::object();
+    for (const char* key : {"id", "name", "state", "taskqueue", "task_id", "summary",
+                            "blocked_by", "bt", "task", "rev", "updated_at", "direction_id"}) {
+        auto it = job.find(key);
+        if (it != job.end()) out[key] = *it;
+    }
+    auto attempts = job.find("attempts");
+    if (attempts != job.end() && attempts->is_array()) {
+        out["attempt_count"] = static_cast<int>(attempts->size());
+        if (!attempts->empty()) {
+            const nlohmann::json& last = attempts->back();
+            if (last.is_object() && last.contains("failure") && last["failure"].is_object()) {
+                const nlohmann::json& f = last["failure"];
+                nlohmann::json briefFailure;
+                for (const char* key : {"class", "confidence", "summary", "suggestedAction"}) {
+                    if (f.contains(key)) briefFailure[key] = f[key];
+                }
+                if (!briefFailure.is_null()) out["failure"] = std::move(briefFailure);
+            }
+        }
+    }
+    job = std::move(out);
+}
+
+void ApplyBriefFilter(const std::string& action, nlohmann::json& obj) {
+    if (!obj.is_object()) return;
+    if (action == "list") {
+        auto it = obj.find("processes");
+        if (it != obj.end() && it->is_array()) {
+            for (auto& proc : *it) {
+                if (!proc.is_object()) continue;
+                nlohmann::json out = nlohmann::json::object();
+                for (const char* key : {"id", "name", "state", "pid", "exit_code", "elapsed_ms",
+                                        "job_id", "attempt", "engine", "current_tool", "last_message"}) {
+                    auto fit = proc.find(key);
+                    if (fit != proc.end()) out[key] = *fit;
+                }
+                proc = std::move(out);
+            }
+        }
+        return;
+    }
+    if (action == "taskqueue_list" || action == "taskqueue_wait" || action == "taskqueue_changes") {
+        auto it = obj.find("jobs");
+        if (it != obj.end() && it->is_array()) {
+            for (auto& job : *it) BriefJobJson(job);
+        }
+        return;
+    }
+    if (action == "task_list") {
+        auto it = obj.find("tasks");
+        if (it != obj.end() && it->is_array()) {
+            for (auto& task : *it) {
+                if (!task.is_object()) continue;
+                nlohmann::json out = nlohmann::json::object();
+                for (const char* key : {"id", "title", "state", "updatedAt", "createdAt"}) {
+                    auto fit = task.find(key);
+                    if (fit != task.end()) out[key] = *fit;
+                }
+                task = std::move(out);
+            }
+        }
+        return;
+    }
+    if (action == "bt_list") {
+        auto it = obj.find("trees");
+        if (it != obj.end() && it->is_array()) {
+            for (auto& tree : *it) {
+                if (!tree.is_object()) continue;
+                nlohmann::json out = nlohmann::json::object();
+                for (const char* key : {"id", "state", "summary", "directionId", "version",
+                                        "nodeRuns", "updatedAt", "pendingEstimateSec"}) {
+                    auto fit = tree.find(key);
+                    if (fit != tree.end()) out[key] = *fit;
+                }
+                tree = std::move(out);
+            }
+        }
+        return;
+    }
+    if (action == "triage_list") {
+        auto it = obj.find("cards");
+        if (it != obj.end() && it->is_array()) {
+            for (auto& card : *it) {
+                if (!card.is_object()) continue;
+                nlohmann::json out = nlohmann::json::object();
+                for (const char* key : {"id", "state", "lifecycle", "kind", "target", "createdAt"}) {
+                    auto fit = card.find(key);
+                    if (fit != card.end()) out[key] = *fit;
+                }
+                auto candidates = card.find("candidates");
+                if (candidates != card.end() && candidates->is_array())
+                    out["candidates"] = static_cast<int>(candidates->size());
+                auto rec = card.find("recommendation");
+                if (rec != card.end() && rec->is_object()) {
+                    nlohmann::json r;
+                    if (rec->contains("candidateId")) r["candidate"] = (*rec)["candidateId"];
+                    if (rec->contains("confidence")) r["confidence"] = (*rec)["confidence"];
+                    if (!r.is_null()) out["recommendation"] = std::move(r);
+                }
+                card = std::move(out);
+            }
+        }
+        return;
+    }
+    if (action == "direction_list") {
+        auto it = obj.find("directions");
+        if (it != obj.end() && it->is_array()) {
+            for (auto& dir : *it) {
+                if (!dir.is_object()) continue;
+                nlohmann::json out = nlohmann::json::object();
+                for (const char* key : {"id", "kind", "state", "title", "taskId", "btId",
+                                        "updatedAt", "supersededBy"}) {
+                    auto fit = dir.find(key);
+                    if (fit != dir.end()) out[key] = *fit;
+                }
+                dir = std::move(out);
+            }
+        }
+        return;
+    }
 }
 
 std::string UpperAscii(std::string value) {
@@ -5337,6 +5565,126 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
         return 0;
     }
 
+    if (action == "status") {
+        using json = nlohmann::json;
+        json r = json::parse(respJson, nullptr, false);
+        if (r.is_discarded() || !r.is_object()) {
+            std::cerr << "Error: invalid status response.\n";
+            return 1;
+        }
+        const json counts = r.value("counts", json::object());
+        std::cout << "Hancho status";
+        const std::string generated = r.value("generated_at", std::string());
+        if (!generated.empty()) std::cout << "  " << generated;
+        if (r.value("brief", false)) std::cout << "  (brief)";
+        std::cout << "\n"
+                  << "  tasks: open=" << counts.value("tasks_open", 0)
+                  << " running=" << counts.value("tasks_running", 0)
+                  << " failed=" << counts.value("tasks_failed", 0) << "\n"
+                  << "  jobs: running=" << counts.value("jobs_running", 0)
+                  << " waiting=" << counts.value("jobs_waiting", 0)
+                  << " pending=" << counts.value("jobs_pending", 0)
+                  << " blocked=" << counts.value("jobs_blocked", 0)
+                  << " failed=" << counts.value("jobs_failed", 0)
+                  << " permit=" << counts.value("jobs_waiting_for_permit", 0)
+                  << " user=" << counts.value("jobs_waiting_for_user", 0) << "\n"
+                  << "  trees: active=" << counts.value("trees_active", 0)
+                  << " waiting=" << counts.value("trees_waiting", 0)
+                  << " planned=" << counts.value("trees_planned", 0)
+                  << "  triage: pending=" << counts.value("triage_pending", 0) << "\n";
+
+        const json tasks = r.value("tasks", json::array());
+        if (!tasks.empty()) {
+            std::cout << "\nTasks (" << tasks.size() << "):\n";
+            for (const auto& t : tasks) {
+                std::cout << "  " << t.value("id", std::string())
+                          << " [" << t.value("state", std::string()) << "] "
+                          << t.value("title", std::string());
+                if (t.contains("jobs") && t["jobs"].is_object()) {
+                    const json& jc = t["jobs"];
+                    std::cout << "  (jobs " << jc.value("total", 0)
+                              << ": running " << jc.value("running", 0)
+                              << ", failed " << jc.value("failed", 0)
+                              << ", blocked " << jc.value("blocked", 0) << ")";
+                }
+                std::cout << "\n";
+            }
+        }
+
+        const json jobs = r.value("jobs", json::object());
+        auto printJobSection = [&](const char* title, const char* key) {
+            auto it = jobs.find(key);
+            if (it == jobs.end() || !it->is_array() || it->empty()) return;
+            std::cout << "\n" << title << " (" << it->size() << "):\n";
+            for (const auto& job : *it) {
+                std::cout << "  " << job.value("id", std::string())
+                          << " [" << job.value("state", std::string()) << "] "
+                          << job.value("taskqueue", std::string())
+                          << " :: " << job.value("summary", std::string());
+                const std::string blockedBy = job.value("blocked_by", std::string());
+                if (!blockedBy.empty()) std::cout << "  (blocked by " << blockedBy << ")";
+                const std::string failure = job.value("failure_class", std::string());
+                if (!failure.empty()) std::cout << "  failure=" << failure;
+                if (job.contains("attempts") && job["attempts"].is_number())
+                    std::cout << "  attempts=" << job["attempts"].get<int>();
+                std::cout << "\n";
+            }
+        };
+        printJobSection("Running jobs", "running");
+        printJobSection("Blocked jobs", "blocked");
+        printJobSection("Failed jobs", "failed");
+        printJobSection("Waiting jobs", "waiting");
+
+        const json trees = r.value("trees", json::array());
+        if (!trees.empty()) {
+            std::cout << "\nBehavior trees (" << trees.size() << "):\n";
+            for (const auto& tree : trees) {
+                std::cout << "  " << tree.value("id", std::string())
+                          << " [" << tree.value("state", std::string()) << "] "
+                          << tree.value("summary", std::string());
+                const std::string node = tree.value("current_node", std::string());
+                if (!node.empty()) std::cout << "  node=" << node;
+                std::cout << "\n";
+            }
+        }
+
+        const json triage = r.value("triage", json::object());
+        const json triageCards = triage.value("cards", json::array());
+        if (!triageCards.empty()) {
+            std::cout << "\nTriage (" << triageCards.size() << "):\n";
+            for (const auto& card : triageCards) {
+                std::cout << "  " << card.value("id", std::string())
+                          << " [" << card.value("kind", std::string()) << "] ";
+                const json target = card.value("target", json::object());
+                std::string t = target.value("jobId", target.value("processId",
+                              target.value("btId", target.value("directionId", std::string()))));
+                if (!t.empty()) std::cout << t << ": ";
+                std::cout << card.value("summary", std::string());
+                if (card.contains("recommendation") && card["recommendation"].is_object()) {
+                    const json& rec = card["recommendation"];
+                    if (rec.contains("candidate"))
+                        std::cout << "  -> " << rec.value("candidate", std::string());
+                }
+                std::cout << "\n";
+            }
+        }
+
+        const json lastFailure = r.value("last_failure", json::object());
+        if (lastFailure.is_object() && !lastFailure.empty()) {
+            std::cout << "\nLast failure: " << lastFailure.value("job", std::string())
+                      << " [" << lastFailure.value("failure_class", std::string()) << "] "
+                      << lastFailure.value("summary", std::string()) << "\n";
+        }
+        const json truncated = r.value("truncated", json::object());
+        if (truncated.value("tasks", 0) > 0 || truncated.value("jobs", 0) > 0 ||
+            truncated.value("trees", 0) > 0) {
+            std::cout << "\n... truncated: tasks=" << truncated.value("tasks", 0)
+                      << " jobs=" << truncated.value("jobs", 0)
+                      << " trees=" << truncated.value("trees", 0) << "\n";
+        }
+        return 0;
+    }
+
     if (action == "list") {
         auto processes = ExtractJsonObjectArray(respJson, "processes");
         if (processes.empty()) {
@@ -5580,14 +5928,30 @@ static void PrintRunHelp() {
 "Without CI flags, `run` accepts the same options as `hancho-cli start --help`.\n";
 }
 
+static void PrintStatusHelp() {
+    std::cout <<
+"Usage: hancho-cli status [--brief] [--fields <a,b,...>] [--limit <n>] [--json]\n\n"
+"One compact supervisor digest: open tasks, running/blocked/failed jobs, active behavior\n"
+"trees and pending triage cards, plus the latest failure class. --brief keeps only ids,\n"
+"states and one-line summaries (useful for injecting into an LLM each turn).\n\n"
+"Options:\n"
+"  --brief             Compact digest (fewer items, no timestamps or long detail)\n"
+"  --fields <a,b,...>  Keep only these top-level JSON fields (dot paths allowed)\n"
+"  --limit <n>         Max items per list (default 20; 5 with --brief)\n"
+"  --json, -j          Output JSON\n\n"
+"Examples:\n"
+"  hancho-cli status --brief --json\n"
+"  hancho-cli status --json --fields counts,jobs.running,last_failure\n";
+}
+
 static void PrintListHelp() {
     std::cout <<
-"Usage: hancho-cli list [<id>] [--id <id>] [--full] [--json]\n"
-"Aliases: status\n\n"
+"Usage: hancho-cli list [<id>] [--id <id>] [--full] [--json]\n\n"
 "List managed processes and their live metrics, or inspect one process by ID.\n\n"
 "Options:\n"
 "  --id <id>   Filter to a specific process ID\n"
 "  --full      Include full details\n"
+"  --brief     JSON: keep only ids, states, pids and one-line fields\n"
 "  --json, -j  Output JSON\n";
 }
 
@@ -5657,7 +6021,8 @@ static void PrintTaskQueueHelp() {
 "  pause-job|resume-job  Pause or resume a single job (<id>)\n"
 "  link|unlink  Add or remove a dependency (--job <id> --depends-on <id> [--on success|done])\n"
 "  graph        Show dependency graph ([<name>] [--root <id>])\n"
-"  wait         Long-poll for queue changes (<name> [--since <version>] [--timeout-ms <ms>])\n"
+"  wait         Long-poll for queue changes; returns timedOut, rev and changes\n"
+"               (<name> [--since <version>] [--timeout-ms <ms>])\n"
 "  purge        Remove finished jobs (<name> [--states ...] | --older-than-days <N>)\n"
 "  remove       Remove a job (<id>)\n"
 "  update       Update a job's fields (<id> [--patch <json>])\n"
@@ -8610,6 +8975,8 @@ int RunCli(const std::vector<std::string>& rawArgs) {
 
     bool jsonOutput = false;
     bool waitForCompletion = false;
+    bool briefOutput = false;
+    std::vector<std::string> fieldSelection;
     std::string dataDirArg;
     std::string remoteHost;
     std::string langArg;
@@ -8631,6 +8998,12 @@ int RunCli(const std::vector<std::string>& rawArgs) {
             remoteHost = rawArgs[++i];
         } else if (rawArgs[i].rfind("--host=", 0) == 0) {
             remoteHost = rawArgs[i].substr(7);
+        } else if (rawArgs[i] == "--brief") {
+            briefOutput = true;
+        } else if (rawArgs[i] == "--fields" && i + 1 < rawArgs.size()) {
+            fieldSelection = SplitCommaList(rawArgs[++i]);
+        } else if (rawArgs[i].rfind("--fields=", 0) == 0) {
+            fieldSelection = SplitCommaList(rawArgs[i].substr(9));
         } else if (!translateCmd && rawArgs[i] == "--lang" && i + 1 < rawArgs.size()) {
             langArg = rawArgs[++i];
             langGiven = true;
@@ -8929,7 +9302,23 @@ if (subcmd == "start" || subcmd == "run") {
                 << ",\"wait_ms\":" << waitMs
                 << ",\"allow_chain\":" << (allowChain ? "true" : "false") << "}";
     }
-    else if (subcmd == "list" || subcmd == "status") {
+    else if (subcmd == "status") {
+        if (HasHelpFlag(args, 2)) {
+            PrintStatusHelp();
+            return 0;
+        }
+        int limit = 0;
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--limit" && i + 1 < args.size()) {
+                try { limit = std::stoi(args[++i]); } catch (...) { limit = 0; }
+            }
+        }
+        nlohmann::json req = {{"action", "status"}, {"brief", briefOutput}};
+        if (limit > 0) req["limit"] = limit;
+        reqJson << req.dump();
+        subcmd = "status";
+    }
+    else if (subcmd == "list") {
         if (HasHelpFlag(args, 2)) {
             PrintListHelp();
             return 0;
@@ -10528,8 +10917,8 @@ if (subcmd == "start" || subcmd == "run") {
                 << "  get       --id <id> [--compact]                    Get behavior tree state and node status\n"
                 << "  tasks     --id <id>                                All of the tree's jobs across branch queues\n"
                 << "  list                                               List behavior trees\n"
-                << "  wait      --id <id> [--since-version <n>] [--timeout-ms <ms>]\n"
-                << "                                                     Wait for completion or escalation\n"
+                << "  wait      --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]\n"
+                << "                                                     Wait for completion or escalation; returns eventSeq and changes\n"
                 << "  resume    --id <id> --node <node> --answer <ans> --rationale <text> [--vars <json>]\n"
                 << "                                                     Answer an active escalate node\n"
                 << "  retry     --id <id> [--from <node>] [--reset-counters]\n"
@@ -10585,6 +10974,7 @@ if (subcmd == "start" || subcmd == "run") {
         bool paused = true;
         bool startPaused = false;
         uint64_t sinceVersion = 0;
+        int64_t sinceEventSeq = -1;
         int timeoutMs = 60000;
 
         for (size_t i = 3; i < args.size(); ++i) {
@@ -10631,6 +11021,8 @@ if (subcmd == "start" || subcmd == "run") {
                 }
             } else if ((a == "--since-version" || a == "--since") && i + 1 < args.size()) {
                 try { sinceVersion = static_cast<uint64_t>(std::stoull(args[++i])); } catch (...) {}
+            } else if ((a == "--since-event-seq" || a == "--since-event") && i + 1 < args.size()) {
+                try { sinceEventSeq = static_cast<int64_t>(std::stoll(args[++i])); } catch (...) {}
             } else if ((a == "--timeout-ms" || a == "--wait-ms") && i + 1 < args.size()) {
                 try { timeoutMs = std::stoi(args[++i]); } catch (...) {}
             } else if (!a.empty() && a[0] != '-') {
@@ -10716,6 +11108,7 @@ if (subcmd == "start" || subcmd == "run") {
             jReq["action"] = "bt_wait";
             jReq["id"] = id;
             jReq["sinceVersion"] = sinceVersion;
+            if (sinceEventSeq >= 0) jReq["sinceEventSeq"] = sinceEventSeq;
             jReq["timeoutMs"] = timeoutMs;
             jReq["compact"] = compact;
             subcmd = "bt_wait";
@@ -11020,6 +11413,15 @@ if (subcmd == "start" || subcmd == "run") {
             std::cerr << "Error: " << FormatTransportErrorText(err, elapsedMs, timedOut) << "\n";
         }
         return 1;
+    }
+
+    if (jsonOutput && (briefOutput || !fieldSelection.empty())) {
+        nlohmann::json obj = nlohmann::json::parse(respJson, nullptr, false);
+        if (obj.is_object()) {
+            if (briefOutput) ApplyBriefFilter(subcmd, obj);
+            respJson = obj.dump();
+            if (!fieldSelection.empty()) respJson = SelectJsonFields(respJson, fieldSelection);
+        }
     }
 
     return PrintResponse(subcmd, respJson, jsonOutput, requestedId, waitForCompletion, showTaskWhy);
