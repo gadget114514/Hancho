@@ -39,6 +39,18 @@ In Hancho 0.10.0, work is organized in four distinct hierarchical layers:
 3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`). Validate a queue without registering it with `taskqueue add --dry-run`.
 4. **`attempt`**: A single runtime execution of a job with isolated logs, events, and failure analysis records.
 
+---
+
+## Quick Start
+
+
+1. Install hancho package. add the executable in your PATH.
+2. Ask LLM, "you are supervisor LLM. define 'something' as task, execute the task by worker LLM via Hancho"
+
+
+---
+## Descriptions
+
 ### Supervisor status digest
 
 `hancho-cli status --brief --json` gives a supervising LLM one compact block instead of four separate list calls:
