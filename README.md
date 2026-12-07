@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.14).
+Check the version with `hancho-cli.exe --version` (current: 0.10.15).
 
 ### Who is this for?
 
@@ -198,11 +198,13 @@ The application icons are modeled on the character "Telephone Cat" (電話猫, D
 
 ## Release Notes
 
-### v0.10.15 (unreleased)
-- **Supervisor status digest**: new `hancho-cli status [--brief] [--json]` returns one compact block with open tasks, running/blocked/failed jobs, active behavior trees (including the current node), pending triage cards and the latest failure class. `--limit <n>` caps each list; `--brief` keeps ids, states and one-line summaries for injecting into an LLM each turn. `status` is now its own command; `list` remains the process list.
-- **Narrow JSON without losing the payload**: `--brief` shrinks known list responses (`taskqueue list` / `wait` / `changes`, `task list`, `bt list`, `direction list`, `triage list`, `list`) to the useful fields, and `--fields <a,b,...>` keeps only the requested top-level fields (dot paths such as `counts,jobs.running,last_failure` work). `ok` is always kept so callers can still check success.
-- **Waits report what changed**: `taskqueue wait` now also returns `timedOut`, `rev` and `changes` (changed jobs plus removed ids since the wait started). `bt wait` returns `eventSeq` and `changes` (recent tree events); pass `--since-event-seq <n>` to continue from the previous `eventSeq`.
-- **Regression coverage**: new `status.basic` scenario runs the digest through the core IPC and `hancho-cli`.
+### v0.10.15
+- **ww task close & card dependency reliability (`on: "success"`)**: `New-HanchoCliJob` and `New-HanchoCliCloseJob` in `tools/ww/ww-run.lib.ps1` now use `on: "success"` instead of `on: "done"`, so a failed or cancelled card blocks downstream cards and `ww-close` instead of closing the task as `succeeded`.
+- **Top-level JSON key lookup (`FindValPos`)**: fixed `FindValPos` in `src/taskqueue.cpp` to track brace/bracket depth and skip strings so nested keys (such as `"id"` inside `depends_on` objects) are never matched as top-level job fields.
+- **Cross-engine `requiredTools` & full log scan**: `EvaluateSuccess` now treats `bash`, `run_command` (agy), `exec_command`, `shell`, and `shell_command` as equivalent shell-tool aliases; `CollectToolCountsFromLog` streams the full log instead of reading only the 4MB tail and runs only when `requiredTools` is configured.
+- **Behavior-tree structural edit guards & failure-stop ordering**: `bt update` / `append` / `insert` / `replace` now enforce `ChainGuard` and tree-wide `blame` / `failure.node` reference checks; `BehaviorTree` runs `TrySwitchEngine` and `HoldForEngine` before checking `maxConsecutiveSameFailures` so `after: 2` engine switches are not preempted.
+- **PID reuse guard, `bt wait` / `taskqueue wait` consistency**: `RegisterActiveCore` records `processStartTicks` via `GetProcessTimes` and `ProcessIsAlive` rejects mismatched processes; `bt wait` includes `changes` on timeout; `taskqueue wait` filters `changes.removed` by queue; `status --brief` truncates `last_failure.summary` to 160 chars.
+- **Supervisor status digest & narrow JSON**: `hancho-cli status [--brief] [--json]`, `--limit`, `--fields`, and `wait` change tracking (`taskqueue wait` / `bt wait`).
 
 ### v0.10.14
 - **Preflight validation for the task queue**: `hancho-cli taskqueue add --file jobs.json --dry-run --json` (MCP `taskqueue_add` with `dryRun: true`) validates the jobs and returns the normalized plan, errors (`code` / `job` / `detail` / `fix`), warnings (`missing-success-check`, `summary-not-english`) and `estimateSec` without registering jobs, creating a direction, assigning ids or writing events. The command exits 1 when the plan is not valid. `taskqueue add` still rejects a chained command at registration.

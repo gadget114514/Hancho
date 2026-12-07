@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.14）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.15）。
 
 ### 対象ユーザー
 
@@ -194,11 +194,13 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 
 ## リリースノート
 
-### v0.10.15（未リリース）
-- **Supervisor 向けステータスダイジェスト**: `hancho-cli status [--brief] [--json]` を追加しました。open なタスク、running/blocked/failed のジョブ、実行中のビヘイビアツリー（現在のノード付き）、未処理のトリアージカード、直近の失敗クラスを 1 ブロックで返します。`--limit <n>` は各一覧の件数上限、`--brief` は ID・状態・1 行要約だけに絞り、毎ターンの LLM への注入に向きます。`status` は独立したコマンドになり、`list` は従来どおりプロセス一覧です。
-- **JSON を必要な分だけに絞る**: `--brief` は主要な一覧応答（`taskqueue list` / `wait` / `changes`、`task list`、`bt list`、`direction list`、`triage list`、`list`）を必要な項目だけに縮め、`--fields <a,b,...>` は指定したトップレベルの項目だけを残します（`counts,jobs.running,last_failure` のようなドットパスも可）。`ok` は常に残すため、成功判定は変わりません。
-- **待機結果に変更内容を追加**: `taskqueue wait` は `timedOut`、`rev`、待機開始後に変わったジョブと削除された ID（`changes`）も返します。`bt wait` は `eventSeq` と直近のツリーイベント（`changes`）を返し、`--since-event-seq <n>` で前回の続きから取得できます。
-- **回帰テスト**: コア IPC と `hancho-cli` でダイジェストを確認する `status.basic` シナリオを追加しました。
+### v0.10.15
+- **ww のタスク終了・カード依存条件を `on: "success"` に修正**: `tools/ww/ww-run.lib.ps1` の `New-HanchoCliJob` と `New-HanchoCliCloseJob` が `on: "done"` ではなく `on: "success"` を使うようにし、失敗・キャンセルされたカードがある場合に後続カードや `ww-close` が起動してタスクを `succeeded` で閉じてしまう不具合を修正しました。
+- **トップレベル JSON キー検索（`FindValPos`）の修正**: `src/taskqueue.cpp` の `FindValPos` がネスト深さと文字列リテラルを考慮するようにし、`depends_on` 内の `"id"` などをジョブ自身の `"id"` と誤認しないようにしました。
+- **エンジン横断の `requiredTools` 判定とログ全体走査**: `EvaluateSuccess` で `bash`・`run_command`（agy）・`exec_command`・`shell`・`shell_command` をシェル実行ツールのエイリアスとして扱い、`CollectToolCountsFromLog` を末尾 4MB 制限から全行ストリーム走査（`requiredTools` 指定時のみ実行）へ改善しました。
+- **BT 構造編集時の検証と連続失敗停止の順序修正**: `bt update` / `append` / `insert` / `replace` でも `ChainGuard` とツリー全体の `blame` / `failure.node` 参照検証を適用し、`maxConsecutiveSameFailures` 判定を `TrySwitchEngine` / `HoldForEngine` の後に移動して `after: 2` のエンジン切替が先に潰されないようにしました。
+- **PID 再利用対策と `wait` / `status --brief` の整合性**: `RegisterActiveCore` に `GetProcessTimes` 由来の `processStartTicks` を記録して PID 再利用を弾くようにし、`bt wait` タイムアウト応答への `changes` 付与、`taskqueue wait` の `changes.removed` キュー別フィルタ、`status --brief` の `last_failure.summary` 160 文字切り詰めを追加しました。
+- **Supervisor 向けステータスダイジェストと出力絞り込み**: `hancho-cli status [--brief] [--json]`、`--limit`、`--fields`、`taskqueue wait` / `bt wait` の `changes` 対応を含みます。
 
 ### v0.10.14
 - **タスクキューの投入前検証**: `hancho-cli taskqueue add --file jobs.json --dry-run --json`（MCP の `taskqueue_add` は `dryRun: true`）で、ジョブを登録せずに正規化した計画・エラー（`code` / `job` / `detail` / `fix`）・警告（`missing-success-check`、`summary-not-english`）・`estimateSec` を返します。direction の作成、ID 採番、イベント出力も行いません。計画が不正なら終了コード 1 です。通常の `taskqueue add` は従来どおり連結コマンドを登録時に拒否します。
