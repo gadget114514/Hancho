@@ -204,6 +204,9 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 - **タスクキューの投入前検証**: `hancho-cli taskqueue add --file jobs.json --dry-run --json`（MCP の `taskqueue_add` は `dryRun: true`）で、ジョブを登録せずに正規化した計画・エラー（`code` / `job` / `detail` / `fix`）・警告（`missing-success-check`、`summary-not-english`）・`estimateSec` を返します。direction の作成、ID 採番、イベント出力も行いません。計画が不正なら終了コード 1 です。通常の `taskqueue add` は従来どおり連結コマンドを登録時に拒否します。
 - **ビヘイビアツリーの葉を起動前に検証**: `bt validate` / `bt register` / `bt start` / `routine save` が、`exec`（別名 `job`）の `command` にタスクキューと同じ 1 ジョブ 1 コマンドの ChainGuard を適用し、ノード ID 付きで返すようになりました。連結した葉はジョブ起動前に拒否されます。`if (...) { exit 1 }; Write-Output ...` のような検証イディオムは、末尾が出力だけなので引き続き許可します。
 - **回帰テスト**: `tests/regression` に `taskqueue.add-dry-run` と `bt.chain-guard` を追加し、コア IPC・`hancho-cli`・Claude/opencode 両方の MCP 設定で dry-run と葉の検証を確認します。
+- **Supervisor 向けステータスダイジェスト**: `hancho-cli status --brief --json` が、4 つの一覧を個別に読む代わりに 1 ブロックの要約（`counts` / `tasks` / `jobs` / `trees` / `triage` / `last_failure`）を返します。`--limit <n>` で各一覧の件数（既定 20、`--brief` では 5）、`--fields a,b.c` で必要な JSON 項目だけに絞れ、省略件数は `truncated` で分かります。
+- **長期ポーリングの差分通知**: `taskqueue wait` は `timedOut`・`rev`・`changes`（待機開始後に変わったジョブと削除 ID）、`bt wait` は `eventSeq` と `changes`（直近のツリーイベント）を返します。`--since-event-seq <n>` で前回の続きから取得できます。
+- **ww のカード依存関係とタスク終了**: `tools/ww` のカード行で `Depends on: 012, 013`（`Requires:` / `依存:` / `前提:` も可）を書くと `ww-<id>` が指定カードを待つようになり、`-HanchoTask <taskId>` を渡すとジョブを既存タスクに紐づけ、全カードと `ww-verify` の成功後に `ww-close` ジョブでタスクを閉じます。
 
 ### v0.10.13
 - **レポート 1 行目 `Status: DONE` の厳格化**: `tools/ww-unity/ww-enqueue.ps1` や CLI / BT 例示の正規表現（`^Status:\s*DONE\b`）で単語境界 `\b` により `Status: DONE (partly: ...)` が通過してしまう不具合を修正し、行末まで余計な文字列を許さない厳格な一致に変更しました。`ww-run.ps1` のプロンプトでも 1 行目への追記・括弧書きを禁止しました。
