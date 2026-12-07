@@ -140,20 +140,51 @@ std::wstring TaskQueueManager::GetTaskEventsFileWide(const std::string& name) {
 // ---------------------------------------------------------------------------
 
 static size_t FindValPos(const std::string& json, const std::string& key) {
-    std::string pattern = "\"" + key + "\"";
-    size_t pos = 0;
-    while (true) {
-        size_t found = json.find(pattern, pos);
-        if (found == std::string::npos) return std::string::npos;
-        size_t afterKey = found + pattern.size();
-        while (afterKey < json.size() && std::isspace(static_cast<unsigned char>(json[afterKey]))) afterKey++;
-        if (afterKey < json.size() && json[afterKey] == ':') {
-            afterKey++;
-            while (afterKey < json.size() && std::isspace(static_cast<unsigned char>(json[afterKey]))) afterKey++;
-            return afterKey;
+    const std::string pattern = "\"" + key + "\"";
+    int depth = 0;
+    bool inStr = false;
+    bool escaped = false;
+    for (size_t i = 0; i < json.size(); ++i) {
+        const char c = json[i];
+        if (inStr) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                inStr = false;
+            }
+            continue;
         }
-        pos = found + pattern.size();
+        if (c == '{' || c == '[') {
+            ++depth;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            if (depth > 0) --depth;
+            continue;
+        }
+        if (c == '"') {
+            if (depth <= 1 && i + pattern.size() <= json.size() &&
+                json.compare(i, pattern.size(), pattern) == 0) {
+                size_t afterKey = i + pattern.size();
+                while (afterKey < json.size() &&
+                       std::isspace(static_cast<unsigned char>(json[afterKey]))) {
+                    ++afterKey;
+                }
+                if (afterKey < json.size() && json[afterKey] == ':') {
+                    ++afterKey;
+                    while (afterKey < json.size() &&
+                           std::isspace(static_cast<unsigned char>(json[afterKey]))) {
+                        ++afterKey;
+                    }
+                    return afterKey;
+                }
+            }
+            inStr = true;
+        }
     }
+    return std::string::npos;
 }
 
 static bool HasJsonKey(const std::string& json, const std::string& key) {
@@ -3541,7 +3572,7 @@ void TaskQueueManager::MarkJobChangedLocked(TaskQueueJob& job) {
     job.cachedJsonNoInstr_.clear();
 }
 
-void TaskQueueManager::RecordJobTombstoneLocked(const std::string& jobId) {
+void TaskQueueManager::RecordJobTombstoneLocked(const std::string& jobId, const std::string& taskqueue) {
     if (jobId.empty()) return;
     const uint64_t delRev = BumpRevLocked();
     if (maxTombstones_ == 0) {
@@ -3554,7 +3585,7 @@ void TaskQueueManager::RecordJobTombstoneLocked(const std::string& jobId) {
         }
         tombstones_.pop_front();
     }
-    tombstones_.push_back({jobId, delRev});
+    tombstones_.push_back({jobId, taskqueue, delRev});
 }
 
 uint64_t TaskQueueManager::GetCurrentRev() const {
@@ -7194,7 +7225,7 @@ std::string TaskQueueManager::StatusDigest(int maxItems, bool brief) const {
             {"task_id", latestFailure->taskId.empty() ? latestFailure->id : latestFailure->taskId},
             {"taskqueue", latestFailure->taskqueue},
             {"failure_class", failure ? failure->failureClass : std::string()},
-            {"summary", failure ? failure->summary : std::string()},
+            {"summary", failure ? (brief ? truncateText(failure->summary, 160) : failure->summary) : std::string()},
             {"updated_at", latestFailure->updatedAt}};
         if (failure) {
             if (!failure->confidence.empty()) lastFailure["confidence"] = failure->confidence;
@@ -7266,6 +7297,7 @@ std::string TaskQueueManager::TaskQueueWait(const std::string& taskqueue, int si
     changes["removed"] = nlohmann::json::array();
     for (const auto& tombstone : tombstones_) {
         if (tombstone.rev <= startRev) continue;
+        if (!tombstone.taskqueue.empty() && tombstone.taskqueue != taskqueue) continue;
         if (changes["removed"].size() >= 50) {
             ++changedMore;
             continue;
@@ -7917,12 +7949,13 @@ static bool EngineResultReportedError(const std::string& text, std::string& deta
 static std::map<std::string, int> CollectToolCountsFromLog(const std::string& logFile) {
     std::map<std::string, int> counts;
     if (logFile.empty()) return counts;
-    const std::string content = ReadFileUtf8Wide(Utf8ToWide(logFile));
-    if (content.empty()) return counts;
-    std::istringstream iss(content);
+    // Stream the entire log rather than ReadFileUtf8Wide (4MB tail cap) so tool calls
+    // earlier in a large run are never missed.
+    std::ifstream ifs(Utf8ToWide(logFile), std::ios::binary);
+    if (!ifs) return counts;
     std::string line;
     std::vector<LlmStreamEvent> events;
-    while (std::getline(iss, line)) {
+    while (std::getline(ifs, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         events.clear();
@@ -7934,6 +7967,20 @@ static std::map<std::string, int> CollectToolCountsFromLog(const std::string& lo
         }
     }
     return counts;
+}
+
+static bool IsShellCommandToolAlias(const std::string& lowerName) {
+    return lowerName == "bash" ||
+           lowerName == "run_command" ||
+           lowerName == "exec_command" ||
+           lowerName == "shell" ||
+           lowerName == "shell_command";
+}
+
+static bool ToolMatchesRequired(const std::string& wantLower, const std::string& actualLower) {
+    if (wantLower == actualLower) return true;
+    if (IsShellCommandToolAlias(wantLower) && IsShellCommandToolAlias(actualLower)) return true;
+    return false;
 }
 
 bool TaskQueueManager::EvaluateSuccess(const TaskQueueJob& job, TaskQueueAttempt& attempt,
@@ -8109,7 +8156,7 @@ bool TaskQueueManager::EvaluateSuccess(const TaskQueueJob& job, TaskQueueAttempt
             if (want.empty()) continue;
             int count = 0;
             for (const auto& kv : attempt.toolCounts) {
-                if (LowerAscii(kv.first) == want) count += kv.second;
+                if (ToolMatchesRequired(want, LowerAscii(kv.first))) count += kv.second;
             }
             if (count <= 0) {
                 detail = "required tool not used: " + req;
@@ -9745,7 +9792,7 @@ void TaskQueueManager::OnProcessFinished(int processId, int exitCode, const std:
                         a.toolCounts = std::move(agentState.toolCounts);
                     }
                 }
-                if (a.toolCounts.empty() && !logPath.empty()) {
+                if (a.toolCounts.empty() && !job.requiredTools.empty() && !logPath.empty()) {
                     a.toolCounts = CollectToolCountsFromLog(WideToUtf8(logPath));
                 }
                 std::string detail;
@@ -10024,7 +10071,7 @@ nlohmann::json MakeTaskLogEntry(const std::string& kind, const std::string& jobI
 void TaskQueueManager::RecordRemovedJobsLocked(const std::vector<TaskQueueJob>& gone) {
     const std::string now = GetCurrentTimestampStr();
     for (const auto& job : gone) {
-        RecordJobTombstoneLocked(job.id);
+        RecordJobTombstoneLocked(job.id, job.taskqueue);
         const nlohmann::json entry = {{"id", job.id}, {"state", job.state},
                                       {"supersedes", job.supersedes},
                                       {"supersededBy", job.supersededBy}};

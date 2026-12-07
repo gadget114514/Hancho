@@ -931,6 +931,9 @@ bool BehaviorTree::UpdateDefinition(const std::string& jsonText,
     if (!parsedNode) {
         return false;
     }
+    if (!ValidateSubtreeNodeReferences(*parsedNode, *impl_->root, target, err)) {
+        return false;
+    }
 
     bool anyChanged = false;
     if (!CheckNotRunningForUpdate(*target, *parsedNode, explicitNodeTarget, anyChanged, err)) {
@@ -1112,6 +1115,9 @@ bool BehaviorTree::AppendNode(const std::string& parentNodeKey,
         catalog_, defaults_, cwd_, usedIds, totalCount,
         taskqueue_, parent->queueName, err);
     if (!parsed) return false;
+    if (!ValidateSubtreeNodeReferences(*parsed, *impl_->root, nullptr, err)) {
+        return false;
+    }
 
     parent->children.push_back(std::move(parsed));
     RefreshPathKeys(*impl_->root, "root");
@@ -1166,6 +1172,9 @@ bool BehaviorTree::InsertNodeAfter(const std::string& afterNodeKey,
         catalog_, defaults_, cwd_, usedIds, totalCount,
         taskqueue_, parent->queueName, err);
     if (!parsed) return false;
+    if (!ValidateSubtreeNodeReferences(*parsed, *impl_->root, nullptr, err)) {
+        return false;
+    }
 
     parent->children.insert(parent->children.begin() + static_cast<ptrdiff_t>(anchorIdx + 1), std::move(parsed));
     RefreshPathKeys(*impl_->root, "root");
@@ -1213,6 +1222,9 @@ bool BehaviorTree::ReplaceNode(const std::string& targetNodeKey,
         catalog_, defaults_, cwd_, outsideIds, outsideCount,
         taskqueue_, target->queueName, err);
     if (!parsed) return false;
+    if (!ValidateSubtreeNodeReferences(*parsed, *impl_->root, target, err)) {
+        return false;
+    }
 
     auto* slot = FindNodeSlot(impl_->root, target, nullptr, nullptr);
     if (!slot) {

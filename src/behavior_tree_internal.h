@@ -396,4 +396,11 @@ std::unique_ptr<BtNode> ParseSingleNodeJson(const json& j,
                                             const std::string& queueScope,
                                             std::string& outError);
 
+// Validates failure.node and blame references for a newly parsed subtree against the rest
+// of the tree (excluding `excludedSubtree` when replacing/updating an existing node).
+bool ValidateSubtreeNodeReferences(const BtNode& candidate,
+                                   const BtNode& treeRoot,
+                                   const BtNode* excludedSubtree,
+                                   std::string& outError);
+
 } // namespace pc

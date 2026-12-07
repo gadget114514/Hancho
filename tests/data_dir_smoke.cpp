@@ -164,6 +164,28 @@ int main() {
     UnregisterActiveCore();
     SetDataDirectoryOverride(customDir);
     UnregisterActiveCore();
+
+    // 8. PID reuse: a stale active-core record with a mismatched processStartTicks is ignored.
+    {
+        SetDataDirectoryOverride(customDir);
+        RegisterActiveCore();
+        const auto files = ListDirectoryWide(activeDir, L"core-*.json");
+        Check(files.size() == 1, "pid reuse: registered one core-*.json file");
+        if (!files.empty()) {
+            nlohmann::json rec = nlohmann::json::parse(ReadFileUtf8Wide(files[0]), nullptr, false);
+            rec["processStartTicks"] = static_cast<uint64_t>(1);
+            WriteFileAtomicWide(files[0], rec.dump(2));
+            Check(ReadActiveCorePidForDataDir() == 0,
+                  "pid reuse: ReadActiveCorePidForDataDir ignores mismatched processStartTicks");
+            SetDataDirectoryOverride(L"");
+            std::string warn;
+            Check(!AdoptActiveCoreDataDir(warn),
+                  "pid reuse: AdoptActiveCoreDataDir ignores mismatched processStartTicks");
+        }
+        SetDataDirectoryOverride(customDir);
+        UnregisterActiveCore();
+    }
+
     SetDataDirectoryOverride(L"");
 
     RemoveDirBestEffort(testRoot);

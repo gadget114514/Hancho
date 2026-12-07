@@ -860,12 +860,26 @@ std::wstring ActiveCoreFile(const std::wstring& tag) {
     return PathJoinWide(ActiveCoresDirectory(), L"core-" + tag + L".json");
 }
 
-bool ProcessIsAlive(DWORD pid) {
+uint64_t ProcessCreationTicks(HANDLE h) {
+    if (!h) return 0;
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(h, &creation, &exit, &kernel, &user)) return 0;
+    return (static_cast<uint64_t>(creation.dwHighDateTime) << 32) |
+           static_cast<uint64_t>(creation.dwLowDateTime);
+}
+
+bool ProcessIsAlive(DWORD pid, uint64_t expectedStartTicks = 0) {
     if (pid == 0) return false;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return false;
     DWORD code = 0;
-    const bool alive = GetExitCodeProcess(h, &code) != 0 && code == STILL_ACTIVE;
+    bool alive = GetExitCodeProcess(h, &code) != 0 && code == STILL_ACTIVE;
+    if (alive && expectedStartTicks != 0) {
+        const uint64_t actualTicks = ProcessCreationTicks(h);
+        if (actualTicks != 0 && actualTicks != expectedStartTicks) {
+            alive = false;
+        }
+    }
     CloseHandle(h);
     return alive;
 }
@@ -881,6 +895,7 @@ void RegisterActiveCore() {
     const nlohmann::json record = {
         {"dataDir", WideToUtf8(GetEffectiveDataDirectoryWide())},
         {"pid", static_cast<uint64_t>(GetCurrentProcessId())},
+        {"processStartTicks", ProcessCreationTicks(GetCurrentProcess())},
         {"pipe", WideToUtf8(GetPipeNameWide())},
         {"source", GetDataDirSourceName()},
         {"startedAt", GetCurrentTimestampStr()}
@@ -899,7 +914,8 @@ DWORD ReadActiveCorePidForDataDir() {
     const nlohmann::json doc = nlohmann::json::parse(text, nullptr, false);
     if (!doc.is_object()) return 0;
     const DWORD pid = static_cast<DWORD>(doc.value("pid", static_cast<uint64_t>(0)));
-    if (pid == 0 || !ProcessIsAlive(pid)) return 0;
+    const uint64_t expectedTicks = doc.value("processStartTicks", static_cast<uint64_t>(0));
+    if (pid == 0 || !ProcessIsAlive(pid, expectedTicks)) return 0;
     return pid;
 }
 
@@ -937,7 +953,8 @@ bool AdoptActiveCoreDataDir(std::string& outWarning) {
             continue;
         }
         const DWORD pid = static_cast<DWORD>(doc.value("pid", static_cast<uint64_t>(0)));
-        if (!ProcessIsAlive(pid)) {
+        const uint64_t expectedTicks = doc.value("processStartTicks", static_cast<uint64_t>(0));
+        if (!ProcessIsAlive(pid, expectedTicks)) {
             std::error_code ec;
             std::filesystem::remove(std::filesystem::path(path), ec);
             continue;

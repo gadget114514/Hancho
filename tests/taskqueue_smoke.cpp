@@ -7411,6 +7411,66 @@ int main() {
         }
 
         reviewTm.ShutdownTaskQueueManager();
+
+        // 4. 2026-12-07 P1: a failed card with on:"success" blocks downstream close job.
+        {
+            const std::string tag = std::to_string(GetTickCount64());
+            const std::string cardId = "card-fail-" + tag;
+            const std::string closeId = "ww-close-" + tag;
+            ProcessManager depPm;
+            TaskQueueManager depTm;
+            depTm.SetProcessManager(&depPm);
+            depPm.SetProcessFinishedCallback(
+                [&depTm](int pid, int ec, const std::string& kind) {
+                    depTm.OnProcessFinished(pid, ec, kind);
+                });
+
+            const nlohmann::json depJobs = nlohmann::json::array({
+                {
+                    {"id", cardId},
+                    {"summary", "failing card"},
+                    {"command", "cmd /c exit 1"},
+                    {"cwd", cwdUtf8},
+                    {"timeout_sec", 60},
+                    {"max_attempts", 1}
+                },
+                {
+                    {"id", closeId},
+                    {"summary", "close after card"},
+                    {"command", "cmd /c exit 0"},
+                    {"cwd", cwdUtf8},
+                    {"timeout_sec", 60},
+                    {"max_attempts", 1},
+                    {"depends_on", nlohmann::json::array({
+                        {{"id", cardId}, {"on", "success"}}
+                    })}
+                }
+            });
+            const std::string addResp = depTm.TaskQueueAdd("dep20261207", depJobs.dump(), 1, "", err);
+            Check(JsonGetBool(addResp, "ok", false),
+                  "20261207: card-fail-1 and ww-close-test added (" + addResp + ")");
+            for (int i = 0; i < 100; ++i) {
+                const nlohmann::json g = nlohmann::json::parse(
+                    depTm.TaskQueueGet(cardId, false, 0, err), nullptr, false);
+                if (g.value("ok", false) && g.contains("job") &&
+                    g["job"].value("state", "") == "failed") {
+                    break;
+                }
+                Sleep(50);
+            }
+            const nlohmann::json gFail = nlohmann::json::parse(
+                depTm.TaskQueueGet(cardId, false, 0, err), nullptr, false);
+            const nlohmann::json gClose = nlohmann::json::parse(
+                depTm.TaskQueueGet(closeId, false, 0, err), nullptr, false);
+            Check(gFail.value("ok", false) && gFail.contains("job") &&
+                  gFail["job"].value("state", "") == "failed" &&
+                  gClose.value("ok", false) && gClose.contains("job") &&
+                  gClose["job"].value("state", "") == "blocked",
+                  "20261207: failed card keeps on=success close job blocked");
+            depPm.SetProcessFinishedCallback(nullptr);
+            depTm.ShutdownTaskQueueManager();
+        }
+
         SetDataDirectoryOverride(dir);
     }
 
