@@ -11145,9 +11145,11 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
 
     if (st->streamSplitterDragging) {
         if (st->streamPaneBottom <= 0) return;
+        int topList = st->processListTop;
+        int areaH = st->streamPaneBottom - topList;
+        if (areaH <= 0) return;
         int newH = st->streamPaneBottom - pt.y - kRowSplitterH / 2;
         if (newH < kMinStreamPaneH) newH = kMinStreamPaneH;
-        int areaH = st->processListHeight;
         int maxPaneH = areaH - kMinListH - kRowSplitterH;
         if (maxPaneH >= kMinStreamPaneH && newH > maxPaneH) newH = maxPaneH;
         st->streamPaneHeight = newH;
@@ -11156,7 +11158,6 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
         GetClientRect(hwnd, &rcClient);
         int width = rcClient.right;
         int margin = 10;
-        int topList = st->processListTop;
 
         int paneH = (std::clamp)(st->streamPaneHeight, kMinStreamPaneH, (std::max)(kMinStreamPaneH, maxPaneH));
         int listH = areaH - paneH - kRowSplitterH;
@@ -14898,6 +14899,7 @@ static LRESULT CALLBACK LlmStreamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_PAINT: {
             PAINTSTRUCT ps = {};
             HDC hdc = BeginPaint(hwnd, &ps);
+            FillRect(hdc, &ps.rcPaint, g_dialogBgBrush);
             if (ds) {
                 int selIdx = ds->hwndList ? ListView_GetNextItem(ds->hwndList, -1, LVNI_SELECTED) : -1;
                 if (ds->embedded) {
