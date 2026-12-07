@@ -42,17 +42,17 @@
   "since": "",
   "storage": {
     "exceeded": false,
-    "indexBytes": 4588,
-    "l1Bytes": 2649,
+    "indexBytes": 4535,
+    "l1Bytes": 2635,
     "l2Bytes": 0,
     "l3Bytes": 0,
     "limitBytes": 0,
     "nearLimit": false,
     "otherBytes": 0,
-    "totalBytes": 7237
+    "totalBytes": 7170
   },
   "successRate": 1.0,
   "successes": 3,
-  "totalBytes": 7237,
+  "totalBytes": 7170,
   "totalTokens": 0
 }
