@@ -686,27 +686,6 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
         failureClass = node.failureDiagnostic.value("class", std::string());
     }
 
-    if (succeeded) {
-        consecutiveSameFailures_ = 0;
-        lastFailureReason_.clear();
-    } else if (maxConsecutiveSameFailures_ > 0) {
-        std::string reasonKey = !failureClass.empty() ? failureClass : node.detail;
-        if (reasonKey.empty()) reasonKey = "failed";
-        if (reasonKey == lastFailureReason_) consecutiveSameFailures_++;
-        else {
-            consecutiveSameFailures_ = 1;
-            lastFailureReason_ = reasonKey;
-        }
-        if (consecutiveSameFailures_ >= maxConsecutiveSameFailures_) {
-            impl_->CancelSubtreeJobs(*this, *impl_->root, true);
-            state_ = "failed";
-            detail_ = "stopped after " + std::to_string(consecutiveSameFailures_) +
-                      " consecutive failures (" + reasonKey + ")";
-            EmitEvent(nowMs, "btFinished", "", state_, detail_, nodeRuns_);
-            return;
-        }
-    }
-
     // 101-3: a job node with `blame: "<worker id>"` attributes its non-environmental failure
     // to the blamed worker node, classifies progress vs stall/oscillation, and advances the
     // worker's engine candidate for its next run when `switchEngineOn` threshold is met.
@@ -792,6 +771,27 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
     // queue retries within maxAttempts; after that this node resumes once recovery probes OK.
     if (!succeeded && impl_->HoldForEngine(*this, node, node.lastEngine, node.lastModel, nowMs)) {
         return;
+    }
+
+    if (succeeded) {
+        consecutiveSameFailures_ = 0;
+        lastFailureReason_.clear();
+    } else if (maxConsecutiveSameFailures_ > 0) {
+        std::string reasonKey = !failureClass.empty() ? failureClass : node.detail;
+        if (reasonKey.empty()) reasonKey = "failed";
+        if (reasonKey == lastFailureReason_) consecutiveSameFailures_++;
+        else {
+            consecutiveSameFailures_ = 1;
+            lastFailureReason_ = reasonKey;
+        }
+        if (consecutiveSameFailures_ >= maxConsecutiveSameFailures_) {
+            impl_->CancelSubtreeJobs(*this, *impl_->root, true);
+            state_ = "failed";
+            detail_ = "stopped after " + std::to_string(consecutiveSameFailures_) +
+                      " consecutive failures (" + reasonKey + ")";
+            EmitEvent(nowMs, "btFinished", "", state_, detail_, nodeRuns_);
+            return;
+        }
     }
     Tick(nowMs);
 }

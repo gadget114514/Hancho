@@ -2411,6 +2411,83 @@ int main() {
               "20261204: 2nd consecutive same-reason failure stops BT before c3 (detail=" + bt.Detail() + ")");
     }
 
+    // 2026-12-07 P2: bt update/append/insert/replace must enforce ChainGuard and node reference validation.
+    {
+        const std::string def = R"JSON({
+            "id": "bt-edit-guard",
+            "root": {
+                "type": "sequence",
+                "id": "seq",
+                "children": [
+                    { "type": "exec", "id": "s1", "summary": "step 1", "command": "cmd /c echo 1", "timeoutSec": 60 }
+                ]
+            }
+        })JSON";
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "20261207: load edit-guard BT: " + err);
+        const std::string chainedExec = R"JSON({"type":"exec","id":"s2","summary":"chained","command":"echo a && echo b","timeoutSec":60})JSON";
+        const std::string badBlameExec = R"JSON({"type":"exec","id":"s2","summary":"bad blame","command":"echo a","timeoutSec":60,"blame":"no_such_agent"})JSON";
+        Check(!bt.AppendNode("seq", chainedExec, 100, err) && err.find("ChainGuard") != std::string::npos,
+              "20261207: AppendNode rejects chained command (" + err + ")");
+        Check(!bt.InsertNodeAfter("s1", chainedExec, 100, err) && err.find("ChainGuard") != std::string::npos,
+              "20261207: InsertNodeAfter rejects chained command (" + err + ")");
+        Check(!bt.ReplaceNode("s1", R"JSON({"type":"exec","id":"s1","summary":"chained","command":"echo a && echo b","timeoutSec":60})JSON", 100, err) &&
+                  err.find("ChainGuard") != std::string::npos,
+              "20261207: ReplaceNode rejects chained command (" + err + ")");
+        Check(!bt.UpdateNode("s1", R"JSON({"command":"echo a && echo b"})JSON", 100, err) &&
+                  err.find("ChainGuard") != std::string::npos,
+              "20261207: UpdateNode rejects chained command (" + err + ")");
+        Check(!bt.AppendNode("seq", badBlameExec, 100, err) && err.find("blame") != std::string::npos,
+              "20261207: AppendNode rejects unknown blame target (" + err + ")");
+    }
+
+    // 2026-12-07 P2: maxConsecutiveSameFailures must not stop the BT before switchEngineOn(after:2) fires.
+    {
+        const std::string def = R"JSON({
+            "id": "bt-consec-switch",
+            "maxConsecutiveSameFailures": 2,
+            "root": {
+                "type": "retry",
+                "id": "guard",
+                "max": 3,
+                "child": {
+                    "type": "exec",
+                    "id": "card1",
+                    "summary": "run card",
+                    "command": "cmd /c echo {engine}",
+                    "timeoutSec": 60,
+                    "engines": [
+                        { "engine": "opencode", "model": "m1" },
+                        { "engine": "agy", "model": "m2" }
+                    ],
+                    "switchEngineOn": [
+                        { "class": "fix_failed", "after": 2 }
+                    ]
+                }
+            }
+        })JSON";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "20261207: load consec-switch BT: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(runner.startedJobs.size() == 1, "20261207: consec-switch job 1 started");
+        bt.OnJobFinished(runner.startedJobs.back().proposedJobId, false, 1, "", "", 1100,
+                         "", "", "failed 1",
+                         R"({"class":"fix_failed","summary":"fail 1"})");
+        Check(bt.State() == "running" && runner.startedJobs.size() == 2 &&
+                  runner.startedJobs.back().command.find("opencode") != std::string::npos,
+              "20261207: 1st fix_failed retries on opencode");
+        bt.OnJobFinished(runner.startedJobs.back().proposedJobId, false, 1, "", "", 1200,
+                         "", "", "failed 2",
+                         R"({"class":"fix_failed","summary":"fail 2"})");
+        Check(bt.State() == "running" && runner.startedJobs.size() == 3 &&
+                  runner.startedJobs.back().command.find("agy") != std::string::npos,
+              "20261207: 2nd fix_failed switches to agy instead of consecutive-failure stop");
+    }
+
     RemoveTempDirRecursive(tempDirW);
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);
     return g_failures ? 1 : 0;

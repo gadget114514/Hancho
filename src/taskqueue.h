@@ -1283,7 +1283,7 @@ private:
     uint64_t BumpRevLocked();
     void PersistLastRevLocked();
     void MarkJobChangedLocked(TaskQueueJob& job);
-    void RecordJobTombstoneLocked(const std::string& jobId);
+    void RecordJobTombstoneLocked(const std::string& jobId, const std::string& taskqueue = "");
     // Requeues one job (caller holds mutex_, has validated the state, and saves the queue).
     void RequeueJobLocked(TaskQueue& tq, TaskQueueJob& job, bool resetAttempts, bool refreshInstructions);
 
@@ -1400,6 +1400,7 @@ private:
     uint64_t currentRev_ = 0;
     struct JobTombstone {
         std::string id;
+        std::string taskqueue;
         uint64_t rev = 0;
     };
     std::deque<JobTombstone> tombstones_;

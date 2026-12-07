@@ -792,6 +792,14 @@ std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int ti
         return MakeErrorJson("behavior tree not found: " + id);
     }
     const BehaviorTree& tree = *it->second->tree;
+    const uint64_t baseSeq = sinceEventSeq >= 0 ? static_cast<uint64_t>(sinceEventSeq)
+                                                : startEventSeq;
+    const std::vector<BtEvent> changes = tree.GetEventsSince(baseSeq);
+    const size_t limit = 50;
+    const size_t first = changes.size() > limit ? changes.size() - limit : 0;
+    json events = json::array();
+    for (size_t i = first; i < changes.size(); ++i) events.push_back(BtEventToJson(changes[i]));
+
     if (timedOut) {
         // Nothing for the caller to act on: keep the reply small so a supervisor
         // LLM that loops on bt_wait does not pay for the whole tree every poll.
@@ -804,19 +812,13 @@ std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int ti
         out["version"] = tree.Version();
         out["nodeRuns"] = tree.NodeRuns();
         out["eventSeq"] = tree.LastEventSeq();
+        out["changes"] = std::move(events);
         out["timedOut"] = true;
         out["hint"] = "Still running; call bt_wait again with this version. Use bt_get for node details.";
         return out.dump();
     }
     json out = BuildTreeResponseJson(tree, compact ? TreeView::Summary : TreeView::TrimmedVars);
     out["eventSeq"] = tree.LastEventSeq();
-    const uint64_t baseSeq = sinceEventSeq >= 0 ? static_cast<uint64_t>(sinceEventSeq)
-                                                : startEventSeq;
-    const std::vector<BtEvent> changes = tree.GetEventsSince(baseSeq);
-    const size_t limit = 50;
-    const size_t first = changes.size() > limit ? changes.size() - limit : 0;
-    json events = json::array();
-    for (size_t i = first; i < changes.size(); ++i) events.push_back(BtEventToJson(changes[i]));
     out["changes"] = std::move(events);
     if (first > 0) out["changesTruncated"] = first;
     return out.dump();

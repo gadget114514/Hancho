@@ -583,7 +583,7 @@ function New-HanchoCliJob {
     if ($EstimateSec -gt 0) { $job.estimateSec = $EstimateSec }
     $deps = @(@($DependsOn) | Where-Object { $_ })
     if ($deps.Count -gt 0) {
-        $job.dependsOn = @($deps | ForEach-Object { [pscustomobject][ordered]@{ id = "ww-$_"; on = "done" } })
+        $job.dependsOn = @($deps | ForEach-Object { [pscustomobject][ordered]@{ id = "ww-$_"; on = "success" } })
     }
     if (-not $Worktree) {
         $w = @(@($Edits) | Where-Object { $_ } | ForEach-Object { ConvertTo-WwPattern $_ })
@@ -630,7 +630,7 @@ function New-HanchoCliCloseJob {
         summary    = "close task $HanchoTask after the ww cards"
         timeoutSec = 120
         cwd        = $Root
-        dependsOn  = @($After | ForEach-Object { [pscustomobject][ordered]@{ id = $_; on = "done" } })
+        dependsOn  = @($After | ForEach-Object { [pscustomobject][ordered]@{ id = $_; on = "success" } })
         command    = ($parts -join ' ')
     }
 }
@@ -649,7 +649,7 @@ function New-HanchoCliVerifyJob {
         timeoutSec = $TimeoutSec
         cwd        = $Root
         resources  = [pscustomobject][ordered]@{ write = @('**'); read = @() }
-        dependsOn  = @($After | ForEach-Object { [pscustomobject][ordered]@{ id = $_; on = "done" } })
+        dependsOn  = @($After | ForEach-Object { [pscustomobject][ordered]@{ id = $_; on = "success" } })
         command    = $Command
     }
 }

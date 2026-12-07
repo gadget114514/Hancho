@@ -1525,6 +1525,9 @@ std::unique_ptr<BtNode> ParseSingleNodeJson(const json& j,
     ctx.nodeCount = existingNodesOutsideTarget;
 
     auto node = ParseNode(j, path, role, depth, ctx, queueScope);
+    if (node) {
+        ValidateChainGuards(*node, ctx);
+    }
     if (!ctx.errors.empty()) {
         std::ostringstream oss;
         for (size_t i = 0; i < ctx.errors.size(); ++i) {
@@ -1536,6 +1539,76 @@ std::unique_ptr<BtNode> ParseSingleNodeJson(const json& j,
     }
     outError.clear();
     return node;
+}
+
+namespace {
+
+void CollectNodeKeysAndWorkers(const BtNode& node, const BtNode* excludedSubtree, ParseContext& ctx) {
+    if (&node == excludedSubtree) return;
+    if (!node.nodeKey.empty()) ctx.seenKeys.insert(node.nodeKey);
+    if (!node.id.empty()) {
+        ctx.seenKeys.insert(node.id);
+        if (node.type == "agent") ctx.workerIds.insert(node.id);
+    }
+    for (const auto& c : node.children) CollectNodeKeysAndWorkers(*c, excludedSubtree, ctx);
+    if (node.condChild) CollectNodeKeysAndWorkers(*node.condChild, excludedSubtree, ctx);
+    if (node.thenChild) CollectNodeKeysAndWorkers(*node.thenChild, excludedSubtree, ctx);
+    if (node.elseChild) CollectNodeKeysAndWorkers(*node.elseChild, excludedSubtree, ctx);
+    if (node.singleChild) CollectNodeKeysAndWorkers(*node.singleChild, excludedSubtree, ctx);
+    if (node.untilChild) CollectNodeKeysAndWorkers(*node.untilChild, excludedSubtree, ctx);
+    for (const auto& h : node.catchHandlers) {
+        if (h.doNode) CollectNodeKeysAndWorkers(*h.doNode, excludedSubtree, ctx);
+    }
+    if (node.doChild) CollectNodeKeysAndWorkers(*node.doChild, excludedSubtree, ctx);
+    if (node.otherwiseChild) CollectNodeKeysAndWorkers(*node.otherwiseChild, excludedSubtree, ctx);
+}
+
+void ValidateFailureNodeReferencesExcluding(const BtNode& node, const BtNode* excludedSubtree, ParseContext& ctx) {
+    if (&node == excludedSubtree) return;
+    if (node.type == "failure" && !node.condNode.empty() &&
+        ctx.seenKeys.find(node.condNode) == ctx.seenKeys.end()) {
+        ctx.AddError(node.pathKey + ".node", "unknown node id '" + node.condNode + "'");
+    }
+    if (node.type == "exec" && !node.blame.empty() &&
+        ctx.workerIds.find(node.blame) == ctx.workerIds.end()) {
+        ctx.AddError(node.pathKey + ".blame",
+                     "unknown or non-agent node id '" + node.blame + "'");
+    }
+    for (const auto& c : node.children) ValidateFailureNodeReferencesExcluding(*c, excludedSubtree, ctx);
+    if (node.condChild) ValidateFailureNodeReferencesExcluding(*node.condChild, excludedSubtree, ctx);
+    if (node.thenChild) ValidateFailureNodeReferencesExcluding(*node.thenChild, excludedSubtree, ctx);
+    if (node.elseChild) ValidateFailureNodeReferencesExcluding(*node.elseChild, excludedSubtree, ctx);
+    if (node.singleChild) ValidateFailureNodeReferencesExcluding(*node.singleChild, excludedSubtree, ctx);
+    if (node.untilChild) ValidateFailureNodeReferencesExcluding(*node.untilChild, excludedSubtree, ctx);
+    for (const auto& h : node.catchHandlers) {
+        if (h.doNode) ValidateFailureNodeReferencesExcluding(*h.doNode, excludedSubtree, ctx);
+    }
+    if (node.doChild) ValidateFailureNodeReferencesExcluding(*node.doChild, excludedSubtree, ctx);
+    if (node.otherwiseChild) ValidateFailureNodeReferencesExcluding(*node.otherwiseChild, excludedSubtree, ctx);
+}
+
+} // namespace
+
+bool ValidateSubtreeNodeReferences(const BtNode& candidate,
+                                   const BtNode& treeRoot,
+                                   const BtNode* excludedSubtree,
+                                   std::string& outError) {
+    ParseContext ctx;
+    CollectNodeKeysAndWorkers(treeRoot, excludedSubtree, ctx);
+    CollectNodeKeysAndWorkers(candidate, nullptr, ctx);
+    ValidateFailureNodeReferences(candidate, ctx);
+    ValidateFailureNodeReferencesExcluding(treeRoot, excludedSubtree, ctx);
+    if (!ctx.errors.empty()) {
+        std::ostringstream oss;
+        for (size_t i = 0; i < ctx.errors.size(); ++i) {
+            if (i > 0) oss << "; ";
+            oss << ctx.errors[i];
+        }
+        outError = oss.str();
+        return false;
+    }
+    outError.clear();
+    return true;
 }
 
 } // namespace pc
