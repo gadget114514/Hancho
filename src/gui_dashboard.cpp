@@ -765,13 +765,13 @@ enum ControlId {
     IDC_SET_ACTIVITY_STYLE = 6042,
     IDC_SET_LLM_MAX_EVENTS = 6043,
     IDC_SET_REFRESH_INTERVAL = 6044,
-    IDC_SET_LIST_BG_RUNNING = 6300,   // 6300..6318: one button per ListRowKey (process states, then job states)
-    IDC_SET_SAT_TASK = 6320,          // 6320..6322: saturation of task headings, direction headings, jobs
-    IDC_SET_SAT_DIRECTION = 6321,
-    IDC_SET_SAT_JOB = 6322,
-    IDC_SET_SAT_EDIT_TASK = 6323,     // 6323..6325: typed saturation percent for the same three kinds
-    IDC_SET_SAT_EDIT_DIRECTION = 6324,
-    IDC_SET_SAT_EDIT_JOB = 6325,
+    IDC_SET_LIST_BG_RUNNING = 6300,   // 6300..6349: one button per ListRowKey (process states, then job states)
+    IDC_SET_SAT_TASK = 6350,          // 6350..6352: saturation of task headings, direction headings, jobs
+    IDC_SET_SAT_DIRECTION = 6351,
+    IDC_SET_SAT_JOB = 6352,
+    IDC_SET_SAT_EDIT_TASK = 6353,     // 6353..6355: typed saturation percent for the same three kinds
+    IDC_SET_SAT_EDIT_DIRECTION = 6354,
+    IDC_SET_SAT_EDIT_JOB = 6355,
     IDC_SET_TRIAGE_BG_BASE = 6400,    // 6400..6406: triage kind keys, on the triage tab
     IDC_SET_USAGE_BUCKET_1H = 6200,   // 6200..6203: usage graph bucket size per range
     IDC_SET_USAGE_BUCKET_4H = 6201,
@@ -785,6 +785,23 @@ enum ControlId {
     IDC_SET_TASK_FONT = 6055,
     IDC_SET_TRANSLATE_CARDS = 6150,  // 106-3: translate task cards (all / title / off)
     IDC_SET_TRANSLATE_MODE = 6151,   // on-demand translation (auto / off)
+    IDC_SET_UI_TERM_PRIORITY = 6152, // UI terminology priority (hancho / manual / llm)
+    IDC_SET_UI_TERM_TASK = 6153,     // UI display term for Hancho 'task'
+    IDC_SET_UI_TERM_DIRECTION = 6158,// UI display term for Hancho 'direction'
+    IDC_SET_UI_TERM_CARD = 6154,     // UI display term for Hancho 'card'
+    IDC_SET_UI_TERM_JOB = 6155,      // UI display term for Hancho 'job'
+    IDC_SET_UI_TERMS_APPLY = 6156,   // Validate and apply UI terms
+    IDC_SET_UI_TERMS_RESET = 6157,   // Reset UI terms to Hancho defaults
+    IDC_SET_UI_TERM_TASK_PREFIX = 6159,      // Optional UI ID prefix for task_
+    IDC_SET_UI_TERM_DIRECTION_PREFIX = 6160, // Optional UI ID prefix for dir_ / direction:
+    IDC_SET_UI_TERM_CARD_PREFIX = 6161,      // Optional UI ID prefix for card- / cards-
+    IDC_SET_UI_TERM_JOB_PREFIX = 6162,       // Optional UI ID prefix for job_ / job:
+    IDC_SET_ID_PREF_TASK = 6163,             // Authoritative stored ID prefix for TaskStore::NextId()
+    IDC_SET_ID_PREF_DIRECTION = 6164,        // Authoritative stored ID prefix for DirectionStore::NextId()
+    IDC_SET_ID_PREF_CARD = 6165,             // Authoritative stored BT ID prefix for cards
+    IDC_SET_ID_PREF_JOB = 6166,              // Authoritative stored ID prefix for auto-generated jobs
+    IDC_SET_ID_PREFS_APPLY = 6167,           // Validate and save authoritative ID prefixes
+    IDC_SET_ID_PREFS_RESET = 6168,           // Reset authoritative ID prefixes to defaults
     IDC_SET_DISPLAY_MODE = 6091,
     IDC_SET_SHOW_SUPERVISOR_HINTS = 6056,
     IDC_SET_HINT_AUTO_DISMISS_SEC = 6057,
@@ -1167,6 +1184,9 @@ struct DashboardState {
     pc::DisplayTextCache translations;
     std::string translateMode = "off";
     std::string translateCards = "off";
+    pc::UiTerms uiTerms;    // manual UI terms (Settings dialog) + priority
+    pc::UiTerms llmUiTerms; // preserved UI terms reported by Supervisor LLM via `term`
+    pc::IdPrefixes idPrefixes; // authoritative stored ASCII ID prefixes for newly created records
     bool showOriginalCardText = false;  // the card detail shows the original body and title
     bool translationsChanged = false;   // a translation landed: rebuild the lists on the next tick
     std::vector<std::wstring> taskTitleTips;  // per task row: the translated title with its original
@@ -3050,7 +3070,7 @@ static COLORREF GetStateBadgeColor(const ProcessSnapshot& s) {
 enum class ListRowKey : int {
     ProcRunning = 0, ProcIdle, ProcCompleted, ProcFailed, ProcKilled,
     ProcTimeout, ProcIdleTimeout, ProcStartupTimeout,
-    JobPlanned, JobRunning, JobSucceeded, JobFailed, JobTimeout, JobBlocked,
+    JobPlanned, JobStandby, JobRunning, JobSucceeded, JobFailed, JobTimeout, JobBlocked,
     JobCancelled, JobClosed, JobTakenOver, JobWaitingPermit, JobWaitingUser,
     TaskHeading,
     // Triage cards, one key per kind (colored in the triage list, set on the triage tab).
@@ -3065,7 +3085,7 @@ static const int kListRowModeCount = 2;
 static const char* const kListRowKeyNames[kListRowKeyCount] = {
     "proc_running", "proc_idle", "proc_completed", "proc_failed", "proc_killed",
     "proc_timeout", "proc_idle_timeout", "proc_startup_timeout",
-    "job_planned", "job_running", "job_succeeded", "job_failed", "job_timeout", "job_blocked",
+    "job_planned", "job_standby", "job_running", "job_succeeded", "job_failed", "job_timeout", "job_blocked",
     "job_cancelled", "job_closed", "job_taken_over", "job_waiting_permit", "job_waiting_user",
     "task_heading",
     "triage_hang", "triage_timeout", "triage_failure", "triage_escalation", "triage_process_failure",
@@ -3178,7 +3198,7 @@ static COLORREF ListRowBgOrDefault(ListRowKey key, COLORREF fallback) {
 
 // The job-state kinds shown in the task list, in ListRowKey order (JobPlanned .. JobWaitingUser).
 static const char* const kJobStateKinds[] = {
-    "planned", "running", "succeeded", "failed", "timeout", "blocked",
+    "planned", "standby", "running", "succeeded", "failed", "timeout", "blocked",
     "cancelled", "closed", "takenOver", "waitingForPermit", "waitingForUser"};
 static const int kJobStateKindCount = static_cast<int>(sizeof(kJobStateKinds) / sizeof(kJobStateKinds[0]));
 
@@ -3190,6 +3210,7 @@ static COLORREF ComputeJobKindDefault(const std::string& kind) {
     if (kind == "running") return MutedRowColor(g_theme.rowSelected);
     if (kind == "timeout") return MutedRowColor(g_theme.rowIdle);
     if (kind == "planned") return MutedRowColor(g_theme.rowIdle);
+    if (kind == "standby") return BlendColor(MutedRowColor(g_theme.rowIdle), g_theme.accent, 0.22f);
     if (kind == "failed") return MutedRowColor(g_theme.rowFailed);
     if (kind == "succeeded") return MutedRowColor(g_theme.rowCompleted);
     if (kind == "takenOver") {
@@ -3201,7 +3222,7 @@ static COLORREF ComputeJobKindDefault(const std::string& kind) {
 
 static COLORREF JobKindBaseColor(const std::string& kind, bool& isCustom) {
     static const ListRowKey kKeys[] = {
-        ListRowKey::JobPlanned, ListRowKey::JobRunning, ListRowKey::JobSucceeded, ListRowKey::JobFailed,
+        ListRowKey::JobPlanned, ListRowKey::JobStandby, ListRowKey::JobRunning, ListRowKey::JobSucceeded, ListRowKey::JobFailed,
         ListRowKey::JobTimeout, ListRowKey::JobBlocked, ListRowKey::JobCancelled, ListRowKey::JobClosed,
         ListRowKey::JobTakenOver, ListRowKey::JobWaitingPermit, ListRowKey::JobWaitingUser};
     isCustom = false;
@@ -6128,6 +6149,8 @@ static LRESULT CALLBACK PastRunsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 }
 
 static std::string TaskRowBtId(DashboardState* st, const std::string& jobId);
+static std::wstring LiveUiIdWithCanonicalW(DashboardState* st, const std::string& rawId);
+
 static void ShowTaskQueueJobDetails(DashboardState* st, const std::string& jobId, int initialTab = 0) {
     if (!st || jobId.empty()) return;
     if (jobId.rfind("group:", 0) == 0) {
@@ -6182,7 +6205,7 @@ static void ShowTaskQueueJobDetails(DashboardState* st, const std::string& jobId
     }
 
     std::wstring title = Tr(L"タスク詳細", L"Task Details", L"Detalles de tarea");
-    title += L" — " + Utf8ToWide(ds->jobName) + L" (" + Utf8ToWide(jobId) + L")";
+    title += L" — " + Utf8ToWide(ds->jobName) + L" (" + LiveUiIdWithCanonicalW(st, jobId) + L")";
     RECT parent = {};
     GetWindowRect(st->hwndMain, &parent);
     int dlgW = 860;
@@ -7861,6 +7884,47 @@ static void RunOriginJobsAction(DashboardState* st, int cmd) {
         text, failCount == 0);
 }
 
+static pc::UiTerms LiveEffectiveUiTerms(DashboardState* st) {
+    pc::UiTerms stored = st ? st->uiTerms : pc::UiTerms{};
+    pc::UiTerms llmStored = st ? st->llmUiTerms : pc::UiTerms{};
+    const std::wstring cfgPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    const std::string content = ReadFileUtf8Wide(cfgPath);
+    if (!content.empty()) {
+        const nlohmann::json cfg = nlohmann::json::parse(content, nullptr, false);
+        if (cfg.is_object()) {
+            stored = pc::ParseUiTermsFromConfigJson(cfg);
+            llmStored = pc::ParseLlmUiTermsFromConfigJson(cfg);
+            if (st) {
+                st->uiTerms = stored;
+                st->llmUiTerms = llmStored;
+            }
+        }
+    }
+    return pc::EffectiveUiTerms(stored, llmStored);
+}
+
+static std::wstring LiveTermW(DashboardState* st, pc::UiTermSlot slot, bool capitalized = true) {
+    const pc::UiTerms eff = LiveEffectiveUiTerms(st);
+    const std::string& raw = (slot == pc::UiTermSlot::Task) ? eff.task
+                           : (slot == pc::UiTermSlot::Direction) ? eff.direction
+                           : (slot == pc::UiTermSlot::Card) ? eff.card : eff.job;
+    return Utf8ToWide(pc::FormatUiTerm(slot, raw, LanguageCode(g_uiLanguage), capitalized));
+}
+
+static std::wstring LiveCardTermW(DashboardState* st, bool capitalized = true) {
+    return LiveTermW(st, pc::UiTermSlot::Card, capitalized);
+}
+
+static std::wstring LiveUiIdW(DashboardState* st, const std::string& rawId) {
+    return Utf8ToWide(pc::FormatUiId(rawId, LiveEffectiveUiTerms(st)));
+}
+
+static std::wstring LiveUiIdWithCanonicalW(DashboardState* st, const std::string& rawId) {
+    const std::string disp = pc::FormatUiId(rawId, LiveEffectiveUiTerms(st));
+    if (disp == rawId || rawId.empty()) return Utf8ToWide(rawId);
+    return Utf8ToWide(disp) + L"  (" + Tr(L"本名: ", L"canonical: ", L"canónico: ") + Utf8ToWide(rawId) + L")";
+}
+
 static void ShowTaskHeadingContextMenu(DashboardState* st, const pc::TaskDisplayRow& row,
                                        POINT ptScreen, const std::wstring& cellText) {
     if (!st || row.taskId.empty()) return;
@@ -7901,10 +7965,16 @@ static void ShowTaskHeadingContextMenu(DashboardState* st, const pc::TaskDisplay
             if (rdoc.is_object()) ipcErr.clear();
         }
         const bool ok = ipcErr.empty() && rdoc.is_object() && rdoc.value("ok", false);
+        const std::wstring termCap = LiveCardTermW(st, true);
+        const std::wstring termLow = LiveCardTermW(st, false);
+        const std::wstring okMsg = (g_uiLanguage == UiLanguage::Japanese)
+            ? (L"実行可能な" + termCap + L"を流しました。")
+            : (g_uiLanguage == UiLanguage::Spanish)
+                ? (L"Se iniciaron los " + termLow + L" listos de esta tarea.")
+                : (L"Started ready " + termLow + L"s in this task.");
         ShowTaskQueueResult(
             st, Tr(L"タスクを実行", L"Run task", L"Ejecutar tarea"),
-            ok ? Tr(L"実行可能なカードを流しました。", L"Started ready cards in this task.",
-                    L"Se iniciaron las tarjetas listas de esta tarea.")
+            ok ? okMsg
                : Utf8ToWide(ipcErr.empty() ? rdoc.value("error", std::string("error")) : ipcErr),
             ok);
         RefreshDashboardData(st);
@@ -7999,17 +8069,33 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         }
         if (isCardDir) {
+            const std::wstring termLow = LiveCardTermW(st, false);
+            const std::wstring termCap = LiveCardTermW(st, true);
             if (cardRow.directionState == "planned") {
-                AppendMenuW(hMenu, MF_STRING, 3230, Tr(L"流す (Run)", L"Run card", L"Ejecutar tarjeta"));
+                const std::wstring runLabel = (g_uiLanguage == UiLanguage::Japanese)
+                    ? L"流す (Run)"
+                    : (g_uiLanguage == UiLanguage::Spanish)
+                        ? (L"Ejecutar " + termLow)
+                        : (L"Run " + termLow);
+                AppendMenuW(hMenu, MF_STRING, 3230, runLabel.c_str());
             }
             if (cardRow.directionState == "failed" || cardRow.directionState == "closed" ||
                 cardRow.directionState == "cancelled" || cardRow.directionState == "succeeded") {
-                AppendMenuW(hMenu, MF_STRING, 3231,
-                            Tr(L"やり直す（救済）", L"Redo card (rescue)", L"Rehacer tarjeta (rescate)"));
+                const std::wstring redoLabel = (g_uiLanguage == UiLanguage::Japanese)
+                    ? L"やり直す（救済）"
+                    : (g_uiLanguage == UiLanguage::Spanish)
+                        ? (L"Rehacer " + termLow + L" (rescate)")
+                        : (L"Redo " + termLow + L" (rescue)");
+                AppendMenuW(hMenu, MF_STRING, 3231, redoLabel.c_str());
             }
             if (cardRow.directionState != "closed") {
-                AppendMenuW(hMenu, MF_STRING, 3232,
-                            Tr(L"閉じる (Close)", L"Close direction", L"Cerrar direction"));
+                const std::wstring dirLow = LiveTermW(st, pc::UiTermSlot::Direction, false);
+                const std::wstring closeLabel = (g_uiLanguage == UiLanguage::Japanese)
+                    ? L"閉じる (Close)"
+                    : (g_uiLanguage == UiLanguage::Spanish)
+                        ? (L"Cerrar " + dirLow)
+                        : (L"Close " + dirLow);
+                AppendMenuW(hMenu, MF_STRING, 3232, closeLabel.c_str());
             }
             // Card contents: the selected card rows (or just this one) in tabs.
             for (const auto& sel : SelectedTaskRows(st)) {
@@ -8026,16 +8112,28 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
             if (cardTargets.empty()) {
                 cardTargets.push_back({cardRow.directionId, cardRow.taskId, cardRow.cardNumber, cardRow.directionTitle});
             }
-            wchar_t cardLabel[128] = {};
+            std::wstring cardLabel;
             if (cardTargets.size() > 1) {
-                swprintf_s(cardLabel,
-                           Tr(L"選択したカードの内容をタブで表示（%zu 件）", L"Show selected card contents in tabs (%zu)",
-                              L"Mostrar contenido de tarjetas en pestañas (%zu)"),
-                           cardTargets.size());
+                if (g_uiLanguage == UiLanguage::Japanese) {
+                    cardLabel = L"選択した" + termCap + L"の内容をタブで表示（" +
+                                std::to_wstring(cardTargets.size()) + L" 件）";
+                } else if (g_uiLanguage == UiLanguage::Spanish) {
+                    cardLabel = L"Mostrar contenido de " + termLow + L" en pestañas (" +
+                                std::to_wstring(cardTargets.size()) + L")";
+                } else {
+                    cardLabel = L"Show selected " + termLow + L" contents in tabs (" +
+                                std::to_wstring(cardTargets.size()) + L")";
+                }
             } else {
-                wcscpy_s(cardLabel, 128, Tr(L"カードの内容を表示", L"Show card contents", L"Mostrar contenido de la tarjeta"));
+                if (g_uiLanguage == UiLanguage::Japanese) {
+                    cardLabel = termCap + L"の内容を表示";
+                } else if (g_uiLanguage == UiLanguage::Spanish) {
+                    cardLabel = L"Mostrar contenido (" + termLow + L")";
+                } else {
+                    cardLabel = L"Show " + termLow + L" contents";
+                }
             }
-            AppendMenuW(hMenu, MF_STRING, 3240, cardLabel);
+            AppendMenuW(hMenu, MF_STRING, 3240, cardLabel.c_str());
             AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         }
         HMENU hAnswerMenu = nullptr;
@@ -8970,6 +9068,7 @@ static void StartInitialTaskUsageWorker(DashboardState* st, const std::vector<st
 
 static std::wstring TaskStateLabelWide(const std::string& state) {
     if (state == "planned") return Tr(L"予定", L"Planned", L"Planeada");
+    if (state == "standby") return Tr(L"待機", L"Standby", L"En espera");
     if (state == "waiting") return Tr(L"依存待ち", L"Waiting", L"En espera");
     if (state == "open") return Tr(L"オープン", L"Open", L"Abierta");
     if (state == "running") return Tr(L"実行中", L"Running", L"En curso");
@@ -8983,8 +9082,14 @@ static std::wstring TaskStateLabelWide(const std::string& state) {
     return Utf8ToWide(state);
 }
 
-static std::wstring DirectionStateLabelWide(const std::string& state, const std::string& supersededBy) {
+static std::wstring DirectionStateLabelWide(const std::string& state,
+                                            const std::string& supersededBy,
+                                            bool isCard = true,
+                                            const std::string& directionKind = "") {
     if (!supersededBy.empty()) return Tr(L"継続", L"Continued", L"Continuado");
+    if (!isCard && directionKind == "bt" && state == "planned") {
+        return TaskStateLabelWide("standby");
+    }
     return TaskStateLabelWide(state);
 }
 
@@ -9218,6 +9323,9 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     std::vector<pc::TaskDisplayRow> keptDisplayRows;
     rows.reserve(displayRows.size());
     keptDisplayRows.reserve(displayRows.size());
+    const std::wstring taskKindTerm = LiveTermW(st, pc::UiTermSlot::Task, true);
+    const std::wstring dirKindTerm = LiveTermW(st, pc::UiTermSlot::Direction, true);
+    const std::wstring jobKindTerm = LiveTermW(st, pc::UiTermSlot::Job, true);
     for (const auto& drow : displayRows) {
         if (drow.kind == pc::TaskDisplayRowKind::TaskHeading) {
             TaskListRow row;
@@ -9226,10 +9334,10 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             row.kind = (drow.taskState == "running") ? "running"
                      : (drow.taskState == "failed") ? "failed"
                      : "taskHeading";
-            row.cells[0] = (drow.expanded ? L"\x25BE " : L"\x25B8 ") + Utf8ToWide(drow.taskId);
-            row.cells[1] = drow.taskTitle.empty() ? Utf8ToWide(drow.taskId)
+            row.cells[0] = (drow.expanded ? L"\x25BE " : L"\x25B8 ") + LiveUiIdW(st, drow.taskId);
+            row.cells[1] = drow.taskTitle.empty() ? LiveUiIdW(st, drow.taskId)
                                                   : DashTitleCell(st, drow.taskTitle, "", row.titleTip);
-            row.cells[2] = std::wstring(Tr(L"タスク", L"Task", L"Tarea")) + L" (" + std::to_wstring(drow.jobCount) + L")";
+            row.cells[2] = taskKindTerm + L" (" + std::to_wstring(drow.jobCount) + L")";
             row.cells[3] = TaskStateLabelWide(drow.taskState);
             row.cells[4] = TaskResultsSummary(drow.resultsCompact);
 
@@ -9268,12 +9376,13 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             row.startKey = !drow.startTime.empty() ? ParseTimestampStrToEpoch(drow.startTime) : 0;
             row.endKey = !drow.endTime.empty() ? ParseTimestampStrToEpoch(drow.endTime) : 0;
 
-            row.cells[13] = Utf8ToWide(drow.taskId);
+            row.cells[13] = LiveUiIdW(st, drow.taskId);
             if (!st->taskSearchText.empty()) {
                 bool matches = false;
                 for (const auto& cell : row.cells) {
                     if (WideContainsCi(cell, st->taskSearchText)) { matches = true; break; }
                 }
+                if (!matches && WideContainsCi(Utf8ToWide(drow.taskId), st->taskSearchText)) matches = true;
                 if (!matches && WideContainsCi(Utf8ToWide(drow.taskTitle), st->taskSearchText)) matches = true;
                 if (!matches) continue;
             }
@@ -9286,27 +9395,30 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             row.id = "direction:" + drow.directionId;
             row.indent = drow.indent;
             row.isSuperseded = drow.isSuperseded;
+            const bool isBtStandby = (!drow.isCard && drow.directionKind == "bt" &&
+                                      drow.directionState == "planned" && drow.supersededBy.empty());
             row.kind = (drow.directionState == "running") ? "running"
                      : (drow.directionState == "failed") ? "failed"
+                     : isBtStandby ? "standby"
                      : (drow.directionState == "planned") ? "planned"
                      : "taskHeading";
             if (drow.isCard) {
                 const std::wstring prefix = drow.jobCount > 0 ? (drow.expanded ? L"\x25BE " : L"\x25B8 ") : L"  ";
-                std::wstring idText = Utf8ToWide(drow.cardNumber.empty() ? drow.directionId : drow.cardNumber);
+                std::wstring idText = drow.cardNumber.empty() ? LiveUiIdW(st, drow.directionId) : Utf8ToWide(drow.cardNumber);
                 if (!drow.cardNumber.empty() && !drow.directionId.empty()) {
-                    idText += L" (" + Utf8ToWide(drow.directionId) + L")";
+                    idText += L" (" + LiveUiIdW(st, drow.directionId) + L")";
                 }
                 row.cells[0] = L" " + prefix + idText;
                 row.cells[1] = drow.directionTitle.empty() ? Utf8ToWide(drow.cardNumber)
                              : DashTitleCell(st, drow.directionTitle, "card.title", row.titleTip);
                 row.cells[2] = drow.jobCount > 0
-                    ? (std::wstring(Tr(L"指示", L"Direction", L"Dirección")) + L" (" + std::to_wstring(drow.jobCount) + L")")
-                    : std::wstring(Tr(L"指示", L"Direction", L"Dirección"));
+                    ? (dirKindTerm + L" (" + std::to_wstring(drow.jobCount) + L")")
+                    : dirKindTerm;
                 if (!drow.waitingFor.empty()) {
                     std::wstring deps;
                     for (size_t wi = 0; wi < drow.waitingFor.size(); ++wi) {
                         if (wi > 0) deps += L", ";
-                        deps += Utf8ToWide(drow.waitingFor[wi]);
+                        deps += LiveUiIdW(st, drow.waitingFor[wi]);
                     }
                     row.cells[8] = deps;
                 }
@@ -9316,7 +9428,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                     const size_t shown = drow.waitingFor.size() < maxDeps ? drow.waitingFor.size() : maxDeps;
                     for (size_t wi = 0; wi < shown; ++wi) {
                         if (wi > 0) shortDeps += L", ";
-                        shortDeps += Utf8ToWide(drow.waitingFor[wi]);
+                        shortDeps += LiveUiIdW(st, drow.waitingFor[wi]);
                     }
                     if (drow.waitingFor.size() > maxDeps) {
                         shortDeps += L" +" + std::to_wstring(drow.waitingFor.size() - maxDeps);
@@ -9324,16 +9436,16 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                     row.cells[3] = std::wstring(Tr(L"依存待ち", L"Waiting", L"En espera")) +
                                    L" (" + shortDeps + L")";
                 } else {
-                    row.cells[3] = DirectionStateLabelWide(drow.directionState, drow.supersededBy);
+                    row.cells[3] = DirectionStateLabelWide(drow.directionState, drow.supersededBy, true, drow.directionKind);
                 }
             } else {
-                row.cells[0] = L" " + std::wstring(drow.expanded ? L"\x25BE " : L"\x25B8 ") + Utf8ToWide("direction:" + drow.directionId);
-                row.cells[1] = drow.directionTitle.empty() ? Utf8ToWide(drow.directionId)
+                row.cells[0] = L" " + std::wstring(drow.expanded ? L"\x25BE " : L"\x25B8 ") + LiveUiIdW(st, "direction:" + drow.directionId);
+                row.cells[1] = drow.directionTitle.empty() ? LiveUiIdW(st, drow.directionId)
                              : DashTitleCell(st, drow.directionTitle, "", row.titleTip);
                 row.cells[2] = drow.jobCount > 0
-                    ? (std::wstring(Tr(L"指示", L"Direction", L"Dirección")) + L" (" + std::to_wstring(drow.jobCount) + L")")
-                    : std::wstring(Tr(L"指示", L"Direction", L"Dirección"));
-                row.cells[3] = DirectionStateLabelWide(drow.directionState, drow.supersededBy);
+                    ? (dirKindTerm + L" (" + std::to_wstring(drow.jobCount) + L")")
+                    : dirKindTerm;
+                row.cells[3] = DirectionStateLabelWide(drow.directionState, drow.supersededBy, false, drow.directionKind);
             }
             row.cells[4] = TaskResultsSummary(drow.resultsCompact);
 
@@ -9372,12 +9484,14 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             row.startKey = !drow.startTime.empty() ? ParseTimestampStrToEpoch(drow.startTime) : 0;
             row.endKey = !drow.endTime.empty() ? ParseTimestampStrToEpoch(drow.endTime) : 0;
 
-            row.cells[13] = Utf8ToWide(drow.taskId);
+            row.cells[13] = LiveUiIdW(st, drow.taskId);
             if (!st->taskSearchText.empty()) {
                 bool matches = false;
                 for (const auto& cell : row.cells) {
                     if (WideContainsCi(cell, st->taskSearchText)) { matches = true; break; }
                 }
+                if (!matches && WideContainsCi(Utf8ToWide(drow.directionId), st->taskSearchText)) matches = true;
+                if (!matches && WideContainsCi(Utf8ToWide(drow.taskId), st->taskSearchText)) matches = true;
                 if (!matches && WideContainsCi(Utf8ToWide(drow.directionTitle), st->taskSearchText)) matches = true;
                 if (!matches) continue;
             }
@@ -9449,7 +9563,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         }
         row.procId = static_cast<int>(latestPid);
 
-        std::wstring idStr = Utf8ToWide(jobId);
+        std::wstring idStr = LiveUiIdW(st, jobId);
         if (drow.kind == pc::TaskDisplayRowKind::Job && drow.indent > 0) {
             idStr = L"    " + idStr;
         }
@@ -9462,13 +9576,13 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         std::wstring summaryStr = Utf8ToWide(DisplayText(st, summaryText, ""));
         std::wstring kindStr;
         if (jobId.rfind("group:", 0) == 0 || jobId.rfind("direction:", 0) == 0) {
-            summaryStr = L"[direction] " + summaryStr;
-            kindStr = Tr(L"指示", L"Direction", L"Dirección");
+            summaryStr = L"[" + dirKindTerm + L"] " + summaryStr;
+            kindStr = dirKindTerm;
         } else if (jobId.rfind("btplan:", 0) == 0) {
             summaryStr = Tr(L"[手続 予定] ", L"[BT Plan] ", L"[Plan BT] ") + summaryStr;
             kindStr = Tr(L"予定", L"Planned (BT)", L"Previsto (BT)");
         } else {
-            kindStr = Tr(L"ジョブ", L"Job", L"Trabajo");
+            kindStr = jobKindTerm;
         }
         std::string notes = JsonGetString(j, "notes", "");
         if (!notes.empty()) summaryStr += L"  [notes: " + Utf8ToWide(notes) + L"]";
@@ -9577,9 +9691,9 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         std::string blockedBy = JsonGetString(j, "blocked_by", "");
         if (!blockedBy.empty()) {
             if (!depsStr.empty()) depsStr += L" ";
-            depsStr += L"<- " + Utf8ToWide(blockedBy);
+            depsStr += L"<- " + LiveUiIdW(st, blockedBy);
         }
-        std::wstring queueStr = Utf8ToWide(JsonGetString(j, "taskqueue", ""));
+        std::wstring queueStr = LiveUiIdW(st, JsonGetString(j, "taskqueue", ""));
         const std::string jobHost = JsonGetString(j, "host", "");
         if (!jobHost.empty()) queueStr += L" @ " + Utf8ToWide(jobHost);
         std::wstring originTip;
@@ -9710,15 +9824,15 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
 
         if (!drow.supersedes.empty()) {
             if (!depsStr.empty()) depsStr += L" ";
-            depsStr += L"\x21A9 " + Utf8ToWide(pc::ShortJobRef(drow.supersedes)); // ↩
+            depsStr += L"\x21A9 " + LiveUiIdW(st, pc::ShortJobRef(drow.supersedes)); // ↩
         }
         if (!drow.supersededBy.empty()) {
             if (!depsStr.empty()) depsStr += L" ";
-            depsStr += L"\x2192 " + Utf8ToWide(pc::ShortJobRef(drow.supersededBy)); // →
+            depsStr += L"\x2192 " + LiveUiIdW(st, pc::ShortJobRef(drow.supersededBy)); // →
         }
         std::wstring taskColStr = L"-";
         if (!drow.taskId.empty() && (drow.hasTaskRecord || drow.taskId != jobId)) {
-            taskColStr = Utf8ToWide(drow.taskId);
+            taskColStr = LiveUiIdW(st, drow.taskId);
             if (!drow.taskState.empty()) {
                 taskColStr += L" (" + TaskStateLabelWide(drow.taskState) + L")";
             }
@@ -9750,6 +9864,8 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                     break;
                 }
             }
+            if (!matches && WideContainsCi(Utf8ToWide(jobId), st->taskSearchText)) matches = true;
+            if (!matches && WideContainsCi(Utf8ToWide(drow.taskId), st->taskSearchText)) matches = true;
             if (!matches && WideContainsCi(Utf8ToWide(JsonGetString(j, "summary", "")), st->taskSearchText)) matches = true;
             if (!matches) continue;
         }
@@ -12622,7 +12738,13 @@ static void ShowCardViewDialog(DashboardState* st, const std::vector<CardViewTar
 
     auto* ds = new CardViewDlgState();
     ds->hFontUi = st->hFontUi;
-    std::wstring windowTitle = Tr(L"カードの内容", L"Card contents", L"Contenido de tarjetas");
+    const std::wstring termCap = LiveCardTermW(st, true);
+    const std::wstring termLow = LiveCardTermW(st, false);
+    std::wstring windowTitle = (g_uiLanguage == UiLanguage::Japanese)
+        ? (termCap + L"の内容")
+        : (g_uiLanguage == UiLanguage::Spanish)
+            ? (L"Contenido (" + termLow + L")")
+            : (termCap + L" contents");
     for (const auto& t : targets) {
         std::string err;
         const std::string resp = CardShowIpc(st, t.directionId, t.taskId, err);
@@ -14003,7 +14125,8 @@ static void ReloadMonitorPane(HWND hwnd, LlmStreamDlgState* ds) {
     if (s.jobKey.empty()) {
         hdr << Tr(L"タスクID: ", L"Task ID: ", L"ID de tarea: ") << processLabel << L"\r\n";
     } else {
-        hdr << Tr(L"タスクID: ", L"Task ID: ", L"ID de tarea: ") << Utf8ToWide(s.jobKey) << L"  (" << processLabel << L")\r\n";
+        hdr << LiveTermW(ds->dash, pc::UiTermSlot::Job, true) << L" ID: "
+            << LiveUiIdWithCanonicalW(ds->dash, s.jobKey) << L"  (" << processLabel << L")\r\n";
     }
 
     // End condition: the agent's own TODO list, the job's success check, attempts and time limits.
@@ -14279,9 +14402,15 @@ static void ReloadStreamDialogData(HWND hwnd, LlmStreamDlgState* ds) {
                 const std::string dispState = (state == "planned" && !waiting.empty()) ? "waiting" : state;
 
                 std::wstringstream hdr;
-                hdr << Tr(L"カード: ", L"Card: ", L"Tarjeta: ") << Utf8ToWide(num)
+                const std::string dirIdRaw = selectedJob.substr(10);
+                hdr << LiveCardTermW(ds->dash, true) << L": " << Utf8ToWide(num)
+                    << L"  |  " << LiveUiIdWithCanonicalW(ds->dash, dirIdRaw)
                     << L"  |  " << TaskStateLabelWide(dispState);
                 if (!tmpl.empty()) hdr << L"  |  " << Utf8ToWide(tmpl);
+                if (!ds->selectedTaskId.empty()) {
+                    hdr << L"\r\n" << LiveTermW(ds->dash, pc::UiTermSlot::Task, true) << L" ID: "
+                        << LiveUiIdWithCanonicalW(ds->dash, ds->selectedTaskId);
+                }
                 hdr << L"\r\n" << Tr(L"タイトル: ", L"Title: ", L"Título: ")
                     << Utf8ToWide(ds->dash->showOriginalCardText ? title : DashDisplayNow(ds->dash, title, "card.title"));
                 if (!waiting.empty()) {
@@ -14329,7 +14458,8 @@ static void ReloadStreamDialogData(HWND hwnd, LlmStreamDlgState* ds) {
                 const std::string state = status.value("state", std::string());
 
                 std::wstringstream hdr;
-                hdr << Tr(L"タスクID: ", L"Task ID: ", L"ID de tarea: ") << Utf8ToWide(ds->selectedTaskId)
+                hdr << LiveTermW(ds->dash, pc::UiTermSlot::Task, true) << L" ID: "
+                    << LiveUiIdWithCanonicalW(ds->dash, ds->selectedTaskId)
                     << L"  |  " << TaskStateLabelWide(state) << L"\r\n";
                 hdr << Tr(L"タイトル: ", L"Title: ", L"Título: ") << Utf8ToWide(title) << L"\r\n";
                 if (rec.contains("closed") && rec["closed"].is_object()) {
@@ -15620,6 +15750,12 @@ static void LoadShellConfig(DashboardState* st) {
     if (st->translateCards != "all" && st->translateCards != "title" && st->translateCards != "off") {
         st->translateCards = "off";
     }
+    {
+        const nlohmann::json cfgParsed = nlohmann::json::parse(content, nullptr, false);
+        st->uiTerms = pc::ParseUiTermsFromConfigJson(cfgParsed);
+        st->llmUiTerms = pc::ParseLlmUiTermsFromConfigJson(cfgParsed);
+        st->idPrefixes = pc::ParseIdPrefixesFromConfigJson(cfgParsed);
+    }
     st->displayScaleDpi = static_cast<int>(JsonGetInt(content, "display_scale_dpi", 0));
     UpdateDisplayScale(st->hwndMain, st->displayScaleDpi);
     ApplyUiFonts(st);
@@ -15786,6 +15922,28 @@ static void SaveShellConfig(const DashboardState* st) {
         << "  \"task_list_font_px\": " << st->taskListFontPx << ",\n"
         << "  \"translate_mode\": \"" << JsonEscape(st->translateMode) << "\",\n"
         << "  \"translate_cards\": \"" << JsonEscape(st->translateCards) << "\",\n"
+        << "  \"ui_term_priority\": \"" << JsonEscape(pc::NormalizeUiTermPriority(st->uiTerms.priority)) << "\",\n"
+        << "  \"card_term\": \"" << JsonEscape(pc::EffectiveUiTerms(st->uiTerms, st->llmUiTerms).card) << "\",\n"
+        << "  \"ui_terms\": {\"task\": \"" << JsonEscape(st->uiTerms.task)
+        << "\", \"direction\": \"" << JsonEscape(st->uiTerms.direction)
+        << "\", \"card\": \"" << JsonEscape(st->uiTerms.card)
+        << "\", \"job\": \"" << JsonEscape(st->uiTerms.job)
+        << "\", \"task_prefix\": \"" << JsonEscape(st->uiTerms.taskPrefix)
+        << "\", \"direction_prefix\": \"" << JsonEscape(st->uiTerms.directionPrefix)
+        << "\", \"card_prefix\": \"" << JsonEscape(st->uiTerms.cardPrefix)
+        << "\", \"job_prefix\": \"" << JsonEscape(st->uiTerms.jobPrefix) << "\"},\n"
+        << "  \"llm_ui_terms\": {\"task\": \"" << JsonEscape(st->llmUiTerms.task)
+        << "\", \"direction\": \"" << JsonEscape(st->llmUiTerms.direction)
+        << "\", \"card\": \"" << JsonEscape(st->llmUiTerms.card)
+        << "\", \"job\": \"" << JsonEscape(st->llmUiTerms.job)
+        << "\", \"task_prefix\": \"" << JsonEscape(st->llmUiTerms.taskPrefix)
+        << "\", \"direction_prefix\": \"" << JsonEscape(st->llmUiTerms.directionPrefix)
+        << "\", \"card_prefix\": \"" << JsonEscape(st->llmUiTerms.cardPrefix)
+        << "\", \"job_prefix\": \"" << JsonEscape(st->llmUiTerms.jobPrefix) << "\"},\n"
+        << "  \"id_prefixes\": {\"task\": \"" << JsonEscape(st->idPrefixes.task)
+        << "\", \"direction\": \"" << JsonEscape(st->idPrefixes.direction)
+        << "\", \"card\": \"" << JsonEscape(st->idPrefixes.card)
+        << "\", \"job\": \"" << JsonEscape(st->idPrefixes.job) << "\"},\n"
         << "  \"task_view_mode\": " << (st->taskViewMode ? "true" : "false") << ",\n"
         << "  \"show_process_kpi_row\": " << (st->showProcessKpiRow ? "true" : "false") << ",\n"
         << "  \"show_task_kpi_row\": " << (st->showTaskKpiRow ? "true" : "false") << ",\n"
@@ -17329,7 +17487,7 @@ static int ThemeButtonId(UiTheme theme) {
     }
 }
 
-static constexpr int kSettingsTabCount = 12;
+static constexpr int kSettingsTabCount = 14;
 
 struct SettingsDlgState {
     DashboardState* dash = nullptr;
@@ -17462,6 +17620,38 @@ struct SettingsDlgState {
     HWND lblTranslateCards = nullptr;
     HWND cmbTranslateCards = nullptr;
     HWND chkTranslateMode = nullptr;
+    HWND lblUiTermsHead = nullptr;
+    HWND lblUiTermPriority = nullptr;
+    HWND cmbUiTermPriority = nullptr;
+    HWND lblUiTermColLabel = nullptr;
+    HWND lblUiTermColPrefix = nullptr;
+    HWND lblUiTermTask = nullptr;
+    HWND cmbUiTermTask = nullptr;
+    HWND cmbUiTermTaskPrefix = nullptr;
+    HWND lblUiTermDirection = nullptr;
+    HWND cmbUiTermDirection = nullptr;
+    HWND cmbUiTermDirectionPrefix = nullptr;
+    HWND lblUiTermCard = nullptr;
+    HWND cmbUiTermCard = nullptr;
+    HWND cmbUiTermCardPrefix = nullptr;
+    HWND lblUiTermJob = nullptr;
+    HWND cmbUiTermJob = nullptr;
+    HWND cmbUiTermJobPrefix = nullptr;
+    HWND btnUiTermsApply = nullptr;
+    HWND btnUiTermsReset = nullptr;
+    HWND lblUiTermsHint = nullptr;
+    HWND lblIdPrefsHead = nullptr;
+    HWND lblIdPrefTask = nullptr;
+    HWND cmbIdPrefTask = nullptr;
+    HWND lblIdPrefDirection = nullptr;
+    HWND cmbIdPrefDirection = nullptr;
+    HWND lblIdPrefCard = nullptr;
+    HWND cmbIdPrefCard = nullptr;
+    HWND lblIdPrefJob = nullptr;
+    HWND cmbIdPrefJob = nullptr;
+    HWND btnIdPrefsApply = nullptr;
+    HWND btnIdPrefsReset = nullptr;
+    HWND lblIdPrefsHint = nullptr;
         HWND lblDisplayMode = nullptr;
         HWND cmbDisplayMode = nullptr;
        HWND hwndAboutTitle = nullptr;
@@ -17705,6 +17895,7 @@ static void UpdateSettingsDialogTexts(HWND hwnd);
 // Labels for the sample grid rows; same order as kJobStateKinds.
 static const wchar_t* const kSampleJobNames[kJobStateKindCount][3] = {
     { L"予定 (pending)", L"Planned (pending)", L"Planificado" },
+    { L"待機 (BT登録)", L"Standby (BT)", L"En espera (BT)" },
     { L"実行中", L"Running", L"En ejecución" },
     { L"成功", L"Succeeded", L"Correcto" },
     { L"失敗", L"Failed", L"Fallido" },
@@ -19887,6 +20078,63 @@ static void RefreshPowerPrivilegeText(SettingsDlgState* ds) {
     SetWindowTextW(ds->hwndPowerPrivilege, text.c_str());
 }
 
+static void RefreshUiTermsHint(SettingsDlgState* ds) {
+    if (!ds || !ds->dash || !ds->lblUiTermsHint) return;
+    const pc::UiTerms eff = LiveEffectiveUiTerms(ds->dash);
+    const auto& llm = ds->dash->llmUiTerms;
+    const std::wstring effLine = std::wstring(Tr(
+        L"現在の表示（有効）: ",
+        L"Effective display: ",
+        L"Visualización actual: ")) +
+        Utf8ToWide(eff.task + " / " + eff.direction + " / " + eff.card + " / " + eff.job) + L"\r\n";
+    const std::wstring idSample = std::wstring(Tr(
+        L"ID 表示例: ",
+        L"ID preview: ",
+        L"Vista previa ID: ")) +
+        Utf8ToWide(pc::FormatUiId("task_1", eff) + "  |  " +
+                   pc::FormatUiId("dir_1", eff) + "  |  " +
+                   pc::FormatUiId("card-task_1-001", eff) + "  |  " +
+                   pc::FormatUiId("job_1", eff)) + L"\r\n";
+    const std::wstring llmLine = std::wstring(Tr(
+        L"LLM 通知（保存済み）: ",
+        L"Saved LLM terms: ",
+        L"Términos LLM guardados: ")) +
+        Utf8ToWide(llm.task + " / " + llm.direction + " / " + llm.card + " / " + llm.job) + L"\r\n";
+    const std::wstring noteLine = Tr(
+        L"※ASCII の ID (task_1 等) が正として使われます。接頭語は JSON で扱える UTF-8 文字（絵文字可）を指定できます。\r\n"
+        L"※注意: 表示名や接頭語を変更すると、LLM の解釈によって別の項目が選択される場合があります。",
+        L"Note: Canonical ASCII IDs (e.g. task_1) are authoritative. Prefixes accept any JSON-safe UTF-8 text (emojis OK).\r\n"
+        L"Warning: Customizing labels or prefixes may cause an LLM to select a different item.",
+        L"Nota: Los ID ASCII canónicos (p. ej., task_1) son los oficiales. Los prefijos aceptan UTF-8 válido en JSON (emojis OK).\r\n"
+        L"Aviso: Personalizar etiquetas o prefijos puede hacer que un LLM seleccione otro elemento.");
+    SetWindowTextW(ds->lblUiTermsHint, (effLine + idSample + llmLine + noteLine).c_str());
+}
+
+static void RefreshIdPrefsHint(SettingsDlgState* ds) {
+    if (!ds || !ds->dash || !ds->lblIdPrefsHint) return;
+    const std::string raw = ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"));
+    if (!raw.empty()) {
+        const nlohmann::json cfg = nlohmann::json::parse(raw, nullptr, false);
+        if (cfg.is_object()) ds->dash->idPrefixes = pc::ParseIdPrefixesFromConfigJson(cfg);
+    }
+    const auto& p = ds->dash->idPrefixes;
+    const std::wstring sample = std::wstring(Tr(
+        L"新規採番プレビュー: ",
+        L"New ID preview: ",
+        L"Vista previa de nuevos ID: ")) +
+        Utf8ToWide(p.task + "1  |  " + p.direction + "1  |  " + p.card + p.task + "1-001  |  " + p.job + "1_name") + L"\r\n";
+    const std::wstring note = Tr(
+        L"※ここで設定した接頭語は、新規作成される「正の ID」（JSON / ファイル名 / CLI / MCP / CreateProcess）にそのまま使われます。\r\n"
+        L"※安全な ASCII のみ指定可能（英字開始・英数字/`_`/`-`・末尾は `_` または `-`・2〜16文字・重複不可）。\r\n"
+        L"※作成済みの既存 ID は変更されません。連番カウンタは接頭語変更後も単調増加で引き継がれます。",
+        L"Note: These prefixes are used as the authoritative stored IDs (JSON, filenames, CLI, MCP, CreateProcess) for newly created records.\r\n"
+        L"Strict safe ASCII only (starts with A-Z/a-z, only A-Z/a-z/0-9/_/-, ends with '_' or '-', 2..16 chars, no duplicates).\r\n"
+        L"Existing IDs are untouched; auto-number counters remain monotonic across prefix changes.",
+        L"Nota: Estos prefijos se usan como ID oficiales guardados (JSON, archivos, CLI, MCP, CreateProcess) para nuevos registros.\r\n"
+        L"Solo ASCII seguro (empieza por letra, termina en '_' o '-', 2..16 caracteres, sin duplicados). Los ID existentes no cambian.");
+    SetWindowTextW(ds->lblIdPrefsHint, (sample + note).c_str());
+}
+
 static void UpdateSettingsDialogTexts(HWND hwnd) {
     auto* ds = reinterpret_cast<SettingsDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!ds) return;
@@ -20023,6 +20271,8 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
             Tr(L"LLM", L"LLM", L"LLM"),
             Tr(L"権限", L"Permits", L"Permisos"),
             Tr(L"KPI", L"KPI", L"KPI"),
+            Tr(L"用語", L"Terms", L"Términos"),
+            Tr(L"ID接頭語", L"ID Prefixes", L"Prefijos ID"),
         };
         for (int t = 0; t < kSettingsTabCount; ++t) {
             std::wstring name = tabNames[t];
@@ -20270,6 +20520,7 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
         { L"プロセス: アイドル超過", L"Process: idle timeout", L"Proceso: tiempo inactivo agotado" },
         { L"プロセス: 起動タイムアウト", L"Process: startup timeout", L"Proceso: inicio agotado" },
         { L"予定 (pending)", L"Planned (pending)", L"Planificado" },
+        { L"待機 (BT登録)", L"Standby (BT)", L"En espera (BT)" },
         { L"実行中", L"Running", L"En ejecución" },
         { L"成功", L"Succeeded", L"Correcto" },
         { L"失敗", L"Failed", L"Fallido" },
@@ -20365,6 +20616,67 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
         SendMessageW(ds->chkTranslateMode, BM_SETCHECK,
                      ds->dash->translateMode == "auto" ? BST_CHECKED : BST_UNCHECKED, 0);
     }
+    if (ds->lblUiTermsHead) {
+        SetWindowTextW(ds->lblUiTermsHead, Tr(
+            L"UI テクニカルターム（表示名のみ差し替え）",
+            L"UI technical terms (display only)",
+            L"Términos técnicos de UI (solo visual)"));
+    }
+    if (ds->lblUiTermPriority) {
+        SetWindowTextW(ds->lblUiTermPriority, Tr(L"優先:", L"Priority:", L"Prioridad:"));
+    }
+    if (ds->cmbUiTermPriority) {
+        SendMessageW(ds->cmbUiTermPriority, CB_RESETCONTENT, 0, 0);
+        SendMessageW(ds->cmbUiTermPriority, CB_ADDSTRING, 0,
+            (LPARAM)Tr(L"Hancho 標準を優先 (task / direction / card / job)",
+                       L"Prefer Hancho defaults (task / direction / card / job)",
+                       L"Priorizar estándar Hancho (task / direction / card / job)"));
+        SendMessageW(ds->cmbUiTermPriority, CB_ADDSTRING, 0,
+            (LPARAM)Tr(L"手動設定を優先（LLM 上書きを拒否）",
+                       L"Prefer manual settings (reject LLM changes)",
+                       L"Priorizar ajuste manual (rechazar cambios LLM)"));
+        SendMessageW(ds->cmbUiTermPriority, CB_ADDSTRING, 0,
+            (LPARAM)Tr(L"Supervisor LLM の通知を優先",
+                       L"Prefer Supervisor LLM notifications",
+                       L"Priorizar notificaciones del Supervisor LLM"));
+        const std::string p = pc::NormalizeUiTermPriority(ds->dash->uiTerms.priority);
+        const int pIdx = (p == "hancho") ? 0 : (p == "manual") ? 1 : 2;
+        SendMessageW(ds->cmbUiTermPriority, CB_SETCURSEL, pIdx, 0);
+    }
+    if (ds->lblUiTermColLabel) SetWindowTextW(ds->lblUiTermColLabel, Tr(L"UI 表示名 (ラベル)", L"UI display label", L"Etiqueta UI"));
+    if (ds->lblUiTermColPrefix) SetWindowTextW(ds->lblUiTermColPrefix, Tr(L"ID 接頭語 (空欄=自動・絵文字可)", L"ID prefix (empty=auto, emoji OK)", L"Prefijo ID (vacío=auto, emoji OK)"));
+    if (ds->lblUiTermTask) SetWindowTextW(ds->lblUiTermTask, Tr(L"Task (親タスク):", L"Task (parent):", L"Task (padre):"));
+    if (ds->lblUiTermDirection) SetWindowTextW(ds->lblUiTermDirection, Tr(L"Direction (指示):", L"Direction:", L"Direction:"));
+    if (ds->lblUiTermCard) SetWindowTextW(ds->lblUiTermCard, Tr(L"Card (カード):", L"Card (ticket):", L"Card (tarjeta):"));
+    if (ds->lblUiTermJob)  SetWindowTextW(ds->lblUiTermJob,  Tr(L"Job (ジョブ):", L"Job (queued):", L"Job (trabajo):"));
+    if (ds->cmbUiTermTask) SetWindowTextW(ds->cmbUiTermTask, Utf8ToWide(ds->dash->uiTerms.task).c_str());
+    if (ds->cmbUiTermDirection) SetWindowTextW(ds->cmbUiTermDirection, Utf8ToWide(ds->dash->uiTerms.direction).c_str());
+    if (ds->cmbUiTermCard) SetWindowTextW(ds->cmbUiTermCard, Utf8ToWide(ds->dash->uiTerms.card).c_str());
+    if (ds->cmbUiTermJob)  SetWindowTextW(ds->cmbUiTermJob,  Utf8ToWide(ds->dash->uiTerms.job).c_str());
+    if (ds->cmbUiTermTaskPrefix) SetWindowTextW(ds->cmbUiTermTaskPrefix, Utf8ToWide(ds->dash->uiTerms.taskPrefix).c_str());
+    if (ds->cmbUiTermDirectionPrefix) SetWindowTextW(ds->cmbUiTermDirectionPrefix, Utf8ToWide(ds->dash->uiTerms.directionPrefix).c_str());
+    if (ds->cmbUiTermCardPrefix) SetWindowTextW(ds->cmbUiTermCardPrefix, Utf8ToWide(ds->dash->uiTerms.cardPrefix).c_str());
+    if (ds->cmbUiTermJobPrefix)  SetWindowTextW(ds->cmbUiTermJobPrefix,  Utf8ToWide(ds->dash->uiTerms.jobPrefix).c_str());
+    if (ds->btnUiTermsApply) SetWindowTextW(ds->btnUiTermsApply, Tr(L"適用", L"Apply", L"Aplicar"));
+    if (ds->btnUiTermsReset) SetWindowTextW(ds->btnUiTermsReset, Tr(L"既定に戻す", L"Reset", L"Restablecer"));
+    RefreshUiTermsHint(ds);
+    if (ds->lblIdPrefsHead) {
+        SetWindowTextW(ds->lblIdPrefsHead, Tr(
+            L"正の ID 接頭語（新規作成される実 ID・ASCII 専用）",
+            L"Authoritative ID prefixes (stored IDs for new records, ASCII only)",
+            L"Prefijos de ID oficiales (ID guardados para nuevos registros, solo ASCII)"));
+    }
+    if (ds->lblIdPrefTask) SetWindowTextW(ds->lblIdPrefTask, Tr(L"Task ID 接頭語:", L"Task ID prefix:", L"Prefijo Task ID:"));
+    if (ds->lblIdPrefDirection) SetWindowTextW(ds->lblIdPrefDirection, Tr(L"Direction ID 接頭語:", L"Direction ID prefix:", L"Prefijo Direction ID:"));
+    if (ds->lblIdPrefCard) SetWindowTextW(ds->lblIdPrefCard, Tr(L"Card BT 接頭語:", L"Card BT prefix:", L"Prefijo Card BT:"));
+    if (ds->lblIdPrefJob) SetWindowTextW(ds->lblIdPrefJob, Tr(L"Job ID 接頭語:", L"Job ID prefix:", L"Prefijo Job ID:"));
+    if (ds->cmbIdPrefTask) SetWindowTextW(ds->cmbIdPrefTask, Utf8ToWide(ds->dash->idPrefixes.task).c_str());
+    if (ds->cmbIdPrefDirection) SetWindowTextW(ds->cmbIdPrefDirection, Utf8ToWide(ds->dash->idPrefixes.direction).c_str());
+    if (ds->cmbIdPrefCard) SetWindowTextW(ds->cmbIdPrefCard, Utf8ToWide(ds->dash->idPrefixes.card).c_str());
+    if (ds->cmbIdPrefJob) SetWindowTextW(ds->cmbIdPrefJob, Utf8ToWide(ds->dash->idPrefixes.job).c_str());
+    if (ds->btnIdPrefsApply) SetWindowTextW(ds->btnIdPrefsApply, Tr(L"適用", L"Apply", L"Aplicar"));
+    if (ds->btnIdPrefsReset) SetWindowTextW(ds->btnIdPrefsReset, Tr(L"既定に戻す", L"Reset", L"Restablecer"));
+    RefreshIdPrefsHint(ds);
     CheckRadioButton(hwnd, IDC_SET_LANG_JA, IDC_SET_LANG_ES,
         g_uiLanguage == UiLanguage::Japanese ? IDC_SET_LANG_JA :
         g_uiLanguage == UiLanguage::Spanish ? IDC_SET_LANG_ES : IDC_SET_LANG_EN);
@@ -20665,23 +20977,23 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     (HMENU)(INT_PTR)(IDC_SET_LIST_BG_RUNNING + k), hInst, nullptr);
             }
             ds->lblSat = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 274, 640, 20, hwnd, nullptr, hInst, nullptr);
+                18, 308, 640, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblSat, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             static const int kSatIds[kRowSatKindCount] = {IDC_SET_SAT_TASK, IDC_SET_SAT_DIRECTION, IDC_SET_SAT_JOB};
             static const int kSatEditIds[kRowSatKindCount] = {IDC_SET_SAT_EDIT_TASK, IDC_SET_SAT_EDIT_DIRECTION, IDC_SET_SAT_EDIT_JOB};
             for (int s = 0; s < kRowSatKindCount; ++s) {
                 const int x = 18 + s * 236;
                 ds->btnSat[s] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                    x, 298, 150, 28, hwnd, (HMENU)(INT_PTR)kSatIds[s], hInst, nullptr);
+                    x, 332, 150, 28, hwnd, (HMENU)(INT_PTR)kSatIds[s], hInst, nullptr);
                 ds->editSat[s] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
-                    x + 156, 298, 52, 24, hwnd, (HMENU)(INT_PTR)kSatEditIds[s], hInst, nullptr);
+                    x + 156, 332, 52, 24, hwnd, (HMENU)(INT_PTR)kSatEditIds[s], hInst, nullptr);
                 SendMessageW(ds->editSat[s], WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
                 ds->lblSatPct[s] = CreateWindowExW(0, L"STATIC", L"%", WS_CHILD | WS_VISIBLE,
-                    x + 212, 302, 16, 20, hwnd, nullptr, hInst, nullptr);
+                    x + 212, 336, 16, 20, hwnd, nullptr, hInst, nullptr);
             }
             ds->btnListBgReset = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                18, 334, 220, 26, hwnd, (HMENU)IDC_SET_LIST_BG_RESET, hInst, nullptr);
+                18, 368, 220, 26, hwnd, (HMENU)IDC_SET_LIST_BG_RESET, hInst, nullptr);
             // Triage kind colors live on the triage tab (below the permission checkboxes).
             ds->lblTriageColor = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
                 18, 448, 640, 20, hwnd, nullptr, hInst, nullptr);
@@ -20870,7 +21182,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 446, 362, 100, 26, hwnd, (HMENU)IDC_SET_WEBUI_TOKEN_ROLL, hInst, nullptr);
 
             ds->lblDisplayMode = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 486, 530, 20, hwnd, nullptr, hInst, nullptr);
+                18, 486, 520, 20, hwnd, nullptr, hInst, nullptr);
             ds->cmbDisplayMode = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                 18, 508, 220, 300, hwnd, (HMENU)IDC_SET_DISPLAY_MODE, hInst, nullptr);
@@ -20881,17 +21193,17 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             SendMessageW(ds->cmbDisplayMode, CB_ADDSTRING, 0, (LPARAM)L"200% (192 DPI)");
 
             ds->lblProcFont = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 546, 530, 20, hwnd, nullptr, hInst, nullptr);
+                18, 546, 520, 20, hwnd, nullptr, hInst, nullptr);
             ds->cmbProcFont = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                 18, 568, 220, 300, hwnd, (HMENU)IDC_SET_PROC_FONT, hInst, nullptr);
             ds->lblTaskFont = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 602, 530, 20, hwnd, nullptr, hInst, nullptr);
+                18, 602, 520, 20, hwnd, nullptr, hInst, nullptr);
             ds->cmbTaskFont = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                 18, 624, 220, 300, hwnd, (HMENU)IDC_SET_TASK_FONT, hInst, nullptr);
             ds->lblTranslateCards = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 656, 530, 20, hwnd, nullptr, hInst, nullptr);
+                18, 656, 520, 20, hwnd, nullptr, hInst, nullptr);
             ds->cmbTranslateCards = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                 18, 678, 300, 200, hwnd, (HMENU)IDC_SET_TRANSLATE_CARDS, hInst, nullptr);
@@ -20899,6 +21211,133 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ds->chkTranslateMode = CreateWindowExW(0, L"BUTTON", L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                 334, 678, 340, 24, hwnd, (HMENU)IDC_SET_TRANSLATE_MODE, hInst, nullptr);
+
+            // Terms tab (用語): UI-only technical term overrides + optional ID prefixes (UTF-8 / emojis) + priority
+            ds->lblUiTermsHead = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 48, 760, 22, hwnd, nullptr, hInst, nullptr);
+            SendMessageW(ds->lblUiTermsHead, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
+            ds->lblUiTermPriority = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 82, 150, 20, hwnd, nullptr, hInst, nullptr);
+            ds->cmbUiTermPriority = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                176, 78, 460, 200, hwnd, (HMENU)IDC_SET_UI_TERM_PRIORITY, hInst, nullptr);
+
+            ds->lblUiTermColLabel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                176, 114, 240, 20, hwnd, nullptr, hInst, nullptr);
+            SendMessageW(ds->lblUiTermColLabel, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
+            ds->lblUiTermColPrefix = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                440, 114, 300, 20, hwnd, nullptr, hInst, nullptr);
+            SendMessageW(ds->lblUiTermColPrefix, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
+
+            ds->lblUiTermTask = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 142, 150, 20, hwnd, nullptr, hInst, nullptr);
+            ds->cmbUiTermTask = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                176, 138, 240, 200, hwnd, (HMENU)IDC_SET_UI_TERM_TASK, hInst, nullptr);
+            for (const wchar_t* w : {L"task", L"epic", L"goal", L"project"}) {
+                SendMessageW(ds->cmbUiTermTask, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+            ds->cmbUiTermTaskPrefix = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                440, 138, 220, 200, hwnd, (HMENU)IDC_SET_UI_TERM_TASK_PREFIX, hInst, nullptr);
+            for (const wchar_t* w : {L"", L"task_", L"epic_", L"\U0001F4CB_", L"\U0001F3AF_"}) {
+                SendMessageW(ds->cmbUiTermTaskPrefix, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+
+            ds->lblUiTermDirection = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 176, 150, 20, hwnd, nullptr, hInst, nullptr);
+            ds->cmbUiTermDirection = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                176, 172, 240, 200, hwnd, (HMENU)IDC_SET_UI_TERM_DIRECTION, hInst, nullptr);
+            for (const wchar_t* w : {L"direction", L"workflow", L"plan", L"order"}) {
+                SendMessageW(ds->cmbUiTermDirection, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+            ds->cmbUiTermDirectionPrefix = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                440, 172, 220, 200, hwnd, (HMENU)IDC_SET_UI_TERM_DIRECTION_PREFIX, hInst, nullptr);
+            for (const wchar_t* w : {L"", L"dir_", L"wf_", L"\U0001F9ED_", L"\U0001F4CC_"}) {
+                SendMessageW(ds->cmbUiTermDirectionPrefix, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+
+            ds->lblUiTermCard = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 210, 150, 20, hwnd, nullptr, hInst, nullptr);
+            ds->cmbUiTermCard = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                176, 206, 240, 200, hwnd, (HMENU)IDC_SET_UI_TERM_CARD, hInst, nullptr);
+            for (const wchar_t* w : {L"card", L"ticket", L"issue"}) {
+                SendMessageW(ds->cmbUiTermCard, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+            ds->cmbUiTermCardPrefix = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                440, 206, 220, 200, hwnd, (HMENU)IDC_SET_UI_TERM_CARD_PREFIX, hInst, nullptr);
+            for (const wchar_t* w : {L"", L"card-", L"ticket-", L"\U0001F3AB-", L"\U0001F3F7-"}) {
+                SendMessageW(ds->cmbUiTermCardPrefix, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+
+            ds->lblUiTermJob = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 244, 150, 20, hwnd, nullptr, hInst, nullptr);
+            ds->cmbUiTermJob = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                176, 240, 240, 200, hwnd, (HMENU)IDC_SET_UI_TERM_JOB, hInst, nullptr);
+            for (const wchar_t* w : {L"job", L"step", L"run", L"work"}) {
+                SendMessageW(ds->cmbUiTermJob, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+            ds->cmbUiTermJobPrefix = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                440, 240, 220, 200, hwnd, (HMENU)IDC_SET_UI_TERM_JOB_PREFIX, hInst, nullptr);
+            for (const wchar_t* w : {L"", L"job_", L"step_", L"\u2699_", L"\U0001F527_"}) {
+                SendMessageW(ds->cmbUiTermJobPrefix, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+
+            ds->btnUiTermsApply = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                176, 282, 110, 28, hwnd, (HMENU)IDC_SET_UI_TERMS_APPLY, hInst, nullptr);
+            ds->btnUiTermsReset = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                296, 282, 120, 28, hwnd, (HMENU)IDC_SET_UI_TERMS_RESET, hInst, nullptr);
+            ds->lblUiTermsHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 326, 840, 156, hwnd, nullptr, hInst, nullptr);
+
+            // ID Prefixes tab (ID接頭語): authoritative stored ASCII prefixes for newly created IDs
+            ds->lblIdPrefsHead = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 48, 780, 22, hwnd, nullptr, hInst, nullptr);
+            SendMessageW(ds->lblIdPrefsHead, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
+            ds->lblIdPrefTask = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 86, 170, 20, hwnd, nullptr, hInst, nullptr);
+            ds->cmbIdPrefTask = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                196, 82, 220, 200, hwnd, (HMENU)IDC_SET_ID_PREF_TASK, hInst, nullptr);
+            for (const wchar_t* w : {L"task_", L"epic_", L"prj_", L"goal_"}) {
+                SendMessageW(ds->cmbIdPrefTask, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+            ds->lblIdPrefDirection = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 122, 170, 20, hwnd, nullptr, hInst, nullptr);
+            ds->cmbIdPrefDirection = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                196, 118, 220, 200, hwnd, (HMENU)IDC_SET_ID_PREF_DIRECTION, hInst, nullptr);
+            for (const wchar_t* w : {L"dir_", L"wf_", L"plan_", L"ord_"}) {
+                SendMessageW(ds->cmbIdPrefDirection, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+            ds->lblIdPrefCard = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 158, 170, 20, hwnd, nullptr, hInst, nullptr);
+            ds->cmbIdPrefCard = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                196, 154, 220, 200, hwnd, (HMENU)IDC_SET_ID_PREF_CARD, hInst, nullptr);
+            for (const wchar_t* w : {L"card-", L"ticket-", L"issue-", L"tkt-"}) {
+                SendMessageW(ds->cmbIdPrefCard, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+            ds->lblIdPrefJob = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 194, 170, 20, hwnd, nullptr, hInst, nullptr);
+            ds->cmbIdPrefJob = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL,
+                196, 190, 220, 200, hwnd, (HMENU)IDC_SET_ID_PREF_JOB, hInst, nullptr);
+            for (const wchar_t* w : {L"job_", L"step_", L"run_", L"work_"}) {
+                SendMessageW(ds->cmbIdPrefJob, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+            ds->btnIdPrefsApply = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                196, 232, 110, 28, hwnd, (HMENU)IDC_SET_ID_PREFS_APPLY, hInst, nullptr);
+            ds->btnIdPrefsReset = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                316, 232, 120, 28, hwnd, (HMENU)IDC_SET_ID_PREFS_RESET, hInst, nullptr);
+            ds->lblIdPrefsHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                18, 276, 840, 140, hwnd, nullptr, hInst, nullptr);
 
             // KPI page: independent visibility for each KPI row. Changes apply
             // immediately (relayout + repaint + save) rather than on dialog close.
@@ -21257,6 +21696,91 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 Tr(L"リスト行の背景色を、テーマ既定の色に戻します。",
                    L"Returns all list row background colours to the theme defaults.",
                    L"Restablece los colores de fondo de las filas a los del tema."));
+            helpId(IDC_SET_UI_TERM_PRIORITY,
+                Tr(L"UI のテクニカルターム（task / direction / card / job）の表示優先度を選びます。\n"
+                   L"Hancho 標準優先: 常に既定の用語を表示します。\n"
+                   L"手動設定優先: このタブで設定した用語を使い、LLM からの上書きを拒否します。\n"
+                   L"LLM 通知優先: Supervisor LLM から通知された用語（llm_ui_terms）を優先します。",
+                   L"Chooses which source wins for UI technical terms (task / direction / card / job).\n"
+                   L"Hancho defaults: always show standard Hancho terms.\n"
+                   L"Manual: use the terms set on this tab and reject LLM overrides.\n"
+                   L"LLM: prefer terms notified by the Supervisor LLM (llm_ui_terms).",
+                   L"Elige qué origen prevalece para los términos técnicos de la UI.\n"
+                   L"Estándar Hancho: muestra siempre los términos predeterminados.\n"
+                   L"Manual: usa los términos de esta pestaña y rechaza cambios del LLM.\n"
+                   L"LLM: prioriza los términos notificados por el Supervisor LLM."));
+            helpId(IDC_SET_UI_TERM_TASK,
+                Tr(L"親タスク (task) の UI 上の表示名を指定します（例: task, epic, goal, project）。\n"
+                   L"API やタスク ID (task_<N>) は変更されません。他の予約語や重複は拒否されます。",
+                   L"Sets the UI display term for Hancho 'task' (e.g. task, epic, goal, project).\n"
+                   L"APIs and task IDs (task_<N>) stay canonical. Other reserved words and duplicates are rejected.",
+                   L"Define el término visual para 'task' (p. ej., task, epic, goal, project).\n"
+                   L"Las API y los ID (task_<N>) no cambian. Se rechazan palabras reservadas y duplicados."));
+            helpId(IDC_SET_UI_TERM_DIRECTION,
+                Tr(L"指示 (direction) の UI 上の表示名を指定します（例: direction, workflow, plan, order）。\n"
+                   L"API や指示 ID (dir_<N>) は変更されません。他の予約語や重複は拒否されます。",
+                   L"Sets the UI display term for Hancho 'direction' (e.g. direction, workflow, plan, order).\n"
+                   L"APIs and direction IDs (dir_<N>) stay canonical. Other reserved words and duplicates are rejected.",
+                   L"Define el término visual para 'direction' (p. ej., direction, workflow, plan, order).\n"
+                   L"Las API y los ID (dir_<N>) no cambian. Se rechazan palabras reservadas y duplicados."));
+            helpId(IDC_SET_UI_TERM_CARD,
+                Tr(L"カード (card) の UI 上の表示名を指定します（例: card, ticket, issue）。\n"
+                   L"API は常に正規語固定です。他の予約語や重複は拒否されます。",
+                   L"Sets the UI display term for Hancho 'card' (e.g. card, ticket, issue).\n"
+                   L"APIs always stay canonical. Other reserved words and duplicates are rejected.",
+                   L"Define el término visual para 'card' (p. ej., card, ticket, issue).\n"
+                   L"Las API siempre son canónicas. Se rechazan palabras reservadas y duplicados."));
+            helpId(IDC_SET_UI_TERM_JOB,
+                Tr(L"ジョブ (job) の UI 上の表示名を指定します（例: job, step, run, work）。\n"
+                   L"API やジョブ ID は変更されません。他の予約語や重複は拒否されます。",
+                   L"Sets the UI display term for Hancho 'job' (e.g. job, step, run, work).\n"
+                   L"APIs and job IDs stay canonical. Other reserved words and duplicates are rejected.",
+                   L"Define el término visual para 'job' (p. ej., job, step, run, work).\n"
+                   L"Las API y los ID de trabajo no cambian. Se rechazan palabras reservadas y duplicados."));
+            helpId(IDC_SET_UI_TERMS_APPLY,
+                Tr(L"入力した UI 用語を検証し、config.json へ保存して一覧へ即座に反映します。\n"
+                   L"予約語の別枠上書きや重複がある場合はエラーで拒否されます。",
+                   L"Validates the entered UI terms, saves them to config.json, and refreshes the UI.\n"
+                   L"Reserved-word cross-overrides and duplicates are rejected.",
+                   L"Valida los términos introducidos, los guarda en config.json y actualiza la UI.\n"
+                   L"Se rechazan duplicados y sobrescrituras de palabras reservadas."));
+            helpId(IDC_SET_UI_TERMS_RESET,
+                Tr(L"手動設定の UI 用語を Hancho 標準 (task / direction / card / job) に戻します。\n"
+                   L"保存済みの LLM 通知 (llm_ui_terms) は保持されます。",
+                   L"Resets manual UI terms back to Hancho defaults (task / direction / card / job).\n"
+                   L"Saved Supervisor LLM notifications (llm_ui_terms) are preserved.",
+                   L"Restablece los términos manuales a los predeterminados de Hancho (task / direction / card / job).\n"
+                   L"Las notificaciones guardadas del LLM (llm_ui_terms) se conservan."));
+            for (int pid : {IDC_SET_UI_TERM_TASK_PREFIX, IDC_SET_UI_TERM_DIRECTION_PREFIX,
+                            IDC_SET_UI_TERM_CARD_PREFIX, IDC_SET_UI_TERM_JOB_PREFIX}) {
+                helpId(pid,
+                    Tr(L"タスクキュー一覧で ID の接頭語（task_ / dir_ / card- / job_）を差し替える文字列を指定します。\n"
+                       L"絵文字や日本語など JSON で扱える任意の UTF-8 文字が使えます。空欄なら表示名から自動決定されます。\n"
+                       L"内部 ID や API は常に正規 ID のまま保持されます。",
+                       L"Optional UI display prefix replacing task_ / dir_ / card- / job_ in the task queue.\n"
+                       L"Any JSON-safe UTF-8 text (including emojis) is allowed. Leave empty to derive automatically.\n"
+                       L"Internal IDs and APIs always stay canonical.",
+                       L"Prefijo visual opcional para reemplazar task_ / dir_ / card- / job_ en la cola.\n"
+                       L"Se admite cualquier UTF-8 válido en JSON (incluidos emojis). Vacío = automático."));
+            }
+            for (int pid : {IDC_SET_ID_PREF_TASK, IDC_SET_ID_PREF_DIRECTION,
+                            IDC_SET_ID_PREF_CARD, IDC_SET_ID_PREF_JOB}) {
+                helpId(pid,
+                    Tr(L"新規作成されるレコードの実 ID（JSON / ファイル名 / CLI / MCP / CreateProcess）に使う正の接頭語です。\n"
+                       L"安全な ASCII 英数字と `_` / `-`（英字開始、末尾は `_` または `-`、2〜16文字）のみ指定できます。",
+                       L"Authoritative stored ID prefix used for newly created records (JSON, filenames, CLI, MCP, CreateProcess).\n"
+                       L"Must be safe ASCII (starts with letter, ends with '_' or '-', 2..16 chars).",
+                       L"Prefijo de ID oficial guardado para nuevos registros (JSON, archivos, CLI, MCP, CreateProcess).\n"
+                       L"Solo ASCII seguro (empieza por letra, termina en '_' o '-', 2..16 caracteres)."));
+            }
+            helpId(IDC_SET_ID_PREFS_APPLY,
+                Tr(L"正の ID 接頭語を検証して config.json に保存します。\n変更は以降に新規作成される ID から適用され、既存 ID は変更されません。",
+                   L"Validates and saves the authoritative ID prefixes to config.json.\nApplies to newly created IDs only; existing IDs stay unchanged.",
+                   L"Valida y guarda los prefijos de ID oficiales en config.json.\nSolo se aplica a nuevos ID; los existentes no cambian."));
+            helpId(IDC_SET_ID_PREFS_RESET,
+                Tr(L"正の ID 接頭語を既定値 (task_ / dir_ / card- / job_) に戻します。",
+                   L"Resets authoritative ID prefixes back to defaults (task_ / dir_ / card- / job_).",
+                   L"Restablece los prefijos de ID oficiales a los predeterminados (task_ / dir_ / card- / job_)."));
 
             HWND ctrls[] = { ds->btnJa, ds->btnEn, ds->btnEs, ds->btnSystem, ds->btnDark, ds->btnLight, ds->btnPastel, ds->btnHc,
                              ds->btnMidnight, ds->btnEmber, ds->btnBerry, ds->btnCrimson, ds->btnForest, ds->btnMist,
@@ -21285,6 +21809,15 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                              ds->lblWebUiPort, ds->editWebUiPort, ds->lblWebUiUrl, ds->editWebUiUrl,
                              ds->lblWebUiToken, ds->editWebUiToken, ds->btnWebUiTokenRoll,
                               ds->lblDisplayMode, ds->cmbDisplayMode, ds->lblProcFont, ds->cmbProcFont, ds->lblTaskFont, ds->cmbTaskFont, ds->lblTranslateCards, ds->cmbTranslateCards, ds->chkTranslateMode,
+                              ds->lblUiTermPriority, ds->cmbUiTermPriority,
+                              ds->lblUiTermTask, ds->cmbUiTermTask, ds->cmbUiTermTaskPrefix,
+                              ds->lblUiTermDirection, ds->cmbUiTermDirection, ds->cmbUiTermDirectionPrefix,
+                              ds->lblUiTermCard, ds->cmbUiTermCard, ds->cmbUiTermCardPrefix,
+                              ds->lblUiTermJob, ds->cmbUiTermJob, ds->cmbUiTermJobPrefix,
+                              ds->btnUiTermsApply, ds->btnUiTermsReset, ds->lblUiTermsHint,
+                              ds->lblIdPrefTask, ds->cmbIdPrefTask, ds->lblIdPrefDirection, ds->cmbIdPrefDirection,
+                              ds->lblIdPrefCard, ds->cmbIdPrefCard, ds->lblIdPrefJob, ds->cmbIdPrefJob,
+                              ds->btnIdPrefsApply, ds->btnIdPrefsReset, ds->lblIdPrefsHint,
                               ds->chkShowProcessKpi, ds->chkShowTaskKpi, ds->chkShowJobKpi };
              for (HWND h : ctrls) SendMessageW(h, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
              for (HWND h : ds->chkTriageKinds) if (h) SendMessageW(h, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
@@ -21528,6 +22061,23 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 auto& kpiPage = ds->tabPages[11];
                 kpiPage.insert(kpiPage.end(), {
                     ds->chkShowProcessKpi, ds->chkShowTaskKpi, ds->chkShowJobKpi });
+                auto& termsPage = ds->tabPages[12];
+                termsPage.insert(termsPage.end(), {
+                    ds->lblUiTermsHead, ds->lblUiTermPriority, ds->cmbUiTermPriority,
+                    ds->lblUiTermColLabel, ds->lblUiTermColPrefix,
+                    ds->lblUiTermTask, ds->cmbUiTermTask, ds->cmbUiTermTaskPrefix,
+                    ds->lblUiTermDirection, ds->cmbUiTermDirection, ds->cmbUiTermDirectionPrefix,
+                    ds->lblUiTermCard, ds->cmbUiTermCard, ds->cmbUiTermCardPrefix,
+                    ds->lblUiTermJob, ds->cmbUiTermJob, ds->cmbUiTermJobPrefix,
+                    ds->btnUiTermsApply, ds->btnUiTermsReset, ds->lblUiTermsHint });
+                auto& idPrefsPage = ds->tabPages[13];
+                idPrefsPage.insert(idPrefsPage.end(), {
+                    ds->lblIdPrefsHead,
+                    ds->lblIdPrefTask, ds->cmbIdPrefTask,
+                    ds->lblIdPrefDirection, ds->cmbIdPrefDirection,
+                    ds->lblIdPrefCard, ds->cmbIdPrefCard,
+                    ds->lblIdPrefJob, ds->cmbIdPrefJob,
+                    ds->btnIdPrefsApply, ds->btnIdPrefsReset, ds->lblIdPrefsHint });
             }
             SelectSettingsTab(ds, 0);
             UpdateSettingsDialogTexts(hwnd);
@@ -21546,6 +22096,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 if (TabCtrl_GetCurSel(ds->tabCtrl) == 5) RefreshPowerPrivilegeText(ds);
                 if (TabCtrl_GetCurSel(ds->tabCtrl) == 9) RefreshLlmRows(ds);
                 if (TabCtrl_GetCurSel(ds->tabCtrl) == 10) RefreshPermitRows(ds);
+                if (TabCtrl_GetCurSel(ds->tabCtrl) == 12) RefreshUiTermsHint(ds);
+                if (TabCtrl_GetCurSel(ds->tabCtrl) == 13) RefreshIdPrefsHint(ds);
                 return 0;
             }
             break;
@@ -22031,6 +22583,134 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     (SendMessageW(ds->chkTranslateMode, BM_GETCHECK, 0, 0) == BST_CHECKED) ? "auto" : "off";
                 SaveShellConfig(ds->dash);
                 RefreshTaskQueueData(ds->dash, true);
+                return 0;
+            }
+            if (id == IDC_SET_UI_TERM_PRIORITY && HIWORD(wParam) == CBN_SELCHANGE) {
+                const int sel = static_cast<int>(SendMessageW(ds->cmbUiTermPriority, CB_GETCURSEL, 0, 0));
+                static const char* const kPrioVals[] = {"hancho", "manual", "llm"};
+                if (sel >= 0 && sel < 3) {
+                    ds->dash->uiTerms.priority = kPrioVals[sel];
+                    SaveShellConfig(ds->dash);
+                    WriteAuditLog("UI_TERMS_SET",
+                                  "priority=" + ds->dash->uiTerms.priority +
+                                  " task=" + ds->dash->uiTerms.task +
+                                  " direction=" + ds->dash->uiTerms.direction +
+                                  " card=" + ds->dash->uiTerms.card +
+                                  " job=" + ds->dash->uiTerms.job + " source=settings");
+                    RefreshUiTermsHint(ds);
+                    RefreshTaskQueueData(ds->dash, true);
+                }
+                return 0;
+            }
+            if (id == IDC_SET_UI_TERMS_APPLY) {
+                auto readCombo = [](HWND h) -> std::string {
+                    wchar_t buf[128] = {};
+                    GetWindowTextW(h, buf, 128);
+                    return WideToUtf8(buf);
+                };
+                pc::UiTerms cand = ds->dash->uiTerms;
+                cand.task = readCombo(ds->cmbUiTermTask);
+                cand.direction = readCombo(ds->cmbUiTermDirection);
+                cand.card = readCombo(ds->cmbUiTermCard);
+                cand.job = readCombo(ds->cmbUiTermJob);
+                cand.taskPrefix = readCombo(ds->cmbUiTermTaskPrefix);
+                cand.directionPrefix = readCombo(ds->cmbUiTermDirectionPrefix);
+                cand.cardPrefix = readCombo(ds->cmbUiTermCardPrefix);
+                cand.jobPrefix = readCombo(ds->cmbUiTermJobPrefix);
+                const int sel = static_cast<int>(SendMessageW(ds->cmbUiTermPriority, CB_GETCURSEL, 0, 0));
+                static const char* const kPrioVals[] = {"hancho", "manual", "llm"};
+                if (sel >= 0 && sel < 3) cand.priority = kPrioVals[sel];
+                pc::UiTerms validated;
+                std::string vErr;
+                if (!pc::ValidateUiTerms(cand, validated, vErr)) {
+                    MessageBoxW(hwnd, Utf8ToWide(vErr).c_str(),
+                                Tr(L"UI 用語エラー", L"Invalid UI terms", L"Términos de UI no válidos"),
+                                MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                ds->dash->uiTerms = validated;
+                SetWindowTextW(ds->cmbUiTermTask, Utf8ToWide(validated.task).c_str());
+                SetWindowTextW(ds->cmbUiTermDirection, Utf8ToWide(validated.direction).c_str());
+                SetWindowTextW(ds->cmbUiTermCard, Utf8ToWide(validated.card).c_str());
+                SetWindowTextW(ds->cmbUiTermJob, Utf8ToWide(validated.job).c_str());
+                SetWindowTextW(ds->cmbUiTermTaskPrefix, Utf8ToWide(validated.taskPrefix).c_str());
+                SetWindowTextW(ds->cmbUiTermDirectionPrefix, Utf8ToWide(validated.directionPrefix).c_str());
+                SetWindowTextW(ds->cmbUiTermCardPrefix, Utf8ToWide(validated.cardPrefix).c_str());
+                SetWindowTextW(ds->cmbUiTermJobPrefix, Utf8ToWide(validated.jobPrefix).c_str());
+                SaveShellConfig(ds->dash);
+                WriteAuditLog("UI_TERMS_SET",
+                              "priority=" + validated.priority +
+                              " task=" + validated.task +
+                              " direction=" + validated.direction +
+                              " card=" + validated.card +
+                              " job=" + validated.job +
+                              " prefixes=" + validated.taskPrefix + "/" + validated.directionPrefix + "/" +
+                              validated.cardPrefix + "/" + validated.jobPrefix + " source=settings");
+                RefreshUiTermsHint(ds);
+                RefreshTaskQueueData(ds->dash, true);
+                return 0;
+            }
+            if (id == IDC_SET_UI_TERMS_RESET) {
+                ds->dash->uiTerms = pc::UiTerms{};
+                SetWindowTextW(ds->cmbUiTermTask, L"task");
+                SetWindowTextW(ds->cmbUiTermDirection, L"direction");
+                SetWindowTextW(ds->cmbUiTermCard, L"card");
+                SetWindowTextW(ds->cmbUiTermJob, L"job");
+                SetWindowTextW(ds->cmbUiTermTaskPrefix, L"");
+                SetWindowTextW(ds->cmbUiTermDirectionPrefix, L"");
+                SetWindowTextW(ds->cmbUiTermCardPrefix, L"");
+                SetWindowTextW(ds->cmbUiTermJobPrefix, L"");
+                SendMessageW(ds->cmbUiTermPriority, CB_SETCURSEL, 2, 0);
+                SaveShellConfig(ds->dash);
+                WriteAuditLog("UI_TERMS_SET",
+                              "priority=llm task=task direction=direction card=card job=job source=settings_reset");
+                RefreshUiTermsHint(ds);
+                RefreshTaskQueueData(ds->dash, true);
+                return 0;
+            }
+            if (id == IDC_SET_ID_PREFS_APPLY) {
+                auto readCombo = [](HWND h) -> std::string {
+                    wchar_t buf[128] = {};
+                    GetWindowTextW(h, buf, 128);
+                    return WideToUtf8(buf);
+                };
+                pc::IdPrefixes cand;
+                cand.task = readCombo(ds->cmbIdPrefTask);
+                cand.direction = readCombo(ds->cmbIdPrefDirection);
+                cand.card = readCombo(ds->cmbIdPrefCard);
+                cand.job = readCombo(ds->cmbIdPrefJob);
+                pc::IdPrefixes validated;
+                std::string vErr;
+                if (!pc::ValidateIdPrefixes(cand, validated, vErr)) {
+                    MessageBoxW(hwnd, Utf8ToWide(vErr).c_str(),
+                                Tr(L"ID 接頭語エラー", L"Invalid ID prefix", L"Prefijo de ID no válido"),
+                                MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                ds->dash->idPrefixes = validated;
+                SetWindowTextW(ds->cmbIdPrefTask, Utf8ToWide(validated.task).c_str());
+                SetWindowTextW(ds->cmbIdPrefDirection, Utf8ToWide(validated.direction).c_str());
+                SetWindowTextW(ds->cmbIdPrefCard, Utf8ToWide(validated.card).c_str());
+                SetWindowTextW(ds->cmbIdPrefJob, Utf8ToWide(validated.job).c_str());
+                SaveShellConfig(ds->dash);
+                WriteAuditLog("ID_PREFIXES_SET",
+                              "task=" + validated.task +
+                              " direction=" + validated.direction +
+                              " card=" + validated.card +
+                              " job=" + validated.job + " source=settings");
+                RefreshIdPrefsHint(ds);
+                return 0;
+            }
+            if (id == IDC_SET_ID_PREFS_RESET) {
+                ds->dash->idPrefixes = pc::IdPrefixes{};
+                SetWindowTextW(ds->cmbIdPrefTask, L"task_");
+                SetWindowTextW(ds->cmbIdPrefDirection, L"dir_");
+                SetWindowTextW(ds->cmbIdPrefCard, L"card-");
+                SetWindowTextW(ds->cmbIdPrefJob, L"job_");
+                SaveShellConfig(ds->dash);
+                WriteAuditLog("ID_PREFIXES_SET",
+                              "task=task_ direction=dir_ card=card- job=job_ source=settings_reset");
+                RefreshIdPrefsHint(ds);
                 return 0;
             }
             if ((id == IDC_SET_PROC_FONT || id == IDC_SET_TASK_FONT) && HIWORD(wParam) == CBN_SELCHANGE) {

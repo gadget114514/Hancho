@@ -411,6 +411,25 @@ int main() {
               "unsupported engines warn and receive no config");
     }
 
+    // Phase 2: agy-swarm builtin profile and maxConcurrent/AIMD config parsing
+    {
+        WorkerEngineRegistry reg;
+        const WorkerEngineDef* swarm = reg.Find("agy-swarm");
+        Check(swarm != nullptr, "p2: agy-swarm builtin engine exists");
+        if (swarm) {
+            Check(swarm->maxConcurrent == 1 && swarm->defaultTimeoutSec == 3600 &&
+                  swarm->idleTimeoutSec == 600 && swarm->softTimeoutRatio == 0.8 &&
+                  swarm->resultContract == "bounded-swarm-v1",
+                  "p2: agy-swarm has bounded swarm defaults");
+        }
+        std::string err;
+        Check(reg.LoadFromJson(R"({"engines":{"claude":{"maxConcurrent":4,"idleTimeoutSec":300}}})", err),
+              "p2: LoadFromJson parses maxConcurrent and idleTimeoutSec: " + err);
+        const WorkerEngineDef* cl = reg.Find("claude");
+        Check(cl && cl->maxConcurrent == 4 && cl->idleTimeoutSec == 300,
+              "p2: claude maxConcurrent=4 and idleTimeoutSec=300 applied");
+    }
+
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures);
     return g_failures ? 1 : 0;
 }

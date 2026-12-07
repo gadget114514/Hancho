@@ -1,0 +1,82 @@
+{
+  "id": "bt.parallel-foreach-partial",
+  "description": "Verify parallel forEach with concurrency=3, allowPartial=true, and minSuccessRatio=0.6 across all layers.",
+  "covers": {
+    "core": ["bt_validate", "bt_start", "bt_wait", "bt_get"],
+    "cli": ["bt validate", "bt start", "bt wait", "bt get"],
+    "mcp": ["bt_validate", "bt_start", "bt_wait", "bt_get"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {
+    "demo": true,
+    "now": "2026-11-21 15:00:00",
+    "files": {
+      "bt.json": {
+        "id": "regress-fe-partial-bt",
+        "summary": "regression BT for parallel forEach allowPartial",
+        "triage": false,
+        "root": {
+          "type": "forEach",
+          "id": "batch",
+          "items": [
+            {"id": "ok1", "code": "0"},
+            {"id": "ok2", "code": "0"},
+            {"id": "fail3", "code": "1"}
+          ],
+          "keyExpr": "${item.id}",
+          "concurrency": 3,
+          "onItemFailure": "allowPartial",
+          "allowPartial": true,
+          "minSuccessRatio": 0.6,
+          "body": {
+            "type": "exec",
+            "id": "work",
+            "summary": "exit ${item.code} for ${item.id}",
+            "command": "cmd /c exit ${item.code}",
+            "timeoutSec": 30
+          }
+        }
+      }
+    }
+  },
+  "vars": {
+    "bt_def": {
+      "id": "regress-fe-partial-bt",
+      "summary": "regression BT for parallel forEach allowPartial",
+      "triage": false,
+      "root": {
+        "type": "forEach",
+        "id": "batch",
+        "items": [
+          {"id": "ok1", "code": "0"},
+          {"id": "ok2", "code": "0"},
+          {"id": "fail3", "code": "1"}
+        ],
+        "keyExpr": "${item.id}",
+        "concurrency": 3,
+        "onItemFailure": "allowPartial",
+        "allowPartial": true,
+        "minSuccessRatio": 0.6,
+        "body": {
+          "type": "exec",
+          "id": "work",
+          "summary": "exit ${item.code} for ${item.id}",
+          "command": "cmd /c exit ${item.code}",
+          "timeoutSec": 30
+        }
+      }
+    },
+    "bt_file": "{data}/bt.json",
+    "bt_id": "regress-fe-partial-bt",
+    "timeout_ms": 60000,
+    "since_version": 0
+  },
+  "operations": [
+    {"op": "bt.validate", "expect": "ok", "keep": true},
+    {"op": "bt.start", "expect": "ok", "keep": false},
+    {"op": "bt.wait", "expect": "ok", "keep": false},
+    {"op": "bt.get", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "startedAt", "finishedAt", "updatedAt", "createdAt", "registeredAt", "compact", "batch.resultsFile", "durationMs"]
+}

@@ -183,6 +183,16 @@ MCP SERVER SETUP:
       taskqueue_update, taskqueue_cancel, taskqueue_pause, taskqueue_resume,
       taskqueue_pause_job, taskqueue_resume_job, taskqueue_wait,
       taskqueue_purge, taskqueue_link, taskqueue_unlink, taskqueue_graph
+    Task & Direction:
+      task_create, task_update, task_show, task_list, task_note, task_close,
+      task_reopen, task_purge, task_wait,
+      direction_create, direction_show, direction_list, direction_update,
+      direction_delete, direction_close, direction_reopen, direction_purge,
+      direction_add, direction_edit, direction_remove, direction_run,
+      direction_redo, direction_move, direction_import, direction_export,
+      direction_translate
+    UI technical terms (display-only; APIs stay canonical task/direction/card/job):
+      term
     Behavior tree (10):
       bt_validate, bt_start, bt_get, bt_list, bt_wait, bt_resume, bt_retry,
       bt_update, bt_cancel, bt_pause

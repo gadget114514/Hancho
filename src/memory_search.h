@@ -54,6 +54,7 @@ struct BriefResult {
     int chars = 0;
     int budgetChars = 1500;
     bool truncated = false;
+    bool promoteToInstructionsHint = false;
 };
 
 // Input for an L2 note (doc/obsoleted/design-v3.md 3.4, 3.10). The writer validates the scope, redacts

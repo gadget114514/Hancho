@@ -1032,6 +1032,21 @@ int RunMcpServer() {
                 << "},\"required\":[\"id\"]}"
                 << "},"
                 << "{"
+                << "\"name\":\"direction_create\","
+                << "\"description\":\"Create a direction record (kind 'jobs' or 'card'). When kind is 'card' (or number is provided), creates a planned task card inside taskId.\","
+                << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                << "\"title\":{\"type\":\"string\",\"description\":\"Direction title (required)\"},"
+                << "\"taskId\":{\"type\":\"string\",\"description\":\"Optional task id (required when kind='card')\"},"
+                << "\"kind\":{\"type\":\"string\",\"enum\":[\"jobs\",\"card\"],\"description\":\"Direction kind (defaults to 'card' if number is given, else 'jobs')\"},"
+                << "\"number\":{\"type\":\"string\",\"description\":\"Card number when kind='card'\"},"
+                << "\"body\":{\"type\":\"string\",\"description\":\"Card Markdown body when kind='card'\"},"
+                << "\"after\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Dependency card numbers when kind='card'\"},"
+                << "\"template\":{\"type\":\"string\",\"description\":\"BT template name when kind='card'\"},"
+                << "\"params\":{\"type\":\"object\",\"description\":\"Template parameter overrides when kind='card'\"},"
+                << "\"triage\":{\"type\":\"boolean\",\"description\":\"Enable or suppress triage for this direction\"}"
+                << "},\"required\":[\"title\"]}"
+                << "},"
+                << "{"
                 << "\"name\":\"direction_show\","
                 << "\"description\":\"Show a direction record (or implicit job:<id>), computed state, and its jobs. A task card can also be addressed by its number.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
@@ -1049,6 +1064,25 @@ int RunMcpServer() {
                 << "}}"
                 << "},"
                 << "{"
+                << "\"name\":\"direction_update\","
+                << "\"description\":\"Update any direction record by id or card number (title, triage; body is also allowed on planned cards).\","
+                << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                << "\"id\":{\"type\":\"string\",\"description\":\"Direction id (dir_..., direction:<id>) or card number\"},"
+                << "\"taskId\":{\"type\":\"string\",\"description\":\"Optional task id (disambiguates card number)\"},"
+                << "\"title\":{\"type\":\"string\",\"description\":\"New title\"},"
+                << "\"triage\":{\"type\":\"boolean\",\"description\":\"Enable or suppress triage for this direction\"},"
+                << "\"body\":{\"type\":\"string\",\"description\":\"New Markdown body (only allowed on planned cards)\"}"
+                << "},\"required\":[\"id\"]}"
+                << "},"
+                << "{"
+                << "\"name\":\"direction_delete\","
+                << "\"description\":\"Delete a single direction record by id or card number. Fails if the direction still has active jobs or an active behavior tree.\","
+                << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                << "\"id\":{\"type\":\"string\",\"description\":\"Direction id (dir_..., direction:<id>) or card number\"},"
+                << "\"taskId\":{\"type\":\"string\",\"description\":\"Optional task id (disambiguates card number)\"}"
+                << "},\"required\":[\"id\"]}"
+                << "},"
+                << "{"
                 << "\"name\":\"direction_close\","
                 << "\"description\":\"Close a direction with a final result (succeeded, failed, or ignored) and reason. Fails if any job in the direction is still active.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
@@ -1064,6 +1098,21 @@ int RunMcpServer() {
                 << "\"id\":{\"type\":\"string\",\"description\":\"Direction id\"},"
                 << "\"reason\":{\"type\":\"string\",\"description\":\"Reason for reopening (max 2000 bytes)\"}"
                 << "},\"required\":[\"id\",\"reason\"]}"
+                << "},"
+                << "{"
+                << "\"name\":\"term\","
+                << "\"description\":\"Get or set human-facing UI display terms for Hancho's task/direction/card/job hierarchy (UI only; all APIs stay strictly canonical). Reserved words (task, direction, card, job, process, routine, triage, agent, etc.) cannot override a different slot, and duplicate terms are rejected. LLM notifications are preserved separately in llm_ui_terms and take effect according to ui_term_priority in Settings.\","
+                << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                << "\"task\":{\"type\":\"string\",\"description\":\"UI display term for Hancho 'task' (e.g. 'task', 'epic', 'goal', 'project')\"},"
+                << "\"direction\":{\"type\":\"string\",\"description\":\"UI display term for Hancho 'direction' (e.g. 'direction', 'workflow', 'plan', 'order')\"},"
+                << "\"card\":{\"type\":\"string\",\"description\":\"UI display term for Hancho 'card' (e.g. 'card', 'ticket', 'issue')\"},"
+                << "\"job\":{\"type\":\"string\",\"description\":\"UI display term for Hancho 'job' (e.g. 'job', 'step', 'run', 'work')\"},"
+                << "\"task_prefix\":{\"type\":\"string\",\"description\":\"Optional UI display prefix replacing 'task_' in lists (any JSON-safe UTF-8, emojis allowed, e.g. 'epic_' or '📋_')\"},"
+                << "\"direction_prefix\":{\"type\":\"string\",\"description\":\"Optional UI display prefix replacing 'dir_' / 'direction:' in lists (any JSON-safe UTF-8, emojis allowed)\"},"
+                << "\"card_prefix\":{\"type\":\"string\",\"description\":\"Optional UI display prefix replacing 'card-' / 'cards-' in lists (any JSON-safe UTF-8, emojis allowed)\"},"
+                << "\"job_prefix\":{\"type\":\"string\",\"description\":\"Optional UI display prefix replacing 'job_' / 'job:' in lists (any JSON-safe UTF-8, emojis allowed)\"},"
+                << "\"reset\":{\"type\":\"boolean\",\"description\":\"Reset LLM UI terms to defaults (default false)\"}"
+                << "}}"
                 << "},"
                 << "{"
                 << "\"name\":\"direction_purge\","
@@ -2772,12 +2821,25 @@ int RunMcpServer() {
                     if (!alt.empty()) argsObj["task"] = alt;
                 }
                 argsObj["action"] = toolName;
-                if (toolName == "direction_add" || toolName == "direction_edit" ||
+                if (toolName == "direction_create" || toolName == "direction_update" ||
+                    toolName == "direction_delete" ||
+                    toolName == "direction_add" || toolName == "direction_edit" ||
                     toolName == "direction_remove" || toolName == "direction_run" ||
                     toolName == "direction_redo") {
                     std::string label = argsObj.value("originLabel", std::string());
                     argsObj.erase("originLabel");
                     argsObj["origin"] = nlohmann::json::parse(BuildCallerOriginJson(mcpClient, label), nullptr, false);
+                }
+                ipcReq << argsObj.dump();
+            }
+            else if (toolName == "term") {
+                auto argsObj = nlohmann::json::parse(argsJson, nullptr, false);
+                if (argsObj.is_discarded() || !argsObj.is_object()) {
+                    argsObj = nlohmann::json::object();
+                }
+                argsObj["action"] = "term";
+                if (!argsObj.contains("source")) {
+                    argsObj["source"] = "llm";
                 }
                 ipcReq << argsObj.dump();
             }

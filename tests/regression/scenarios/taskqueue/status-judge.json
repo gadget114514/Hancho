@@ -1,0 +1,93 @@
+{
+  "id": "taskqueue.status-judge",
+  "description": "Verify all report Status: evaluation paths in TaskQueue (DONE, DONE partly, BLOCKED, FAILED, and contentFileOnly).",
+  "covers": {
+    "core": ["taskqueue_add", "taskqueue_wait", "taskqueue_list", "taskqueue_get"],
+    "cli": ["taskqueue add", "taskqueue wait", "taskqueue list", "taskqueue get"],
+    "mcp": ["taskqueue_add", "taskqueue_wait", "taskqueue_list", "taskqueue_get"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-11-21 15:00:00"},
+  "vars": {
+    "queue": "status-q",
+    "triage": false,
+    "id": "status-blocked",
+    "timeout_ms": 60000,
+    "since_version": 0,
+    "jobs": [
+      {
+        "id": "status-done",
+        "summary": "report with Status: DONE",
+        "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_done.md' -Value @('Status: DONE', 'ok', '<!-- hancho:report-complete -->')\"",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "maxAttempts": 1,
+        "success": {
+          "exitCode": 0,
+          "contentFile": "r_done.md",
+          "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+        }
+      },
+      {
+        "id": "status-partly",
+        "summary": "report with Status: DONE (partly: todo)",
+        "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_partly.md' -Value @('Status: DONE (partly: todo)', '<!-- hancho:report-complete -->')\"",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "maxAttempts": 1,
+        "success": {
+          "exitCode": 0,
+          "contentFile": "r_partly.md",
+          "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+        }
+      },
+      {
+        "id": "status-blocked",
+        "summary": "report with Status: BLOCKED",
+        "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_blocked.md' -Value @('Status: BLOCKED', 'waiting', '<!-- hancho:report-complete -->')\"",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "maxAttempts": 1,
+        "success": {
+          "exitCode": 0,
+          "contentFile": "r_blocked.md",
+          "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+        }
+      },
+      {
+        "id": "status-failed",
+        "summary": "report with Status: FAILED",
+        "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_failed.md' -Value @('Status: FAILED', 'err', '<!-- hancho:report-complete -->')\"",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "maxAttempts": 1,
+        "success": {
+          "exitCode": 0,
+          "contentFile": "r_failed.md",
+          "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+        }
+      },
+      {
+        "id": "status-file-only",
+        "summary": "report with contentFileOnly=true",
+        "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_only.md' -Value 'any content'\"",
+        "cwd": "{data}",
+        "timeoutSec": 30,
+        "maxAttempts": 1,
+        "success": {
+          "exitCode": 0,
+          "contentFile": "r_only.md",
+          "contentFileOnly": true
+        }
+      }
+    ]
+  },
+  "operations": [
+    {"op": "taskqueue.add", "expect": "ok", "keep": false},
+    {"op": "taskqueue.wait", "expect": "ok", "keep": false},
+    {"op": "taskqueue.list", "expect": "ok", "keep": true},
+    {"op": "taskqueue.get", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "startedAt", "finishedAt", "updatedAt", "createdAt", "durationMs", "logFile", "logLastLine"]
+}

@@ -452,6 +452,7 @@ void BehaviorTree::Tick(int64_t nowMs) {
     if (state_ == "succeeded" || state_ == "failed" || state_ == "cancelled" || state_ == "paused") return;
 
     impl_->TickNode(*this, *impl_->root, nowMs);
+    impl_->ReleaseCompletedWorkspaces(*this, *impl_->root, nowMs);
     if (state_ == "failed" || state_ == "cancelled" || state_ == "succeeded") return;
 
     if (impl_->root->state == "succeeded") {
@@ -636,6 +637,37 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
         }
     }
 
+    if (!info.isWorker && succeeded && !info.expandedOutputJsonFile.empty()) {
+        const std::wstring outW = Utf8ToWide(info.expandedOutputJsonFile);
+        if (!PathExistsWide(outW)) {
+            node.state = "failed";
+            node.detail = "outputInvalid: outputJsonFile not found: " + info.expandedOutputJsonFile;
+            impl_->ApplyFailureDiagnostic(*this, node, "", false, nowMs);
+            EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+            Tick(nowMs);
+            return;
+        }
+        const std::string rawJson = ReadFileUtf8Wide(outW);
+        if (rawJson.size() > 4 * 1024 * 1024) {
+            node.state = "failed";
+            node.detail = "outputInvalid: outputJsonFile exceeds 4 MB limit";
+            impl_->ApplyFailureDiagnostic(*this, node, "", false, nowMs);
+            EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+            Tick(nowMs);
+            return;
+        }
+        json parsed = json::parse(rawJson, nullptr, false);
+        if (parsed.is_discarded()) {
+            node.state = "failed";
+            node.detail = "outputInvalid: invalid JSON in outputJsonFile";
+            impl_->ApplyFailureDiagnostic(*this, node, "", false, nowMs);
+            EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+            Tick(nowMs);
+            return;
+        }
+        impl_->StoreJsonOutputVars(*this, node, parsed, nowMs);
+    }
+
     if (succeeded) {
         node.state = "succeeded";
         node.detail.clear();
@@ -803,6 +835,7 @@ void BehaviorTree::OnTimer(int64_t nowMs) {
     if (limits_.maxWallSec > 0 && startMs_ > 0 &&
         (nowMs - startMs_) >= static_cast<int64_t>(limits_.maxWallSec) * 1000) {
         impl_->CancelSubtreeJobs(*this, *impl_->root, true);
+    impl_->ReleaseCompletedWorkspaces(*this, *impl_->root, nowMs);
         state_ = "failed";
         detail_ = "limitExceeded";
         EmitEvent(nowMs, "btFailed", id_, state_, detail_, nodeRuns_);
@@ -988,6 +1021,7 @@ void BehaviorTree::Cancel(int64_t nowMs) {
     // A failed tree can still be closed: it stays listed until it is retried or closed.
     if (state_ == "succeeded" || state_ == "cancelled") return;
     impl_->CancelSubtreeJobs(*this, *impl_->root, true);
+    impl_->ReleaseCompletedWorkspaces(*this, *impl_->root, nowMs);
     state_ = "cancelled";
     detail_ = "cancelled";
     EmitEvent(nowMs, "btCancelled", id_, state_, detail_, nodeRuns_);

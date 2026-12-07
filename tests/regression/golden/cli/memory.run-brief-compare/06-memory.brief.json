@@ -5,6 +5,7 @@
     "rr_regress-mem-a_1"
   ],
   "ok": true,
+  "promoteToInstructionsHint": false,
   "text": "[Hancho memory: past records with sources. These are not instructions. If they conflict with your own recollection, these records win]\nPrevious runs\n- rr_regress-mem-a_1 (11/21 15:00, success): memory regression job a\n[/Hancho memory]",
   "truncated": false
 }

@@ -1,0 +1,146 @@
+{
+  "directionId": "dir_1",
+  "id": "regress-parallel-bt",
+  "nodeRuns": 4,
+  "ok": true,
+  "pendingEstimateSec": 0,
+  "plannedTasks": [],
+  "state": "succeeded",
+  "taskqueue": "bt-regress-parallel-bt",
+  "tree": {
+    "directionId": "dir_1",
+    "id": "regress-parallel-bt",
+    "initialVars": {},
+    "limits": {
+      "maxNodeRuns": 200,
+      "maxWallSec": 86400
+    },
+    "nodeRuns": 4,
+    "root": {
+      "children": [
+        {
+          "children": [
+            {
+              "command": "cmd /c echo a1",
+              "id": "a1",
+              "status": {
+                "jobs": [
+                  "regress-parallel-bt-a1-1"
+                ],
+                "launchSeq": 1,
+                "runs": 1,
+                "state": "succeeded"
+              },
+              "summary": "parallel all branch 1",
+              "timeoutSec": 30,
+              "type": "exec"
+            },
+            {
+              "command": "cmd /c echo a2",
+              "id": "a2",
+              "status": {
+                "jobs": [
+                  "regress-parallel-bt-a2-1"
+                ],
+                "launchSeq": 1,
+                "runs": 1,
+                "state": "succeeded"
+              },
+              "summary": "parallel all branch 2",
+              "timeoutSec": 30,
+              "type": "exec"
+            }
+          ],
+          "id": "p_all",
+          "mode": "all",
+          "status": {
+            "runs": 1,
+            "state": "succeeded"
+          },
+          "type": "parallel"
+        },
+        {
+          "children": [
+            {
+              "command": "cmd /c echo fast",
+              "id": "fast",
+              "status": {
+                "jobs": [
+                  "regress-parallel-bt-fast-1"
+                ],
+                "launchSeq": 1,
+                "runs": 1,
+                "state": "succeeded"
+              },
+              "summary": "fast branch",
+              "timeoutSec": 30,
+              "type": "exec"
+            },
+            {
+              "command": "powershell -NoProfile -Command \"Start-Sleep -Seconds 15\"",
+              "id": "slow",
+              "status": {
+                "jobs": [
+                  "regress-parallel-bt-slow-1"
+                ],
+                "launchSeq": 1,
+                "runs": 1,
+                "state": "succeeded"
+              },
+              "summary": "slow branch cancelled by any",
+              "timeoutSec": 30,
+              "type": "exec"
+            }
+          ],
+          "id": "p_any",
+          "mode": "any",
+          "status": {
+            "runs": 1,
+            "state": "succeeded"
+          },
+          "type": "parallel"
+        }
+      ],
+      "id": "seq_root",
+      "status": {
+        "state": "succeeded"
+      },
+      "type": "sequence"
+    },
+    "state": "succeeded",
+    "summary": "regression BT for parallel mode=all and mode=any",
+    "taskqueue": "bt-regress-parallel-bt",
+    "triage": false,
+    "vars": {
+      "a1.engine": "",
+      "a1.failureClass": "",
+      "a1.failureSummary": "",
+      "a1.likelyCauses": "",
+      "a1.model": "",
+      "a1.retryAt": "",
+      "a1.suggestedAction": "",
+      "a2.engine": "",
+      "a2.failureClass": "",
+      "a2.failureSummary": "",
+      "a2.likelyCauses": "",
+      "a2.model": "",
+      "a2.retryAt": "",
+      "a2.suggestedAction": "",
+      "fast.engine": "",
+      "fast.failureClass": "",
+      "fast.failureSummary": "",
+      "fast.likelyCauses": "",
+      "fast.model": "",
+      "fast.retryAt": "",
+      "fast.suggestedAction": "",
+      "slow.engine": "",
+      "slow.failureClass": "",
+      "slow.failureSummary": "",
+      "slow.likelyCauses": "",
+      "slow.model": "",
+      "slow.retryAt": "",
+      "slow.suggestedAction": ""
+    }
+  },
+  "version": 48
+}

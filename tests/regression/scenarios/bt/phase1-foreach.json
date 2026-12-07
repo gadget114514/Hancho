@@ -1,0 +1,70 @@
+{
+  "id": "bt.phase1-foreach",
+  "description": "Validate and run a Phase 1 array forEach BT across all layers.",
+  "covers": {
+    "core": ["bt_validate", "bt_start", "bt_wait", "bt_get"],
+    "cli": ["bt validate", "bt start", "bt wait", "bt get"],
+    "mcp": ["bt_validate", "bt_start", "bt_wait", "bt_get"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {
+    "demo": true,
+    "now": "2026-11-21 15:00:00",
+    "files": {
+      "bt.json": {
+        "id": "regress-fe-bt",
+        "summary": "regression BT with array forEach",
+        "triage": false,
+        "root": {
+          "type": "forEach",
+          "id": "batch",
+          "items": [{"id": "a"}, {"id": "b"}],
+          "keyExpr": "${item.id}",
+          "concurrency": 2,
+          "onItemFailure": "continue",
+          "body": {
+            "type": "exec",
+            "id": "work",
+            "summary": "echo ${item.id}",
+            "command": "cmd /c echo ${item.id}",
+            "timeoutSec": 30
+          }
+        }
+      }
+    }
+  },
+  "vars": {
+    "bt_def": {
+      "id": "regress-fe-bt",
+      "summary": "regression BT with array forEach",
+      "triage": false,
+      "root": {
+        "type": "forEach",
+        "id": "batch",
+        "items": [{"id": "a"}, {"id": "b"}],
+        "keyExpr": "${item.id}",
+        "concurrency": 2,
+        "onItemFailure": "continue",
+        "body": {
+          "type": "exec",
+          "id": "work",
+          "summary": "echo ${item.id}",
+          "command": "cmd /c echo ${item.id}",
+          "timeoutSec": 30
+        }
+      }
+    },
+    "bt_file": "{data}/bt.json",
+    "bt_id": "regress-fe-bt",
+    "timeout_ms": 60000,
+    "since_version": 0
+  },
+  "operations": [
+    {"op": "bt.validate", "expect": "ok", "keep": true},
+    {"op": "bt.start", "expect": "ok", "keep": false},
+    {"op": "bt.wait", "expect": "ok", "keep": false},
+    {"op": "bt.get", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "startedAt", "finishedAt", "updatedAt", "createdAt", "registeredAt", "compact", "batch.resultsFile"]
+}

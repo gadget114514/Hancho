@@ -27,6 +27,7 @@ struct ParseContext {
     std::set<std::string> workerIds; // ids of worker nodes, for validating job.blame (101-3)
     std::set<std::string> blamedWorkers; // worker ids referenced by job.blame (101-6)
     int nodeCount = 0;
+    bool insideForeach = false;
     std::vector<std::string> errors;
 
     void AddError(const std::string& path, const std::string& msg) {
@@ -186,6 +187,50 @@ void ParseJobCommonFields(const json& j, const std::string& path, BtNode& node, 
             }
             if (r.contains("read") && r["read"].is_array()) {
                 for (const auto& rd : r["read"]) if (rd.is_string()) node.resources.read.push_back(rd.get<std::string>());
+            }
+        }
+    }
+    if (j.contains("workspace")) {
+        if (!j["workspace"].is_object()) ctx.AddError(path + ".workspace", "must be an object");
+        else {
+            const json& w = j["workspace"];
+            node.workspace.configured = true;
+            if (w.contains("mode")) {
+                if (!w["mode"].is_string()) ctx.AddError(path + ".workspace.mode", "must be a string");
+                else {
+                    node.workspace.mode = w["mode"].get<std::string>();
+                    if (node.workspace.mode != "inherit" && node.workspace.mode != "worktree" && node.workspace.mode != "copy") {
+                        ctx.AddError(path + ".workspace.mode", "must be 'inherit', 'worktree', or 'copy'");
+                    }
+                }
+            }
+            if (w.contains("baseRef")) {
+                if (!w["baseRef"].is_string() || w["baseRef"].get<std::string>().empty())
+                    ctx.AddError(path + ".workspace.baseRef", "must be a non-empty string");
+                else node.workspace.baseRef = w["baseRef"].get<std::string>();
+            }
+            if (w.contains("branch")) {
+                if (!w["branch"].is_string()) ctx.AddError(path + ".workspace.branch", "must be a string");
+                else node.workspace.branch = w["branch"].get<std::string>();
+            }
+            if (w.contains("cleanup")) {
+                if (!w["cleanup"].is_string()) ctx.AddError(path + ".workspace.cleanup", "must be a string");
+                else {
+                    node.workspace.cleanup = w["cleanup"].get<std::string>();
+                    if (node.workspace.cleanup != "onSuccess" && node.workspace.cleanup != "always" && node.workspace.cleanup != "never") {
+                        ctx.AddError(path + ".workspace.cleanup", "must be 'onSuccess', 'always', or 'never'");
+                    }
+                }
+            }
+            if (w.contains("sharedLinks")) {
+                if (!w["sharedLinks"].is_array()) ctx.AddError(path + ".workspace.sharedLinks", "must be an array of relative paths");
+                else {
+                    for (const auto& sl : w["sharedLinks"]) {
+                        if (!sl.is_string() || sl.get<std::string>().empty())
+                            ctx.AddError(path + ".workspace.sharedLinks", "entries must be non-empty strings");
+                        else node.workspace.sharedLinks.push_back(sl.get<std::string>());
+                    }
+                }
             }
         }
     }
@@ -408,9 +453,37 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
     if (rawType == "selector") node->type = "fallback";
     else if (rawType == "job") node->type = "exec";
     else if (rawType == "worker") node->type = "agent";
+    else if (rawType == "forEach") node->type = "foreach";
     else node->type = rawType;
     const std::string& t = node->type;
     if (t == "agent" && !node->id.empty()) ctx.workerIds.insert(node->id);
+    if (j.contains("workspace") && t != "exec" && t != "agent") {
+        // Composite / foreach nodes can also carry workspace policy
+        if (!j["workspace"].is_object()) ctx.AddError(path + ".workspace", "must be an object");
+        else {
+            const json& w = j["workspace"];
+            node->workspace.configured = true;
+            if (w.contains("mode") && w["mode"].is_string()) {
+                node->workspace.mode = w["mode"].get<std::string>();
+                if (node->workspace.mode != "inherit" && node->workspace.mode != "worktree" && node->workspace.mode != "copy") {
+                    ctx.AddError(path + ".workspace.mode", "must be 'inherit', 'worktree', or 'copy'");
+                }
+            }
+            if (w.contains("baseRef") && w["baseRef"].is_string()) node->workspace.baseRef = w["baseRef"].get<std::string>();
+            if (w.contains("branch") && w["branch"].is_string()) node->workspace.branch = w["branch"].get<std::string>();
+            if (w.contains("cleanup") && w["cleanup"].is_string()) {
+                node->workspace.cleanup = w["cleanup"].get<std::string>();
+                if (node->workspace.cleanup != "onSuccess" && node->workspace.cleanup != "always" && node->workspace.cleanup != "never") {
+                    ctx.AddError(path + ".workspace.cleanup", "must be 'onSuccess', 'always', or 'never'");
+                }
+            }
+            if (w.contains("sharedLinks") && w["sharedLinks"].is_array()) {
+                for (const auto& sl : w["sharedLinks"]) {
+                    if (sl.is_string() && !sl.get<std::string>().empty()) node->workspace.sharedLinks.push_back(sl.get<std::string>());
+                }
+            }
+        }
+    }
 
     auto requireChildObj = [&](const char* key, const std::string& childRole, std::unique_ptr<BtNode>& outSlot) {
         if (!j.contains(key) || !j[key].is_object()) {
@@ -544,62 +617,172 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
             }
         }
     } else if (t == "foreach") {
-        ReqStr(j, "glob", path, t, node->foreachGlob, ctx);
-        ReqStr(j, "as", path, t, node->foreachAs, ctx);
-        const std::string& alias = node->foreachAs;
-        bool aliasOk = std::isalpha(static_cast<unsigned char>(alias[0])) || alias[0] == '_';
-        for (char c : alias) {
-            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') aliasOk = false;
+        if (ctx.insideForeach) {
+            ctx.AddError(path, "nested 'forEach'/'foreach' is not allowed");
         }
-        if (!aliasOk) ctx.AddError(path + ".as", "must be a simple identifier (letters, digits, '_')");
-
-        node->foreachMode = j.value("mode", std::string("sequence"));
-        if (node->foreachMode != "sequence" && node->foreachMode != "parallel" && node->foreachMode != "all") {
-            ctx.AddError(path + ".mode", "must be 'sequence', 'parallel', or 'all'");
+        const bool hasGlob = j.contains("glob") && j["glob"].is_string() && !j["glob"].get<std::string>().empty();
+        const bool hasItems = j.contains("items");
+        const bool hasItemsFile = j.contains("itemsFile");
+        if (hasGlob && (hasItems || hasItemsFile)) {
+            ctx.AddError(path, "'foreach' cannot combine 'glob' with 'items'/'itemsFile'");
         }
-        if (j.contains("exclude")) {
-            if (!j["exclude"].is_array()) ctx.AddError(path + ".exclude", "must be an array of glob strings");
-            else for (const auto& ex : j["exclude"]) {
-                if (!ex.is_string() || ex.get<std::string>().empty())
-                    ctx.AddError(path + ".exclude", "entries must be non-empty strings");
-                else node->foreachExclude.push_back(ex.get<std::string>());
+        if (hasItems || hasItemsFile) {
+            node->foreachIsArrayMode = true;
+            if (hasItems && hasItemsFile) {
+                ctx.AddError(path, "'forEach' cannot specify both 'items' and 'itemsFile'");
             }
-        }
-        if (j.contains("minMatches")) {
-            if (!j["minMatches"].is_number_integer() || j["minMatches"].get<int>() < 0)
-                ctx.AddError(path + ".minMatches", "must be a non-negative integer");
-            else node->foreachMinMatches = j["minMatches"].get<int>();
-        }
-        if (!j.contains("do") || !j["do"].is_object()) {
-            ctx.AddError(path, "'foreach' requires object 'do'");
-        } else {
-            node->doChild = ParseNode(j["do"], path + ".do", "do", depth + 1, ctx, queueScope);
-            const std::string prefix = "${" + alias + ".";
-            std::function<void(const json&, const std::string&)> checkRefs = [&](const json& cur, const std::string& p) {
-                if (cur.is_string()) {
-                    const std::string& s = cur.get<std::string>();
-                    size_t pos = 0;
-                    while ((pos = s.find(prefix, pos)) != std::string::npos) {
-                        size_t fieldStart = pos + prefix.size();
-                        size_t end = s.find('}', fieldStart);
-                        if (end == std::string::npos) {
-                            ctx.AddError(p, "unterminated '${" + alias + ".}' reference in 'do'");
-                            break;
-                        }
-                        std::string field = s.substr(fieldStart, end - fieldStart);
-                        if (field != "stem" && field != "name" && field != "path" && field != "index") {
-                            ctx.AddError(p, "unknown foreach field '" + field + "' for '" + alias +
-                                            "' (expected stem, name, path or index)");
-                        }
-                        pos = end + 1;
+            if (hasItems) {
+                if (j["items"].is_array()) {
+                    node->foreachItemsExpr = j["items"].dump();
+                } else if (j["items"].is_string() && !j["items"].get<std::string>().empty()) {
+                    const std::string expr = j["items"].get<std::string>();
+                    // Guard against embedded expression syntax (pipes, filters, operators)
+                    if (expr.find('|') != std::string::npos || expr.find("=>") != std::string::npos ||
+                        expr.find("&&") != std::string::npos || expr.find("||") != std::string::npos) {
+                        ctx.AddError(path + ".items", "expression syntax is not allowed in 'items'; prepare the array in a prior job with outputJsonFile");
+                    } else {
+                        node->foreachItemsExpr = expr;
                     }
-                } else if (cur.is_object() || cur.is_array()) {
-                    for (auto it = cur.begin(); it != cur.end(); ++it) {
-                        checkRefs(it.value(), p + (cur.is_array() ? "[" + it.key() + "]" : "." + it.key()));
-                    }
+                } else {
+                    ctx.AddError(path + ".items", "must be a JSON array or a non-empty variable reference string");
                 }
+            }
+            if (hasItemsFile) {
+                ReqStr(j, "itemsFile", path, t, node->foreachItemsFile, ctx);
+            }
+            auto checkIdent = [&](const std::string& ident, const char* fieldName) {
+                bool ok = !ident.empty() && (std::isalpha(static_cast<unsigned char>(ident[0])) || ident[0] == '_');
+                for (char c : ident) {
+                    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') ok = false;
+                }
+                if (!ok) ctx.AddError(std::string(path) + "." + fieldName, "must be a simple identifier (letters, digits, '_')");
             };
-            checkRefs(j["do"], path + ".do");
+            if (j.contains("itemVar")) {
+                if (!j["itemVar"].is_string()) ctx.AddError(path + ".itemVar", "must be a string");
+                else node->foreachItemVar = j["itemVar"].get<std::string>();
+            }
+            checkIdent(node->foreachItemVar, "itemVar");
+            if (j.contains("indexVar")) {
+                if (!j["indexVar"].is_string()) ctx.AddError(path + ".indexVar", "must be a string");
+                else node->foreachIndexVar = j["indexVar"].get<std::string>();
+            }
+            checkIdent(node->foreachIndexVar, "indexVar");
+            if (j.contains("keyExpr")) {
+                if (!j["keyExpr"].is_string() || j["keyExpr"].get<std::string>().empty())
+                    ctx.AddError(path + ".keyExpr", "must be a non-empty string");
+                else node->foreachKeyExpr = j["keyExpr"].get<std::string>();
+            }
+            if (j.contains("concurrency")) {
+                if (!j["concurrency"].is_number_integer() || j["concurrency"].get<int>() < 1)
+                    ctx.AddError(path + ".concurrency", "must be an integer >= 1");
+                else node->foreachConcurrency = j["concurrency"].get<int>();
+            }
+            if (j.contains("maxItems")) {
+                if (!j["maxItems"].is_number_integer() || j["maxItems"].get<int>() < 1 || j["maxItems"].get<int>() > 1000)
+                    ctx.AddError(path + ".maxItems", "must be an integer between 1 and 1000");
+                else node->foreachMaxItems = j["maxItems"].get<int>();
+            }
+            if (j.contains("emptyBehavior")) {
+                if (!j["emptyBehavior"].is_string()) ctx.AddError(path + ".emptyBehavior", "must be 'succeed' or 'fail'");
+                else {
+                    node->foreachEmptyBehavior = j["emptyBehavior"].get<std::string>();
+                    if (node->foreachEmptyBehavior != "succeed" && node->foreachEmptyBehavior != "fail")
+                        ctx.AddError(path + ".emptyBehavior", "must be 'succeed' or 'fail'");
+                }
+            }
+            if (j.contains("onItemFailure")) {
+                if (!j["onItemFailure"].is_string()) ctx.AddError(path + ".onItemFailure", "must be 'failFast', 'continue', or 'allowPartial'");
+                else {
+                    node->foreachOnItemFailure = j["onItemFailure"].get<std::string>();
+                    if (node->foreachOnItemFailure != "failFast" &&
+                        node->foreachOnItemFailure != "continue" &&
+                        node->foreachOnItemFailure != "allowPartial")
+                        ctx.AddError(path + ".onItemFailure", "must be 'failFast', 'continue', or 'allowPartial'");
+                }
+            }
+            if (j.contains("minSuccessRatio")) {
+                if (!j["minSuccessRatio"].is_number()) ctx.AddError(path + ".minSuccessRatio", "must be a number between 0.0 and 1.0");
+                else {
+                    node->foreachMinSuccessRatio = j["minSuccessRatio"].get<double>();
+                    if (node->foreachMinSuccessRatio < 0.0 || node->foreachMinSuccessRatio > 1.0)
+                        ctx.AddError(path + ".minSuccessRatio", "must be between 0.0 and 1.0");
+                }
+            }
+            if (j.contains("rampUpSec")) {
+                if (!j["rampUpSec"].is_number_integer() || j["rampUpSec"].get<int>() < 0)
+                    ctx.AddError(path + ".rampUpSec", "must be a non-negative integer");
+                else node->foreachRampUpSec = j["rampUpSec"].get<int>();
+            }
+            const char* bodyKey = j.contains("body") ? "body" : "do";
+            if (!j.contains(bodyKey) || !j[bodyKey].is_object()) {
+                ctx.AddError(path, "'forEach' requires object 'body' (or 'do')");
+            } else {
+                const bool prevInside = ctx.insideForeach;
+                ctx.insideForeach = true;
+                node->doChild = ParseNode(j[bodyKey], std::string(path) + "." + bodyKey, "do", depth + 1, ctx, queueScope);
+                ctx.insideForeach = prevInside;
+            }
+        } else {
+            ReqStr(j, "glob", path, t, node->foreachGlob, ctx);
+            ReqStr(j, "as", path, t, node->foreachAs, ctx);
+            const std::string& alias = node->foreachAs;
+            bool aliasOk = !alias.empty() && (std::isalpha(static_cast<unsigned char>(alias[0])) || alias[0] == '_');
+            for (char c : alias) {
+                if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') aliasOk = false;
+            }
+            if (!aliasOk) ctx.AddError(path + ".as", "must be a simple identifier (letters, digits, '_')");
+
+            node->foreachMode = j.value("mode", std::string("sequence"));
+            if (node->foreachMode != "sequence" && node->foreachMode != "parallel" && node->foreachMode != "all") {
+                ctx.AddError(path + ".mode", "must be 'sequence', 'parallel', or 'all'");
+            }
+            if (j.contains("exclude")) {
+                if (!j["exclude"].is_array()) ctx.AddError(path + ".exclude", "must be an array of glob strings");
+                else for (const auto& ex : j["exclude"]) {
+                    if (!ex.is_string() || ex.get<std::string>().empty())
+                        ctx.AddError(path + ".exclude", "entries must be non-empty strings");
+                    else node->foreachExclude.push_back(ex.get<std::string>());
+                }
+            }
+            if (j.contains("minMatches")) {
+                if (!j["minMatches"].is_number_integer() || j["minMatches"].get<int>() < 0)
+                    ctx.AddError(path + ".minMatches", "must be a non-negative integer");
+                else node->foreachMinMatches = j["minMatches"].get<int>();
+            }
+            if (!j.contains("do") || !j["do"].is_object()) {
+                ctx.AddError(path, "'foreach' requires object 'do'");
+            } else {
+                const bool prevInside = ctx.insideForeach;
+                ctx.insideForeach = true;
+                node->doChild = ParseNode(j["do"], path + ".do", "do", depth + 1, ctx, queueScope);
+                ctx.insideForeach = prevInside;
+                const std::string prefix = "${" + alias + ".";
+                std::function<void(const json&, const std::string&)> checkRefs = [&](const json& cur, const std::string& p) {
+                    if (cur.is_string()) {
+                        const std::string& s = cur.get<std::string>();
+                        size_t pos = 0;
+                        while ((pos = s.find(prefix, pos)) != std::string::npos) {
+                            size_t fieldStart = pos + prefix.size();
+                            size_t end = s.find('}', fieldStart);
+                            if (end == std::string::npos) {
+                                ctx.AddError(p, "unterminated '${" + alias + ".}' reference in 'do'");
+                                break;
+                            }
+                            std::string field = s.substr(fieldStart, end - fieldStart);
+                            if (field != "stem" && field != "name" && field != "path" && field != "index") {
+                                ctx.AddError(p, "unknown foreach field '" + field + "' for '" + alias +
+                                                "' (expected stem, name, path or index)");
+                            }
+                            pos = end + 1;
+                        }
+                    } else if (cur.is_object() || cur.is_array()) {
+                        for (auto it = cur.begin(); it != cur.end(); ++it) {
+                            checkRefs(it.value(), p + (cur.is_array() ? "[" + it.key() + "]" : "." + it.key()));
+                        }
+                    }
+                };
+                checkRefs(j["do"], path + ".do");
+            }
         }
     } else if (t == "invert" || t == "forceSuccess" || t == "forceFailure") {
         requireChildObj("child", "child", node->singleChild);
@@ -613,6 +796,13 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
         if (j.contains("estimateSec")) ReqPosInt(j, "estimateSec", path, t, node->estimateSec, ctx);
         if (j.contains("instructionsText") && j["instructionsText"].is_string()) node->instructionsText = j["instructionsText"].get<std::string>();
         if (j.contains("instructionsFile") && j["instructionsFile"].is_string()) node->instructionsFile = j["instructionsFile"].get<std::string>();
+        if (j.contains("outputJsonFile")) {
+            if (!j["outputJsonFile"].is_string() || j["outputJsonFile"].get<std::string>().empty()) {
+                ctx.AddError(path + ".outputJsonFile", "must be a non-empty string");
+            } else {
+                node->outputJsonFile = j["outputJsonFile"].get<std::string>();
+            }
+        }
         if (j.contains("engine") && j["engine"].is_string()) node->engine = j["engine"].get<std::string>();
         if (j.contains("model") && j["model"].is_string()) node->model = j["model"].get<std::string>();
         if (j.contains("engines")) {

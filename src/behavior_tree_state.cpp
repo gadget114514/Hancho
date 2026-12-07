@@ -801,16 +801,32 @@ void CopyNodeDefinitionRecursive(BtNode& dst, const BtNode& src) {
     dst.condFailureClasses = src.condFailureClasses;
     dst.condFailureCause = src.condFailureCause;
 
+    dst.outputJsonFile = src.outputJsonFile;
+    dst.workspace = src.workspace;
+
     dst.foreachGlob = src.foreachGlob;
     dst.foreachAs = src.foreachAs;
     dst.foreachMode = src.foreachMode;
     dst.foreachExclude = src.foreachExclude;
     dst.foreachMinMatches = src.foreachMinMatches;
+    dst.foreachIsArrayMode = src.foreachIsArrayMode;
+    dst.foreachItemsExpr = src.foreachItemsExpr;
+    dst.foreachItemsFile = src.foreachItemsFile;
+    dst.foreachItemVar = src.foreachItemVar;
+    dst.foreachIndexVar = src.foreachIndexVar;
+    dst.foreachKeyExpr = src.foreachKeyExpr;
+    dst.foreachConcurrency = src.foreachConcurrency;
+    dst.foreachMaxItems = src.foreachMaxItems;
+    dst.foreachEmptyBehavior = src.foreachEmptyBehavior;
+    dst.foreachOnItemFailure = src.foreachOnItemFailure;
+    dst.foreachMinSuccessRatio = src.foreachMinSuccessRatio;
+    dst.foreachRampUpSec = src.foreachRampUpSec;
     dst.foreachExpanded = false;
     dst.children.clear();
-    if (dst.type == "foreach" && src.rawDef.contains("do")) {
+    if (dst.type == "foreach" && (src.rawDef.contains("body") || src.rawDef.contains("do"))) {
+        const char* bkey = src.rawDef.contains("body") ? "body" : "do";
         std::string err;
-        dst.doChild = ParseSingleNodeJson(src.rawDef["do"], dst.pathKey + ".do", "do", dst.depth + 1,
+        dst.doChild = ParseSingleNodeJson(src.rawDef[bkey], dst.pathKey + "." + bkey, "do", dst.depth + 1,
                                           nullptr, BtDefaults{}, std::string(), {}, 0,
                                           std::string(), dst.queueName, err);
     }

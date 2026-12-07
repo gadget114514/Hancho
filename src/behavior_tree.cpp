@@ -429,7 +429,13 @@ void BehaviorTree::Impl::ResetSubtreeForRun(BehaviorTree& bt, BtNode& node, bool
         bt.vars_.erase(varName);
     }
 
-    for (const auto& c : node.children) ResetSubtreeForRun(bt, *c, resetHistory);
+    for (const auto& c : node.children) {
+        if (node.type == "foreach" && node.foreachIsArrayMode && node.foreachExpanded &&
+            !resetHistory && c->state == "succeeded") {
+            continue;
+        }
+        ResetSubtreeForRun(bt, *c, resetHistory);
+    }
     if (node.condChild) ResetSubtreeForRun(bt, *node.condChild, resetHistory);
     if (node.thenChild) ResetSubtreeForRun(bt, *node.thenChild, resetHistory);
     if (node.elseChild) ResetSubtreeForRun(bt, *node.elseChild, resetHistory);

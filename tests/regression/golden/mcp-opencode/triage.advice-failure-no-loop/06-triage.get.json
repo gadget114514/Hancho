@@ -5,7 +5,7 @@
         "card": {
           "advice": {
             "adviceId": "triage-dir_1-1",
-            "at": "2026-12-01 15:00:00",
+            "at": "2026-11-21 15:00:00",
             "error": "output is empty",
             "source": "llm"
           },
@@ -48,7 +48,7 @@
               "safe": false
             }
           ],
-          "createdAt": "2026-12-01 15:00:00",
+          "createdAt": "2026-11-21 15:00:00",
           "decision": null,
           "flags": {
             "directionId": "dir_1",
@@ -83,19 +83,19 @@
                   "exitCode": 1,
                   "failureClass": "exit_nonzero",
                   "id": "regress-fail",
-                  "logExcerpt": "================================================================================\n[Hancho] Process Exited (failed)\nExit Code   : 1\nEnd Time    : 2026-12-01 15:00:00\nUptime      : <t> (<t>s)\nDone File   : <data>\\proc_3.done\n================================================================================",
+                  "logExcerpt": "================================================================================\n[Hancho] Process Exited (failed)\nExit Code   : 1\nEnd Time    : 2026-11-21 15:00:00\nUptime      : <t> (<t>s)\nDone File   : <data>\\proc_3.done\n================================================================================",
                   "summary": "failing job"
                 }
               },
               {
                 "k": "failedJobs",
-                "text": "failed jobs: [{\"exitCode\":1,\"failureClass\":\"exit_nonzero\",\"id\":\"regress-fail\",\"logExcerpt\":\"================================================================================\\n[Hancho] Process Exited (failed)\\nExit Code   : 1\\nEnd Time    : 2026-12-01 15:00:00\\nUptime      : <t> (<t>s)\\nDone File   : C:\\\\Users\\\\bluen\\\\AppData\\\\Local\\\\Temp\\\\hancho-regress-<run>\\\\data\\\\proc_3.done\\n================================================================================\",\"summary\":\"failing job\"}]",
+                "text": "failed jobs: [{\"exitCode\":1,\"failureClass\":\"exit_nonzero\",\"id\":\"regress-fail\",\"logExcerpt\":\"================================================================================\\n[Hancho] Process Exited (failed)\\nExit Code   : 1\\nEnd Time    : 2026-11-21 15:00:00\\nUptime      : <t> (<t>s)\\nDone File   : C:\\\\Users\\\\bluen\\\\AppData\\\\Local\\\\Temp\\\\hancho-regress-<run>\\\\data\\\\proc_3.done\\n================================================================================\",\"summary\":\"failing job\"}]",
                 "v": [
                   {
                     "exitCode": 1,
                     "failureClass": "exit_nonzero",
                     "id": "regress-fail",
-                    "logExcerpt": "================================================================================\n[Hancho] Process Exited (failed)\nExit Code   : 1\nEnd Time    : 2026-12-01 15:00:00\nUptime      : <t> (<t>s)\nDone File   : <data>\\proc_3.done\n================================================================================",
+                    "logExcerpt": "================================================================================\n[Hancho] Process Exited (failed)\nExit Code   : 1\nEnd Time    : 2026-11-21 15:00:00\nUptime      : <t> (<t>s)\nDone File   : <data>\\proc_3.done\n================================================================================",
                     "summary": "failing job"
                   }
                 ]
@@ -168,7 +168,7 @@
             "maxHops": 2,
             "queue": "regress"
           },
-          "updatedAt": "2026-12-01 15:00:00"
+          "updatedAt": "2026-11-21 15:00:00"
         },
         "ok": true
       }

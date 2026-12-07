@@ -15,6 +15,7 @@
 #include "power.h"
 #include "remote_hosts.h"
 #include "routine.h"
+#include "task_lineage_view.h"
 #include "triage.h"
 #include "triage_manager.h"
 #include "translation_store.h"
@@ -2991,6 +2992,112 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         }
         return resp;
     }
+    else if (action == "term") {
+        nlohmann::json req = nlohmann::json::parse(reqJson, nullptr, false);
+        if (!req.is_object()) req = nlohmann::json::object();
+        const std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+        std::string content = ReadFileUtf8Wide(configPath);
+        nlohmann::json cfg = nlohmann::json::object();
+        if (!content.empty()) {
+            nlohmann::json parsed = nlohmann::json::parse(content, nullptr, false);
+            if (parsed.is_object()) cfg = parsed;
+        }
+        UiTerms cur = ParseUiTermsFromConfigJson(cfg);
+        UiTerms curLlm = ParseLlmUiTermsFromConfigJson(cfg);
+        const bool doReset = req.value("reset", false);
+        const bool hasTask = req.contains("task") && req["task"].is_string();
+        const bool hasDirection = req.contains("direction") && req["direction"].is_string();
+        const bool hasCard = (req.contains("card") && req["card"].is_string()) ||
+                             (req.contains("term") && req["term"].is_string());
+        const bool hasJob = req.contains("job") && req["job"].is_string();
+        const bool hasTaskPrefix = req.contains("task_prefix") && req["task_prefix"].is_string();
+        const bool hasDirectionPrefix = req.contains("direction_prefix") && req["direction_prefix"].is_string();
+        const bool hasCardPrefix = req.contains("card_prefix") && req["card_prefix"].is_string();
+        const bool hasJobPrefix = req.contains("job_prefix") && req["job_prefix"].is_string();
+        const bool hasPriority = req.contains("priority") && req["priority"].is_string();
+        const bool isWrite = doReset || hasTask || hasDirection || hasCard || hasJob ||
+                             hasTaskPrefix || hasDirectionPrefix || hasCardPrefix || hasJobPrefix || hasPriority;
+        const std::string source = req.value("source", std::string());
+        auto toJsonObj = [](const UiTerms& u) {
+            return nlohmann::json{
+                {"task", u.task}, {"direction", u.direction}, {"card", u.card}, {"job", u.job},
+                {"task_prefix", u.taskPrefix}, {"direction_prefix", u.directionPrefix},
+                {"card_prefix", u.cardPrefix}, {"job_prefix", u.jobPrefix}
+            };
+        };
+        if (!isWrite) {
+            const UiTerms eff = EffectiveUiTerms(cur, curLlm);
+            return nlohmann::json{
+                {"ok", true},
+                {"term", eff.card},
+                {"priority", cur.priority},
+                {"terms", toJsonObj(cur)},
+                {"llmTerms", toJsonObj(curLlm)},
+                {"effective", toJsonObj(eff)}
+            }.dump();
+        }
+        UiTerms nextManual = cur;
+        UiTerms nextLlm = curLlm;
+        UiTerms& target = (source == "llm") ? nextLlm : nextManual;
+        if (doReset) {
+            const std::string savedPrio = target.priority;
+            target = UiTerms{};
+            target.priority = savedPrio;
+        }
+        if (hasTask) target.task = req["task"].get<std::string>();
+        if (hasDirection) target.direction = req["direction"].get<std::string>();
+        if (req.contains("card") && req["card"].is_string()) target.card = req["card"].get<std::string>();
+        else if (req.contains("term") && req["term"].is_string()) target.card = req["term"].get<std::string>();
+        if (hasJob) target.job = req["job"].get<std::string>();
+        if (hasTaskPrefix) target.taskPrefix = req["task_prefix"].get<std::string>();
+        if (hasDirectionPrefix) target.directionPrefix = req["direction_prefix"].get<std::string>();
+        if (hasCardPrefix) target.cardPrefix = req["card_prefix"].get<std::string>();
+        if (hasJobPrefix) target.jobPrefix = req["job_prefix"].get<std::string>();
+        if (hasPriority && source != "llm") {
+            const std::string p = req["priority"].get<std::string>();
+            if (p != "hancho" && p != "manual" && p != "llm") {
+                return nlohmann::json{
+                    {"ok", false},
+                    {"error", "priority must be 'hancho', 'manual', or 'llm'"}
+                }.dump();
+            }
+            nextManual.priority = p;
+        }
+        UiTerms validated;
+        std::string vErr;
+        if (!ValidateUiTerms(target, validated, vErr)) {
+            return nlohmann::json{{"ok", false}, {"error", vErr}}.dump();
+        }
+        if (source == "llm") {
+            nextLlm = validated;
+            cfg["llm_ui_terms"] = toJsonObj(nextLlm);
+        } else {
+            nextManual = validated;
+            cfg["ui_terms"] = toJsonObj(nextManual);
+            cfg["ui_term_priority"] = nextManual.priority;
+        }
+        const UiTerms eff = EffectiveUiTerms(nextManual, nextLlm);
+        cfg["card_term"] = eff.card;
+        WriteFileAtomicWide(configPath, cfg.dump(2) + "\n");
+        WriteAuditLog(source == "llm" ? "UI_TERMS_LLM" : "UI_TERMS_SET",
+                      "priority=" + nextManual.priority +
+                      " task=" + validated.task +
+                      " direction=" + validated.direction +
+                      " card=" + validated.card +
+                      " job=" + validated.job +
+                      (doReset ? " reset=true" : "") +
+                      (source.empty() ? "" : (" source=" + source)));
+        return nlohmann::json{
+            {"ok", true},
+            {"updated", true},
+            {"applied", (source != "llm") || (nextManual.priority == "llm")},
+            {"term", eff.card},
+            {"priority", nextManual.priority},
+            {"terms", toJsonObj(nextManual)},
+            {"llmTerms", toJsonObj(nextLlm)},
+            {"effective", toJsonObj(eff)}
+        }.dump();
+    }
     else if (action.rfind("direction_", 0) == 0 || action.rfind("card_", 0) == 0) {
         nlohmann::json req = nlohmann::json::parse(reqJson, nullptr, false);
         if (!req.is_object()) req = nlohmann::json::object();
@@ -3049,7 +3156,9 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 ? req.value("older_than_sec", int64_t(-1))
                 : req.value("olderThanSec", int64_t(-1));
             resp = tqm_.DirectionPurgeOlderThan(olderThanSec, err);
-        } else if (dirAction == "direction_add" || dirAction == "direction_edit" ||
+        } else if (dirAction == "direction_create" || dirAction == "direction_update" ||
+                   dirAction == "direction_delete" ||
+                   dirAction == "direction_add" || dirAction == "direction_edit" ||
                    dirAction == "direction_remove" || dirAction == "direction_run" ||
                    dirAction == "direction_redo" || dirAction == "direction_list") {
             auto getTaskId = [&]() -> std::string {
@@ -3091,7 +3200,75 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 }
                 return session;
             };
-            if (dirAction == "direction_add") {
+            auto parseOptionalBool = [&](const char* key, bool& outHas, bool& outVal) {
+                outHas = false;
+                outVal = true;
+                if (!req.contains(key) || req[key].is_null()) return;
+                if (req[key].is_boolean()) {
+                    outHas = true;
+                    outVal = req[key].get<bool>();
+                } else if (req[key].is_string()) {
+                    const std::string s = req[key].get<std::string>();
+                    if (s == "true" || s == "1" || s == "yes" || s == "on") {
+                        outHas = true;
+                        outVal = true;
+                    } else if (s == "false" || s == "0" || s == "no" || s == "off") {
+                        outHas = true;
+                        outVal = false;
+                    }
+                }
+            };
+            if (dirAction == "direction_create") {
+                const bool afterAutoRun = req.contains("afterAutoRun")
+                    ? req.value("afterAutoRun", true)
+                    : !req.value("afterPlanned", false);
+                bool hasTriage = false, triage = true;
+                parseOptionalBool("triage", hasTriage, triage);
+                resp = tqm_.DirectionCreate(getTaskId(),
+                                            JsonGetString(reqJson, "title", ""),
+                                            JsonGetString(reqJson, "kind", ""),
+                                            JsonGetString(reqJson, "number", ""),
+                                            JsonGetString(reqJson, "body", ""),
+                                            parseAfter(),
+                                            JsonGetString(reqJson, "template", ""),
+                                            getParamsJson(),
+                                            hasTriage, triage,
+                                            ExtractRawJsonValue(reqJson, "origin"), err,
+                                            afterAutoRun);
+                if (btm_) {
+                    nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
+                    if (d.is_object() && d.value("ok", false) && !getTaskId().empty() &&
+                        d.value("state", std::string()) == "planned") {
+                        btm_->TriggerAutoRun(getTaskId());
+                    }
+                }
+            } else if (dirAction == "direction_update") {
+                std::string id = JsonGetString(reqJson, "id", "");
+                if (id.empty()) id = JsonGetString(reqJson, "number", "");
+                bool hasTriage = false, triage = true;
+                parseOptionalBool("triage", hasTriage, triage);
+                resp = tqm_.DirectionUpdate(id,
+                                            getTaskId(),
+                                            req.contains("title") && req["title"].is_string(),
+                                            req.value("title", std::string()),
+                                            hasTriage, triage,
+                                            req.contains("body") && req["body"].is_string(),
+                                            req.value("body", std::string()),
+                                            getSession(), err);
+            } else if (dirAction == "direction_delete") {
+                std::string id = JsonGetString(reqJson, "id", "");
+                if (id.empty()) id = JsonGetString(reqJson, "number", "");
+                resp = tqm_.DirectionDelete(id, getTaskId(), getSession(), err);
+                if (btm_) {
+                    nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
+                    if (d.is_object() && d.value("ok", false)) {
+                        const std::string delBtId = d.value("btId", std::string());
+                        if (!delBtId.empty()) {
+                            (void)btm_->Remove(delBtId);
+                        }
+                    }
+                }
+            } else if (dirAction == "direction_add") {
                 const bool afterAutoRun = req.contains("afterAutoRun")
                     ? req.value("afterAutoRun", true)
                     : !req.value("afterPlanned", false);
@@ -4355,6 +4532,28 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                     if (!m["handler"].contains(it.key())) m["handler"][it.key()] = it.value();
                 }
             }
+            const UiTerms curTerms = ParseUiTermsFromConfigJson(cfg);
+            const UiTerms curLlmTerms = ParseLlmUiTermsFromConfigJson(cfg);
+            const UiTerms effTerms = EffectiveUiTerms(curTerms, curLlmTerms);
+            cfg["ui_terms"] = {
+                {"task", curTerms.task}, {"direction", curTerms.direction},
+                {"card", curTerms.card}, {"job", curTerms.job},
+                {"task_prefix", curTerms.taskPrefix}, {"direction_prefix", curTerms.directionPrefix},
+                {"card_prefix", curTerms.cardPrefix}, {"job_prefix", curTerms.jobPrefix}
+            };
+            cfg["llm_ui_terms"] = {
+                {"task", curLlmTerms.task}, {"direction", curLlmTerms.direction},
+                {"card", curLlmTerms.card}, {"job", curLlmTerms.job},
+                {"task_prefix", curLlmTerms.taskPrefix}, {"direction_prefix", curLlmTerms.directionPrefix},
+                {"card_prefix", curLlmTerms.cardPrefix}, {"job_prefix", curLlmTerms.jobPrefix}
+            };
+            const IdPrefixes curIdPrefs = ParseIdPrefixesFromConfigJson(cfg);
+            cfg["id_prefixes"] = {
+                {"task", curIdPrefs.task}, {"direction", curIdPrefs.direction},
+                {"card", curIdPrefs.card}, {"job", curIdPrefs.job}
+            };
+            cfg["card_term"] = effTerms.card;
+            cfg["ui_term_priority"] = curTerms.priority;
             nlohmann::json out;
             out["ok"] = true;
             out["config"] = cfg;
@@ -4402,6 +4601,94 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                     cfg[it.key()] = it.value();
                 }
             }
+            if (patch.contains("ui_terms") || patch.contains("llm_ui_terms") ||
+                patch.contains("card_term") || patch.contains("ui_term_priority")) {
+                UiTerms cand = ParseUiTermsFromConfigJson(before);
+                UiTerms candLlm = ParseLlmUiTermsFromConfigJson(before);
+                if (patch.contains("card_term") && patch["card_term"].is_string()) {
+                    cand.card = patch["card_term"].get<std::string>();
+                }
+                if (patch.contains("ui_terms") && patch["ui_terms"].is_object()) {
+                    const auto& u = patch["ui_terms"];
+                    if (u.contains("task") && u["task"].is_string()) cand.task = u["task"].get<std::string>();
+                    if (u.contains("direction") && u["direction"].is_string()) cand.direction = u["direction"].get<std::string>();
+                    if (u.contains("card") && u["card"].is_string()) cand.card = u["card"].get<std::string>();
+                    if (u.contains("job") && u["job"].is_string()) cand.job = u["job"].get<std::string>();
+                    if (u.contains("task_prefix") && u["task_prefix"].is_string()) cand.taskPrefix = u["task_prefix"].get<std::string>();
+                    if (u.contains("direction_prefix") && u["direction_prefix"].is_string()) cand.directionPrefix = u["direction_prefix"].get<std::string>();
+                    if (u.contains("card_prefix") && u["card_prefix"].is_string()) cand.cardPrefix = u["card_prefix"].get<std::string>();
+                    if (u.contains("job_prefix") && u["job_prefix"].is_string()) cand.jobPrefix = u["job_prefix"].get<std::string>();
+                }
+                if (patch.contains("llm_ui_terms") && patch["llm_ui_terms"].is_object()) {
+                    const auto& u = patch["llm_ui_terms"];
+                    if (u.contains("task") && u["task"].is_string()) candLlm.task = u["task"].get<std::string>();
+                    if (u.contains("direction") && u["direction"].is_string()) candLlm.direction = u["direction"].get<std::string>();
+                    if (u.contains("card") && u["card"].is_string()) candLlm.card = u["card"].get<std::string>();
+                    if (u.contains("job") && u["job"].is_string()) candLlm.job = u["job"].get<std::string>();
+                    if (u.contains("task_prefix") && u["task_prefix"].is_string()) candLlm.taskPrefix = u["task_prefix"].get<std::string>();
+                    if (u.contains("direction_prefix") && u["direction_prefix"].is_string()) candLlm.directionPrefix = u["direction_prefix"].get<std::string>();
+                    if (u.contains("card_prefix") && u["card_prefix"].is_string()) candLlm.cardPrefix = u["card_prefix"].get<std::string>();
+                    if (u.contains("job_prefix") && u["job_prefix"].is_string()) candLlm.jobPrefix = u["job_prefix"].get<std::string>();
+                }
+                if (patch.contains("ui_term_priority") && patch["ui_term_priority"].is_string()) {
+                    const std::string p = patch["ui_term_priority"].get<std::string>();
+                    if (p != "hancho" && p != "manual" && p != "llm") {
+                        return "{\"ok\":false,\"error\":\"ui_term_priority must be 'hancho', 'manual', or 'llm'\"}";
+                    }
+                    cand.priority = p;
+                }
+                UiTerms validated, validatedLlm;
+                std::string vErr;
+                if (!ValidateUiTerms(cand, validated, vErr)) {
+                    return nlohmann::json{{"ok", false}, {"error", vErr}}.dump();
+                }
+                if (!ValidateUiTerms(candLlm, validatedLlm, vErr)) {
+                    return nlohmann::json{{"ok", false}, {"error", vErr}}.dump();
+                }
+                const UiTerms eff = EffectiveUiTerms(validated, validatedLlm);
+                cfg["ui_terms"] = {
+                    {"task", validated.task}, {"direction", validated.direction},
+                    {"card", validated.card}, {"job", validated.job},
+                    {"task_prefix", validated.taskPrefix}, {"direction_prefix", validated.directionPrefix},
+                    {"card_prefix", validated.cardPrefix}, {"job_prefix", validated.jobPrefix}
+                };
+                cfg["llm_ui_terms"] = {
+                    {"task", validatedLlm.task}, {"direction", validatedLlm.direction},
+                    {"card", validatedLlm.card}, {"job", validatedLlm.job},
+                    {"task_prefix", validatedLlm.taskPrefix}, {"direction_prefix", validatedLlm.directionPrefix},
+                    {"card_prefix", validatedLlm.cardPrefix}, {"job_prefix", validatedLlm.jobPrefix}
+                };
+                cfg["card_term"] = eff.card;
+                cfg["ui_term_priority"] = validated.priority;
+                WriteAuditLog("UI_TERMS_SET",
+                              "priority=" + validated.priority +
+                              " task=" + validated.task +
+                              " direction=" + validated.direction +
+                              " card=" + validated.card +
+                              " job=" + validated.job);
+            }
+            if (patch.contains("id_prefixes") && patch["id_prefixes"].is_object()) {
+                IdPrefixes candId = ParseIdPrefixesFromConfigJson(before);
+                const auto& u = patch["id_prefixes"];
+                if (u.contains("task") && u["task"].is_string()) candId.task = u["task"].get<std::string>();
+                if (u.contains("direction") && u["direction"].is_string()) candId.direction = u["direction"].get<std::string>();
+                if (u.contains("card") && u["card"].is_string()) candId.card = u["card"].get<std::string>();
+                if (u.contains("job") && u["job"].is_string()) candId.job = u["job"].get<std::string>();
+                IdPrefixes validId;
+                std::string idErr;
+                if (!ValidateIdPrefixes(candId, validId, idErr)) {
+                    return nlohmann::json{{"ok", false}, {"error", idErr}}.dump();
+                }
+                cfg["id_prefixes"] = {
+                    {"task", validId.task}, {"direction", validId.direction},
+                    {"card", validId.card}, {"job", validId.job}
+                };
+                WriteAuditLog("ID_PREFIXES_SET",
+                              "task=" + validId.task +
+                              " direction=" + validId.direction +
+                              " card=" + validId.card +
+                              " job=" + validId.job);
+            }
             if (cfg.contains("resource_locks") && cfg["resource_locks"].is_boolean()) {
                 tqm_.SetResourceLocksEnabled(cfg["resource_locks"].get<bool>());
             }
@@ -4435,6 +4722,28 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             if (webuiChanged) ScheduleWebUiRestart();
             if (chatChanged) ScheduleIpmsgRestart();
             if (terminalChanged) ScheduleTermServerRestart();
+            const UiTerms curTerms = ParseUiTermsFromConfigJson(cfg);
+            const UiTerms curLlmTerms = ParseLlmUiTermsFromConfigJson(cfg);
+            const UiTerms effTerms = EffectiveUiTerms(curTerms, curLlmTerms);
+            cfg["ui_terms"] = {
+                {"task", curTerms.task}, {"direction", curTerms.direction},
+                {"card", curTerms.card}, {"job", curTerms.job},
+                {"task_prefix", curTerms.taskPrefix}, {"direction_prefix", curTerms.directionPrefix},
+                {"card_prefix", curTerms.cardPrefix}, {"job_prefix", curTerms.jobPrefix}
+            };
+            cfg["llm_ui_terms"] = {
+                {"task", curLlmTerms.task}, {"direction", curLlmTerms.direction},
+                {"card", curLlmTerms.card}, {"job", curLlmTerms.job},
+                {"task_prefix", curLlmTerms.taskPrefix}, {"direction_prefix", curLlmTerms.directionPrefix},
+                {"card_prefix", curLlmTerms.cardPrefix}, {"job_prefix", curLlmTerms.jobPrefix}
+            };
+            const IdPrefixes curIdPrefs = ParseIdPrefixesFromConfigJson(cfg);
+            cfg["id_prefixes"] = {
+                {"task", curIdPrefs.task}, {"direction", curIdPrefs.direction},
+                {"card", curIdPrefs.card}, {"job", curIdPrefs.job}
+            };
+            cfg["card_term"] = effTerms.card;
+            cfg["ui_term_priority"] = curTerms.priority;
             nlohmann::json out;
             out["ok"] = true;
             out["config"] = cfg;

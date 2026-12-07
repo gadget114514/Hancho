@@ -880,5 +880,55 @@ int main() {
               "control: an ordinary failed job still creates a card");
     }
 
+    // Phase 1 regression: multiple failed jobs inside a BT forEach aggregate into one bt_foreach_failure card.
+    {
+        auto makeFeFail = [&](const std::string& jobId, const std::string& nodeKey) {
+            json j = TimeoutJob(1);
+            j["id"] = jobId;
+            j["name"] = jobId;
+            j["summary"] = "Item " + nodeKey;
+            j["bt"] = {{"id", "bt-fe"}, {"node", nodeKey}, {"run", 1}};
+            return j;
+        };
+        TriageInputs in;
+        in.jobs = json::array({makeFeFail("j-fe-1", "batch[k1]"), makeFeFail("j-fe-2", "batch[k2]")});
+        in.btStates = {{"bt-fe", "failed"}};
+        in.now = now;
+        const json cards = BuildTriageCandidates(in);
+        const json agg = FindCard(cards, "foreach:bt-fe:batch");
+        Check(!agg.empty() && agg.value("kind", std::string()) == "bt_foreach_failure",
+              "p1 reg: forEach child failures aggregate into one bt_foreach_failure card");
+        Check(FindCard(cards, "job:j-fe-1#1").empty() && FindCard(cards, "job:j-fe-2#1").empty(),
+              "p1 reg: individual job cards are suppressed for forEach children");
+    }
+
+    // Phase 3 regression: blockingCount >= 2 highlights highImpactBlocker + recover_workspace,
+    // and 2nd failure with same name + failureClass sets promoteToInstructionsHint.
+    {
+        json failA = TimeoutJob(1);
+        failA["id"] = "job-blk-a";
+        failA["name"] = "shared-step";
+        failA["cwd"] = "D:/repo/wt_a";
+        json failA2 = TimeoutJob(1);
+        failA2["id"] = "job-blk-a2";
+        failA2["name"] = "shared-step";
+        json dep1 = {{"id", "dep-1"}, {"state", "pending"}, {"depends_on", json::array({{{"id", "job-blk-a"}, {"on", "success"}}})}};
+        json dep2 = {{"id", "dep-2"}, {"state", "pending"}, {"depends_on", json::array({{{"id", "job-blk-a"}, {"on", "success"}}})}};
+        TriageInputs in;
+        in.jobs = json::array({failA, failA2, dep1, dep2});
+        in.now = now;
+        const json cards = BuildTriageCandidates(in);
+        const json card = FindCard(cards, "job:job-blk-a#1");
+        Check(!card.empty() && card["target"].value("blockingCount", 0) == 2 &&
+              card["flags"].value("highImpactBlocker", false) &&
+              card["flags"].value("promoteToInstructionsHint", false),
+              "p3 reg: blockingCount=2 sets highImpactBlocker and 2nd failure sets promoteToInstructionsHint");
+        bool hasRecover = false;
+        for (const auto& c : card.value("candidates", json::array())) {
+            if (c.value("id", std::string()) == "recover_workspace") hasRecover = true;
+        }
+        Check(hasRecover, "p3 reg: high-impact blocker offers recover_workspace candidate");
+    }
+
     return g_failures == 0 ? 0 : 1;
 }

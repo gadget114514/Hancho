@@ -1,0 +1,515 @@
+{
+  "jobs": [
+    {
+      "attempts": [
+        {
+          "check_detail": "content_regex did not match: r_partly.md",
+          "end": "2026-11-21 15:00:00",
+          "exit_code": 0,
+          "failure": {
+            "class": "success_check_failed",
+            "confidence": "high",
+            "detail": {
+              "condition": "content",
+              "detail": "content_regex did not match: r_partly.md",
+              "exitCode": 0,
+              "reportStatus": "DONE (partly: todo)",
+              "rule": "builtin.success_check_failed"
+            },
+            "evidence": [
+              {
+                "line": 21,
+                "log": "<data>\\taskqueue\\status-partly.1.log"
+              }
+            ],
+            "lastActivity": {
+              "activity": "output",
+              "sinceSec": 0
+            },
+            "retryAt": null,
+            "suggestedAction": "retry",
+            "summary": "Success condition not met: content_regex did not match: r_partly.md (report status: DONE (partly: todo))"
+          },
+          "instructions_rev": 1,
+          "last_lines_file": "<data>\\taskqueue\\status-partly.1.tail.txt",
+          "n": 1,
+          "reason": "checkFailed",
+          "start": "2026-11-21 15:00:00"
+        }
+      ],
+      "blocked_by": null,
+      "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_partly.md' -Value @('Status: DONE (partly: todo)', '<!-- hancho:report-complete -->')\"",
+      "created_at": "2026-11-21 15:00:00",
+      "cwd": "<data>",
+      "defer": {
+        "delay_sec": 60,
+        "exit_codes": [
+          75
+        ],
+        "limit": 60
+      },
+      "depends_on": [],
+      "direction_id": "dir_1",
+      "engine_switch": true,
+      "env": {},
+      "estimate_sec": 0,
+      "hidden": false,
+      "host": "",
+      "id": "status-partly",
+      "idle": {
+        "cpu_sec": 0,
+        "first_event_sec": 0,
+        "output_sec": 0
+      },
+      "instructions": {
+        "source": ""
+      },
+      "kill_exclude": [],
+      "max_attempts": 1,
+      "memory": {
+        "budget_chars": 1500,
+        "include_agent_notes": true,
+        "inject": false,
+        "scopes": []
+      },
+      "name": "status-partly",
+      "needs": [],
+      "notes": "",
+      "on_permission_denied": "",
+      "paused": false,
+      "permission_resume_count": 0,
+      "permission_resume_limit": 2,
+      "priority": 0,
+      "resource_wait": null,
+      "resources": {
+        "read": [],
+        "write": []
+      },
+      "resume_session": "",
+      "retry_delay_sec": 0,
+      "shutdown_delay_sec": 0,
+      "shutdown_when_done": false,
+      "state": "failed",
+      "success": {
+        "content_file": "r_partly.md",
+        "content_regex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])",
+        "exit_code": 0,
+        "files_newer": [],
+        "output_regex": null
+      },
+      "summary": "report with Status: DONE (partly: todo)",
+      "suspend_delay_sec": 0,
+      "suspend_hibernate": false,
+      "suspend_when_done": false,
+      "task": {
+        "id": "status-done",
+        "state": "failed"
+      },
+      "task_id": "status-done",
+      "taskqueue": "status-q",
+      "timeout_sec": 30,
+      "updated_at": "2026-11-21 15:00:00",
+      "wait_permits": []
+    },
+    {
+      "attempts": [
+        {
+          "check_detail": "content_regex did not match: r_blocked.md",
+          "end": "2026-11-21 15:00:00",
+          "exit_code": 0,
+          "failure": {
+            "class": "success_check_failed",
+            "confidence": "high",
+            "detail": {
+              "condition": "content",
+              "detail": "content_regex did not match: r_blocked.md",
+              "exitCode": 0,
+              "reportStatus": "BLOCKED",
+              "rule": "builtin.success_check_failed"
+            },
+            "evidence": [
+              {
+                "line": 21,
+                "log": "<data>\\taskqueue\\status-blocked.1.log"
+              }
+            ],
+            "lastActivity": {
+              "activity": "output",
+              "sinceSec": 0
+            },
+            "retryAt": null,
+            "suggestedAction": "retry",
+            "summary": "Success condition not met: content_regex did not match: r_blocked.md (report status: BLOCKED)"
+          },
+          "instructions_rev": 1,
+          "last_lines_file": "<data>\\taskqueue\\status-blocked.1.tail.txt",
+          "n": 1,
+          "reason": "checkFailed",
+          "start": "2026-11-21 15:00:00"
+        }
+      ],
+      "blocked_by": null,
+      "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_blocked.md' -Value @('Status: BLOCKED', 'waiting', '<!-- hancho:report-complete -->')\"",
+      "created_at": "2026-11-21 15:00:00",
+      "cwd": "<data>",
+      "defer": {
+        "delay_sec": 60,
+        "exit_codes": [
+          75
+        ],
+        "limit": 60
+      },
+      "depends_on": [],
+      "direction_id": "dir_1",
+      "engine_switch": true,
+      "env": {},
+      "estimate_sec": 0,
+      "hidden": false,
+      "host": "",
+      "id": "status-blocked",
+      "idle": {
+        "cpu_sec": 0,
+        "first_event_sec": 0,
+        "output_sec": 0
+      },
+      "instructions": {
+        "source": ""
+      },
+      "kill_exclude": [],
+      "max_attempts": 1,
+      "memory": {
+        "budget_chars": 1500,
+        "include_agent_notes": true,
+        "inject": false,
+        "scopes": []
+      },
+      "name": "status-blocked",
+      "needs": [],
+      "notes": "",
+      "on_permission_denied": "",
+      "paused": false,
+      "permission_resume_count": 0,
+      "permission_resume_limit": 2,
+      "priority": 0,
+      "resource_wait": null,
+      "resources": {
+        "read": [],
+        "write": []
+      },
+      "resume_session": "",
+      "retry_delay_sec": 0,
+      "shutdown_delay_sec": 0,
+      "shutdown_when_done": false,
+      "state": "failed",
+      "success": {
+        "content_file": "r_blocked.md",
+        "content_regex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])",
+        "exit_code": 0,
+        "files_newer": [],
+        "output_regex": null
+      },
+      "summary": "report with Status: BLOCKED",
+      "suspend_delay_sec": 0,
+      "suspend_hibernate": false,
+      "suspend_when_done": false,
+      "task": {
+        "id": "status-done",
+        "state": "failed"
+      },
+      "task_id": "status-done",
+      "taskqueue": "status-q",
+      "timeout_sec": 30,
+      "updated_at": "2026-11-21 15:00:00",
+      "wait_permits": []
+    },
+    {
+      "attempts": [
+        {
+          "check_detail": "content_regex did not match: r_failed.md",
+          "end": "2026-11-21 15:00:00",
+          "exit_code": 0,
+          "failure": {
+            "class": "success_check_failed",
+            "confidence": "high",
+            "detail": {
+              "condition": "content",
+              "detail": "content_regex did not match: r_failed.md",
+              "exitCode": 0,
+              "reportStatus": "FAILED",
+              "rule": "builtin.success_check_failed"
+            },
+            "evidence": [
+              {
+                "line": 21,
+                "log": "<data>\\taskqueue\\status-failed.1.log"
+              }
+            ],
+            "lastActivity": {
+              "activity": "output",
+              "sinceSec": 0
+            },
+            "retryAt": null,
+            "suggestedAction": "retry",
+            "summary": "Success condition not met: content_regex did not match: r_failed.md (report status: FAILED)"
+          },
+          "instructions_rev": 1,
+          "last_lines_file": "<data>\\taskqueue\\status-failed.1.tail.txt",
+          "n": 1,
+          "reason": "checkFailed",
+          "start": "2026-11-21 15:00:00"
+        }
+      ],
+      "blocked_by": null,
+      "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_failed.md' -Value @('Status: FAILED', 'err', '<!-- hancho:report-complete -->')\"",
+      "created_at": "2026-11-21 15:00:00",
+      "cwd": "<data>",
+      "defer": {
+        "delay_sec": 60,
+        "exit_codes": [
+          75
+        ],
+        "limit": 60
+      },
+      "depends_on": [],
+      "direction_id": "dir_1",
+      "engine_switch": true,
+      "env": {},
+      "estimate_sec": 0,
+      "hidden": false,
+      "host": "",
+      "id": "status-failed",
+      "idle": {
+        "cpu_sec": 0,
+        "first_event_sec": 0,
+        "output_sec": 0
+      },
+      "instructions": {
+        "source": ""
+      },
+      "kill_exclude": [],
+      "max_attempts": 1,
+      "memory": {
+        "budget_chars": 1500,
+        "include_agent_notes": true,
+        "inject": false,
+        "scopes": []
+      },
+      "name": "status-failed",
+      "needs": [],
+      "notes": "",
+      "on_permission_denied": "",
+      "paused": false,
+      "permission_resume_count": 0,
+      "permission_resume_limit": 2,
+      "priority": 0,
+      "resource_wait": null,
+      "resources": {
+        "read": [],
+        "write": []
+      },
+      "resume_session": "",
+      "retry_delay_sec": 0,
+      "shutdown_delay_sec": 0,
+      "shutdown_when_done": false,
+      "state": "failed",
+      "success": {
+        "content_file": "r_failed.md",
+        "content_regex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])",
+        "exit_code": 0,
+        "files_newer": [],
+        "output_regex": null
+      },
+      "summary": "report with Status: FAILED",
+      "suspend_delay_sec": 0,
+      "suspend_hibernate": false,
+      "suspend_when_done": false,
+      "task": {
+        "id": "status-done",
+        "state": "failed"
+      },
+      "task_id": "status-done",
+      "taskqueue": "status-q",
+      "timeout_sec": 30,
+      "updated_at": "2026-11-21 15:00:00",
+      "wait_permits": []
+    },
+    {
+      "attempts": [
+        {
+          "check_detail": "ok",
+          "end": "2026-11-21 15:00:00",
+          "exit_code": 0,
+          "instructions_rev": 1,
+          "last_lines_file": "<data>\\taskqueue\\status-file-only.1.tail.txt",
+          "n": 1,
+          "reason": "ok",
+          "start": "2026-11-21 15:00:00"
+        }
+      ],
+      "blocked_by": null,
+      "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_only.md' -Value 'any content'\"",
+      "created_at": "2026-11-21 15:00:00",
+      "cwd": "<data>",
+      "defer": {
+        "delay_sec": 60,
+        "exit_codes": [
+          75
+        ],
+        "limit": 60
+      },
+      "depends_on": [],
+      "direction_id": "dir_1",
+      "engine_switch": true,
+      "env": {},
+      "estimate_sec": 0,
+      "hidden": false,
+      "host": "",
+      "id": "status-file-only",
+      "idle": {
+        "cpu_sec": 0,
+        "first_event_sec": 0,
+        "output_sec": 0
+      },
+      "instructions": {
+        "source": ""
+      },
+      "kill_exclude": [],
+      "max_attempts": 1,
+      "memory": {
+        "budget_chars": 1500,
+        "include_agent_notes": true,
+        "inject": false,
+        "scopes": []
+      },
+      "name": "status-file-only",
+      "needs": [],
+      "notes": "",
+      "on_permission_denied": "",
+      "paused": false,
+      "permission_resume_count": 0,
+      "permission_resume_limit": 2,
+      "priority": 0,
+      "resource_wait": null,
+      "resources": {
+        "read": [],
+        "write": []
+      },
+      "resume_session": "",
+      "retry_delay_sec": 0,
+      "shutdown_delay_sec": 0,
+      "shutdown_when_done": false,
+      "state": "succeeded",
+      "success": {
+        "content_file": "r_only.md",
+        "content_file_only": true,
+        "exit_code": 0,
+        "files_newer": [],
+        "output_regex": null
+      },
+      "summary": "report with contentFileOnly=true",
+      "suspend_delay_sec": 0,
+      "suspend_hibernate": false,
+      "suspend_when_done": false,
+      "task": {
+        "id": "status-done",
+        "state": "failed"
+      },
+      "task_id": "status-done",
+      "taskqueue": "status-q",
+      "timeout_sec": 30,
+      "updated_at": "2026-11-21 15:00:00",
+      "wait_permits": []
+    },
+    {
+      "attempts": [
+        {
+          "check_detail": "ok",
+          "end": "2026-11-21 15:00:00",
+          "exit_code": 0,
+          "instructions_rev": 1,
+          "last_lines_file": "<data>\\taskqueue\\status-done.1.tail.txt",
+          "n": 1,
+          "reason": "ok",
+          "start": "2026-11-21 15:00:00"
+        }
+      ],
+      "blocked_by": null,
+      "command": "powershell -NoProfile -Command \"Set-Content -Path 'r_done.md' -Value @('Status: DONE', 'ok', '<!-- hancho:report-complete -->')\"",
+      "created_at": "2026-11-21 15:00:00",
+      "cwd": "<data>",
+      "defer": {
+        "delay_sec": 60,
+        "exit_codes": [
+          75
+        ],
+        "limit": 60
+      },
+      "depends_on": [],
+      "direction_id": "dir_1",
+      "engine_switch": true,
+      "env": {},
+      "estimate_sec": 0,
+      "hidden": false,
+      "host": "",
+      "id": "status-done",
+      "idle": {
+        "cpu_sec": 0,
+        "first_event_sec": 0,
+        "output_sec": 0
+      },
+      "instructions": {
+        "source": ""
+      },
+      "kill_exclude": [],
+      "max_attempts": 1,
+      "memory": {
+        "budget_chars": 1500,
+        "include_agent_notes": true,
+        "inject": false,
+        "scopes": []
+      },
+      "name": "status-done",
+      "needs": [],
+      "notes": "",
+      "on_permission_denied": "",
+      "paused": false,
+      "permission_resume_count": 0,
+      "permission_resume_limit": 2,
+      "priority": 0,
+      "resource_wait": null,
+      "resources": {
+        "read": [],
+        "write": []
+      },
+      "resume_session": "",
+      "retry_delay_sec": 0,
+      "shutdown_delay_sec": 0,
+      "shutdown_when_done": false,
+      "state": "succeeded",
+      "success": {
+        "content_file": "r_done.md",
+        "content_regex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])",
+        "exit_code": 0,
+        "files_newer": [],
+        "output_regex": null
+      },
+      "summary": "report with Status: DONE",
+      "suspend_delay_sec": 0,
+      "suspend_hibernate": false,
+      "suspend_when_done": false,
+      "task": {
+        "id": "status-done",
+        "state": "failed"
+      },
+      "task_id": "status-done",
+      "taskqueue": "status-q",
+      "timeout_sec": 30,
+      "updated_at": "2026-11-21 15:00:00",
+      "wait_permits": []
+    }
+  ],
+  "more": false,
+  "next_before": "",
+  "ok": true,
+  "remaining": 0
+}

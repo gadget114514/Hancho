@@ -54,6 +54,12 @@ struct WorkerEngineDef {
     std::vector<std::string> models; // optional allowlist; empty accepts any valid model name
     std::string adapter;             // Tier 1/3 adapter name (doc/obsoleted/design-v3.md 1.5)
     WorkerEngineCapabilities capabilities;
+    // Phase 2: engine-level global concurrency, timeouts, and bounded-swarm contract.
+    int maxConcurrent = 0;           // 0 = unlimited
+    int defaultTimeoutSec = 0;       // 0 = default (1800)
+    int idleTimeoutSec = 0;          // 0 = default (600)
+    double softTimeoutRatio = 0.0;   // e.g. 0.8 for agy-swarm
+    std::string resultContract;      // e.g. "bounded-swarm-v1"
 };
 
 class WorkerEngineRegistry : public IBtEngineCatalog {

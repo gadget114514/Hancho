@@ -1,0 +1,171 @@
+{
+  "directionId": "dir_1",
+  "id": "regress-fe-partial-bt",
+  "nodeRuns": 3,
+  "ok": true,
+  "pendingEstimateSec": 0,
+  "plannedTasks": [],
+  "state": "succeeded",
+  "taskqueue": "bt-regress-fe-partial-bt",
+  "tree": {
+    "directionId": "dir_1",
+    "id": "regress-fe-partial-bt",
+    "initialVars": {},
+    "limits": {
+      "maxNodeRuns": 200,
+      "maxWallSec": 86400
+    },
+    "nodeRuns": 3,
+    "root": {
+      "allowPartial": true,
+      "body": {
+        "command": "cmd /c exit ${item.code}",
+        "id": "work",
+        "summary": "exit ${item.code} for ${item.id}",
+        "timeoutSec": 30,
+        "type": "exec"
+      },
+      "children": [
+        {
+          "command": "cmd /c exit 0",
+          "id": "batch[ok1]",
+          "status": {
+            "jobs": [
+              "regress-fe-partial-bt-batch[ok1]-1"
+            ],
+            "launchSeq": 1,
+            "queueName": "bt-regress-fe-partial-bt.f20fd0e45.0",
+            "runs": 1,
+            "state": "succeeded"
+          },
+          "summary": "exit 0 for ok1",
+          "timeoutSec": 30,
+          "type": "exec"
+        },
+        {
+          "command": "cmd /c exit 0",
+          "id": "batch[ok2]",
+          "status": {
+            "jobs": [
+              "regress-fe-partial-bt-batch[ok2]-1"
+            ],
+            "launchSeq": 1,
+            "queueName": "bt-regress-fe-partial-bt.f20fd0e45.1",
+            "runs": 1,
+            "state": "succeeded"
+          },
+          "summary": "exit 0 for ok2",
+          "timeoutSec": 30,
+          "type": "exec"
+        },
+        {
+          "command": "cmd /c exit 1",
+          "id": "batch[fail3]",
+          "status": {
+            "detail": "failed",
+            "failure": {
+              "class": "exit_nonzero",
+              "confidence": "high",
+              "detail": {
+                "exitCode": 1,
+                "expectedExitCode": 0,
+                "rule": "builtin.exit_nonzero"
+              },
+              "evidence": [
+                {
+                  "line": 21,
+                  "log": "<data>\\taskqueue\\regress-fe-partial-bt-batch_fail.1.log"
+                }
+              ],
+              "lastActivity": {
+                "activity": "output",
+                "sinceSec": 0
+              },
+              "likelyCauses": [
+                {
+                  "id": "fast_exit",
+                  "why": "exited 1 within 30 seconds"
+                }
+              ],
+              "retryAt": null,
+              "suggestedAction": "retry",
+              "summary": "Exited with code 1 (expected 0)."
+            },
+            "jobs": [
+              "regress-fe-partial-bt-batch[fail3]-1"
+            ],
+            "launchSeq": 1,
+            "queueName": "bt-regress-fe-partial-bt.f20fd0e45.2",
+            "runs": 1,
+            "state": "failed"
+          },
+          "summary": "exit 1 for fail3",
+          "timeoutSec": 30,
+          "type": "exec"
+        }
+      ],
+      "concurrency": 3,
+      "id": "batch",
+      "items": [
+        {
+          "code": "0",
+          "id": "ok1"
+        },
+        {
+          "code": "0",
+          "id": "ok2"
+        },
+        {
+          "code": "1",
+          "id": "fail3"
+        }
+      ],
+      "keyExpr": "${item.id}",
+      "minSuccessRatio": 0.6,
+      "onItemFailure": "allowPartial",
+      "status": {
+        "detail": "partial success (2/3)",
+        "foreachExpanded": true,
+        "runs": 1,
+        "state": "succeeded"
+      },
+      "type": "forEach"
+    },
+    "state": "succeeded",
+    "summary": "regression BT for parallel forEach allowPartial",
+    "taskqueue": "bt-regress-fe-partial-bt",
+    "triage": false,
+    "vars": {
+      "batch.failedCount": "1",
+      "batch.succeededCount": "2",
+      "batch.totalCount": "3",
+      "batch[fail3].engine": "",
+      "batch[fail3].failureClass": "exit_nonzero",
+      "batch[fail3].failureSummary": "Exited with code 1 (expected 0).",
+      "batch[fail3].likelyCauses": "fast_exit",
+      "batch[fail3].model": "",
+      "batch[fail3].retryAt": "",
+      "batch[fail3].suggestedAction": "retry",
+      "batch[ok1].engine": "",
+      "batch[ok1].failureClass": "",
+      "batch[ok1].failureSummary": "",
+      "batch[ok1].likelyCauses": "",
+      "batch[ok1].model": "",
+      "batch[ok1].retryAt": "",
+      "batch[ok1].suggestedAction": "",
+      "batch[ok2].engine": "",
+      "batch[ok2].failureClass": "",
+      "batch[ok2].failureSummary": "",
+      "batch[ok2].likelyCauses": "",
+      "batch[ok2].model": "",
+      "batch[ok2].retryAt": "",
+      "batch[ok2].suggestedAction": "",
+      "bt.failedClass": "exit_nonzero",
+      "bt.failedDurationSec": "0",
+      "bt.failedExitCode": "1",
+      "bt.failedLogTail": "\r\n================================================================================\r\n[Hancho] Process Exited (failed)\r\nExit Code   : 1\r\nEnd Time    : 2026-11-21 15:00:00\r\nUptime      : <t> (<t>s)\r\nDone File   : <data>\\proc_5.done\r\n================================================================================\r\n",
+      "bt.failedStep": "batch[fail3]"
+    }
+  },
+  "version": 35
+}

@@ -41,7 +41,8 @@ public:
     static bool ValidateSize(const char* field, const std::string& value, size_t maxBytes,
                              std::string& outError);
 
-    // The next automatic id: "dir_<N>" where N is one more than the largest existing number.
+    // The next automatic id: "dir_<N>" where N is strictly greater than any id ever created
+    // in this store (persisted across deletes/purges and restarts so deleted ids are never reused).
     std::string NextId() const;
 
     // Stores a new record. record["id"] must be set; fails when the id already exists.
@@ -69,6 +70,7 @@ private:
     std::wstring dir_;
     mutable std::mutex mutex_;
     std::map<std::string, nlohmann::json> records_;
+    long long maxAutoNumber_ = 0;
     int64_t version_ = 0;
 };
 

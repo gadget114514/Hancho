@@ -1233,6 +1233,586 @@ inline std::string TaskDisplayRowState(const TaskDisplayRow& row) {
     return std::string();
 }
 
+// Display state for a DirectionHeading row. Distinguishes a bt_register-registered BT
+// (non-card kind="bt", state="planned") as "standby" from an unstarted task card ("planned"
+// or "waiting" when blocked on card dependencies).
+inline std::string DirectionDisplayState(const TaskDisplayRow& row) {
+    if (row.isSuperseded || !row.supersededBy.empty()) return "continued";
+    if (!row.isCard && row.directionKind == "bt" && row.directionState == "planned") {
+        return "standby";
+    }
+    if (row.directionState == "planned" && !row.waitingFor.empty()) return "waiting";
+    return row.directionState;
+}
+
+// Human-facing UI display terminology for Hancho's work hierarchy (UI only; all internal
+// storage, CLI commands, IPC actions and MCP tools stay canonical task/direction/card/job).
+enum class UiTermSlot { Task, Direction, Card, Job };
+
+struct UiTerms {
+    std::string task = "task";
+    std::string direction = "direction";
+    std::string card = "card";
+    std::string job = "job";
+    // "hancho" = always show Hancho canonical terms (task/direction/card/job),
+    // "manual" = honor Settings dialog choices (reject LLM overrides),
+    // "llm"    = allow Supervisor LLM notifications via the `term` command/tool.
+    std::string priority = "llm";
+    // Optional explicit UI-only ID prefixes (any valid UTF-8 incl. emojis, e.g. "📋_", "epic_", "🎫-").
+    // Empty means: canonical prefix when term is default, or derived from term when customized.
+    std::string taskPrefix;
+    std::string directionPrefix;
+    std::string cardPrefix;
+    std::string jobPrefix;
+};
+
+inline bool ValidateUtf8JsonSafe(const std::string& s, std::string& outError) {
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x20 || c == 0x7F) {
+            outError = "control characters are not allowed in UI terms or prefixes";
+            return false;
+        }
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t len = 0;
+        uint32_t cp = 0;
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+        else {
+            outError = "invalid UTF-8 sequence in UI term or prefix";
+            return false;
+        }
+        if (i + len > n) {
+            outError = "truncated UTF-8 sequence in UI term or prefix";
+            return false;
+        }
+        for (size_t k = 1; k < len; ++k) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) {
+                outError = "invalid UTF-8 continuation byte in UI term or prefix";
+                return false;
+            }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) ||
+            cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            outError = "invalid Unicode codepoint in UI term or prefix";
+            return false;
+        }
+        i += len;
+    }
+    return true;
+}
+
+inline std::string TruncateUtf8Bytes(const std::string& s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return s;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[pos]);
+        size_t len = 1;
+        if ((c & 0x80) == 0) len = 1;
+        else if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        if (pos + len > maxBytes || pos + len > s.size()) break;
+        pos += len;
+    }
+    return s.substr(0, pos);
+}
+
+inline std::string NormalizeUiTermPriority(const std::string& raw) {
+    std::string s = raw;
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "hancho" || s == "manual" || s == "llm") return s;
+    return "llm";
+}
+
+inline std::string NormalizeUiTermToken(const std::string& raw, const char* defaultVal) {
+    const size_t s = raw.find_first_not_of(" \t\r\n");
+    if (s == std::string::npos) return defaultVal;
+    const size_t e = raw.find_last_not_of(" \t\r\n");
+    std::string trimmed = TruncateUtf8Bytes(raw.substr(s, e - s + 1), 48);
+    std::string lower = trimmed;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "task" || lower == "epic" || lower == "goal" || lower == "project" ||
+        lower == "direction" || lower == "workflow" || lower == "plan" || lower == "order" ||
+        lower == "card" || lower == "ticket" || lower == "issue" ||
+        lower == "job" || lower == "step" || lower == "run" || lower == "work") {
+        return lower;
+    }
+    return trimmed;
+}
+
+inline std::string NormalizeUiPrefixToken(const std::string& raw) {
+    const size_t s = raw.find_first_not_of(" \t\r\n");
+    if (s == std::string::npos) return "";
+    const size_t e = raw.find_last_not_of(" \t\r\n");
+    return TruncateUtf8Bytes(raw.substr(s, e - s + 1), 32);
+}
+
+inline std::string NormalizeCardTerm(const std::string& raw) {
+    return NormalizeUiTermToken(raw, "card");
+}
+
+inline std::string FormatUiTerm(UiTermSlot slot, const std::string& rawTerm, const std::string& lang,
+                                bool capitalized = true) {
+    const char* defVal = (slot == UiTermSlot::Task) ? "task"
+                       : (slot == UiTermSlot::Direction) ? "direction"
+                       : (slot == UiTermSlot::Card) ? "card" : "job";
+    const std::string term = NormalizeUiTermToken(rawTerm, defVal);
+    // Task presets
+    if (term == "task") {
+        if (lang == "ja") return "\xE3\x82\xBF\xE3\x82\xB9\xE3\x82\xAF"; // タスク
+        if (lang == "es") return capitalized ? "Tarea" : "tarea";
+        return capitalized ? "Task" : "task";
+    }
+    if (term == "epic") {
+        if (lang == "ja") return "\xE3\x82\xA8\xE3\x83\x94\xE3\x83\x83\xE3\x82\xAF"; // エピック
+        if (lang == "es") return capitalized ? "\xC3\x89pica" : "\xC3\xA9pica"; // Épica / épica
+        return capitalized ? "Epic" : "epic";
+    }
+    if (term == "goal") {
+        if (lang == "ja") return "\xE3\x82\xB4\xE3\x83\xBC\xE3\x83\xAB"; // ゴール
+        if (lang == "es") return capitalized ? "Objetivo" : "objetivo";
+        return capitalized ? "Goal" : "goal";
+    }
+    if (term == "project") {
+        if (lang == "ja") return "\xE3\x83\x97\xE3\x83\xAD\xE3\x82\xB8\xE3\x82\xA7\xE3\x82\xAF\xE3\x83\x88"; // プロジェクト
+        if (lang == "es") return capitalized ? "Proyecto" : "proyecto";
+        return capitalized ? "Project" : "project";
+    }
+    // Direction presets
+    if (term == "direction") {
+        if (lang == "ja") return "\xE6\x8C\x87\xE7\xA4\xBA"; // 指示
+        if (lang == "es") return capitalized ? "Direcci\xC3\xB3n" : "direcci\xC3\xB3n"; // Dirección
+        return capitalized ? "Direction" : "direction";
+    }
+    if (term == "workflow") {
+        if (lang == "ja") return "\xE3\x83\xAF\xE3\x83\xBC\xE3\x82\xAF\xE3\x83\x95\xE3\x83\xAD\xE3\x83\xBC"; // ワークフロー
+        if (lang == "es") return capitalized ? "Flujo" : "flujo";
+        return capitalized ? "Workflow" : "workflow";
+    }
+    if (term == "plan") {
+        if (lang == "ja") return "\xE3\x83\x97\xE3\x83\xA9\xE3\x83\xB3"; // プラン
+        return capitalized ? "Plan" : "plan";
+    }
+    if (term == "order") {
+        if (lang == "ja") return "\xE3\x82\xAA\xE3\x83\xBC\xE3\x83\x80\xE3\x83\xBC"; // オーダー
+        if (lang == "es") return capitalized ? "Orden" : "orden";
+        return capitalized ? "Order" : "order";
+    }
+    // Card presets
+    if (term == "card") {
+        if (lang == "ja") return "\xE3\x82\xAB\xE3\x83\xBC\xE3\x83\x89"; // カード
+        if (lang == "es") return capitalized ? "Tarjeta" : "tarjeta";
+        return capitalized ? "Card" : "card";
+    }
+    if (term == "ticket") {
+        if (lang == "ja") return "\xE3\x83\x81\xE3\x82\xB1\xE3\x83\x83\xE3\x83\x88"; // チケット
+        return capitalized ? "Ticket" : "ticket";
+    }
+    if (term == "issue") {
+        if (lang == "ja") return "\xE3\x82\xA4\xE3\x82\xB7\xE3\x83\xA5\xE3\x83\xBC"; // イシュー
+        if (lang == "es") return capitalized ? "Incidencia" : "incidencia";
+        return capitalized ? "Issue" : "issue";
+    }
+    // Job presets
+    if (term == "job") {
+        if (lang == "ja") return "\xE3\x82\xB8\xE3\x83\xA7\xE3\x83\x96"; // ジョブ
+        if (lang == "es") return capitalized ? "Trabajo" : "trabajo";
+        return capitalized ? "Job" : "job";
+    }
+    if (term == "step") {
+        if (lang == "ja") return "\xE3\x82\xB9\xE3\x83\x86\xE3\x83\x83\xE3\x83\x97"; // ステップ
+        if (lang == "es") return capitalized ? "Paso" : "paso";
+        return capitalized ? "Step" : "step";
+    }
+    if (term == "run") {
+        if (lang == "ja") return "\xE5\xAE\x9F\xE8\xA1\x8C"; // 実行
+        if (lang == "es") return capitalized ? "Ejecuci\xC3\xB3n" : "ejecuci\xC3\xB3n"; // Ejecución
+        return capitalized ? "Run" : "run";
+    }
+    if (term == "work") {
+        if (lang == "ja") return "\xE4\xBD\x9C\xE6\xA5\xAD"; // 作業
+        if (lang == "es") return capitalized ? "Labor" : "labor";
+        return capitalized ? "Work" : "work";
+    }
+    return term;
+}
+
+inline std::string FormatCardTerm(const std::string& rawTerm, const std::string& lang,
+                                  bool capitalized = true) {
+    return FormatUiTerm(UiTermSlot::Card, rawTerm, lang, capitalized);
+}
+
+// Validates that UI terms have no contradictory assignments:
+// 1. None of Hancho's reserved words (task, direction, card, job and their ja/es equivalents)
+//    may override a different slot (e.g. using "task" for "job", or "card" for "direction").
+// 2. No two slots may resolve to the same display term.
+inline bool ValidateUiTerms(const UiTerms& in, UiTerms& outNormalized, std::string& outError) {
+    outError.clear();
+    UiTerms norm;
+    norm.task = NormalizeUiTermToken(in.task, "task");
+    norm.direction = NormalizeUiTermToken(in.direction, "direction");
+    norm.card = NormalizeUiTermToken(in.card, "card");
+    norm.job = NormalizeUiTermToken(in.job, "job");
+    norm.taskPrefix = NormalizeUiPrefixToken(in.taskPrefix);
+    norm.directionPrefix = NormalizeUiPrefixToken(in.directionPrefix);
+    norm.cardPrefix = NormalizeUiPrefixToken(in.cardPrefix);
+    norm.jobPrefix = NormalizeUiPrefixToken(in.jobPrefix);
+    norm.priority = NormalizeUiTermPriority(in.priority);
+
+    for (const std::string* s : {&norm.task, &norm.direction, &norm.card, &norm.job,
+                                 &norm.taskPrefix, &norm.directionPrefix, &norm.cardPrefix, &norm.jobPrefix}) {
+        if (!ValidateUtf8JsonSafe(*s, outError)) return false;
+    }
+
+    auto lowerStr = [](const std::string& s) {
+        std::string r = s;
+        for (char& c : r) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return r;
+    };
+    auto reservedOwner = [&](const std::string& val) -> std::string {
+        const std::string low = lowerStr(val);
+        // The 4 replaceable slots (only valid on their own slot):
+        if (low == "task" || val == "\xE3\x82\xBF\xE3\x82\xB9\xE3\x82\xAF" || low == "tarea") return "task";
+        if (low == "direction" || val == "\xE6\x8C\x87\xE7\xA4\xBA" ||
+            low == "direcci\xC3\xB3n" || low == "direccion") return "direction";
+        if (low == "card" || val == "\xE3\x82\xAB\xE3\x83\xBC\xE3\x83\x89" || low == "tarjeta") return "card";
+        if (low == "job" || val == "\xE3\x82\xB8\xE3\x83\xA7\xE3\x83\x96" || low == "trabajo") return "job";
+        // Other Hancho domain terms (doc/terminology.md) — forbidden on all 4 slots:
+        if (low == "attempt" || val == "\xE8\xA9\xA6\xE8\xA1\x8C" || low == "intento") return "attempt";
+        if (low == "process" || val == "\xE3\x83\x97\xE3\x83\xAD\xE3\x82\xBB\xE3\x82\xB9" || low == "proceso") return "process";
+        if (low == "lineage" || val == "\xE7\xB3\xBB\xE8\xAD\x9C" || low == "linaje") return "lineage";
+        if (low == "queue" || low == "taskqueue" || val == "\xE3\x82\xAD\xE3\x83\xA5\xE3\x83\xBC" || low == "cola") return "queue";
+        if (low == "bt" || low == "behaviortree" || low == "behavior tree" ||
+            val == "\xE3\x83\x93\xE3\x83\x98\xE3\x82\xA4\xE3\x83\x93\xE3\x82\xA2\xE3\x83\x84\xE3\x83\xAA\xE3\x83\xBC") return "bt";
+        if (low == "routine" || val == "\xE3\x83\xAB\xE3\x83\xBC\xE3\x83\x81\xE3\x83\xB3" || low == "rutina") return "routine";
+        if (low == "triage" || val == "\xE3\x83\x88\xE3\x83\xAA\xE3\x82\xA2\xE3\x83\xBC\xE3\x82\xB8" || low == "triaje") return "triage";
+        if (low == "memory" || val == "\xE3\x83\xA1\xE3\x83\xA2\xE3\x83\xAA" || low == "memoria") return "memory";
+        if (low == "permit" || val == "\xE8\xA8\xB1\xE5\x8F\xAF" || low == "permiso") return "permit";
+        if (low == "exec") return "exec";
+        if (low == "agent" || val == "\xE3\x82\xA8\xE3\x83\xBC\xE3\x82\xB8\xE3\x82\xA7\xE3\x83\xB3\xE3\x83\x88" || low == "agente") return "agent";
+        if (low == "worker" || val == "\xE3\x83\xAF\xE3\x83\xBC\xE3\x82\xAB\xE3\x83\xBC" || low == "trabajador") return "worker";
+        if (low == "supervisor" || val == "\xE3\x82\xB9\xE3\x83\xBC\xE3\x83\x91\xE3\x83\xBC\xE3\x83\x90\xE3\x82\xA4\xE3\x82\xB6\xE3\x83\xBC") return "supervisor";
+        if (low == "engine" || val == "\xE3\x82\xA8\xE3\x83\xB3\xE3\x82\xB8\xE3\x83\xB3" || low == "motor") return "engine";
+        if (low == "model" || val == "\xE3\x83\xA2\xE3\x83\x87\xE3\x83\xAB" || low == "modelo") return "model";
+        if (low == "peer" || val == "\xE3\x83\x94\xE3\x82\xA2" || low == "par") return "peer";
+        if (low == "host" || val == "\xE3\x83\x9B\xE3\x82\xB9\xE3\x83\x88") return "host";
+        return "";
+    };
+
+    const std::pair<const char*, std::string> entries[4] = {
+        {"task", norm.task},
+        {"direction", norm.direction},
+        {"card", norm.card},
+        {"job", norm.job},
+    };
+    for (const auto& [slotName, val] : entries) {
+        const std::string owner = reservedOwner(val);
+        if (!owner.empty() && owner != slotName) {
+            outError = "contradictory UI term: '" + val + "' is reserved for Hancho's '" + owner +
+                       "' and cannot be used for '" + slotName + "'";
+            return false;
+        }
+    }
+
+    const UiTermSlot slots[4] = {UiTermSlot::Task, UiTermSlot::Direction, UiTermSlot::Card, UiTermSlot::Job};
+    for (int i = 0; i < 4; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+            const std::string aLow = lowerStr(entries[i].second);
+            const std::string bLow = lowerStr(entries[j].second);
+            const std::string aJa = FormatUiTerm(slots[i], entries[i].second, "ja", false);
+            const std::string bJa = FormatUiTerm(slots[j], entries[j].second, "ja", false);
+            const std::string aEn = lowerStr(FormatUiTerm(slots[i], entries[i].second, "en", false));
+            const std::string bEn = lowerStr(FormatUiTerm(slots[j], entries[j].second, "en", false));
+            if (aLow == bLow || aJa == bJa || aEn == bEn) {
+                outError = "contradictory UI terms: '" + std::string(entries[i].first) + "' and '" +
+                           std::string(entries[j].first) + "' cannot both use '" + entries[i].second + "'";
+                return false;
+            }
+        }
+    }
+    outNormalized = std::move(norm);
+    return true;
+}
+
+inline UiTerms EffectiveUiTerms(const UiTerms& stored, const UiTerms& llmTerms) {
+    const std::string prio = NormalizeUiTermPriority(stored.priority);
+    if (prio == "hancho") {
+        UiTerms def;
+        def.priority = "hancho";
+        return def;
+    }
+    if (prio == "llm") {
+        UiTerms normLlm;
+        std::string err;
+        if (ValidateUiTerms(llmTerms, normLlm, err)) {
+            normLlm.priority = "llm";
+            return normLlm;
+        }
+    }
+    UiTerms norm;
+    std::string err;
+    if (!ValidateUiTerms(stored, norm, err)) {
+        return UiTerms{};
+    }
+    return norm;
+}
+
+inline UiTerms EffectiveUiTerms(const UiTerms& stored) {
+    return EffectiveUiTerms(stored, stored);
+}
+
+inline UiTerms ParseUiTermsFromConfigJson(const nlohmann::json& cfg) {
+    UiTerms t;
+    if (!cfg.is_object()) return t;
+    if (cfg.contains("ui_term_priority") && cfg["ui_term_priority"].is_string()) {
+        t.priority = NormalizeUiTermPriority(cfg["ui_term_priority"].get<std::string>());
+    }
+    if (cfg.contains("card_term") && cfg["card_term"].is_string()) {
+        t.card = cfg["card_term"].get<std::string>();
+    }
+    if (cfg.contains("ui_terms") && cfg["ui_terms"].is_object()) {
+        const auto& u = cfg["ui_terms"];
+        if (u.contains("task") && u["task"].is_string()) t.task = u["task"].get<std::string>();
+        if (u.contains("direction") && u["direction"].is_string()) t.direction = u["direction"].get<std::string>();
+        if (u.contains("card") && u["card"].is_string()) t.card = u["card"].get<std::string>();
+        if (u.contains("job") && u["job"].is_string()) t.job = u["job"].get<std::string>();
+        if (u.contains("task_prefix") && u["task_prefix"].is_string()) t.taskPrefix = u["task_prefix"].get<std::string>();
+        if (u.contains("direction_prefix") && u["direction_prefix"].is_string()) t.directionPrefix = u["direction_prefix"].get<std::string>();
+        if (u.contains("card_prefix") && u["card_prefix"].is_string()) t.cardPrefix = u["card_prefix"].get<std::string>();
+        if (u.contains("job_prefix") && u["job_prefix"].is_string()) t.jobPrefix = u["job_prefix"].get<std::string>();
+    }
+    UiTerms norm;
+    std::string err;
+    return ValidateUiTerms(t, norm, err) ? norm : UiTerms{};
+}
+
+inline UiTerms ParseLlmUiTermsFromConfigJson(const nlohmann::json& cfg) {
+    UiTerms t;
+    if (!cfg.is_object()) return t;
+    if (cfg.contains("llm_ui_terms") && cfg["llm_ui_terms"].is_object()) {
+        const auto& u = cfg["llm_ui_terms"];
+        if (u.contains("task") && u["task"].is_string()) t.task = u["task"].get<std::string>();
+        if (u.contains("direction") && u["direction"].is_string()) t.direction = u["direction"].get<std::string>();
+        if (u.contains("card") && u["card"].is_string()) t.card = u["card"].get<std::string>();
+        if (u.contains("job") && u["job"].is_string()) t.job = u["job"].get<std::string>();
+        if (u.contains("task_prefix") && u["task_prefix"].is_string()) t.taskPrefix = u["task_prefix"].get<std::string>();
+        if (u.contains("direction_prefix") && u["direction_prefix"].is_string()) t.directionPrefix = u["direction_prefix"].get<std::string>();
+        if (u.contains("card_prefix") && u["card_prefix"].is_string()) t.cardPrefix = u["card_prefix"].get<std::string>();
+        if (u.contains("job_prefix") && u["job_prefix"].is_string()) t.jobPrefix = u["job_prefix"].get<std::string>();
+    } else {
+        // Fallback before any explicit llm_ui_terms is recorded: inherit manual ui_terms.
+        t = ParseUiTermsFromConfigJson(cfg);
+    }
+    UiTerms norm;
+    std::string err;
+    return ValidateUiTerms(t, norm, err) ? norm : UiTerms{};
+}
+
+// Display-only ID formatter: rewrites Hancho's automatic canonical prefixes
+// (task_, dir_, direction:, card-, cards-, card_, job:, job_, job-) to match
+// the active UI technical terms or explicit UTF-8/emoji prefixes without
+// changing any stored or API ID.
+inline std::string FormatUiId(const std::string& rawId, const UiTerms& terms) {
+    if (rawId.empty()) return rawId;
+    const std::string taskTok = NormalizeUiTermToken(terms.task, "task");
+    const std::string dirTok = NormalizeUiTermToken(terms.direction, "direction");
+    const std::string cardTok = NormalizeUiTermToken(terms.card, "card");
+    const std::string jobTok = NormalizeUiTermToken(terms.job, "job");
+    const std::string taskPref = NormalizeUiPrefixToken(terms.taskPrefix);
+    const std::string dirPref = NormalizeUiPrefixToken(terms.directionPrefix);
+    const std::string cardPref = NormalizeUiPrefixToken(terms.cardPrefix);
+    const std::string jobPref = NormalizeUiPrefixToken(terms.jobPrefix);
+
+    const bool hasCustomTask = !taskPref.empty() || taskTok != "task";
+    const bool hasCustomDir = !dirPref.empty() || dirTok != "direction";
+    const bool hasCustomCard = !cardPref.empty() || cardTok != "card";
+    const bool hasCustomJob = !jobPref.empty() || jobTok != "job";
+    if (!hasCustomTask && !hasCustomDir && !hasCustomCard && !hasCustomJob) {
+        return rawId;
+    }
+
+    auto isAsciiAlpha = [](const std::string& s) {
+        if (s.empty()) return false;
+        for (unsigned char c : s) {
+            if (!std::isalpha(c)) return false;
+        }
+        return true;
+    };
+    const std::string effTaskPref = !taskPref.empty() ? taskPref : (taskTok + "_");
+    const std::string effDirPref = !dirPref.empty() ? dirPref : (dirTok + "_");
+    const std::string effDirColon = !dirPref.empty() ? dirPref : (dirTok + ":");
+    const std::string effCardDash = !cardPref.empty() ? cardPref : (cardTok + "-");
+    const std::string effCardsDash = !cardPref.empty() ? cardPref
+                                   : (isAsciiAlpha(cardTok) ? (cardTok + "s-") : (cardTok + "-"));
+    const std::string effCardUnder = !cardPref.empty() ? cardPref : (cardTok + "_");
+    const std::string effJobUnder = !jobPref.empty() ? jobPref : (jobTok + "_");
+    const std::string effJobDash = !jobPref.empty() ? jobPref : (jobTok + "-");
+    const std::string effJobColon = !jobPref.empty() ? jobPref : (jobTok + ":");
+
+    std::string cur = rawId;
+    std::string prefixOut;
+    if (cur.rfind("direction:", 0) == 0) {
+        cur = cur.substr(10);
+        if (hasCustomDir) {
+            if (cur.rfind("dir_", 0) == 0) {
+                // Avoid redundant "🧭_🧭_1" when an explicit direction prefix is set.
+                prefixOut = effDirPref;
+                cur = cur.substr(4);
+            } else {
+                prefixOut = effDirColon;
+            }
+        } else {
+            prefixOut = "direction:";
+        }
+    } else if (cur.rfind("job:", 0) == 0) {
+        prefixOut = hasCustomJob ? effJobColon : "job:";
+        cur = cur.substr(4);
+    } else if (cur.rfind("task:", 0) == 0) {
+        prefixOut = hasCustomTask ? (!taskPref.empty() ? taskPref : (taskTok + ":")) : "task:";
+        cur = cur.substr(5);
+    } else if (cur.rfind("card:", 0) == 0) {
+        prefixOut = hasCustomCard ? (!cardPref.empty() ? cardPref : (cardTok + ":")) : "card:";
+        cur = cur.substr(5);
+    }
+
+    if (hasCustomTask && cur.rfind("task_", 0) == 0) {
+        cur = effTaskPref + cur.substr(5);
+    } else if (hasCustomDir && cur.rfind("dir_", 0) == 0) {
+        cur = effDirPref + cur.substr(4);
+    } else if (hasCustomCard && cur.rfind("cards-", 0) == 0) {
+        cur = effCardsDash + cur.substr(6);
+    } else if (hasCustomCard && cur.rfind("card-", 0) == 0) {
+        cur = effCardDash + cur.substr(5);
+    } else if (hasCustomCard && cur.rfind("card_", 0) == 0) {
+        cur = effCardUnder + cur.substr(5);
+    } else if (hasCustomJob && cur.rfind("job_", 0) == 0) {
+        cur = effJobUnder + cur.substr(4);
+    } else if (hasCustomJob && cur.rfind("job-", 0) == 0) {
+        cur = effJobDash + cur.substr(4);
+    }
+
+    if (hasCustomTask) {
+        const std::string needle = "-task_";
+        const std::string repl = "-" + effTaskPref;
+        size_t pos = 0;
+        while ((pos = cur.find(needle, pos)) != std::string::npos) {
+            cur.replace(pos, needle.size(), repl);
+            pos += repl.size();
+        }
+    }
+    return prefixOut + cur;
+}
+
+// Authoritative (stored) ASCII ID prefixes for newly created work records.
+// Unlike UiTerms (display-only, UTF-8 / emoji allowed), these prefixes become
+// actual stored IDs, file names, CLI/MCP arguments, and CreateProcessW env vars,
+// so they are strictly restricted to safe ASCII identifiers ending in '_' or '-'.
+struct IdPrefixes {
+    std::string task = "task_";
+    std::string direction = "dir_";
+    std::string card = "card-";
+    std::string job = "job_";
+};
+
+inline bool ValidateSingleIdPrefix(const char* slotName, const std::string& raw, const char* defaultVal,
+                                   std::string& outClean, std::string& outError) {
+    outError.clear();
+    const size_t s = raw.find_first_not_of(" \t\r\n");
+    if (s == std::string::npos) {
+        outClean = defaultVal;
+        return true;
+    }
+    const size_t e = raw.find_last_not_of(" \t\r\n");
+    const std::string t = raw.substr(s, e - s + 1);
+    if (t.size() < 2 || t.size() > 16) {
+        outError = std::string(slotName) + " ID prefix must be 2..16 ASCII characters ending with '_' or '-'";
+        return false;
+    }
+    const unsigned char first = static_cast<unsigned char>(t.front());
+    if (!std::isalpha(first)) {
+        outError = std::string(slotName) + " ID prefix must start with an ASCII letter (A-Z, a-z)";
+        return false;
+    }
+    const char last = t.back();
+    if (last != '_' && last != '-') {
+        outError = std::string(slotName) + " ID prefix must end with '_' or '-'";
+        return false;
+    }
+    for (unsigned char c : t) {
+        if (!(std::isalnum(c) || c == '_' || c == '-')) {
+            outError = std::string(slotName) + " ID prefix may contain only ASCII letters, digits, '_' and '-'";
+            return false;
+        }
+    }
+    std::string low = t;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    static const char* const kReservedSys[] = {
+        "proc_", "proc-", "triage-", "triage_", "rr_", "nt_", "kn_", "pd-", "pd_",
+        "bt-", "bt_", "more_", "more-", "loadmore_", "loadmore-"
+    };
+    for (const char* r : kReservedSys) {
+        if (low == r) {
+            outError = std::string(slotName) + " ID prefix '" + t + "' is reserved for Hancho internal IDs";
+            return false;
+        }
+    }
+    outClean = t;
+    return true;
+}
+
+inline bool ValidateIdPrefixes(const IdPrefixes& in, IdPrefixes& outNormalized, std::string& outError) {
+    outError.clear();
+    IdPrefixes norm;
+    if (!ValidateSingleIdPrefix("task", in.task, "task_", norm.task, outError)) return false;
+    if (!ValidateSingleIdPrefix("direction", in.direction, "dir_", norm.direction, outError)) return false;
+    if (!ValidateSingleIdPrefix("card", in.card, "card-", norm.card, outError)) return false;
+    if (!ValidateSingleIdPrefix("job", in.job, "job_", norm.job, outError)) return false;
+
+    auto lowerStr = [](const std::string& s) {
+        std::string r = s;
+        for (char& c : r) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return r;
+    };
+    const std::pair<const char*, std::string> items[4] = {
+        {"task", norm.task}, {"direction", norm.direction}, {"card", norm.card}, {"job", norm.job}
+    };
+    for (int i = 0; i < 4; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+            if (lowerStr(items[i].second) == lowerStr(items[j].second)) {
+                outError = std::string("duplicate ID prefix: '") + items[i].first + "' and '" +
+                           items[j].first + "' cannot both use '" + items[i].second + "'";
+                return false;
+            }
+        }
+    }
+    outNormalized = std::move(norm);
+    return true;
+}
+
+inline IdPrefixes ParseIdPrefixesFromConfigJson(const nlohmann::json& cfg) {
+    IdPrefixes p;
+    if (!cfg.is_object()) return p;
+    if (cfg.contains("id_prefixes") && cfg["id_prefixes"].is_object()) {
+        const auto& u = cfg["id_prefixes"];
+        if (u.contains("task") && u["task"].is_string()) p.task = u["task"].get<std::string>();
+        if (u.contains("direction") && u["direction"].is_string()) p.direction = u["direction"].get<std::string>();
+        if (u.contains("card") && u["card"].is_string()) p.card = u["card"].get<std::string>();
+        if (u.contains("job") && u["job"].is_string()) p.job = u["job"].get<std::string>();
+    }
+    IdPrefixes norm;
+    std::string err;
+    return ValidateIdPrefixes(p, norm, err) ? norm : IdPrefixes{};
+}
+
 inline std::string TaskDisplayRowQueryText(const TaskDisplayRow& row) {
     std::string out;
     auto add = [&](const std::string& value) {

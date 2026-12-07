@@ -48,22 +48,28 @@ UI の表示名は `指示`。大きな依頼を 1 本の BT に詰めず、カ�
 
 ```powershell
 hancho-cli.exe direction add --task <taskId> --number 102-3 --title "Add card list" --body-file card.md --after 102-2
+hancho-cli.exe direction create --title "Batch build" --task <taskId>  # jobs/card 指示を作成
 hancho-cli.exe direction list --task <taskId>
 hancho-cli.exe direction show 102-3 --task <taskId>              # dir_<id> も指定できる
+hancho-cli.exe direction update dir_12 --title "New title" --triage false  # 任意の指示を更新
 hancho-cli.exe direction edit 102-3 --task <taskId> --body-file card_v2.md   # planned の間だけ
 hancho-cli.exe direction run --ready --task <taskId>             # 依存を満たしたカードを流す（既定 --max 1）
 hancho-cli.exe direction run 102-3 --task <taskId>               # 指定したカードだけ流す
 hancho-cli.exe direction redo 102-3 --task <taskId> --reason "Fix test" --run
 hancho-cli.exe direction move dir_12 --to <taskId>               # 指示とそのジョブを別の open タスクへ移す
+hancho-cli.exe direction delete dir_12                           # 実行中でない任意の指示を単体削除
 hancho-cli.exe direction remove 102-3 --task <taskId>            # planned の間だけ
+hancho-cli.exe term set --task epic --direction workflow --card ticket --job step   # UI のテクニカルタームを設定（hancho-cli.exe term で現在値）
 ```
 
 - カードは `card` テンプレート（`hancho-cli.exe bt template card --json`）で BT（agent → build → test → 失敗なら fix ループ）に展開される。`build` / `test` / `engines` は `--params` またはタスクの `--card-defaults` から補われる。
 - `direction move` は指示（id またはカード番号）とそのジョブをすべて指定タスクへ移す。実行中のジョブも一緒に移り、BT の状態ファイルの `taskId` が更新され、両タスクに `direction_moved` ログが残る。暗黙の `job:<id>` 指示は移動できない。
 - `hancho-cli.exe taskqueue move <jobId> --to <taskId>`（MCP は `taskqueue_move`、`id` と `task` を指定）は、`--task` なしで投入したジョブや別タスクに属するジョブを open なタスクへ移す。ジョブの状態・キュー・依存・系譜・試行履歴は変わらず、タスクの所属だけが変わる。BT 管理のジョブは拒否されるので、その場合は `direction move` を使う。移動先タスクには `job_moved` ログが残り、同じタスクへの移動は何もしない。
-- MCP は `direction_add` / `direction_show` / `direction_list` / `direction_edit` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate`（および `direction_close` / `direction_reopen` / `direction_purge`）。`card_*` ツールはない。
+- MCP は `direction_create` / `direction_add` / `direction_show` / `direction_list` / `direction_update` / `direction_edit` / `direction_delete` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate`（および `direction_close` / `direction_reopen` / `direction_purge`）、UI 用語は独立ツール `term`。`card_*` / `ticket_*` / `issue_*` ツールはない。
+- **呼称の正規化と ID 照合（Supervisor LLM の役割）**: Hancho の API / CLI / MCP は常に正規の **`task` / `direction` / `card` / `job`** と正規 ID（`task_<N>`, `dir_<N>`, `card-<taskId>-<num>`, `<jobId>`）のみを受け付ける（`ticket` や `issue` を API の `kind` 等に渡したり、UI 表示用接頭語のまま ID を渡すとエラー）。ユーザーが UI 表示名や接頭語（絵文字含む。例: 「タスク15を削除」「`📋_15` を削除」「エピック15を閉じて」「`🎫-📋_15-001` を再実行」）で指示した場合は、まず **`term`**（引数なし）や **`task_list` / `direction_list`** で現在の表示名・接頭語と正規 ID の対応を照合し、**特に削除・クローズなど破壊的操作の前は番号の推測だけで実行せず、必ず `task_show` / `direction_show` で正規 ID（`task_15` 等）とタイトルを確認してから実行すること**。必要なら **`term`** ツール（CLI: `hancho-cli.exe term set ...`）で UI 表示名や ID 接頭語（`task_prefix` / `direction_prefix` / `card_prefix` / `job_prefix`）を通知する。予約語（`task` / `direction` / `card` / `job` / `process` / `routine` / `triage` / `agent` 等）の別枠上書きや重複は拒否され、LLM からの通知は `llm_ui_terms` に保存されて設定ダイアログ（用語タブ）の `優先` に従って UI に反映される。
 - Markdown からの一括取り込み・書き出し: `direction import --task <taskId> --file doc/xxx-cards.md [--dry-run]`、`direction export --task <taskId> [--file <md>] [--lang <en|ja|es>]`。`--dry-run` は書き込まずに確認だけする。
 - `direction translate --task <taskId> [--translate-cards <all|title|off>]` で、タスクのカードの英語以外のタイトル・本文を英語に訳す。`direction import` も同じ `--translate-cards` を取る。
+- **Supervisor が自ら実装する場合の記録用カード**: Supervisor LLM 自身が直接コード編集や検証を行う場合でも、作業単位ごとに `direction add --after <prev>` で記録用の `direction` カードを作成し、完了時に `direction close <dirId> --result succeeded --reason "..."` と `task note` で判断と結果を記録する。
 
 ### 翻訳（保存は英語、表示は好みの言語）
 

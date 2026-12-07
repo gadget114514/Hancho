@@ -1,0 +1,257 @@
+{
+  "directionId": "dir_1",
+  "id": "regress-bt-status-judge",
+  "nodeRuns": 5,
+  "ok": true,
+  "pendingEstimateSec": 0,
+  "plannedTasks": [],
+  "state": "succeeded",
+  "taskqueue": "bt-regress-bt-status-judge",
+  "tree": {
+    "directionId": "dir_1",
+    "id": "regress-bt-status-judge",
+    "initialVars": {},
+    "limits": {
+      "maxNodeRuns": 200,
+      "maxWallSec": 86400
+    },
+    "nodeRuns": 5,
+    "root": {
+      "children": [
+        {
+          "child": {
+            "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_blocked.md' -Value @('Status: BLOCKED', '<!-- hancho:report-complete -->')\"",
+            "id": "step_blocked",
+            "status": {
+              "detail": "content_regex did not match: bt_blocked.md",
+              "failure": {
+                "class": "success_check_failed",
+                "confidence": "high",
+                "detail": {
+                  "condition": "content",
+                  "detail": "content_regex did not match: bt_blocked.md",
+                  "exitCode": 0,
+                  "reportStatus": "BLOCKED",
+                  "rule": "builtin.success_check_failed"
+                },
+                "evidence": [
+                  {
+                    "line": 21,
+                    "log": "<data>\\taskqueue\\regress-bt-status-judge-step_blo.1.log"
+                  }
+                ],
+                "lastActivity": {
+                  "activity": "output",
+                  "sinceSec": 0
+                },
+                "retryAt": null,
+                "suggestedAction": "retry",
+                "summary": "Success condition not met: content_regex did not match: bt_blocked.md (report status: BLOCKED)"
+              },
+              "jobs": [
+                "regress-bt-status-judge-step_blocked-1"
+              ],
+              "launchSeq": 1,
+              "runs": 1,
+              "state": "failed"
+            },
+            "success": {
+              "contentFile": "bt_blocked.md",
+              "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])",
+              "exitCode": 0
+            },
+            "summary": "write Status: BLOCKED",
+            "timeoutSec": 30,
+            "type": "exec"
+          },
+          "handlers": [
+            {
+              "class": "success_check_failed",
+              "do": {
+                "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_done.md' -Value @('Status: DONE', '<!-- hancho:report-complete -->')\"",
+                "id": "recover_done",
+                "status": {
+                  "jobs": [
+                    "regress-bt-status-judge-recover_done-1"
+                  ],
+                  "launchSeq": 1,
+                  "runs": 1,
+                  "state": "succeeded"
+                },
+                "success": {
+                  "contentFile": "bt_done.md",
+                  "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])",
+                  "exitCode": 0
+                },
+                "summary": "recover with Status: DONE",
+                "timeoutSec": 30,
+                "type": "exec"
+              }
+            }
+          ],
+          "id": "catch_blocked",
+          "status": {
+            "catchHandler": "handler[0] class=success_check_failed",
+            "catchHandlerIndex": 0,
+            "catchPhase": 1,
+            "catchRetries": 0,
+            "detail": "handler[0] class=success_check_failed",
+            "runs": 1,
+            "state": "succeeded"
+          },
+          "type": "catch"
+        },
+        {
+          "child": {
+            "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_partly.md' -Value @('Status: DONE (partly: wip)', '<!-- hancho:report-complete -->')\"",
+            "id": "step_partly",
+            "status": {
+              "detail": "content_regex did not match: bt_partly.md",
+              "failure": {
+                "class": "success_check_failed",
+                "confidence": "high",
+                "detail": {
+                  "condition": "content",
+                  "detail": "content_regex did not match: bt_partly.md",
+                  "exitCode": 0,
+                  "reportStatus": "DONE (partly: wip)",
+                  "rule": "builtin.success_check_failed"
+                },
+                "evidence": [
+                  {
+                    "line": 21,
+                    "log": "<data>\\taskqueue\\regress-bt-status-judge-step_par.1.log"
+                  }
+                ],
+                "lastActivity": {
+                  "activity": "output",
+                  "sinceSec": 0
+                },
+                "retryAt": null,
+                "suggestedAction": "retry",
+                "summary": "Success condition not met: content_regex did not match: bt_partly.md (report status: DONE (partly: wip))"
+              },
+              "jobs": [
+                "regress-bt-status-judge-step_partly-1"
+              ],
+              "launchSeq": 1,
+              "runs": 1,
+              "state": "failed"
+            },
+            "success": {
+              "contentFile": "bt_partly.md",
+              "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])",
+              "exitCode": 0
+            },
+            "summary": "write Status: DONE (partly: wip)",
+            "timeoutSec": 30,
+            "type": "exec"
+          },
+          "handlers": [
+            {
+              "class": "success_check_failed",
+              "do": {
+                "command": "cmd /c echo handled-partly",
+                "id": "partly_handled",
+                "status": {
+                  "jobs": [
+                    "regress-bt-status-judge-partly_handled-1"
+                  ],
+                  "launchSeq": 1,
+                  "runs": 1,
+                  "state": "succeeded"
+                },
+                "summary": "handled partly",
+                "timeoutSec": 30,
+                "type": "exec"
+              }
+            }
+          ],
+          "id": "catch_partly",
+          "status": {
+            "catchHandler": "handler[0] class=success_check_failed",
+            "catchHandlerIndex": 0,
+            "catchPhase": 1,
+            "catchRetries": 0,
+            "detail": "handler[0] class=success_check_failed",
+            "runs": 1,
+            "state": "succeeded"
+          },
+          "type": "catch"
+        },
+        {
+          "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_only.md' -Value 'ok'\"",
+          "id": "step_file_only",
+          "status": {
+            "jobs": [
+              "regress-bt-status-judge-step_file_only-1"
+            ],
+            "launchSeq": 1,
+            "runs": 1,
+            "state": "succeeded"
+          },
+          "success": {
+            "contentFile": "bt_only.md",
+            "contentFileOnly": true,
+            "exitCode": 0
+          },
+          "summary": "contentFileOnly=true",
+          "timeoutSec": 30,
+          "type": "exec"
+        }
+      ],
+      "id": "seq",
+      "status": {
+        "state": "succeeded"
+      },
+      "type": "sequence"
+    },
+    "state": "succeeded",
+    "summary": "regression BT for Status: evaluation and catch recovery",
+    "taskqueue": "bt-regress-bt-status-judge",
+    "triage": false,
+    "vars": {
+      "bt.failedClass": "success_check_failed",
+      "bt.failedDurationSec": "0",
+      "bt.failedExitCode": "0",
+      "bt.failedLogTail": "\r\n================================================================================\r\n[Hancho] Process Exited (completed)\r\nExit Code   : 0\r\nEnd Time    : 2026-11-21 15:00:00\r\nUptime      : <t> (<t>s)\r\nDone File   : <data>\\proc_6.done\r\n================================================================================\r\n",
+      "bt.failedStep": "step_partly",
+      "partly_handled.engine": "",
+      "partly_handled.failureClass": "",
+      "partly_handled.failureSummary": "",
+      "partly_handled.likelyCauses": "",
+      "partly_handled.model": "",
+      "partly_handled.retryAt": "",
+      "partly_handled.suggestedAction": "",
+      "recover_done.engine": "",
+      "recover_done.failureClass": "",
+      "recover_done.failureSummary": "",
+      "recover_done.likelyCauses": "",
+      "recover_done.model": "",
+      "recover_done.retryAt": "",
+      "recover_done.suggestedAction": "",
+      "step_blocked.engine": "",
+      "step_blocked.failureClass": "success_check_failed",
+      "step_blocked.failureSummary": "Success condition not met: content_regex did not match: bt_blocked.md (report status: BLOCKED)",
+      "step_blocked.likelyCauses": "",
+      "step_blocked.model": "",
+      "step_blocked.retryAt": "",
+      "step_blocked.suggestedAction": "retry",
+      "step_file_only.engine": "",
+      "step_file_only.failureClass": "",
+      "step_file_only.failureSummary": "",
+      "step_file_only.likelyCauses": "",
+      "step_file_only.model": "",
+      "step_file_only.retryAt": "",
+      "step_file_only.suggestedAction": "",
+      "step_partly.engine": "",
+      "step_partly.failureClass": "success_check_failed",
+      "step_partly.failureSummary": "Success condition not met: content_regex did not match: bt_partly.md (report status: DONE (partly: wip))",
+      "step_partly.likelyCauses": "",
+      "step_partly.model": "",
+      "step_partly.retryAt": "",
+      "step_partly.suggestedAction": "retry"
+    }
+  },
+  "version": 58
+}

@@ -15,6 +15,7 @@
 #include "worker_probe.h"
 #include "engine_health.h"
 #include "bt_templates.h"
+#include "workspace_manager.h"
 #include "power.h"
 #ifdef HANCHO_DEMO_BUILD
 #include "demo.h"
@@ -1216,7 +1217,13 @@ std::string ExportCiJobId(const std::string& id, size_t index) {
         else slug.push_back('_');
     }
     if (slug.empty()) slug = "job";
-    return "job_" + std::to_string(index + 1) + "_" + slug;
+    std::string jobPref = "job_";
+    const std::string cfgRaw = ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"));
+    if (!cfgRaw.empty()) {
+        const nlohmann::json cfg = nlohmann::json::parse(cfgRaw, nullptr, false);
+        jobPref = ParseIdPrefixesFromConfigJson(cfg).job;
+    }
+    return jobPref + std::to_string(index + 1) + "_" + slug;
 }
 
 std::string ExportQueueGithubActions(const nlohmann::json& queue, const std::vector<ExportQueueJob>& jobs,
@@ -2315,6 +2322,7 @@ void PrintCliUsage() {
 "  taskqueue (tq)           Manage persistent job queues and DAG dependencies\n"
 "  bt                       Validate, start, inspect, wait, resume, retry behavior trees\n"
 "  direction                Manage ordered multi-step task directions\n"
+"  term                     Get or set UI technical terms (task/direction/card/job)\n"
 "  routine                  List, run, check, approve, or reject BT routines\n"
 "  triage                   Inspect and decide pending failure triage cards\n"
 "  memory                   Search, read, note, approve, or retract agent memory\n"
@@ -2909,11 +2917,15 @@ AUDIT (feedback on the supervisor's plan; preview, rule-based, no LLM call yet):
    task wait <id> [--timeout-ms N]
 
 DIRECTIONS (指示; a task card is a planned direction inside a task):
+   direction create --title "..." [--task <id>] [--kind jobs|card] [--number <num>] [--body "..." | --body-file <md>] [--triage true|false]
    direction add --task <id> --number <num> --title "..." [--body "..." | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]
    direction list [--task <id>] [--state <state>] [--limit N]
    direction show <number|dir_<id>> [--task <id>]
+   direction update <id|number> [--task <id>] [--title "..."] [--triage true|false] [--body "..." | --body-file <md>]
    direction edit <number> --task <id> [--title "..."] [--body "..." | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]
+   direction delete <id|number> [--task <id>]
    direction remove <number> --task <id>
+   direction move <id|number> --to <taskId>
    direction run (<number> | --ready [--max <n>]) --task <id> [--force]
    direction redo <number> --task <id> [--body "..." | --body-file <md>] [--params <json>] [--reason "..."] [--run] [--force]
    direction import --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]
@@ -2922,6 +2934,11 @@ DIRECTIONS (指示; a task card is a planned direction inside a task):
    direction close <id> --result succeeded|failed|ignored --reason "..."
    direction close --state failed --before <timestamp> --reason "..."   (bulk-close legacy failures)
    direction reopen <id> --reason "..." | direction purge --older-than <sec>
+
+UI TECHNICAL TERMS (UI-only display labels; APIs always stay canonical task/direction/card/job):
+   term [show|get]
+   term set [--task <w>] [--direction <w>] [--card <w>] [--job <w>] [--priority hancho|manual|llm]
+   term reset
 
 
 BEHAVIOR TREES (for LLM agents; next step depends on results):
@@ -3075,10 +3092,12 @@ SETUP FOR LLM AGENTS:
 "                  update_agent_info (aliases: *_worker)\n"
 "      Task:       task_create, task_show, task_list, task_note, task_close,\n"
 "                  task_reopen, task_purge, task_wait\n"
-"      Direction:  direction_add, direction_show, direction_list, direction_edit,\n"
-"                  direction_remove, direction_run, direction_redo, direction_import,\n"
-"                  direction_export, direction_translate, direction_close,\n"
-"                  direction_reopen, direction_move, direction_purge\n"
+"      Direction:  direction_create, direction_add, direction_show, direction_list,\n"
+"                  direction_update, direction_edit, direction_delete, direction_remove,\n"
+"                  direction_run, direction_redo, direction_import, direction_export,\n"
+"                  direction_translate, direction_close, direction_reopen, direction_move,\n"
+"                  direction_purge\n"
+"      UI terms:   term\n"
 "      Task queue: taskqueue_add, taskqueue_list, taskqueue_get, taskqueue_retry,\n"
 "                  taskqueue_supersede, taskqueue_update, taskqueue_move, taskqueue_cancel, taskqueue_pause, taskqueue_resume,\n"
 "                  taskqueue_pause_job, taskqueue_resume_job, taskqueue_wait,\n"
@@ -3414,14 +3433,18 @@ void PrintCliUsageJson() {
     },
     {
       "name": "direction",
-      "description": "Manage directions (指示): the lifecycle of BTs, job groups and the planned cards of a task; add, run and rescue cards through the card BT template.",
-      "usage": "hancho-cli direction <add|list|show|edit|remove|run|redo|import|export|translate|close|reopen|purge> ...",
+      "description": "Manage directions (指示): full CRUD for BTs, job groups and planned task cards; run, move and rescue cards through the card BT template. All CRUD mutations are recorded in both the task log and audit log.",
+      "usage": "hancho-cli direction <create|add|list|show|update|edit|delete|remove|move|run|redo|import|export|translate|close|reopen|purge> ...",
       "subcommands": [
+        {"name": "create", "usage": "hancho-cli direction create --title \"...\" [--task <id>] [--kind jobs|card] [--number <num>] [--body \"...\" | --body-file <md>] [--triage true|false]", "description": "Create a direction record (kind 'jobs' or 'card'). Kind 'bt' must be created via bt start or bt register."},
         {"name": "add", "usage": "hancho-cli direction add --task <id> --number <num> --title \"...\" [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]", "description": "Add a planned task card to an open task. --after auto-runs independent cards when dependencies succeed; --after-planned keeps them planned until direction run."},
         {"name": "list", "usage": "hancho-cli direction list [--task <id>] [--state <state>] [--limit N]", "description": "List directions, optionally filtered by task or state."},
         {"name": "show", "usage": "hancho-cli direction show <number|dir_<id>> [--task <id>] [--json]", "description": "Show a direction or task card by direction id or card number, including its body, dependencies and jobs."},
+        {"name": "update", "usage": "hancho-cli direction update <id|number> [--task <id>] [--title \"...\"] [--triage true|false] [--body \"...\" | --body-file <md>]", "description": "Update any direction's title or triage flag (and body while it is a planned card)."},
         {"name": "edit", "usage": "hancho-cli direction edit <number> --task <id> [--title \"...\"] [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]", "description": "Edit a planned task card."},
+        {"name": "delete", "usage": "hancho-cli direction delete <id|number> [--task <id>]", "description": "Delete a single non-active direction record (rejects if active jobs or an active BT remain; cleans up standby/finished BT files)."},
         {"name": "remove", "usage": "hancho-cli direction remove <number> --task <id>", "description": "Remove a planned task card from a task."},
+        {"name": "move", "usage": "hancho-cli direction move <id|number> --to <taskId>", "description": "Move a direction and its jobs to another open task."},
         {"name": "run", "usage": "hancho-cli direction run (<number> | --ready [--max <n>]) --task <id> [--force]", "description": "Run a planned card or all dependency-satisfied ready cards."},
         {"name": "redo", "usage": "hancho-cli direction redo <number> --task <id> [--body \"...\" | --body-file <md>] [--params <json>] [--reason \"...\"] [--run] [--force]", "description": "Create a rescue card (<number>-r<n>) superseding a failed, cancelled, or closed card."},
         {"name": "import", "usage": "hancho-cli direction import --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]", "description": "Import task cards from Markdown."},
@@ -3430,6 +3453,17 @@ void PrintCliUsageJson() {
         {"name": "close", "usage": "hancho-cli direction close <id> --result succeeded|failed|ignored --reason \"...\"", "description": "Close a direction with a final result; also supports --state failed --before <timestamp> for bulk migration."},
         {"name": "reopen", "usage": "hancho-cli direction reopen <id> --reason \"...\"", "description": "Reopen a closed direction."},
         {"name": "purge", "usage": "hancho-cli direction purge --older-than <sec>", "description": "Remove old closed directions."}
+      ],
+      "options": [{"name": "--json", "description": "Print the raw IPC response."}]
+    },
+    {
+      "name": "term",
+      "description": "Get or set UI-only technical display terms and optional ID prefixes (UTF-8 / emojis allowed) for Hancho's task/direction/card/job hierarchy. All APIs and internal IDs stay strictly canonical; reserved Hancho words cannot override a different slot.",
+      "usage": "hancho-cli term [show|set|reset] [--task <w>] [--direction <w>] [--card <w>] [--job <w>] [--task-prefix <p>] [--direction-prefix <p>] [--card-prefix <p>] [--job-prefix <p>] [--priority hancho|manual|llm] [--json]",
+      "subcommands": [
+        {"name": "show", "usage": "hancho-cli term [show|get] [--json]", "description": "Show current effective UI terms, ID prefixes, manual settings, preserved LLM terms, and priority."},
+        {"name": "set", "usage": "hancho-cli term set [--task <w>] [--direction <w>] [--card <w>] [--job <w>] [--task-prefix <p>] [--direction-prefix <p>] [--card-prefix <p>] [--job-prefix <p>] [--priority hancho|manual|llm]", "description": "Update manual UI display terms, ID prefixes (UTF-8/emojis OK), or priority."},
+        {"name": "reset", "usage": "hancho-cli term reset", "description": "Reset manual UI display terms and ID prefixes to Hancho defaults."}
       ],
       "options": [{"name": "--json", "description": "Print the raw IPC response."}]
     },)";
@@ -3748,7 +3782,7 @@ void PrintCliUsageJson() {
           }
         }
       },
-      "tools": ["dashboard_snapshot", "start_process", "run_agent", "run_worker", "wait_agent", "wait_worker", "get_agent_stream", "get_worker_stream", "get_agent_state", "get_worker_state", "update_agent_info", "update_worker_info", "list_processes", "get_process_output", "send_process_input", "kill_process", "wait_process", "taskqueue_add", "quickfix", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "task_create", "task_update", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_show", "direction_list", "direction_close", "direction_reopen", "direction_purge", "direction_add", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "bt_validate", "bt_start", "bt_register", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "bt_get", "bt_list", "bt_wait", "bt_resume", "bt_retry", "bt_update", "bt_append", "bt_insert", "bt_replace", "bt_prune", "bt_cancel", "bt_pause", "memory_search", "memory_get", "memory_stats", "memory_brief", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "translate_get", "translate_status", "translate_clear", "triage_list", "triage_get", "triage_decide", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_hosts", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "llm_list", "llm_add", "llm_remove", "llm_set_enabled", "llm_approve", "permit_list", "permit_request", "permit_approve", "permit_revoke", "agent_probe", "worker_probe", "agent_health", "worker_health"]
+      "tools": ["dashboard_snapshot", "start_process", "run_agent", "run_worker", "wait_agent", "wait_worker", "get_agent_stream", "get_worker_stream", "get_agent_state", "get_worker_state", "update_agent_info", "update_worker_info", "list_processes", "get_process_output", "send_process_input", "kill_process", "wait_process", "taskqueue_add", "quickfix", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "task_create", "task_update", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_create", "direction_show", "direction_list", "direction_update", "direction_delete", "direction_close", "direction_reopen", "direction_purge", "direction_add", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "term", "bt_validate", "bt_start", "bt_register", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "bt_get", "bt_list", "bt_wait", "bt_resume", "bt_retry", "bt_update", "bt_append", "bt_insert", "bt_replace", "bt_prune", "bt_cancel", "bt_pause", "memory_search", "memory_get", "memory_stats", "memory_brief", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "translate_get", "translate_status", "translate_clear", "triage_list", "triage_get", "triage_decide", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_hosts", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "llm_list", "llm_add", "llm_remove", "llm_set_enabled", "llm_approve", "permit_list", "permit_request", "permit_approve", "permit_revoke", "agent_probe", "worker_probe", "agent_health", "worker_health"]
     }
   },
   "leaving": {
@@ -5341,8 +5375,61 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
                       << " [" << r.value("state", std::string()) << "].\n";
             return 0;
         }
+        if (action == "term") {
+            const nlohmann::json terms = r.value("terms", nlohmann::json::object());
+            const nlohmann::json llm = r.value("llmTerms", nlohmann::json::object());
+            const nlohmann::json eff = r.value("effective", terms);
+            const std::string prio = r.value("priority", std::string("llm"));
+            std::cout << (r.value("updated", false) ? "UI terms updated: " : "UI terms: ")
+                      << "task=" << eff.value("task", std::string("task"))
+                      << " direction=" << eff.value("direction", std::string("direction"))
+                      << " card=" << eff.value("card", std::string("card"))
+                      << " job=" << eff.value("job", std::string("job"))
+                      << " (priority=" << prio << ")\n";
+            const std::string tp = eff.value("task_prefix", std::string());
+            const std::string dp = eff.value("direction_prefix", std::string());
+            const std::string cp = eff.value("card_prefix", std::string());
+            const std::string jp = eff.value("job_prefix", std::string());
+            if (!tp.empty() || !dp.empty() || !cp.empty() || !jp.empty()) {
+                std::cout << "  ID prefixes: task=" << (tp.empty() ? "(auto)" : tp)
+                          << " direction=" << (dp.empty() ? "(auto)" : dp)
+                          << " card=" << (cp.empty() ? "(auto)" : cp)
+                          << " job=" << (jp.empty() ? "(auto)" : jp) << "\n";
+            }
+            if (llm.is_object() && !llm.empty()) {
+                std::cout << "  saved LLM terms: task=" << llm.value("task", std::string("task"))
+                          << " direction=" << llm.value("direction", std::string("direction"))
+                          << " card=" << llm.value("card", std::string("card"))
+                          << " job=" << llm.value("job", std::string("job")) << "\n";
+            }
+            return 0;
+        }
         if (action == "direction_purge") {
             std::cout << "Purged " << r.value("purged", int64_t(0)) << " direction(s).\n";
+            return 0;
+        }
+        if (action == "direction_create") {
+            const std::string num = r.value("number", std::string());
+            if (!num.empty()) {
+                std::cout << "Created card " << num
+                          << " (" << r.value("directionId", r.value("id", std::string())) << ") in "
+                          << r.value("taskId", std::string()) << ".\n";
+            } else {
+                std::cout << "Created direction " << r.value("directionId", r.value("id", std::string()))
+                          << " (" << r.value("kind", std::string("jobs")) << "): "
+                          << r.value("title", std::string()) << "\n";
+            }
+            return 0;
+        }
+        if (action == "direction_update") {
+            std::cout << "Updated direction " << r.value("directionId", r.value("id", std::string()))
+                      << " (" << r.value("kind", std::string()) << "): "
+                      << r.value("title", std::string()) << "\n";
+            return 0;
+        }
+        if (action == "direction_delete") {
+            std::cout << "Deleted direction " << r.value("directionId", r.value("id", std::string()))
+                      << " (" << r.value("kind", std::string()) << ").\n";
             return 0;
         }
         if (action == "direction_add") {
@@ -9859,6 +9946,84 @@ if (subcmd == "start" || subcmd == "run") {
         }
         reqJson << req.dump();
     }
+    else if (subcmd == "term") {
+        std::string op = (args.size() >= 3) ? args[2] : "";
+        bool wantsHelp = (op == "--help" || op == "-h" || op == "help");
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--help" || args[i] == "-h") { wantsHelp = true; break; }
+        }
+        if (wantsHelp) {
+            if (jsonOutput) {
+                std::cout << "{\"ok\":true,\"command\":\"term\",\"subcommands\":[\"show\",\"set\",\"reset\"],"
+                             "\"options\":[\"--task\",\"--direction\",\"--card\",\"--job\","
+                             "\"--task-prefix\",\"--direction-prefix\",\"--card-prefix\",\"--job-prefix\",\"--priority\"]}\n";
+            } else {
+                std::cout
+                    << "Usage: hancho-cli term [show|set|reset] [options] [--json]\n\n"
+                    << "UI-only technical term & ID prefix settings (APIs and stored IDs stay canonical).\n\n"
+                    << "Subcommands:\n"
+                    << "  show / get (default)  Show effective UI terms, ID prefixes, saved LLM terms, and priority\n"
+                    << "  set                   Update manual UI display terms, ID prefixes, or priority\n"
+                    << "  reset                 Reset manual UI terms and ID prefixes to Hancho defaults\n\n"
+                    << "Options (for 'set'):\n"
+                    << "  --task <word>              UI label for Hancho 'task' (e.g. task, epic, goal, project)\n"
+                    << "  --direction <word>         UI label for Hancho 'direction' (e.g. direction, workflow, plan, order)\n"
+                    << "  --card <word>              UI label for Hancho 'card' (e.g. card, ticket, issue)\n"
+                    << "  --job <word>               UI label for Hancho 'job' (e.g. job, step, run, work)\n"
+                    << "  --task-prefix <prefix>     UI ID prefix replacing 'task_' (UTF-8 / emojis OK; \"\" = auto)\n"
+                    << "  --direction-prefix <pref>  UI ID prefix replacing 'dir_' / 'direction:' (UTF-8 / emojis OK)\n"
+                    << "  --card-prefix <prefix>     UI ID prefix replacing 'card-' / 'cards-' (UTF-8 / emojis OK)\n"
+                    << "  --job-prefix <prefix>      UI ID prefix replacing 'job_' / 'job:' (UTF-8 / emojis OK)\n"
+                    << "  --priority <mode>          hancho | manual | llm\n\n"
+                    << "Rules:\n"
+                    << "  - All CLI/IPC/MCP APIs and stored IDs (task_<N>, dir_<N>, card-...) stay strictly canonical.\n"
+                    << "  - Reserved Hancho domain words (task, direction, card, job, process, routine, triage, agent, etc.)\n"
+                    << "    cannot override a different slot, and duplicate labels are rejected.\n"
+                    << "  - Supervisor LLM notifications (MCP 'term') are saved in llm_ui_terms separately from ui_terms.\n\n"
+                    << "Examples:\n"
+                    << "  hancho-cli term\n"
+                    << "  hancho-cli term set --task epic --direction workflow --card ticket --job step\n"
+                    << "  hancho-cli term set --task-prefix \"epic_\" --card-prefix \"ticket-\"\n"
+                    << "  hancho-cli term set --priority manual\n"
+                    << "  hancho-cli term reset\n";
+            }
+            return 0;
+        }
+        auto hasFlagWithVal = [&args](const std::string& flag, std::string& outVal) -> bool {
+            for (size_t i = 2; i + 1 < args.size(); ++i) {
+                if (args[i] == flag) { outVal = args[i + 1]; return true; }
+            }
+            return false;
+        };
+        auto failWith = [&](const std::string& msg) {
+            if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"" << JsonEscape(msg) << "\"}\n";
+            else std::cerr << "Error: " << msg << "\n";
+            return 1;
+        };
+        nlohmann::json req;
+        req["action"] = "term";
+        if (op == "reset") {
+            req["reset"] = true;
+        } else if (op.empty() || op == "show" || op == "get" || op == "set" || op[0] == '-') {
+            std::string val;
+            bool anyOpt = false;
+            if (hasFlagWithVal("--task", val)) { req["task"] = val; anyOpt = true; }
+            if (hasFlagWithVal("--direction", val)) { req["direction"] = val; anyOpt = true; }
+            if (hasFlagWithVal("--card", val)) { req["card"] = val; anyOpt = true; }
+            if (hasFlagWithVal("--job", val)) { req["job"] = val; anyOpt = true; }
+            if (hasFlagWithVal("--task-prefix", val)) { req["task_prefix"] = val; anyOpt = true; }
+            if (hasFlagWithVal("--direction-prefix", val)) { req["direction_prefix"] = val; anyOpt = true; }
+            if (hasFlagWithVal("--card-prefix", val)) { req["card_prefix"] = val; anyOpt = true; }
+            if (hasFlagWithVal("--job-prefix", val)) { req["job_prefix"] = val; anyOpt = true; }
+            if (hasFlagWithVal("--priority", val)) { req["priority"] = val; anyOpt = true; }
+            if (op == "set" && !anyOpt) {
+                return failWith("term set requires at least one of --task, --direction, --card, --job, --*-prefix, or --priority.");
+            }
+        } else {
+            return failWith("unknown term subcommand: " + op + " (show, set, reset)");
+        }
+        reqJson << req.dump();
+    }
     else if (subcmd == "direction") {
         std::string op = (args.size() >= 3) ? args[2] : "";
         auto argVal = [&args](const std::string& flag, const std::string& def) -> std::string {
@@ -9883,7 +10048,9 @@ if (subcmd == "start" || subcmd == "run") {
                         a == "--after" || a == "--after-planned" || a == "--template" || a == "--params" || a == "--max" ||
                         a == "--result" || a == "--reason" || a == "--before" || a == "--file" ||
                         a == "--older-than" || a == "--origin-label" || a == "--translate-cards" ||
-                        a == "--lang" || a == "--data-dir" || a == "--to") {
+                        a == "--lang" || a == "--data-dir" || a == "--to" ||
+                        a == "--kind" || a == "--triage" || a == "--term" ||
+                        a == "--card" || a == "--job" || a == "--priority" || a == "--direction") {
                         ++i;
                     }
                     continue;
@@ -9924,10 +10091,13 @@ if (subcmd == "start" || subcmd == "run") {
                 std::cout
                     << "Usage: hancho-cli direction <subcommand> [options] [--json]\n\n"
                     << "Subcommands:\n"
+                    << "  create    --title \"...\" [--task <id>] [--kind jobs|card] [--number <num>] [--body \"...\" | --body-file <md>] [--triage true|false]\n"
                     << "  add       --task <id> --number <num> --title \"...\" [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]\n"
                     << "  list      [--task <id>] [--state <state>] [--limit N]\n"
                     << "  show      <number|dir_<id>> [--task <id>]\n"
+                    << "  update    <id|number> [--task <id>] [--title \"...\"] [--triage true|false] [--body \"...\" | --body-file <md>]\n"
                     << "  edit      <number> --task <id> [--title \"...\"] [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]\n"
+                    << "  delete    <id|number> [--task <id>]\n"
                     << "  remove    <number> --task <id>\n"
                     << "  run       (<number> | --ready [--max <n>]) --task <id> [--force]\n"
                     << "  redo      <number> --task <id> [--body \"...\" | --body-file <md>] [--params <json>] [--reason \"...\"] [--run] [--force]\n"
@@ -10003,6 +10173,94 @@ if (subcmd == "start" || subcmd == "run") {
             req["action"] = "direction_purge";
             req["older_than_sec"] = olderSec;
             subcmd = "direction_purge";
+        } else if (op == "create") {
+            const std::string title = argVal("--title", "");
+            if (title.empty()) return failWith("direction create requires --title \"...\".");
+            req["action"] = "direction_create";
+            req["title"] = title;
+            const std::string taskId = argVal("--task", "");
+            if (!taskId.empty()) req["taskId"] = taskId;
+            const std::string kind = argVal("--kind", "");
+            if (!kind.empty()) req["kind"] = kind;
+            const std::string number = argVal("--number", "");
+            if (!number.empty()) req["number"] = number;
+            std::string body = argVal("--body", "");
+            const std::string bodyFile = argVal("--body-file", "");
+            if (!bodyFile.empty()) {
+                const std::wstring absW = ResolveAbsolutePathWide(Utf8ToWide(bodyFile));
+                std::ifstream ifs(absW, std::ios::binary);
+                if (!ifs) return failWith("cannot open body file: " + bodyFile);
+                std::ostringstream bss;
+                bss << ifs.rdbuf();
+                body = bss.str();
+            }
+            if (!body.empty() || hasFlag("--body") || !bodyFile.empty()) req["body"] = body;
+            if (hasFlag("--after-planned")) {
+                req["after"] = splitComma(argVal("--after-planned", ""));
+                req["afterAutoRun"] = false;
+            } else if (hasFlag("--after")) {
+                req["after"] = splitComma(argVal("--after", ""));
+                req["afterAutoRun"] = true;
+            }
+            const std::string tmpl = argVal("--template", "");
+            if (!tmpl.empty()) req["template"] = tmpl;
+            const std::string paramsStr = argVal("--params", "");
+            if (!paramsStr.empty()) {
+                nlohmann::json p = nlohmann::json::parse(paramsStr, nullptr, false);
+                if (p.is_discarded() || !p.is_object()) return failWith("--params must be a JSON object.");
+                req["params"] = p;
+            }
+            if (hasFlag("--triage")) {
+                const std::string tv = argVal("--triage", "");
+                if (tv == "true" || tv == "1" || tv == "yes" || tv == "on") req["triage"] = true;
+                else if (tv == "false" || tv == "0" || tv == "no" || tv == "off") req["triage"] = false;
+                else return failWith("--triage must be true or false.");
+            }
+            req["origin"] = nlohmann::json::parse(
+                BuildCallerOriginJson("hancho-cli-cli", argVal("--origin-label", "")), nullptr, false);
+            subcmd = "direction_create";
+        } else if (op == "update") {
+            std::string id = argVal("--id", "");
+            if (id.empty()) id = argVal("--number", "");
+            if (id.empty()) id = positionalSkippingValues(3);
+            if (id.empty()) return failWith("direction update requires <id> or <number>.");
+            req["action"] = "direction_update";
+            req["id"] = id;
+            const std::string taskId = argVal("--task", "");
+            if (!taskId.empty()) req["taskId"] = taskId;
+            if (hasFlag("--title")) req["title"] = argVal("--title", "");
+            if (hasFlag("--triage")) {
+                const std::string tv = argVal("--triage", "");
+                if (tv == "true" || tv == "1" || tv == "yes" || tv == "on") req["triage"] = true;
+                else if (tv == "false" || tv == "0" || tv == "no" || tv == "off") req["triage"] = false;
+                else return failWith("--triage must be true or false.");
+            }
+            if (hasFlag("--body-file")) {
+                const std::string bodyFile = argVal("--body-file", "");
+                const std::wstring absW = ResolveAbsolutePathWide(Utf8ToWide(bodyFile));
+                std::ifstream ifs(absW, std::ios::binary);
+                if (!ifs) return failWith("cannot open body file: " + bodyFile);
+                std::ostringstream bss;
+                bss << ifs.rdbuf();
+                req["body"] = bss.str();
+            } else if (hasFlag("--body")) {
+                req["body"] = argVal("--body", "");
+            }
+            req["origin"] = nlohmann::json::parse(
+                BuildCallerOriginJson("hancho-cli-cli", argVal("--origin-label", "")), nullptr, false);
+            subcmd = "direction_update";
+        } else if (op == "delete") {
+            std::string id = argVal("--id", "");
+            if (id.empty()) id = argVal("--number", "");
+            if (id.empty()) id = positionalSkippingValues(3);
+            if (id.empty()) return failWith("direction delete requires <id> or <number>.");
+            req["action"] = "direction_delete";
+            req["id"] = id;
+            const std::string taskId = argVal("--task", "");
+            if (!taskId.empty()) req["taskId"] = taskId;
+            req["origin"] = nlohmann::json::parse(
+                BuildCallerOriginJson("hancho-cli-cli", argVal("--origin-label", "")), nullptr, false);
+            subcmd = "direction_delete";
         } else if (op == "add") {
             const std::string taskId = argVal("--task", "");
             if (taskId.empty()) return failWith("direction add requires --task <id>.");
@@ -10279,7 +10537,7 @@ if (subcmd == "start" || subcmd == "run") {
             return 0;
         } else {
             return failWith("unknown direction command: " + op +
-                            " (add, list, show, edit, remove, run, redo, import, export, translate, close, reopen, purge)");
+                            " (create, add, list, show, update, edit, delete, remove, run, redo, move, import, export, translate, close, reopen, purge)");
         }
         reqJson << req.dump();
     }
@@ -10900,6 +11158,66 @@ if (subcmd == "start" || subcmd == "run") {
         }
         reqJson << jReq.dump();
     }
+    else if (subcmd == "workspace") {
+        if (args.size() < 3 || args[2] == "--help" || args[2] == "-h") {
+            std::cout << "Usage: hancho-cli workspace <list|prune> [options] [--json]\n\n"
+                      << "  list                     List active, retained, and pending-prune workspaces\n"
+                      << "  prune [--older-than 24h] [--force]  Reclaim pending-prune and stale workspaces\n";
+            return 0;
+        }
+        const std::string op = args[2];
+        const std::string dataDirUtf8 = WideToUtf8(GetEffectiveDataDirectoryWide());
+        if (op == "list") {
+            const nlohmann::json res = ListWorkspacesJson(dataDirUtf8);
+            if (jsonOutput) {
+                std::cout << res.dump(2) << "\n";
+            } else {
+                std::cout << "Worktrees dir: " << res.value("worktreesDir", std::string()) << "\n";
+                std::cout << "Workspaces: " << res["workspaces"].size()
+                          << ", Pending-prune: " << res["pendingPrune"].size() << "\n";
+                for (const auto& w : res["workspaces"]) {
+                    std::cout << "  [" << w.value("status", std::string()) << "] "
+                              << w.value("worktreePath", std::string())
+                              << " (" << w.value("branch", std::string()) << ")\n";
+                }
+            }
+            return 0;
+        }
+        if (op == "prune") {
+            int64_t olderThanSec = 0;
+            bool force = false;
+            for (size_t i = 3; i < args.size(); ++i) {
+                if (args[i] == "--force") force = true;
+                else if (args[i] == "--older-than" && i + 1 < args.size()) {
+                    const std::string v = args[++i];
+                    try {
+                        if (!v.empty() && (v.back() == 'h' || v.back() == 'H')) {
+                            olderThanSec = std::stoll(v.substr(0, v.size() - 1)) * 3600;
+                        } else if (!v.empty() && (v.back() == 'm' || v.back() == 'M')) {
+                            olderThanSec = std::stoll(v.substr(0, v.size() - 1)) * 60;
+                        } else if (!v.empty() && (v.back() == 'd' || v.back() == 'D')) {
+                            olderThanSec = std::stoll(v.substr(0, v.size() - 1)) * 86400;
+                        } else {
+                            olderThanSec = std::stoll(v);
+                        }
+                    } catch (...) {
+                        olderThanSec = 0;
+                    }
+                }
+            }
+            const nlohmann::json res = PruneWorkspacesJson(dataDirUtf8, olderThanSec, force);
+            if (jsonOutput) {
+                std::cout << res.dump(2) << "\n";
+            } else {
+                std::cout << "Pruned: " << res.value("pruned", 0)
+                          << ", Failed: " << res.value("failed", 0)
+                          << ", Remaining pending-prune: " << res.value("remainingPendingPrune", 0) << "\n";
+            }
+            return 0;
+        }
+        std::cerr << "Error: unknown workspace subcommand '" << op << "'\n";
+        return 1;
+    }
     else if (subcmd == "bt") {
         auto printBtHelp = []() {
             std::cout
@@ -11044,6 +11362,38 @@ if (subcmd == "start" || subcmd == "run") {
         }
 
         if (op == "template") return RunBtTemplateCommand(args, jsonOutput);
+        if (op == "templates") {
+            const nlohmann::json res = BtMacroTemplatesListJson(GetEffectiveDataDirectoryWide());
+            if (jsonOutput) {
+                std::cout << res.dump(2) << "\n";
+            } else {
+                std::cout << "BT macro templates (type: \"template\"):\n\n";
+                for (const auto& t : res.value("templates", nlohmann::json::array())) {
+                    std::cout << "  " << t.value("name", std::string())
+                              << " [" << t.value("source", std::string()) << "] - "
+                              << t.value("description", std::string()) << "\n";
+                }
+            }
+            return 0;
+        }
+        if (op == "expand") {
+            std::string text;
+            if (!btRaw.empty()) text = btRaw;
+            else if (!file.empty()) {
+                std::wstring absW = ResolveAbsolutePathWide(Utf8ToWide(file));
+                text = ReadFileUtf8Wide(absW);
+            }
+            if (text.empty()) return failWith("expand requires --file <path> or --bt <json>");
+            nlohmann::json doc = nlohmann::json::parse(text, nullptr, false);
+            if (doc.is_discarded() || !doc.is_object()) return failWith("invalid JSON input");
+            nlohmann::json expanded;
+            std::string expErr;
+            if (!ExpandBtTemplates(doc, GetEffectiveDataDirectoryWide(), expanded, expErr)) {
+                return failWith(expErr);
+            }
+            std::cout << expanded.dump(2) << "\n";
+            return 0;
+        }
 
         auto loadBtText = [&](std::string& outText) -> bool {
             if (!btRaw.empty()) {

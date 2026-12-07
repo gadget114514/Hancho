@@ -3,6 +3,7 @@
 // Internal data structures and helpers for BehaviorTree (split across src/behavior_tree_*.cpp).
 
 #include "behavior_tree.h"
+#include "workspace_manager.h"
 #include "nlohmann/json.hpp"
 
 #include <cstdint>
@@ -102,6 +103,10 @@ struct BtNode {
     BtJobSuccess success;
     BtJobIdle idle;
     BtJobResources resources;
+    BtWorkspacePolicy workspace;
+    bool workspaceAcquired = false;
+    AcquiredWorkspace activeWorkspace;
+    std::string inheritedWorkspaceCwd;
     std::string instructionsText;
     std::string instructionsFile;
     std::vector<std::string> requiredTools;
@@ -114,6 +119,7 @@ struct BtNode {
     std::string prompt;
     std::string promptFile;
     std::string outputSchema;
+    std::string outputJsonFile;
     std::map<std::string, BtCaptureRule> capture;
 
     // Engine switching (091-3). `engineCandidates` is the `engines` list; when it is
@@ -188,13 +194,30 @@ struct BtNode {
     int catchHandlerIndex = -1;
     std::string catchHandler;  // label of the selected handler, kept in state and nodeFinished detail
 
-    // foreach node parameters (093-2). `doChild` is the unexpanded template; once the node
-    // first ticks, one concrete copy per glob match is stored in `children`.
+    // foreach node parameters (093-2 glob mode + Phase 1 array mode).
     std::string foreachGlob;
     std::string foreachAs = "t";
     std::string foreachMode = "sequence"; // "sequence", "parallel", or "all"
     std::vector<std::string> foreachExclude;
     int foreachMinMatches = 0;
+    bool foreachIsArrayMode = false;
+    std::string foreachItemsExpr;
+    std::string foreachItemsFile;
+    std::string foreachItemVar = "item";
+    std::string foreachIndexVar = "index";
+    std::string foreachKeyExpr = "${index}";
+    int foreachConcurrency = 1;
+    int foreachMaxItems = 30;
+    std::string foreachEmptyBehavior = "succeed";
+    std::string foreachOnItemFailure = "failFast";
+    double foreachMinSuccessRatio = 1.0;
+    int foreachRampUpSec = 0;
+    int64_t foreachLastLaunchMs = 0;
+    std::string foreachResultsFile;
+    int foreachTotalCount = 0;
+    int foreachSucceededCount = 0;
+    int foreachFailedCount = 0;
+    std::vector<std::string> foreachItemKeys;
     std::unique_ptr<BtNode> doChild;
     bool foreachExpanded = false;
     bool isForeachChild = false;
@@ -262,6 +285,7 @@ struct RunningJobInfo {
     std::string effectiveCwd;
     std::string expandedTestReport;
     std::string expandedContentFile;
+    std::string expandedOutputJsonFile;
 };
 
 struct BehaviorTree::Impl {
@@ -278,6 +302,7 @@ struct BehaviorTree::Impl {
     bool ExpandString(const BehaviorTree& bt, const std::string& input, bool quoteForCommand,
                       std::string& outExpanded, std::string& outUndefinedVar) const;
     void ApplyCaptures(BehaviorTree& bt, BtNode& node, const std::string& logTail, int64_t nowMs);
+    void StoreJsonOutputVars(BehaviorTree& bt, BtNode& node, const json& parsed, int64_t nowMs);
     void StoreWorkerOutputs(BehaviorTree& bt, BtNode& node, const std::string& finalResponse,
                             const std::string& resultFileJson, int64_t nowMs);
     // Stores/clears the failure diagnostic and its ${<node>.*} variables (8.1).
@@ -308,6 +333,8 @@ struct BehaviorTree::Impl {
     // 093-2: expands a foreach node's `do` template into one child per glob match. On failure
     // the node is failed and a nodeFinished event is emitted; on success children are ready to tick.
     bool ExpandForeachNode(BehaviorTree& bt, BtNode& node, int64_t nowMs);
+    void WriteArrayForeachResults(BehaviorTree& bt, BtNode& node, int64_t nowMs);
+    void ReleaseCompletedWorkspaces(BehaviorTree& bt, BtNode& node, int64_t nowMs);
     // Reopens the ancestors of `target` and discards the results of every child that runs
     // after the one containing `target` (behavior_tree_runtime.cpp).
     bool ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur, BtNode* target, bool resetCounters);

@@ -45,18 +45,18 @@
         "since": "",
         "storage": {
           "exceeded": false,
-          "indexBytes": 4664,
-          "l1Bytes": 2855,
+          "indexBytes": 4588,
+          "l1Bytes": 2810,
           "l2Bytes": 0,
           "l3Bytes": 0,
           "limitBytes": 0,
           "nearLimit": false,
           "otherBytes": 0,
-          "totalBytes": 7519
+          "totalBytes": 7398
         },
         "successRate": 1.0,
         "successes": 3,
-        "totalBytes": 7519,
+        "totalBytes": 7398,
         "totalTokens": 0
       }
     }

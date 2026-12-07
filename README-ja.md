@@ -32,7 +32,7 @@ Hancho には、1 コマンドだけ、順番のあるジョブのキュー、�
 
 Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 1. **`task`**: 複数の direction、ジョブ、進捗ログを束ねる上位の依頼・目標（`task create/update/show/list/note/close/reopen/delete/purge/wait`、MCP `task_*`）。
-2. **`direction`（`指示`）**: タスク内の作業パッケージ、ビヘイビアツリー計画、またはタスクカード（`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`、MCP `direction_*`）。
+2. **`direction`（`指示`）**: タスク内の作業パッケージ、ビヘイビアツリー計画、またはタスクカード（`direction create/add/list/show/update/edit/delete/remove/move/run/redo/import/export/translate/close/reopen/purge`、MCP `direction_*`）。全 CRUD 操作はタスクログ・監査ログの両方に記録され、自動採番 ID（`task_<N>` / `dir_<N>`）は永続カウンタで単調増加するため削除済み ID は再利用されません。UI 表示名や ID 接頭語は `term` で設定できます。
 3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。登録せずに検証するときは `taskqueue add --dry-run` を使います。
 4. **`attempt`**: 独立したログ、イベント、失敗診断を持つジョブの 1 回の実行試行。
 
@@ -63,6 +63,7 @@ Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 - **依存を満たしたカードの一括実行**: `hancho-cli direction run --ready --task <id> [--max <n>]` で依存が満たされたカードを順に実行（`direction run <num>` で単体実行も可能）。
 - **救済とやり直し**: 失敗・キャンセル・クローズされたカードは `hancho-cli direction redo <num> --task <id> [--run] [--force]` で救済カード（`<number>-r<n>`）を作成して再試行。
 - **エクスポートと翻訳**: `direction export --task <id> [--lang <en|ja|es>]` で Markdown に書き出し、`direction translate --task <id>` で非英語カードを英語に翻訳。
+- **UI テクニカルターム（`term`）＆ 正の ID 接頭語**: `task` / `direction` / `card` / `job` の UI 表示名と UI 表示用 ID 接頭語（絵文字含む UTF-8 可）は、設定ダイアログ（用語タブ）、`hancho-cli term [show|set|reset]`、または MCP `term` で UI 上だけ差し替え可能（各詳細画面には表示名と本名の両方を表示）。これとは別に、設定ダイアログ（ID接頭語タブ / `config.json` の `id_prefixes`）では新規作成される「正の ID」の ASCII 接頭語（`task_` / `dir_` / `card-` / `job_`）自体を変更できます（既存 ID は維持）。API は常に正規語固定で、Hancho 予約語のクロス上書きや重複は拒否され、Supervisor LLM からの通知（`llm_ui_terms`）と手動設定（`ui_terms`）は独立して保存されます。
 
 ### 刷新されたビヘイビアツリーノード（exec / agent）
 
@@ -70,7 +71,7 @@ BT の末端ノード名を用語刷新に揃えました:
 - **`exec`**: 1 つの OS コマンドを実行（旧名・別名: `job`）。
 - **`agent`**: エンジン・モデル・自動切り替えを持つ LLM エージェントにタスクを委託（旧名・別名: `worker`）。
 - 決まった定型作業は名前付き**ルーチン**（`routine list/show/run/save/check/ask/approve/reject`）として保存し、LLM なしで一意の実行 ID で繰り返し実行できます。実行は必ず 1 つのタスクの下に 1 つの direction として載ります。`--task <id>`（MCP `routine_run` の `task`）を渡すと既存のオープンタスクに追加し、省略すると Hancho がタスクを自動生成します。詳しくは [ルーチン](doc/obsoleted/routines-ja.md)。
-- 単体の BT 定義は、実行せずに既存タスクの **planned の direction** として登録できます: `hancho-cli bt register --file plan.json --task <id>`（MCP `bt_register`）。ジョブは作られず、後で同じ定義で `bt start` すると同じ direction を再利用します。
+- 単体の BT 定義は、実行せずに既存タスクへ未実行登録できます: `hancho-cli bt register --file plan.json --task <id>`（MCP `bt_register`）。ジョブは作られず、UI 上では未実行カード（**予定**）と区別するため **待機**（色詳細タブで独立して背景色変更可能）として表示されます。後で同じ定義で `bt start` すると同じ direction を再利用します。
 - 実行中または planned のツリーは、JSON 全体を書き直さずにノード単位で構造編集できます:
   - `hancho-cli bt append --id <id> [--node <parent>] --bt '<node_json>'`（MCP `bt_append`）: 複合ノード（省略時は `root`）の末尾に子ノードを追加。
   - `hancho-cli bt insert --id <id> --after <node> --bt '<node_json>'`（MCP `bt_insert`）: 親複合ノード内で `<node>` の直後に兄弟ノードを挿入。
@@ -323,7 +324,7 @@ FreeHand は `~/.freehand/skills` と、信頼したリポジトリの `.agents/
 
 ### v0.10.0
 - **`task` → `direction` (指示) → `job` → `attempt` 階層モデル**: 上位タスク、実行指示/カード、キューのジョブ、試行を整理した 4 階層モデル。
-- **`direction` CLI / MCP コマンド群**: Markdown インポート／エクスポート、依存解決による順次実行（`direction run --ready`）、失敗時の救済カード作成（`direction redo`）を含むカードワークフロー（`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`、MCP `direction_*`）。
+- **`direction` CLI / MCP コマンド群**: Markdown インポート／エクスポート、依存解決による順次実行（`direction run --ready`）、失敗時の救済カード作成（`direction redo`）を含む完全な CRUD ワークフロー（`direction create/add/list/show/update/edit/delete/remove/move/run/redo/import/export/translate/close/reopen/purge`、MCP `direction_*`、および UI 用語制御 `term`）。
 - **`exec` / `agent` BT ノード**: BT 末端ノードを用語刷新に揃え、`exec`（単一コマンド、別名 `job`）と `agent`（LLM ワーカー、別名 `worker`）に変更。
 - **3 行 KPI カードと設定の KPI タブ**: プロセス、タスク、ジョブの 3 行 KPI を導入。設定ダイアログの「KPI」タブで個別に表示切り替え可能（「プロセス KPI 行を表示」「タスク KPI 行を表示」「ジョブ KPI 行を表示」）。
 - **ルーチン管理ダイアログ**: ツールバーの「ルーチン」ボタンから名前付きルーチンの確認・実行・鮮度チェックができる専用ダイアログを追加。

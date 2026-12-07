@@ -1,0 +1,136 @@
+{
+  "id": "bt.parallel-all-any",
+  "description": "Verify parallel mode=all (concurrent branches both succeed) and mode=any (fast branch succeeds and cancels slower branch) across all layers.",
+  "covers": {
+    "core": ["bt_validate", "bt_start", "bt_wait", "bt_get"],
+    "cli": ["bt validate", "bt start", "bt wait", "bt get"],
+    "mcp": ["bt_validate", "bt_start", "bt_wait", "bt_get"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {
+    "demo": true,
+    "now": "2026-11-21 15:00:00",
+    "files": {
+      "bt.json": {
+        "id": "regress-parallel-bt",
+        "summary": "regression BT for parallel mode=all and mode=any",
+        "triage": false,
+        "root": {
+          "type": "sequence",
+          "id": "seq_root",
+          "children": [
+            {
+              "type": "parallel",
+              "id": "p_all",
+              "mode": "all",
+              "children": [
+                {
+                  "type": "exec",
+                  "id": "a1",
+                  "summary": "parallel all branch 1",
+                  "command": "cmd /c echo a1",
+                  "timeoutSec": 30
+                },
+                {
+                  "type": "exec",
+                  "id": "a2",
+                  "summary": "parallel all branch 2",
+                  "command": "cmd /c echo a2",
+                  "timeoutSec": 30
+                }
+              ]
+            },
+            {
+              "type": "parallel",
+              "id": "p_any",
+              "mode": "any",
+              "children": [
+                {
+                  "type": "exec",
+                  "id": "fast",
+                  "summary": "fast branch",
+                  "command": "cmd /c echo fast",
+                  "timeoutSec": 30
+                },
+                {
+                  "type": "exec",
+                  "id": "slow",
+                  "summary": "slow branch cancelled by any",
+                  "command": "powershell -NoProfile -Command \"Start-Sleep -Seconds 15\"",
+                  "timeoutSec": 30
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "vars": {
+    "bt_def": {
+      "id": "regress-parallel-bt",
+      "summary": "regression BT for parallel mode=all and mode=any",
+      "triage": false,
+      "root": {
+        "type": "sequence",
+        "id": "seq_root",
+        "children": [
+          {
+            "type": "parallel",
+            "id": "p_all",
+            "mode": "all",
+            "children": [
+              {
+                "type": "exec",
+                "id": "a1",
+                "summary": "parallel all branch 1",
+                "command": "cmd /c echo a1",
+                "timeoutSec": 30
+              },
+              {
+                "type": "exec",
+                "id": "a2",
+                "summary": "parallel all branch 2",
+                "command": "cmd /c echo a2",
+                "timeoutSec": 30
+              }
+            ]
+          },
+          {
+            "type": "parallel",
+            "id": "p_any",
+            "mode": "any",
+            "children": [
+              {
+                "type": "exec",
+                "id": "fast",
+                "summary": "fast branch",
+                "command": "cmd /c echo fast",
+                "timeoutSec": 30
+              },
+              {
+                "type": "exec",
+                "id": "slow",
+                "summary": "slow branch cancelled by any",
+                "command": "powershell -NoProfile -Command \"Start-Sleep -Seconds 15\"",
+                "timeoutSec": 30
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "bt_file": "{data}/bt.json",
+    "bt_id": "regress-parallel-bt",
+    "timeout_ms": 60000,
+    "since_version": 0
+  },
+  "operations": [
+    {"op": "bt.validate", "expect": "ok", "keep": true},
+    {"op": "bt.start", "expect": "ok", "keep": false},
+    {"op": "bt.wait", "expect": "ok", "keep": false},
+    {"op": "bt.get", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "startedAt", "finishedAt", "updatedAt", "createdAt", "registeredAt", "compact", "durationMs", "exitCode", "detail"]
+}

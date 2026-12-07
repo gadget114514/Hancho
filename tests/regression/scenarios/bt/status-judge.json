@@ -1,0 +1,198 @@
+{
+  "id": "bt.status-judge",
+  "description": "Verify all report Status: evaluation paths inside a Behavior Tree (BLOCKED, DONE partly, DONE recovery via catch, and contentFileOnly).",
+  "covers": {
+    "core": ["bt_validate", "bt_start", "bt_wait", "bt_get"],
+    "cli": ["bt validate", "bt start", "bt wait", "bt get"],
+    "mcp": ["bt_validate", "bt_start", "bt_wait", "bt_get"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {
+    "demo": true,
+    "now": "2026-11-21 15:00:00",
+    "files": {
+      "bt.json": {
+        "id": "regress-bt-status-judge",
+        "summary": "regression BT for Status: evaluation and catch recovery",
+        "triage": false,
+        "root": {
+          "type": "sequence",
+          "id": "seq",
+          "children": [
+            {
+              "type": "catch",
+              "id": "catch_blocked",
+              "child": {
+                "type": "exec",
+                "id": "step_blocked",
+                "summary": "write Status: BLOCKED",
+                "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_blocked.md' -Value @('Status: BLOCKED', '<!-- hancho:report-complete -->')\"",
+                "timeoutSec": 30,
+                "success": {
+                  "exitCode": 0,
+                  "contentFile": "bt_blocked.md",
+                  "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+                }
+              },
+              "handlers": [
+                {
+                  "class": "success_check_failed",
+                  "do": {
+                    "type": "exec",
+                    "id": "recover_done",
+                    "summary": "recover with Status: DONE",
+                    "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_done.md' -Value @('Status: DONE', '<!-- hancho:report-complete -->')\"",
+                    "timeoutSec": 30,
+                    "success": {
+                      "exitCode": 0,
+                      "contentFile": "bt_done.md",
+                      "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "catch",
+              "id": "catch_partly",
+              "child": {
+                "type": "exec",
+                "id": "step_partly",
+                "summary": "write Status: DONE (partly: wip)",
+                "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_partly.md' -Value @('Status: DONE (partly: wip)', '<!-- hancho:report-complete -->')\"",
+                "timeoutSec": 30,
+                "success": {
+                  "exitCode": 0,
+                  "contentFile": "bt_partly.md",
+                  "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+                }
+              },
+              "handlers": [
+                {
+                  "class": "success_check_failed",
+                  "do": {
+                    "type": "exec",
+                    "id": "partly_handled",
+                    "summary": "handled partly",
+                    "command": "cmd /c echo handled-partly",
+                    "timeoutSec": 30
+                  }
+                }
+              ]
+            },
+            {
+              "type": "exec",
+              "id": "step_file_only",
+              "summary": "contentFileOnly=true",
+              "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_only.md' -Value 'ok'\"",
+              "timeoutSec": 30,
+              "success": {
+                "exitCode": 0,
+                "contentFile": "bt_only.md",
+                "contentFileOnly": true
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "vars": {
+    "bt_def": {
+      "id": "regress-bt-status-judge",
+      "summary": "regression BT for Status: evaluation and catch recovery",
+      "triage": false,
+      "root": {
+        "type": "sequence",
+        "id": "seq",
+        "children": [
+          {
+            "type": "catch",
+            "id": "catch_blocked",
+            "child": {
+              "type": "exec",
+              "id": "step_blocked",
+              "summary": "write Status: BLOCKED",
+              "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_blocked.md' -Value @('Status: BLOCKED', '<!-- hancho:report-complete -->')\"",
+              "timeoutSec": 30,
+              "success": {
+                "exitCode": 0,
+                "contentFile": "bt_blocked.md",
+                "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+              }
+            },
+            "handlers": [
+              {
+                "class": "success_check_failed",
+                "do": {
+                  "type": "exec",
+                  "id": "recover_done",
+                  "summary": "recover with Status: DONE",
+                  "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_done.md' -Value @('Status: DONE', '<!-- hancho:report-complete -->')\"",
+                  "timeoutSec": 30,
+                  "success": {
+                    "exitCode": 0,
+                    "contentFile": "bt_done.md",
+                    "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "catch",
+            "id": "catch_partly",
+            "child": {
+              "type": "exec",
+              "id": "step_partly",
+              "summary": "write Status: DONE (partly: wip)",
+              "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_partly.md' -Value @('Status: DONE (partly: wip)', '<!-- hancho:report-complete -->')\"",
+              "timeoutSec": 30,
+              "success": {
+                "exitCode": 0,
+                "contentFile": "bt_partly.md",
+                "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"
+              }
+            },
+            "handlers": [
+              {
+                "class": "success_check_failed",
+                "do": {
+                  "type": "exec",
+                  "id": "partly_handled",
+                  "summary": "handled partly",
+                  "command": "cmd /c echo handled-partly",
+                  "timeoutSec": 30
+                }
+              }
+            ]
+          },
+          {
+            "type": "exec",
+            "id": "step_file_only",
+            "summary": "contentFileOnly=true",
+            "command": "powershell -NoProfile -Command \"Set-Content -Path 'bt_only.md' -Value 'ok'\"",
+            "timeoutSec": 30,
+            "success": {
+              "exitCode": 0,
+              "contentFile": "bt_only.md",
+              "contentFileOnly": true
+            }
+          }
+        ]
+      }
+    },
+    "bt_file": "{data}/bt.json",
+    "bt_id": "regress-bt-status-judge",
+    "timeout_ms": 60000,
+    "since_version": 0
+  },
+  "operations": [
+    {"op": "bt.validate", "expect": "ok", "keep": true},
+    {"op": "bt.start", "expect": "ok", "keep": false},
+    {"op": "bt.wait", "expect": "ok", "keep": false},
+    {"op": "bt.get", "expect": "ok", "keep": true}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "startedAt", "finishedAt", "updatedAt", "createdAt", "registeredAt", "compact", "durationMs"]
+}

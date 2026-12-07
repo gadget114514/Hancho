@@ -3,6 +3,8 @@
 // candidates, engine health), and state save/restore while a node is waiting on an LLM.
 
 #include "behavior_tree_smoke_common.h"
+#include "bt_templates.h"
+#include "workspace_manager.h"
 
 #include <set>
 
@@ -315,6 +317,186 @@ int main() {
               "R12 replaced step2a runs after step1b");
         bt.OnJobFinished("rg-struct-step2a-1", true, 0, "", "ok2a", 1400);
         Check(bt.State() == "succeeded", "R12 edited sequence finishes as succeeded");
+    }
+
+    // R13. Phase 1 forEach failFast cancels active sibling items and skips unstarted items,
+    // plus emptyBehavior="fail" vs "succeed".
+    {
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        const char* def = R"JSON({"id":"rg-fe-ff","cwd":".","root":{
+            "type":"forEach","id":"fe","items":[{"id":"a"},{"id":"b"},{"id":"c"}],
+            "keyExpr":"${item.id}","concurrency":2,"onItemFailure":"failFast",
+            "body":{"type":"job","id":"w","summary":"W ${item.id}","command":"c ${item.id}","timeoutSec":30,"maxAttempts":1}
+        }})JSON";
+        Check(bt.LoadDefinition(def, &catalog, err), "R13 load failFast forEach: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(runner.startedJobs.size() == 2, "R13 concurrency=2 starts 2 items");
+        bt.OnJobFinished(runner.startedJobs[0].proposedJobId, false, 1, "", "err", 1100);
+        Check(bt.State() == "failed", "R13 failFast fails parent immediately on first item failure");
+        Check(runner.cancelledJobs.size() == 1 && runner.cancelledJobs[0] == runner.startedJobs[1].proposedJobId,
+              "R13 failFast cancels active sibling job and never starts 3rd item");
+
+        BehaviorTree btEmptyFail;
+        Check(btEmptyFail.LoadDefinition(
+            R"JSON({"id":"rg-fe-ef","cwd":".","root":{"type":"forEach","id":"fe","items":[],"emptyBehavior":"fail","body":{"type":"job","id":"w","summary":"s","command":"c","timeoutSec":10}}})JSON",
+            &catalog, err), "R13 load emptyBehavior=fail");
+        btEmptyFail.SetJobRunner(&runner);
+        btEmptyFail.Start(1000);
+        Check(btEmptyFail.State() == "failed", "R13 emptyBehavior=fail fails on empty array");
+    }
+
+    // R14. Phase 1 implement-review-land macro template expands, namespaces internal refs, and validates cleanly.
+    {
+        nlohmann::json doc = {
+            {"id", "rg-tmpl-land"},
+            {"cwd", "."},
+            {"root", {
+                {"type", "template"},
+                {"id", "item1"},
+                {"template", "implement-review-land"},
+                {"with", {
+                    {"taskPrompt", "Implement X"},
+                    {"testCommand", "ctest"},
+                    {"landCommand", "land.ps1"},
+                    {"postLandCommand", "verify.ps1"}
+                }}
+            }}
+        };
+        nlohmann::json expanded;
+        std::string expErr;
+        Check(ExpandBtTemplates(doc, L"", expanded, expErr), "R14 expand implement-review-land: " + expErr);
+        std::vector<std::string> errs;
+        Check(BehaviorTree::ValidateJson(expanded.dump(), &catalog, errs),
+              "R14 expanded implement-review-land passes ValidateJson");
+        const std::string dumped = expanded.dump();
+        Check(dumped.find("\"item1/land\"") != std::string::npos &&
+              dumped.find("\"item1/resolve_conflict\"") != std::string::npos &&
+              dumped.find("--ours") != std::string::npos,
+              "R14 namespaced land/resolve_conflict and conflict guard prompt preserved");
+    }
+
+    // R15. Phase 2 workspace policy validation
+    {
+        std::vector<std::string> errs;
+        std::string good = R"({"id":"ws-ok","cwd":".","root":{"type":"sequence","workspace":{"mode":"worktree","baseRef":"origin/main","cleanup":"onSuccess","sharedLinks":[".cache"]},"children":[{"type":"job","id":"j","summary":"s","command":"c","timeoutSec":10}]}})";
+        Check(BehaviorTree::ValidateJson(good, &catalog, errs), "R15 valid workspace policy accepted");
+
+        errs.clear();
+        std::string badMode = R"({"id":"ws-bad","cwd":".","root":{"type":"job","id":"j","summary":"s","command":"c","timeoutSec":10,"workspace":{"mode":"invalid"}}})";
+        Check(!BehaviorTree::ValidateJson(badMode, &catalog, errs), "R15 invalid workspace mode rejected");
+    }
+
+    // R16. Phase 2 Windows locked worktree -> pending-prune fallback -> workspace prune recovery
+    {
+        std::wstring baseW = PathJoinWide(std::filesystem::temp_directory_path().wstring(), L"hancho_p2_ws_lock_test");
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(baseW), ec);
+        std::wstring dataW = PathJoinWide(baseW, L"data");
+        std::wstring wtW = PathJoinWide(PathJoinWide(PathJoinWide(dataW, L"worktrees"), L"bt1"), L"node1");
+        EnsureDirectoryWide(wtW);
+        std::wstring lockFileW = PathJoinWide(wtW, L"locked.txt");
+        WriteFileAtomicWide(lockFileW, "busy");
+
+        AcquiredWorkspace ws;
+        ws.mode = "copy";
+        ws.repoRoot = WideToUtf8(baseW);
+        ws.worktreePath = WideToUtf8(wtW);
+
+#ifdef _WIN32
+        HANDLE hLock = CreateFileW(lockFileW.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Check(hLock != INVALID_HANDLE_VALUE, "R16 locked file handle opened");
+#endif
+        std::string relStatus, relWarn;
+        bool relOk = ReleaseWorkspace(ws, "onSuccess", true, "bt1", "node1", WideToUtf8(dataW),
+                                      relStatus, relWarn, {10, 10, 10});
+#ifdef _WIN32
+        Check(relOk && relStatus == "pending-prune" && !relWarn.empty(),
+              "R16 locked workspace falls back to pending-prune without failing job: " + relStatus);
+        if (hLock != INVALID_HANDLE_VALUE) CloseHandle(hLock);
+#else
+        (void)relOk;
+#endif
+        const nlohmann::json list1 = ListWorkspacesJson(WideToUtf8(dataW), WideToUtf8(baseW));
+        Check(list1["pendingPrune"].size() == 1, "R16 pending-prune recorded in list");
+
+        const nlohmann::json pruneRes = PruneWorkspacesJson(WideToUtf8(dataW), 0, false, WideToUtf8(baseW));
+        Check(pruneRes.value("pruned", 0) >= 1 && pruneRes.value("remainingPendingPrune", 1) == 0,
+              "R16 workspace prune recovers locked directory after lock release");
+        std::filesystem::remove_all(std::filesystem::path(baseW), ec);
+    }
+
+    // R17. Phase 3 forEach allowPartial + minSuccessRatio + rampUpSec
+    {
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        const char* def = R"JSON({"id":"rg-fe-ap","cwd":".","root":{
+            "type":"forEach","id":"fe","items":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"}],
+            "keyExpr":"${item.id}","concurrency":4,"onItemFailure":"allowPartial","minSuccessRatio":0.75,
+            "body":{"type":"job","id":"w","summary":"W ${item.id}","command":"c ${item.id}","timeoutSec":30,"maxAttempts":1}
+        }})JSON";
+        Check(bt.LoadDefinition(def, &catalog, err), "R17 load allowPartial: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(runner.startedJobs.size() == 4, "R17 all 4 items started");
+        bt.OnJobFinished(runner.startedJobs[0].proposedJobId, true, 0, "", "ok", 1100);
+        bt.OnJobFinished(runner.startedJobs[1].proposedJobId, false, 1, "", "err", 1100);
+        bt.OnJobFinished(runner.startedJobs[2].proposedJobId, true, 0, "", "ok", 1100);
+        bt.OnJobFinished(runner.startedJobs[3].proposedJobId, true, 0, "", "ok", 1100);
+        Check(bt.State() == "succeeded", "R17 3/4 (0.75) succeeds with minSuccessRatio=0.75");
+
+        FakeJobRunner r2;
+        BehaviorTree btRamp;
+        const char* rampDef = R"JSON({"id":"rg-fe-ramp","cwd":".","root":{
+            "type":"forEach","id":"fe","items":[{"id":"1"},{"id":"2"}],
+            "keyExpr":"${item.id}","concurrency":2,"rampUpSec":5,
+            "body":{"type":"job","id":"w","summary":"W ${item.id}","command":"c ${item.id}","timeoutSec":30,"maxAttempts":1}
+        }})JSON";
+        Check(btRamp.LoadDefinition(rampDef, &catalog, err), "R17 load rampUpSec: " + err);
+        btRamp.SetJobRunner(&r2);
+        btRamp.Start(1000);
+        Check(r2.startedJobs.size() == 1, "R17 rampUpSec=5 starts only 1 item at t=1000");
+        btRamp.Tick(2000);
+        Check(r2.startedJobs.size() == 1, "R17 rampUpSec=5 holds 2nd item at t=2000");
+        btRamp.Tick(6000);
+        Check(r2.startedJobs.size() == 2, "R17 rampUpSec=5 starts 2nd item at t=6000");
+    }
+
+    // R18. Phase 3 builtin templates: live-service-check & sweep-and-report
+    {
+        nlohmann::json liveDoc = {
+            {"id", "rg-live"},
+            {"cwd", "."},
+            {"root", {
+                {"type", "template"},
+                {"id", "lc"},
+                {"template", "live-service-check"},
+                {"with", {{"casesFile", "cases.json"}, {"checkCommand", "probe.ps1 ${item.id}"}, {"minSuccessRatio", 0.8}, {"concurrency", 2}}}
+            }}
+        };
+        nlohmann::json exp1;
+        std::string expErr;
+        Check(ExpandBtTemplates(liveDoc, L"", exp1, expErr), "R18 expand live-service-check: " + expErr);
+        std::vector<std::string> errs;
+        Check(BehaviorTree::ValidateJson(exp1.dump(), &catalog, errs), "R18 live-service-check passes ValidateJson");
+
+        nlohmann::json sweepDoc = {
+            {"id", "rg-sweep"},
+            {"cwd", "."},
+            {"root", {
+                {"type", "template"},
+                {"id", "sw"},
+                {"template", "sweep-and-report"},
+                {"with", {{"prepareCommand", "prep.ps1"}, {"probeCommand", "probe.ps1"}}}
+            }}
+        };
+        nlohmann::json exp2;
+        Check(ExpandBtTemplates(sweepDoc, L"", exp2, expErr), "R18 expand sweep-and-report: " + expErr);
+        errs.clear();
+        Check(BehaviorTree::ValidateJson(exp2.dump(), &catalog, errs), "R18 sweep-and-report passes ValidateJson");
     }
 
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);

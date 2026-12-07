@@ -404,6 +404,10 @@ public:
     void MarkPlanned(int64_t nowMs);
     const std::string& TaskQueueName() const { return taskqueue_; }
     const std::string& Cwd() const { return cwd_; }
+    const std::string& ResultsDir() const { return resultsDir_; }
+    void SetResultsDir(const std::string& dir) { resultsDir_ = dir; }
+    const std::string& DataDir() const { return dataDir_; }
+    void SetDataDir(const std::string& dir) { dataDir_ = dir; }
     const std::string& NotifyFile() const { return notifyFile_; }
     const std::string& State() const { return state_; }
     const std::string& Detail() const { return detail_; }
@@ -466,6 +470,8 @@ private:
     bool hasTriage_ = false;
     std::string taskqueue_;
     std::string cwd_;
+    std::string resultsDir_;
+    std::string dataDir_;
     std::string notifyFile_;
     BtLimits limits_;
     BtDefaults defaults_;

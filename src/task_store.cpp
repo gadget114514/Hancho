@@ -1,6 +1,7 @@
 #include "task_store.h"
 
 #include "common.h"
+#include "task_lineage_view.h"
 
 #include <cctype>
 #include <exception>
@@ -19,9 +20,44 @@ std::wstring LogPathWide(const std::wstring& dir, const std::string& id) {
     return PathJoinWide(dir, Utf8ToWide(id + ".log.jsonl"));
 }
 
-bool ParseAutoNumber(const std::string& id, long long& outN) {
-    const std::string prefix = TaskStore::kIdPrefix;
-    if (id.size() <= prefix.size() || id.compare(0, prefix.size(), prefix) != 0) return false;
+std::wstring SeqPathWide(const std::wstring& dir) {
+    return PathJoinWide(dir, L"_next_id.txt");
+}
+
+long long ReadSeqFile(const std::wstring& dir) {
+    const std::string raw = ReadFileUtf8Wide(SeqPathWide(dir));
+    if (raw.empty()) return 0;
+    try {
+        long long v = std::stoll(raw);
+        return v > 0 ? v : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void WriteSeqFile(const std::wstring& dir, long long n) {
+    if (dir.empty() || n <= 0) return;
+    try {
+        WriteFileAtomicWide(SeqPathWide(dir), std::to_string(n) + "\n");
+    } catch (...) {
+    }
+}
+
+std::string ActiveTaskIdPrefix(const std::wstring& storeDir) {
+    std::wstring cfgPath;
+    if (!storeDir.empty()) {
+        const std::filesystem::path parent = std::filesystem::path(storeDir).parent_path();
+        if (!parent.empty()) cfgPath = PathJoinWide(parent.wstring(), L"config.json");
+    }
+    if (cfgPath.empty()) cfgPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    const std::string raw = ReadFileUtf8Wide(cfgPath);
+    if (raw.empty()) return TaskStore::kIdPrefix;
+    const nlohmann::json cfg = nlohmann::json::parse(raw, nullptr, false);
+    return ParseIdPrefixesFromConfigJson(cfg).task;
+}
+
+bool ParseAutoNumberWithPrefix(const std::string& id, const std::string& prefix, long long& outN) {
+    if (prefix.empty() || id.size() <= prefix.size() || id.compare(0, prefix.size(), prefix) != 0) return false;
     long long n = 0;
     for (size_t i = prefix.size(); i < id.size(); ++i) {
         const char c = id[i];
@@ -33,6 +69,13 @@ bool ParseAutoNumber(const std::string& id, long long& outN) {
     return true;
 }
 
+bool ParseAutoNumber(const std::string& id, long long& outN, const std::string& extraPrefix = "") {
+    if (ParseAutoNumberWithPrefix(id, TaskStore::kIdPrefix, outN)) return true;
+    if (!extraPrefix.empty() && extraPrefix != TaskStore::kIdPrefix &&
+        ParseAutoNumberWithPrefix(id, extraPrefix, outN)) return true;
+    return false;
+}
+
 } // namespace
 
 void TaskStore::Open(const std::wstring& dir) {
@@ -40,6 +83,8 @@ void TaskStore::Open(const std::wstring& dir) {
     dir_ = dir;
     records_.clear();
     EnsureDirectoryWide(dir_);
+    maxAutoNumber_ = ReadSeqFile(dir_);
+    const std::string activePref = ActiveTaskIdPrefix(dir_);
     std::error_code ec;
     std::filesystem::directory_iterator it(std::filesystem::path(dir_), ec);
     if (ec) return;
@@ -53,8 +98,14 @@ void TaskStore::Open(const std::wstring& dir) {
         nlohmann::json record = nlohmann::json::parse(ReadFileUtf8Wide(p.wstring()), nullptr, false);
         if (record.is_discarded() || !record.is_object()) continue;
         if (!record.contains("id") || !record["id"].is_string()) continue;
+        long long n = 0;
+        if (ParseAutoNumber(id, n, activePref) && n > maxAutoNumber_) maxAutoNumber_ = n;
         records_[id] = std::move(record);
     }
+}
+
+std::string TaskStore::ActiveIdPrefix(const std::wstring& storeDir) {
+    return ActiveTaskIdPrefix(storeDir);
 }
 
 bool TaskStore::ValidateId(const std::string& id, std::string& outError) {
@@ -67,8 +118,13 @@ bool TaskStore::ValidateId(const std::string& id, std::string& outError) {
         outError = "task id must be at most 64 characters";
         return false;
     }
-    if (id.compare(0, std::char_traits<char>::length(kIdPrefix), kIdPrefix) != 0) {
-        outError = "task id must start with 'task_'";
+    const std::string activePref = ActiveTaskIdPrefix(L"");
+    const bool matchesDefault = (id.compare(0, std::char_traits<char>::length(kIdPrefix), kIdPrefix) == 0);
+    const bool matchesActive = (!activePref.empty() && id.rfind(activePref, 0) == 0);
+    if (!matchesDefault && !matchesActive) {
+        outError = (activePref == kIdPrefix)
+            ? "task id must start with 'task_'"
+            : ("task id must start with '" + activePref + "' or 'task_'");
         return false;
     }
     for (char c : id) {
@@ -91,13 +147,14 @@ bool TaskStore::ValidateSize(const char* field, const std::string& value, size_t
 
 std::string TaskStore::NextId() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    long long maxN = 0;
+    const std::string prefix = ActiveTaskIdPrefix(dir_);
+    long long maxN = maxAutoNumber_;
     for (const auto& [id, record] : records_) {
         (void)record;
         long long n = 0;
-        if (ParseAutoNumber(id, n) && n > maxN) maxN = n;
+        if (ParseAutoNumber(id, n, prefix) && n > maxN) maxN = n;
     }
-    return std::string(kIdPrefix) + std::to_string(maxN + 1);
+    return prefix + std::to_string(maxN + 1);
 }
 
 bool TaskStore::WriteRecordLocked(const nlohmann::json& record, std::string& outError) {
@@ -125,6 +182,12 @@ bool TaskStore::Create(const nlohmann::json& record, std::string& outError) {
         return false;
     }
     if (!WriteRecordLocked(record, outError)) return false;
+    const std::string activePref = ActiveTaskIdPrefix(dir_);
+    long long n = 0;
+    if (ParseAutoNumber(id, n, activePref) && n > maxAutoNumber_) {
+        maxAutoNumber_ = n;
+        WriteSeqFile(dir_, maxAutoNumber_);
+    }
     records_[id] = record;
     ++version_;
     return true;
@@ -143,6 +206,12 @@ bool TaskStore::Save(const nlohmann::json& record, std::string& outError) {
         return false;
     }
     if (!WriteRecordLocked(record, outError)) return false;
+    const std::string activePref = ActiveTaskIdPrefix(dir_);
+    long long n = 0;
+    if (ParseAutoNumber(id, n, activePref) && n > maxAutoNumber_) {
+        maxAutoNumber_ = n;
+        WriteSeqFile(dir_, maxAutoNumber_);
+    }
     records_[id] = record;
     ++version_;
     return true;

@@ -1,6 +1,7 @@
 // Part 2 of headless smoke tests for the Behavior Tree core engine.
 
 #include "behavior_tree_smoke_common.h"
+#include "bt_templates.h"
 
 namespace bt_test {
 
@@ -1045,6 +1046,138 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
             errs.clear();
             Check(!BehaviorTree::ValidateJson(noCmd, &catalog, errs),
                   "093-2: validate checks the unexpanded do template");
+        }
+    }
+
+    // Phase 1: outputJsonFile, array forEach (guards, concurrency, continue, resultsFile, retry), and template expansion
+    {
+        // (1) exec outputJsonFile loads JSON into ${<id>.output.*} and fails when missing
+        {
+            std::wstring d = tempDirW + L"\\p1_outjson";
+            EnsureDirectoryWide(d);
+            WriteFileAtomicWide(d + L"\\out.json", R"({"tag":"hello","items":[{"id":"a"},{"id":"b"}]})");
+            std::string def = std::string(R"({"id":"p1-oj","cwd":")") + JsonEscape(WideToUtf8(d)) + R"(",
+                "root":{"type":"sequence","children":[
+                    {"type":"job","id":"prep","summary":"Prep","command":"prep.cmd","timeoutSec":30,"outputJsonFile":"out.json"},
+                    {"type":"job","id":"use","summary":"Use ${prep.output.tag}","command":"echo ${prep.output.tag}","timeoutSec":30}
+                ]}})";
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            Check(bt.LoadDefinition(def, &catalog, err), "P1-02: load outputJsonFile BT: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            Check(runner.startedJobs.size() == 1, "P1-02: prep job started");
+            bt.OnJobFinished("p1-oj-prep-1", true, 0, "", "ok", 1100);
+            Check(runner.startedJobs.size() == 2, "P1-02: use job started after outputJsonFile");
+            if (runner.startedJobs.size() == 2) {
+                Check(runner.startedJobs[1].summary == "Use hello", "P1-02: ${prep.output.tag} expanded");
+            }
+            bt.OnJobFinished("p1-oj-use-1", true, 0, "", "ok", 1200);
+            Check(bt.State() == "succeeded", "P1-02: outputJsonFile BT succeeded");
+
+            std::string missingDef = std::string(R"({"id":"p1-oj-miss","cwd":")") + JsonEscape(WideToUtf8(d)) + R"(",
+                "root":{"type":"job","id":"prep","summary":"Prep","command":"prep.cmd","timeoutSec":30,"outputJsonFile":"missing.json"}})";
+            FakeJobRunner runner2;
+            BehaviorTree bt2;
+            Check(bt2.LoadDefinition(missingDef, &catalog, err), "P1-02: load missing outputJsonFile BT");
+            bt2.SetJobRunner(&runner2);
+            bt2.Start(1000);
+            bt2.OnJobFinished("p1-oj-miss-prep-1", true, 0, "", "ok", 1100);
+            Check(bt2.State() == "failed" && bt2.NodeDetail("prep").find("outputInvalid") != std::string::npos,
+                  "P1-02: missing outputJsonFile fails with outputInvalid");
+        }
+
+        // (2) forEach validation guards: nested forEach & expression syntax rejected
+        {
+            std::vector<std::string> errs;
+            std::string nested = R"({"id":"fe-nest","cwd":".","root":{"type":"forEach","id":"outer","items":[{"id":"1"}],"body":{"type":"forEach","id":"inner","items":[{"id":"2"}],"body":{"type":"job","id":"j","summary":"s","command":"c","timeoutSec":10}}}})";
+            Check(!BehaviorTree::ValidateJson(nested, &catalog, errs), "P1-03: nested forEach rejected");
+
+            errs.clear();
+            std::string exprItems = R"({"id":"fe-expr","cwd":".","root":{"type":"forEach","id":"fe","items":"${prep.output.items | filter}","body":{"type":"job","id":"j","summary":"s","command":"c","timeoutSec":10}}})";
+            Check(!BehaviorTree::ValidateJson(exprItems, &catalog, errs), "P1-03: expression syntax in items rejected");
+        }
+
+        // (3) forEach maxItems guard
+        {
+            std::wstring d = tempDirW + L"\\p1_fe_max";
+            EnsureDirectoryWide(d);
+            std::string def = std::string(R"({"id":"fe-max","cwd":")") + JsonEscape(WideToUtf8(d)) + R"(",
+                "root":{"type":"forEach","id":"fe","items":[{"id":"1"},{"id":"2"},{"id":"3"}],"maxItems":2,"body":{"type":"job","id":"j","summary":"s","command":"c","timeoutSec":10}}})";
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            Check(bt.LoadDefinition(def, &catalog, err), "P1-03: load maxItems BT: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            Check(bt.State() == "failed" && runner.startedJobs.empty() &&
+                  bt.NodeDetail("fe").find("exceeds maxItems") != std::string::npos,
+                  "P1-03: maxItems exceeded fails without launching jobs");
+        }
+
+        // (4) forEach concurrency=2, onItemFailure=continue, resultsFile, and bt retry skipping succeeded
+        {
+            std::wstring d = tempDirW + L"\\p1_fe_run";
+            EnsureDirectoryWide(d);
+            std::string def = std::string(R"({"id":"fe-run","cwd":")") + JsonEscape(WideToUtf8(d)) + R"(",
+                "root":{"type":"forEach","id":"fe","items":[{"id":"k1"},{"id":"k2"},{"id":"k3"}],"keyExpr":"${item.id}","concurrency":2,"onItemFailure":"continue","body":{"type":"job","id":"w","summary":"Work ${item.id}","command":"cmd ${item.id}","timeoutSec":30,"maxAttempts":1}}})";
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            Check(bt.LoadDefinition(def, &catalog, err), "P1-03: load array forEach BT: " + err);
+            bt.SetResultsDir(WideToUtf8(d));
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            Check(runner.startedJobs.size() == 2, "P1-03: concurrency=2 launches 2 of 3 items initially");
+            bt.OnJobFinished(runner.startedJobs[0].proposedJobId, true, 0, "", "ok", 1100);
+            Check(runner.startedJobs.size() == 3, "P1-03: 3rd item launches when 1st finishes");
+            bt.OnJobFinished(runner.startedJobs[1].proposedJobId, false, 1, "", "boom", 1200);
+            Check(bt.State() == "running", "P1-03: continue mode keeps running while 3rd item active");
+            bt.OnJobFinished(runner.startedJobs[2].proposedJobId, true, 0, "", "ok", 1300);
+            Check(bt.State() == "failed", "P1-03: array forEach fails when 1 of 3 failed");
+            Check(bt.Vars().count("fe.resultsFile") && PathExistsWide(Utf8ToWide(bt.Vars().at("fe.resultsFile"))),
+                  "P1-03: resultsFile created on disk");
+            Check(bt.Vars().at("fe.succeededCount") == "2" && bt.Vars().at("fe.failedCount") == "1",
+                  "P1-03: succeededCount=2 and failedCount=1 recorded");
+
+            size_t beforeRetry = runner.startedJobs.size();
+            Check(bt.Retry("fe", false, 2000, err), "P1-03: bt retry --from fe succeeds: " + err);
+            Check(runner.startedJobs.size() == beforeRetry + 1, "P1-03: retry skips 2 succeeded items and launches only failed k2");
+            bt.OnJobFinished(runner.startedJobs.back().proposedJobId, true, 0, "", "ok", 2100);
+            Check(bt.State() == "succeeded", "P1-03: forEach succeeds after failed item recovers");
+        }
+
+        // (5) type: "template" 1-level macro expansion, namespacing, and nested rejection
+        {
+            std::wstring d = tempDirW + L"\\p1_tmpl";
+            EnsureDirectoryWide(d);
+            nlohmann::json doc = {
+                {"id", "tmpl-test"},
+                {"cwd", WideToUtf8(d)},
+                {"root", {
+                    {"type", "template"},
+                    {"id", "t1"},
+                    {"template", "test-fix-retest"},
+                    {"with", {{"testCommand", "ctest --output-on-failure"}}}
+                }}
+            };
+            nlohmann::json expanded;
+            std::string expErr;
+            Check(ExpandBtTemplates(doc, d, expanded, expErr), "P1-05: ExpandBtTemplates test-fix-retest: " + expErr);
+            std::vector<std::string> errs;
+            Check(BehaviorTree::ValidateJson(expanded.dump(), &catalog, errs), "P1-05: expanded template passes ValidateJson");
+            std::string dumped = expanded.dump();
+            Check(dumped.find("\"t1/test\"") != std::string::npos && dumped.find("${t1/test.logFile}") != std::string::npos,
+                  "P1-05: node ids and ${...} references namespaced");
+
+            // 2-level nested template file rejected
+            EnsureDirectoryWide(d + L"\\bt-templates");
+            WriteFileAtomicWide(d + L"\\bt-templates\\outer.json", R"({"schemaVersion":1,"name":"outer","root":{"type":"template","id":"inner","template":"test-fix-retest","with":{"testCommand":"c"}}})");
+            nlohmann::json nestDoc = {{"id","nest-test"},{"cwd",WideToUtf8(d)},{"root",{{"type","template"},{"id","o1"},{"template","outer"}}}};
+            nlohmann::json nestOut;
+            Check(!ExpandBtTemplates(nestDoc, d, nestOut, expErr) && expErr.find("nested") != std::string::npos,
+                  "P1-05: nested template rejected");
         }
     }
 }

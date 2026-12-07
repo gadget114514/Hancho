@@ -48,22 +48,28 @@ Do not pack a large request into one BT. Register it as cards (planned direction
 
 ```powershell
 hancho-cli.exe direction add --task <taskId> --number 102-3 --title "Add card list" --body-file card.md --after 102-2
+hancho-cli.exe direction create --title "Batch build" --task <taskId>  # create a jobs/card direction
 hancho-cli.exe direction list --task <taskId>
 hancho-cli.exe direction show 102-3 --task <taskId>              # also accepts dir_<id>
+hancho-cli.exe direction update dir_12 --title "New title" --triage false  # update any direction
 hancho-cli.exe direction edit 102-3 --task <taskId> --body-file card_v2.md   # only while planned
 hancho-cli.exe direction run --ready --task <taskId>             # run cards whose dependencies are met (default --max 1)
 hancho-cli.exe direction run 102-3 --task <taskId>               # run only the specified card
 hancho-cli.exe direction redo 102-3 --task <taskId> --reason "Fix test" --run
 hancho-cli.exe direction move dir_12 --to <taskId>               # move a direction and its jobs to another open task
+hancho-cli.exe direction delete dir_12                           # delete any non-active direction
 hancho-cli.exe direction remove 102-3 --task <taskId>            # only while planned
+hancho-cli.exe term set --task epic --direction workflow --card ticket --job step   # set UI technical terms (hancho-cli.exe term to read)
 ```
 
 - `direction move` reassigns a direction (by id or card number) and every job in it to the target task. Running jobs move with it, the BT state file's `taskId` is updated, and both tasks log `direction_moved`. Implicit `job:<id>` directions cannot be moved.
 - `hancho-cli.exe taskqueue move <jobId> --to <taskId>` (MCP: `taskqueue_move` with `id` and `task`) puts a standalone job — one added without `--task`, or belonging to a different task — into an open task. The job's state, queue, dependencies, lineage and attempts are unchanged; only its task assignment changes. BT-managed jobs are rejected: use `direction move` for those. The target task logs `job_moved`; moving to the same task is a no-op.
 - A card is expanded into a BT (agent → build → test → fix loop on failure) by the `card` template (`hancho-cli.exe bt template card --json`). `build` / `test` / `engines` are filled in from `--params` or the task's `--card-defaults`.
-- MCP: `direction_add` / `direction_show` / `direction_list` / `direction_edit` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate` (plus `direction_close` / `direction_reopen` / `direction_purge`). There are no `card_*` tools.
+- MCP: `direction_create` / `direction_add` / `direction_show` / `direction_list` / `direction_update` / `direction_edit` / `direction_delete` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate` (plus `direction_close` / `direction_reopen` / `direction_purge`), and standalone `term` for UI technical terms. There are no `card_*`, `ticket_*`, or `issue_*` tools.
+- **Terminology normalization & ID mapping (Supervisor LLM role)**: All Hancho APIs, CLI commands, and MCP tools strictly require canonical **`task` / `direction` / `card` / `job`** and canonical stored IDs (`task_<N>`, `dir_<N>`, `card-<taskId>-<num>`, `<jobId>`). Passing `ticket` or `issue` as an API kind or a display-only prefix as a raw ID is an error. When the human refers to items using customized UI labels or prefixes (including emojis, e.g. `"delete task 15"`, `"delete 📋_15"`, `"close epic 15"`, `"rerun 🎫-📋_15-001"`), call **`term`** (no arguments) and/or **`task_list` / `direction_list`** to resolve the active display-to-canonical mapping, and **always confirm the target canonical ID and title via `task_show` / `direction_show` before destructive operations (`delete` / `remove` / `close`)**. You may optionally notify Hancho's UI display labels and ID prefixes (`task_prefix`, `direction_prefix`, `card_prefix`, `job_prefix`) via the **`term`** tool. Reserved words (`task`, `direction`, `card`, `job`, `process`, `routine`, `triage`, `agent`, etc.) cannot override a different slot, and duplicate terms are rejected. LLM notifications are preserved in `llm_ui_terms` and applied according to Settings → Terms `priority`.
 - Batch import / export of Markdown card files: `direction import --task <taskId> --file doc/xxx-cards.md [--dry-run]`, `direction export --task <taskId> [--file <md>] [--lang <en|ja|es>]`. `--dry-run` checks the file without writing.
 - `direction translate --task <taskId> [--translate-cards <all|title|off>]` translates the non-English titles and bodies of the task's cards to English. `direction import` takes the same `--translate-cards` option.
+- **Recording cards when the Supervisor implements directly**: Even when the Supervisor LLM edits files or verifies work directly without delegating to worker agents, create a tracking `direction` card per unit of work using `direction add --after <prev>`, and record the outcome via `direction close <dirId> --result succeeded --reason "..."` and `task note`.
 
 ### Translation (stored in English, shown in your language)
 

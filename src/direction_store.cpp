@@ -1,6 +1,7 @@
 #include "direction_store.h"
 
 #include "common.h"
+#include "task_lineage_view.h"
 
 #include <cctype>
 #include <exception>
@@ -19,9 +20,44 @@ std::wstring RecordPathWide(const std::wstring& dir, const std::string& id) {
     return PathJoinWide(dir, Utf8ToWide(safe + ".json"));
 }
 
-bool ParseAutoNumber(const std::string& id, long long& outN) {
-    const std::string prefix = DirectionStore::kIdPrefix;
-    if (id.size() <= prefix.size() || id.compare(0, prefix.size(), prefix) != 0) return false;
+std::wstring SeqPathWide(const std::wstring& dir) {
+    return PathJoinWide(dir, L"_next_id.txt");
+}
+
+long long ReadSeqFile(const std::wstring& dir) {
+    const std::string raw = ReadFileUtf8Wide(SeqPathWide(dir));
+    if (raw.empty()) return 0;
+    try {
+        long long v = std::stoll(raw);
+        return v > 0 ? v : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void WriteSeqFile(const std::wstring& dir, long long n) {
+    if (dir.empty() || n <= 0) return;
+    try {
+        WriteFileAtomicWide(SeqPathWide(dir), std::to_string(n) + "\n");
+    } catch (...) {
+    }
+}
+
+std::string ActiveDirectionIdPrefix(const std::wstring& storeDir) {
+    std::wstring cfgPath;
+    if (!storeDir.empty()) {
+        const std::filesystem::path parent = std::filesystem::path(storeDir).parent_path();
+        if (!parent.empty()) cfgPath = PathJoinWide(parent.wstring(), L"config.json");
+    }
+    if (cfgPath.empty()) cfgPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    const std::string raw = ReadFileUtf8Wide(cfgPath);
+    if (raw.empty()) return DirectionStore::kIdPrefix;
+    const nlohmann::json cfg = nlohmann::json::parse(raw, nullptr, false);
+    return ParseIdPrefixesFromConfigJson(cfg).direction;
+}
+
+bool ParseAutoNumberWithPrefix(const std::string& id, const std::string& prefix, long long& outN) {
+    if (prefix.empty() || id.size() <= prefix.size() || id.compare(0, prefix.size(), prefix) != 0) return false;
     long long n = 0;
     for (size_t i = prefix.size(); i < id.size(); ++i) {
         const char c = id[i];
@@ -33,6 +69,13 @@ bool ParseAutoNumber(const std::string& id, long long& outN) {
     return true;
 }
 
+bool ParseAutoNumber(const std::string& id, long long& outN, const std::string& extraPrefix = "") {
+    if (ParseAutoNumberWithPrefix(id, DirectionStore::kIdPrefix, outN)) return true;
+    if (!extraPrefix.empty() && extraPrefix != DirectionStore::kIdPrefix &&
+        ParseAutoNumberWithPrefix(id, extraPrefix, outN)) return true;
+    return false;
+}
+
 } // namespace
 
 void DirectionStore::Open(const std::wstring& dir) {
@@ -40,6 +83,8 @@ void DirectionStore::Open(const std::wstring& dir) {
     dir_ = dir;
     records_.clear();
     EnsureDirectoryWide(dir_);
+    maxAutoNumber_ = ReadSeqFile(dir_);
+    const std::string activePref = ActiveDirectionIdPrefix(dir_);
     std::error_code ec;
     std::filesystem::directory_iterator it(std::filesystem::path(dir_), ec);
     if (ec) return;
@@ -55,6 +100,8 @@ void DirectionStore::Open(const std::wstring& dir) {
         // Key by the stored id, not the file stem: an implicit "job:<id>" direction is stored
         // under a sanitized file name.
         const std::string key = record["id"].get<std::string>();
+        long long n = 0;
+        if (ParseAutoNumber(key, n, activePref) && n > maxAutoNumber_) maxAutoNumber_ = n;
         records_[key] = std::move(record);
     }
 }
@@ -84,8 +131,13 @@ bool DirectionStore::ValidateId(const std::string& id, std::string& outError) {
         }
         return true;
     }
-    if (id.compare(0, std::char_traits<char>::length(kIdPrefix), kIdPrefix) != 0) {
-        outError = "direction id must start with 'dir_'";
+    const std::string activePref = ActiveDirectionIdPrefix(L"");
+    const bool matchesDefault = (id.compare(0, std::char_traits<char>::length(kIdPrefix), kIdPrefix) == 0);
+    const bool matchesActive = (!activePref.empty() && id.rfind(activePref, 0) == 0);
+    if (!matchesDefault && !matchesActive) {
+        outError = (activePref == kIdPrefix)
+            ? "direction id must start with 'dir_'"
+            : ("direction id must start with '" + activePref + "' or 'dir_'");
         return false;
     }
     for (char c : id) {
@@ -112,6 +164,11 @@ bool DirectionStore::ValidateCardNumber(const std::string& number, std::string& 
         outError = "card number must not start with 'dir_'";
         return false;
     }
+    const std::string activePref = ActiveDirectionIdPrefix(L"");
+    if (!activePref.empty() && activePref != kIdPrefix && number.rfind(activePref, 0) == 0) {
+        outError = "card number must not start with '" + activePref + "'";
+        return false;
+    }
     for (char c : number) {
         const unsigned char u = static_cast<unsigned char>(c);
         if (!(std::isalnum(u) || c == '-' || c == '_' || c == '.')) {
@@ -132,13 +189,14 @@ bool DirectionStore::ValidateSize(const char* field, const std::string& value, s
 
 std::string DirectionStore::NextId() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    long long maxN = 0;
+    const std::string prefix = ActiveDirectionIdPrefix(dir_);
+    long long maxN = maxAutoNumber_;
     for (const auto& [id, record] : records_) {
         (void)record;
         long long n = 0;
-        if (ParseAutoNumber(id, n) && n > maxN) maxN = n;
+        if (ParseAutoNumber(id, n, prefix) && n > maxN) maxN = n;
     }
-    return std::string(kIdPrefix) + std::to_string(maxN + 1);
+    return prefix + std::to_string(maxN + 1);
 }
 
 bool DirectionStore::WriteRecordLocked(const nlohmann::json& record, std::string& outError) {
@@ -166,6 +224,12 @@ bool DirectionStore::Create(const nlohmann::json& record, std::string& outError)
         return false;
     }
     if (!WriteRecordLocked(record, outError)) return false;
+    const std::string activePref = ActiveDirectionIdPrefix(dir_);
+    long long n = 0;
+    if (ParseAutoNumber(id, n, activePref) && n > maxAutoNumber_) {
+        maxAutoNumber_ = n;
+        WriteSeqFile(dir_, maxAutoNumber_);
+    }
     records_[id] = record;
     ++version_;
     return true;
@@ -184,6 +248,12 @@ bool DirectionStore::Save(const nlohmann::json& record, std::string& outError) {
         return false;
     }
     if (!WriteRecordLocked(record, outError)) return false;
+    const std::string activePref = ActiveDirectionIdPrefix(dir_);
+    long long n = 0;
+    if (ParseAutoNumber(id, n, activePref) && n > maxAutoNumber_) {
+        maxAutoNumber_ = n;
+        WriteSeqFile(dir_, maxAutoNumber_);
+    }
     records_[id] = record;
     ++version_;
     return true;

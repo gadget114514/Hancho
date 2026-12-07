@@ -1395,6 +1395,61 @@
       "name": "task_wait"
     },
     {
+      "description": "Create a direction record (kind 'jobs' or 'card'). When kind is 'card' (or number is provided), creates a planned task card inside taskId.",
+      "inputSchema": {
+        "properties": {
+          "after": {
+            "description": "Dependency card numbers when kind='card'",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "body": {
+            "description": "Card Markdown body when kind='card'",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Direction kind (defaults to 'card' if number is given, else 'jobs')",
+            "enum": [
+              "jobs",
+              "card"
+            ],
+            "type": "string"
+          },
+          "number": {
+            "description": "Card number when kind='card'",
+            "type": "string"
+          },
+          "params": {
+            "description": "Template parameter overrides when kind='card'",
+            "type": "object"
+          },
+          "taskId": {
+            "description": "Optional task id (required when kind='card')",
+            "type": "string"
+          },
+          "template": {
+            "description": "BT template name when kind='card'",
+            "type": "string"
+          },
+          "title": {
+            "description": "Direction title (required)",
+            "type": "string"
+          },
+          "triage": {
+            "description": "Enable or suppress triage for this direction",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      },
+      "name": "direction_create"
+    },
+    {
       "description": "Show a direction record (or implicit job:<id>), computed state, and its jobs. A task card can also be addressed by its number.",
       "inputSchema": {
         "properties": {
@@ -1444,6 +1499,58 @@
         "type": "object"
       },
       "name": "direction_list"
+    },
+    {
+      "description": "Update any direction record by id or card number (title, triage; body is also allowed on planned cards).",
+      "inputSchema": {
+        "properties": {
+          "body": {
+            "description": "New Markdown body (only allowed on planned cards)",
+            "type": "string"
+          },
+          "id": {
+            "description": "Direction id (dir_..., direction:<id>) or card number",
+            "type": "string"
+          },
+          "taskId": {
+            "description": "Optional task id (disambiguates card number)",
+            "type": "string"
+          },
+          "title": {
+            "description": "New title",
+            "type": "string"
+          },
+          "triage": {
+            "description": "Enable or suppress triage for this direction",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "direction_update"
+    },
+    {
+      "description": "Delete a single direction record by id or card number. Fails if the direction still has active jobs or an active behavior tree.",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Direction id (dir_..., direction:<id>) or card number",
+            "type": "string"
+          },
+          "taskId": {
+            "description": "Optional task id (disambiguates card number)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "direction_delete"
     },
     {
       "description": "Close a direction with a final result (succeeded, failed, or ignored) and reason. Fails if any job in the direction is still active.",
@@ -1496,6 +1603,51 @@
         "type": "object"
       },
       "name": "direction_reopen"
+    },
+    {
+      "description": "Get or set human-facing UI display terms for Hancho's task/direction/card/job hierarchy (UI only; all APIs stay strictly canonical). Reserved words (task, direction, card, job, process, routine, triage, agent, etc.) cannot override a different slot, and duplicate terms are rejected. LLM notifications are preserved separately in llm_ui_terms and take effect according to ui_term_priority in Settings.",
+      "inputSchema": {
+        "properties": {
+          "card": {
+            "description": "UI display term for Hancho 'card' (e.g. 'card', 'ticket', 'issue')",
+            "type": "string"
+          },
+          "card_prefix": {
+            "description": "Optional UI display prefix replacing 'card-' / 'cards-' in lists (any JSON-safe UTF-8, emojis allowed)",
+            "type": "string"
+          },
+          "direction": {
+            "description": "UI display term for Hancho 'direction' (e.g. 'direction', 'workflow', 'plan', 'order')",
+            "type": "string"
+          },
+          "direction_prefix": {
+            "description": "Optional UI display prefix replacing 'dir_' / 'direction:' in lists (any JSON-safe UTF-8, emojis allowed)",
+            "type": "string"
+          },
+          "job": {
+            "description": "UI display term for Hancho 'job' (e.g. 'job', 'step', 'run', 'work')",
+            "type": "string"
+          },
+          "job_prefix": {
+            "description": "Optional UI display prefix replacing 'job_' / 'job:' in lists (any JSON-safe UTF-8, emojis allowed)",
+            "type": "string"
+          },
+          "reset": {
+            "description": "Reset LLM UI terms to defaults (default false)",
+            "type": "boolean"
+          },
+          "task": {
+            "description": "UI display term for Hancho 'task' (e.g. 'task', 'epic', 'goal', 'project')",
+            "type": "string"
+          },
+          "task_prefix": {
+            "description": "Optional UI display prefix replacing 'task_' in lists (any JSON-safe UTF-8, emojis allowed, e.g. 'epic_' or '📋_')",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "term"
     },
     {
       "description": "Remove old closed directions or completed implicit-task directions older than olderThanSec.",

@@ -1,0 +1,112 @@
+{
+  "content": [
+    {
+      "json": {
+        "directionId": "dir_1",
+        "id": "regress-fe-bt",
+        "nodeRuns": 2,
+        "ok": true,
+        "pendingEstimateSec": 0,
+        "plannedTasks": [],
+        "state": "succeeded",
+        "taskqueue": "bt-regress-fe-bt",
+        "tree": {
+          "cwd": "<cwd>",
+          "directionId": "dir_1",
+          "id": "regress-fe-bt",
+          "initialVars": {},
+          "limits": {
+            "maxNodeRuns": 200,
+            "maxWallSec": 86400
+          },
+          "nodeRuns": 2,
+          "root": {
+            "body": {
+              "command": "cmd /c echo ${item.id}",
+              "id": "work",
+              "summary": "echo ${item.id}",
+              "timeoutSec": 30,
+              "type": "exec"
+            },
+            "children": [
+              {
+                "command": "cmd /c echo a",
+                "id": "batch[a]",
+                "status": {
+                  "jobs": [
+                    "regress-fe-bt-batch[a]-1"
+                  ],
+                  "launchSeq": 1,
+                  "queueName": "bt-regress-fe-bt.f20fd0e45.0",
+                  "runs": 1,
+                  "state": "succeeded"
+                },
+                "summary": "echo a",
+                "timeoutSec": 30,
+                "type": "exec"
+              },
+              {
+                "command": "cmd /c echo b",
+                "id": "batch[b]",
+                "status": {
+                  "jobs": [
+                    "regress-fe-bt-batch[b]-1"
+                  ],
+                  "launchSeq": 1,
+                  "queueName": "bt-regress-fe-bt.f20fd0e45.1",
+                  "runs": 1,
+                  "state": "succeeded"
+                },
+                "summary": "echo b",
+                "timeoutSec": 30,
+                "type": "exec"
+              }
+            ],
+            "concurrency": 2,
+            "id": "batch",
+            "items": [
+              {
+                "id": "a"
+              },
+              {
+                "id": "b"
+              }
+            ],
+            "keyExpr": "${item.id}",
+            "onItemFailure": "continue",
+            "status": {
+              "foreachExpanded": true,
+              "runs": 1,
+              "state": "succeeded"
+            },
+            "type": "forEach"
+          },
+          "state": "succeeded",
+          "summary": "regression BT with array forEach",
+          "taskqueue": "bt-regress-fe-bt",
+          "triage": false,
+          "vars": {
+            "batch.failedCount": "0",
+            "batch.succeededCount": "2",
+            "batch.totalCount": "2",
+            "batch[a].engine": "",
+            "batch[a].failureClass": "",
+            "batch[a].failureSummary": "",
+            "batch[a].likelyCauses": "",
+            "batch[a].model": "",
+            "batch[a].retryAt": "",
+            "batch[a].suggestedAction": "",
+            "batch[b].engine": "",
+            "batch[b].failureClass": "",
+            "batch[b].failureSummary": "",
+            "batch[b].likelyCauses": "",
+            "batch[b].model": "",
+            "batch[b].retryAt": "",
+            "batch[b].suggestedAction": ""
+          }
+        },
+        "version": 25
+      }
+    }
+  ]
+}

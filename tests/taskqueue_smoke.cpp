@@ -6729,6 +6729,598 @@ int main() {
         SetDataDirectoryOverride(dir);
     }
 
+    // Direction CRUD (create/update/delete), audit/task logs, and standby display state
+    {
+        const std::wstring crudDir = PathJoinWide(dir, L"dir_crud");
+        std::filesystem::remove_all(crudDir);
+        std::filesystem::create_directories(crudDir);
+        SetDataDirectoryOverride(crudDir);
+        ProcessManager crudPm;
+        TaskQueueManager crudTm;
+        crudTm.SetProcessManager(&crudPm);
+        crudPm.SetProcessFinishedCallback([&crudTm](int pid, int ec, const std::string& kind) {
+            crudTm.OnProcessFinished(pid, ec, kind);
+        });
+        std::string crudErr;
+
+        // 1. Display state distinction: planned card vs waiting card vs bt_register standby vs continued
+        {
+            const std::vector<nlohmann::json> tasks = {
+                {{"id", "task_disp"}, {"title", "Disp Task"}, {"state", "open"}}
+            };
+            const std::vector<nlohmann::json> dirs = {
+                {{"id", "dir_card_plan"}, {"taskId", "task_disp"}, {"kind", "card"}, {"state", "planned"},
+                 {"card", {{"number", "1-1"}, {"title", "Planned Card"}}}},
+                {{"id", "dir_card_wait"}, {"taskId", "task_disp"}, {"kind", "card"}, {"state", "planned"},
+                 {"waitingFor", {"1-1"}},
+                 {"card", {{"number", "1-2"}, {"title", "Waiting Card"}}}},
+                {{"id", "dir_bt_standby"}, {"taskId", "task_disp"}, {"kind", "bt"}, {"btId", "bt_reg_1"},
+                 {"title", "Registered BT"}, {"state", "planned"}},
+                {{"id", "dir_sup"}, {"taskId", "task_disp"}, {"kind", "bt"}, {"btId", "bt_old"},
+                 {"title", "Old BT"}, {"state", "failed"}, {"supersededBy", "dir_bt_standby"}}
+            };
+            std::unordered_map<std::string, bool> ov;
+            std::unordered_set<std::string> all;
+            TaskViewCounts cnt;
+            auto rows = BuildTaskDisplayRows({}, tasks, true, ov, all, cnt, 8, dirs);
+            std::unordered_map<std::string, std::string> dispById;
+            for (const auto& r : rows) {
+                if (r.kind == TaskDisplayRowKind::DirectionHeading) {
+                    dispById[r.directionId] = DirectionDisplayState(r);
+                }
+            }
+            Check(dispById["dir_card_plan"] == "planned", "display state: planned card stays planned");
+            Check(dispById["dir_card_wait"] == "waiting", "display state: waiting card shows waiting");
+            Check(dispById["dir_bt_standby"] == "standby", "display state: bt_register planned BT shows standby");
+            Check(dispById["dir_sup"] == "continued", "display state: superseded direction shows continued");
+
+            // UI technical terms: normalization, formatting, contradiction rejection, and priority
+            Check(NormalizeCardTerm("") == "card", "ui_terms: empty defaults to card");
+            Check(NormalizeCardTerm("  TICKET ") == "ticket", "ui_terms: preset trims and lowercases");
+            Check(NormalizeCardTerm("Issue") == "issue", "ui_terms: issue preset lowercases");
+            Check(NormalizeCardTerm("  Story ") == "Story", "ui_terms: custom word preserves case");
+            Check(FormatCardTerm("ticket", "ja", true) == "\xE3\x83\x81\xE3\x82\xB1\xE3\x83\x83\xE3\x83\x88",
+                  "ui_terms: ticket in ja");
+            Check(FormatCardTerm("issue", "en", true) == "Issue", "ui_terms: issue in en");
+            Check(FormatCardTerm("issue", "es", false) == "incidencia", "ui_terms: issue in es lowercase");
+            Check(FormatUiTerm(UiTermSlot::Task, "epic", "ja", true) == "\xE3\x82\xA8\xE3\x83\x94\xE3\x83\x83\xE3\x82\xAF",
+                  "ui_terms: epic in ja");
+            Check(FormatUiTerm(UiTermSlot::Job, "step", "ja", true) == "\xE3\x82\xB9\xE3\x83\x86\xE3\x83\x83\xE3\x83\x97",
+                  "ui_terms: step in ja");
+            Check(FormatCardTerm("Story", "ja", true) == "Story", "ui_terms: custom term returned as-is");
+
+            {
+                UiTerms validIn{"epic", "workflow", "ticket", "step", "manual"};
+                UiTerms validOut;
+                std::string vErr;
+                Check(ValidateUiTerms(validIn, validOut, vErr) &&
+                          validOut.task == "epic" && validOut.direction == "workflow" &&
+                          validOut.card == "ticket" && validOut.job == "step",
+                      "ui_terms: valid non-conflicting 4-slot terms accepted");
+
+                Check(FormatUiTerm(UiTermSlot::Direction, "workflow", "ja", true) ==
+                          "\xE3\x83\xAF\xE3\x83\xBC\xE3\x82\xAF\xE3\x83\x95\xE3\x83\xAD\xE3\x83\xBC",
+                      "ui_terms: direction=workflow in ja");
+
+                UiTerms jobAsTask{"epic", "workflow", "ticket", "task", "llm"};
+                Check(!ValidateUiTerms(jobAsTask, validOut, vErr),
+                      "ui_terms: rejects using 'task' for Hancho's 'job'");
+
+                UiTerms jobAsTaskJa{"epic", "workflow", "ticket", "\xE3\x82\xBF\xE3\x82\xB9\xE3\x82\xAF", "llm"};
+                Check(!ValidateUiTerms(jobAsTaskJa, validOut, vErr),
+                      "ui_terms: rejects using Japanese 'タスク' for Hancho's 'job'");
+
+                UiTerms taskAsJob{"job", "workflow", "ticket", "step", "llm"};
+                Check(!ValidateUiTerms(taskAsJob, validOut, vErr),
+                      "ui_terms: rejects using 'job' for Hancho's 'task'");
+
+                UiTerms dirAsCard{"epic", "card", "ticket", "step", "llm"};
+                Check(!ValidateUiTerms(dirAsCard, validOut, vErr),
+                      "ui_terms: rejects using reserved 'card' for 'direction'");
+
+                UiTerms cardAsDirection{"epic", "workflow", "direction", "step", "llm"};
+                Check(!ValidateUiTerms(cardAsDirection, validOut, vErr),
+                      "ui_terms: rejects using reserved 'direction' for 'card'");
+
+                UiTerms jobAsProcess{"epic", "workflow", "ticket", "process", "llm"};
+                Check(!ValidateUiTerms(jobAsProcess, validOut, vErr),
+                      "ui_terms: rejects using Hancho reserved 'process' for 'job'");
+
+                UiTerms dirAsRoutine{"epic", "routine", "ticket", "step", "llm"};
+                Check(!ValidateUiTerms(dirAsRoutine, validOut, vErr),
+                      "ui_terms: rejects using Hancho reserved 'routine' for 'direction'");
+
+                UiTerms cardAsTriageJa{"epic", "workflow", "\xE3\x83\x88\xE3\x83\xAA\xE3\x82\xA2\xE3\x83\xBC\xE3\x82\xB8", "step", "llm"};
+                Check(!ValidateUiTerms(cardAsTriageJa, validOut, vErr),
+                      "ui_terms: rejects using Japanese reserved 'トリアージ' for 'card'");
+
+                UiTerms taskAsAgent{"agent", "workflow", "ticket", "step", "llm"};
+                Check(!ValidateUiTerms(taskAsAgent, validOut, vErr),
+                      "ui_terms: rejects using Hancho reserved 'agent' for 'task'");
+
+                UiTerms dupTerms{"ticket", "workflow", "ticket", "step", "llm"};
+                Check(!ValidateUiTerms(dupTerms, validOut, vErr),
+                      "ui_terms: rejects duplicate term across task and card");
+
+                UiTerms hanchoPrio{"epic", "workflow", "ticket", "step", "hancho"};
+                const UiTerms effHancho = EffectiveUiTerms(hanchoPrio);
+                Check(effHancho.task == "task" && effHancho.direction == "direction" &&
+                          effHancho.card == "card" && effHancho.job == "job",
+                      "ui_terms: priority='hancho' forces canonical task/direction/card/job");
+
+                UiTerms manualPrio{"epic", "workflow", "ticket", "step", "manual"};
+                UiTerms llmSaved{"project", "plan", "issue", "work", "llm"};
+                const UiTerms effManual = EffectiveUiTerms(manualPrio, llmSaved);
+                Check(effManual.task == "epic" && effManual.direction == "workflow" &&
+                          effManual.card == "ticket" && effManual.job == "step",
+                      "ui_terms: priority='manual' uses manual settings while preserving llm terms");
+
+                UiTerms llmPrio = manualPrio;
+                llmPrio.priority = "llm";
+                const UiTerms effLlm = EffectiveUiTerms(llmPrio, llmSaved);
+                Check(effLlm.task == "project" && effLlm.direction == "plan" &&
+                          effLlm.card == "issue" && effLlm.job == "work",
+                      "ui_terms: priority='llm' activates preserved llm terms");
+
+                const nlohmann::json cfgBoth = {
+                    {"ui_term_priority", "manual"},
+                    {"ui_terms", {{"task", "epic"}, {"direction", "workflow"}, {"card", "ticket"}, {"job", "step"}}},
+                    {"llm_ui_terms", {{"task", "project"}, {"direction", "plan"}, {"card", "issue"}, {"job", "work"}}}
+                };
+                const UiTerms pMan = ParseUiTermsFromConfigJson(cfgBoth);
+                const UiTerms pLlm = ParseLlmUiTermsFromConfigJson(cfgBoth);
+                Check(pMan.card == "ticket" && pLlm.card == "issue",
+                      "ui_terms: config preserves manual ui_terms and llm_ui_terms independently");
+
+                // UI-only ID prefix formatting (including emojis & JSON round-trip)
+                const UiTerms defTerms;
+                Check(FormatUiId("task_1", defTerms) == "task_1" &&
+                          FormatUiId("dir_2", defTerms) == "dir_2" &&
+                          FormatUiId("direction:dir_2", defTerms) == "direction:dir_2" &&
+                          FormatUiId("card-task_1-001", defTerms) == "card-task_1-001",
+                      "ui_terms: FormatUiId leaves canonical IDs unchanged under default terms");
+
+                Check(FormatUiId("task_1", manualPrio) == "epic_1" &&
+                          FormatUiId("dir_2", manualPrio) == "workflow_2" &&
+                          FormatUiId("direction:dir_2", manualPrio) == "workflow_2" &&
+                          FormatUiId("card-task_1-001", manualPrio) == "ticket-epic_1-001" &&
+                          FormatUiId("cards-task_1", manualPrio) == "tickets-epic_1" &&
+                          FormatUiId("job_3", manualPrio) == "step_3" &&
+                          FormatUiId("build-release", manualPrio) == "build-release",
+                      "ui_terms: FormatUiId derives display ID prefixes from custom terms");
+
+                UiTerms emojiIn;
+                emojiIn.taskPrefix = "\xF0\x9F\x93\x8B_";      // 📋_
+                emojiIn.directionPrefix = "\xF0\x9F\xA7\xAD_"; // 🧭_
+                emojiIn.cardPrefix = "\xF0\x9F\x8E\xAB-";      // 🎫-
+                emojiIn.jobPrefix = "\xE2\x9A\x99_";           // ⚙_
+                UiTerms emojiOut;
+                Check(ValidateUiTerms(emojiIn, emojiOut, vErr) &&
+                          FormatUiId("task_1", emojiOut) == "\xF0\x9F\x93\x8B_1" &&
+                          FormatUiId("dir_4", emojiOut) == "\xF0\x9F\xA7\xAD_4" &&
+                          FormatUiId("direction:dir_4", emojiOut) == "\xF0\x9F\xA7\xAD_4" &&
+                          FormatUiId("card-task_1-001", emojiOut) == "\xF0\x9F\x8E\xAB-\xF0\x9F\x93\x8B_1-001" &&
+                          FormatUiId("job_7", emojiOut) == "\xE2\x9A\x99_7",
+                      "ui_terms: explicit emoji ID prefixes validate and format cleanly");
+
+                const nlohmann::json emojiCfg = {
+                    {"ui_terms", {
+                        {"task", emojiOut.task}, {"direction", emojiOut.direction},
+                        {"card", emojiOut.card}, {"job", emojiOut.job},
+                        {"task_prefix", emojiOut.taskPrefix}, {"direction_prefix", emojiOut.directionPrefix},
+                        {"card_prefix", emojiOut.cardPrefix}, {"job_prefix", emojiOut.jobPrefix}
+                    }}
+                };
+                const nlohmann::json reparsedEmoji = nlohmann::json::parse(emojiCfg.dump(), nullptr, false);
+                const UiTerms parsedEmoji = ParseUiTermsFromConfigJson(reparsedEmoji);
+                Check(parsedEmoji.taskPrefix == "\xF0\x9F\x93\x8B_" &&
+                          parsedEmoji.cardPrefix == "\xF0\x9F\x8E\xAB-",
+                      "ui_terms: emoji prefixes survive JSON dump/parse round-trip");
+
+                UiTerms badOut;
+                UiTerms badCtrl = emojiIn;
+                badCtrl.taskPrefix = std::string("a\x01") + "b";
+                Check(!ValidateUiTerms(badCtrl, badOut, vErr),
+                      "ui_terms: rejects control characters in prefix");
+                UiTerms badUtf8 = emojiIn;
+                badUtf8.cardPrefix = std::string("\xFF\xFE");
+                Check(!ValidateUiTerms(badUtf8, badOut, vErr),
+                      "ui_terms: rejects invalid UTF-8 in prefix");
+
+                // Regression: 32-byte UTF-8 boundary truncation with repeated 4-byte emojis must never split a codepoint
+                UiTerms longEmoji;
+                for (int k = 0; k < 10; ++k) longEmoji.taskPrefix += "\xF0\x9F\x93\x8B"; // 10 x 📋 = 40 bytes
+                UiTerms truncOut;
+                Check(ValidateUiTerms(longEmoji, truncOut, vErr) && truncOut.taskPrefix.size() == 32,
+                      "ui_terms: 40-byte emoji prefix truncates cleanly on 32-byte UTF-8 boundary");
+                {
+                    const nlohmann::json j = {{"task_prefix", truncOut.taskPrefix}};
+                    const std::string dumped = j.dump();
+                    const nlohmann::json back = nlohmann::json::parse(dumped, nullptr, false);
+                    Check(back.is_object() && back.value("task_prefix", std::string()) == truncOut.taskPrefix,
+                          "ui_terms: truncated emoji prefix round-trips cleanly through JSON");
+                }
+
+                // Regression: priority switching with emoji prefixes (hancho / manual / llm)
+                UiTerms emojiManual = emojiOut;
+                emojiManual.priority = "manual";
+                UiTerms emojiLlm;
+                emojiLlm.taskPrefix = "\xF0\x9F\x8E\xAF_";      // 🎯_
+                emojiLlm.directionPrefix = "\xF0\x9F\x93\x8C_"; // 📌_
+                emojiLlm.cardPrefix = "\xF0\x9F\x8F\xB7-";      // 🏷-
+                emojiLlm.jobPrefix = "\xF0\x9F\x94\xA7_";       // 🔧_
+                {
+                    UiTerms emojiHancho = emojiManual;
+                    emojiHancho.priority = "hancho";
+                    const UiTerms effH = EffectiveUiTerms(emojiHancho, emojiLlm);
+                    Check(FormatUiId("task_15", effH) == "task_15" &&
+                              FormatUiId("dir_3", effH) == "dir_3" &&
+                              FormatUiId("card-task_15-001", effH) == "card-task_15-001",
+                          "ui_terms: priority='hancho' reverts emoji prefixes to canonical IDs");
+
+                    const UiTerms effM = EffectiveUiTerms(emojiManual, emojiLlm);
+                    Check(FormatUiId("task_15", effM) == "\xF0\x9F\x93\x8B_15" &&
+                              FormatUiId("dir_3", effM) == "\xF0\x9F\xA7\xAD_3" &&
+                              FormatUiId("card-task_15-001", effM) == "\xF0\x9F\x8E\xAB-\xF0\x9F\x93\x8B_15-001",
+                          "ui_terms: priority='manual' applies manual emoji prefixes");
+
+                    UiTerms emojiLlmSel = emojiManual;
+                    emojiLlmSel.priority = "llm";
+                    const UiTerms effL = EffectiveUiTerms(emojiLlmSel, emojiLlm);
+                    Check(FormatUiId("task_15", effL) == "\xF0\x9F\x8E\xAF_15" &&
+                              FormatUiId("dir_3", effL) == "\xF0\x9F\x93\x8C_3" &&
+                              FormatUiId("card-task_15-001", effL) == "\xF0\x9F\x8F\xB7-\xF0\x9F\x8E\xAF_15-001" &&
+                              FormatUiId("job_9", effL) == "\xF0\x9F\x94\xA7_9",
+                          "ui_terms: priority='llm' applies llm emoji prefixes independently");
+                }
+
+                // Regression: real CreateProcessW job execution & BuildTaskDisplayRows with emoji prefixes active
+                {
+                    const nlohmann::json emojiTaskRes = nlohmann::json::parse(
+                        crudTm.TaskCreate("Emoji Prefix E2E", "verify canonical CreateProcess with emoji UI prefix", "", "", crudErr),
+                        nullptr, false);
+                    const std::string emojiTaskId = emojiTaskRes.value("id", std::string());
+                    Check(emojiTaskRes.value("ok", false) && emojiTaskId.rfind("task_", 0) == 0,
+                          "emoji e2e: TaskCreate still issues canonical ASCII task_<N>");
+
+                    const nlohmann::json emojiJob = nlohmann::json::array({{
+                        {"id", "job_emoji_1"},
+                        {"command", "cmd /c echo emoji_prefix_ok"},
+                        {"summary", "verify CreateProcessW under emoji prefix"},
+                        {"timeoutSec", 30}
+                    }});
+                    std::string addErr;
+                    const std::string addResStr = crudTm.TaskQueueAdd("emoji_q", emojiJob.dump(), 1, "", addErr, "", emojiTaskId);
+                    const nlohmann::json addRes = nlohmann::json::parse(addResStr, nullptr, false);
+                    Check(addRes.value("ok", false), "emoji e2e: TaskQueueAdd succeeds with canonical job id");
+
+                    const bool emojiJobDone = WaitForState(crudTm, "job_emoji_1", "succeeded", 15000);
+                    Check(emojiJobDone, "emoji e2e: real CreateProcessW job succeeded under canonical IDs");
+
+                    std::string listErr;
+                    const nlohmann::json tList = nlohmann::json::parse(
+                        crudTm.TaskList("", 50, listErr), nullptr, false);
+                    const nlohmann::json dList = nlohmann::json::parse(
+                        crudTm.DirectionList(emojiTaskId, "", 50, listErr), nullptr, false);
+                    const nlohmann::json jList = nlohmann::json::parse(
+                        crudTm.TaskQueueList("emoji_q", "", 0, listErr, "", "", true, emojiTaskId), nullptr, false);
+                    std::vector<nlohmann::json> vTasks, vDirs, vJobs;
+                    if (tList.contains("tasks") && tList["tasks"].is_array()) {
+                        for (const auto& x : tList["tasks"]) vTasks.push_back(x);
+                    }
+                    if (dList.contains("directions") && dList["directions"].is_array()) {
+                        for (const auto& x : dList["directions"]) vDirs.push_back(x);
+                    }
+                    if (jList.contains("jobs") && jList["jobs"].is_array()) {
+                        for (const auto& x : jList["jobs"]) vJobs.push_back(x);
+                    }
+                    std::unordered_map<std::string, bool> expMap;
+                    expMap[emojiTaskId] = true;
+                    for (const auto& d : vDirs) {
+                        const std::string did = d.value("id", std::string());
+                        if (!did.empty()) expMap["direction:" + did] = true;
+                    }
+                    std::unordered_set<std::string> allSet;
+                    TaskViewCounts eCnt;
+                    const auto drows = BuildTaskDisplayRows(vJobs, vTasks, true, expMap, allSet, eCnt, 8, vDirs);
+                    bool sawEmojiTask = false, sawEmojiDir = false, sawEmojiJob = false;
+                    for (const auto& dr : drows) {
+                        if (dr.kind == TaskDisplayRowKind::TaskHeading && dr.taskId == emojiTaskId) {
+                            const std::string disp = FormatUiId(dr.taskId, emojiOut);
+                            sawEmojiTask = (disp.rfind("\xF0\x9F\x93\x8B_", 0) == 0);
+                        }
+                        if (dr.kind == TaskDisplayRowKind::DirectionHeading && dr.directionId.rfind("dir_", 0) == 0) {
+                            const std::string disp = FormatUiId("direction:" + dr.directionId, emojiOut);
+                            sawEmojiDir = (disp.rfind("\xF0\x9F\xA7\xAD_", 0) == 0);
+                        }
+                        if (dr.kind == TaskDisplayRowKind::Job && dr.jobId == "job_emoji_1") {
+                            const std::string disp = FormatUiId(dr.jobId, emojiOut);
+                            sawEmojiJob = (disp == "\xE2\x9A\x99_emoji_1");
+                        }
+                    }
+                    Check(sawEmojiTask && sawEmojiDir && sawEmojiJob,
+                          "emoji e2e: BuildTaskDisplayRows + FormatUiId renders emoji prefixes while keeping canonical stored IDs");
+                }
+
+                // Regression: authoritative stored ASCII ID prefixes (config.json id_prefixes)
+                {
+                    IdPrefixes okIn{"epic_", "wf_", "tkt-", "step_"};
+                    IdPrefixes okOut;
+                    std::string pErr;
+                    Check(ValidateIdPrefixes(okIn, okOut, pErr) &&
+                              okOut.task == "epic_" && okOut.direction == "wf_" &&
+                              okOut.card == "tkt-" && okOut.job == "step_",
+                          "id_prefixes: accepts valid safe ASCII prefixes");
+
+                    IdPrefixes badEmoji{"\xF0\x9F\x93\x8B_", "wf_", "tkt-", "step_"};
+                    IdPrefixes badOutP;
+                    Check(!ValidateIdPrefixes(badEmoji, badOutP, pErr),
+                          "id_prefixes: rejects non-ASCII/emoji in authoritative stored ID prefix");
+
+                    IdPrefixes badNoSep{"epic", "wf_", "tkt-", "step_"};
+                    Check(!ValidateIdPrefixes(badNoSep, badOutP, pErr),
+                          "id_prefixes: requires trailing '_' or '-'");
+
+                    IdPrefixes badReserved{"proc_", "wf_", "tkt-", "step_"};
+                    Check(!ValidateIdPrefixes(badReserved, badOutP, pErr),
+                          "id_prefixes: rejects reserved internal prefix 'proc_'");
+
+                    IdPrefixes badDup{"epic_", "epic_", "tkt-", "step_"};
+                    Check(!ValidateIdPrefixes(badDup, badOutP, pErr),
+                          "id_prefixes: rejects duplicate prefixes across slots");
+
+                    // Write id_prefixes to config.json in crudDir and verify TaskCreate & DirectionCreate
+                    // allocate monotonic epic_<N> / wf_<N> while rejecting jobs starting with epic_.
+                    const std::wstring cfgPath = PathJoinWide(crudDir, L"config.json");
+                    const nlohmann::json cfgJson = {
+                        {"id_prefixes", {{"task", "epic_"}, {"direction", "wf_"}, {"card", "tkt-"}, {"job", "step_"}}}
+                    };
+                    WriteFileAtomicWide(cfgPath, cfgJson.dump(2) + "\n");
+
+                    std::string idErr;
+                    const nlohmann::json epicTask = nlohmann::json::parse(
+                        crudTm.TaskCreate("Epic Prefixed Task", "authoritative prefix test", "", "", idErr),
+                        nullptr, false);
+                    const std::string epicTaskId = epicTask.value("id", std::string());
+                    Check(epicTask.value("ok", false) && epicTaskId.rfind("epic_", 0) == 0,
+                          "id_prefixes e2e: TaskCreate generates epic_<N> when id_prefixes.task='epic_'");
+
+                    const nlohmann::json wfDir = nlohmann::json::parse(
+                        crudTm.DirectionCreate(epicTaskId, "Workflow Dir", "jobs", "", "", {}, "", "",
+                                               true, false, "", idErr),
+                        nullptr, false);
+                    const std::string wfDirId = wfDir.value("id", std::string());
+                    Check(wfDir.value("ok", false) && wfDirId.rfind("wf_", 0) == 0,
+                          "id_prefixes e2e: DirectionCreate generates wf_<N> when id_prefixes.direction='wf_'");
+
+                    // Job colliding with active task prefix 'epic_' must be rejected
+                    const nlohmann::json badJob = nlohmann::json::array({{
+                        {"id", "epic_999"},
+                        {"command", "cmd /c echo no"},
+                        {"summary", "should be rejected"},
+                        {"timeoutSec", 10}
+                    }});
+                    std::string badJobErr;
+                    const nlohmann::json badJobRes = nlohmann::json::parse(
+                        crudTm.TaskQueueAdd("emoji_q", badJob.dump(), 1, "", badJobErr, "", epicTaskId),
+                        nullptr, false);
+                    Check(!badJobRes.value("ok", true),
+                          "id_prefixes e2e: TaskQueueAdd rejects job id starting with active task prefix 'epic_'");
+
+                    // Reset config.json back to defaults so subsequent tests in crudDir see canonical prefixes
+                    WriteFileAtomicWide(cfgPath, "{}\n");
+                }
+            }
+        }
+
+        // 2. DirectionCreate / DirectionUpdate / DirectionDelete + logs
+        Check(JsonGetBool(crudTm.TaskCreate("CRUD Task", "intent", "task_crud", "", crudErr), "ok", false),
+              "dir crud: task created");
+
+        const nlohmann::json createdJobs = nlohmann::json::parse(
+            crudTm.DirectionCreate("task_crud", "Batch Jobs", "jobs", "", "", {}, "", "",
+                                   true, false, R"({"session":"sess_crud"})", crudErr),
+            nullptr, false);
+        Check(createdJobs.value("ok", false) && createdJobs.value("kind", std::string()) == "jobs" &&
+                  createdJobs.value("state", std::string()) == "open",
+              "dir crud: DirectionCreate creates jobs direction in open state");
+        const std::string jobsDirId = createdJobs.value("id", std::string());
+
+        const nlohmann::json badBtCreate = nlohmann::json::parse(
+            crudTm.DirectionCreate("task_crud", "Direct BT", "bt", "", "", {}, "", "",
+                                   false, true, "", crudErr),
+            nullptr, false);
+        Check(!badBtCreate.value("ok", true), "dir crud: DirectionCreate rejects kind=bt");
+
+        const nlohmann::json createdCard = nlohmann::json::parse(
+            crudTm.DirectionCreate("task_crud", "Card Via Create", "card", "200-1", "initial body", {}, "", "",
+                                   false, true, R"({"session":"sess_crud"})", crudErr),
+            nullptr, false);
+        Check(createdCard.value("ok", false) && createdCard.value("state", std::string()) == "planned",
+              "dir crud: DirectionCreate creates planned card");
+        const std::string cardDirId = createdCard.value("id", std::string());
+
+        // DirectionUpdate works on jobs direction (with direction: prefix), card direction, and bt direction
+        const nlohmann::json updJobs = nlohmann::json::parse(
+            crudTm.DirectionUpdate("direction:" + jobsDirId, "", true, "Batch Jobs Renamed",
+                                   true, true, false, "", "sess_crud", crudErr),
+            nullptr, false);
+        Check(updJobs.value("ok", false) && updJobs.value("title", std::string()) == "Batch Jobs Renamed" &&
+                  updJobs["direction"].value("triage", false) == true,
+              "dir crud: DirectionUpdate updates title and triage on jobs direction");
+
+        const nlohmann::json badBodyOnJobs = nlohmann::json::parse(
+            crudTm.DirectionUpdate(jobsDirId, "", false, "", false, true, true, "nope", "sess_crud", crudErr),
+            nullptr, false);
+        Check(!badBodyOnJobs.value("ok", true), "dir crud: DirectionUpdate rejects body on non-card direction");
+
+        const nlohmann::json updCard = nlohmann::json::parse(
+            crudTm.DirectionUpdate("200-1", "task_crud", true, "Card Renamed",
+                                   false, true, true, "updated body", "sess_crud", crudErr),
+            nullptr, false);
+        Check(updCard.value("ok", false) && updCard.value("title", std::string()) == "Card Renamed" &&
+                  updCard["direction"]["card"].value("title", std::string()) == "Card Renamed" &&
+                  updCard["direction"]["card"].value("body", std::string()) == "updated body",
+              "dir crud: DirectionUpdate updates planned card title and body");
+
+        // Standby (bt_register) BT direction: update title and delete while planned; reject while running
+        std::string btDirId;
+        Check(crudTm.EnsureBtDirection("bt_crud_1", "", "task_crud", "Standby BT",
+                                       R"({"session":"sess_crud"})", btDirId, crudErr),
+              "dir crud: EnsureBtDirection created");
+        crudTm.SetDirectionBtState("bt_crud_1", "running", "");
+        const nlohmann::json updRunningBt = nlohmann::json::parse(
+            crudTm.DirectionUpdate(btDirId, "", true, "Running BT Renamed",
+                                   true, false, false, "", "sess_crud", crudErr),
+            nullptr, false);
+        Check(updRunningBt.value("ok", false) && updRunningBt.value("title", std::string()) == "Running BT Renamed",
+              "dir crud: DirectionUpdate updates running BT direction title and triage");
+
+        const nlohmann::json delRunningBt = nlohmann::json::parse(
+            crudTm.DirectionDelete(btDirId, "", "sess_crud", crudErr), nullptr, false);
+        Check(!delRunningBt.value("ok", true), "dir crud: DirectionDelete rejects running BT direction");
+
+        crudTm.SetDirectionBtState("bt_crud_1", "planned", "");
+        const nlohmann::json delStandbyBt = nlohmann::json::parse(
+            crudTm.DirectionDelete(btDirId, "", "sess_crud", crudErr), nullptr, false);
+        Check(delStandbyBt.value("ok", false) && delStandbyBt.value("deleted", false) &&
+                  delStandbyBt.value("btId", std::string()) == "bt_crud_1",
+              "dir crud: DirectionDelete deletes standby (planned) BT direction");
+
+        const nlohmann::json delJobs = nlohmann::json::parse(
+            crudTm.DirectionDelete(jobsDirId, "", "sess_crud", crudErr), nullptr, false);
+        Check(delJobs.value("ok", false) && delJobs.value("deleted", false),
+              "dir crud: DirectionDelete deletes jobs direction");
+        const nlohmann::json showGone = nlohmann::json::parse(crudTm.DirectionShow(jobsDirId, crudErr), nullptr, false);
+        Check(!showGone.value("ok", true), "dir crud: deleted direction is no longer found");
+
+        // Monotonic ID generation: deleting the latest direction/task must NOT reuse its ID
+        const nlohmann::json nextDirAfterDel = nlohmann::json::parse(
+            crudTm.DirectionCreate("task_crud", "Fresh Dir", "jobs", "", "", {}, "", "",
+                                   false, true, "", crudErr),
+            nullptr, false);
+        Check(nextDirAfterDel.value("ok", false) &&
+                  nextDirAfterDel.value("id", std::string()) != btDirId &&
+                  nextDirAfterDel.value("id", std::string()) != jobsDirId,
+              "dir crud: deleted direction IDs are never reused");
+        const std::string freshDirId = nextDirAfterDel.value("id", std::string());
+        Check(JsonGetBool(crudTm.DirectionDelete(freshDirId, "", "sess_crud", crudErr), "ok", false),
+              "dir crud: fresh direction deleted");
+        const nlohmann::json nextDirAfterFreshDel = nlohmann::json::parse(
+            crudTm.DirectionCreate("task_crud", "Fresh Dir 2", "jobs", "", "", {}, "", "",
+                                   false, true, "", crudErr),
+            nullptr, false);
+        Check(nextDirAfterFreshDel.value("ok", false) &&
+                  nextDirAfterFreshDel.value("id", std::string()) != freshDirId,
+              "dir crud: deleting latest direction still advances NextId monotonically");
+
+        const nlohmann::json autoTask1 = nlohmann::json::parse(
+            crudTm.TaskCreate("Auto Task 1", "", "", "", crudErr), nullptr, false);
+        const std::string autoTask1Id = autoTask1.value("id", std::string());
+        Check(autoTask1.value("ok", false) && !autoTask1Id.empty(), "dir crud: auto task 1 created");
+        Check(JsonGetBool(crudTm.TaskDelete(autoTask1Id, crudErr), "ok", false), "dir crud: auto task 1 deleted");
+        const nlohmann::json autoTask2 = nlohmann::json::parse(
+            crudTm.TaskCreate("Auto Task 2", "", "", "", crudErr), nullptr, false);
+        Check(autoTask2.value("ok", false) && autoTask2.value("id", std::string()) != autoTask1Id,
+              "dir crud: deleting latest task does not reuse its ID");
+
+        // Phase 1 regression: CardAdd / CardEdit record 'after' in TaskLog (card_added / card_edited),
+        // and resource-locked jobs record lock_wait_ms / lock_held_ms / caller_id.
+        const nlohmann::json addedDepCard = nlohmann::json::parse(
+            crudTm.CardAdd("task_crud", "200-2", "Card With After", "body", {"200-1"},
+                           "", "{}", R"({"session":"sess_crud"})", crudErr, true),
+            nullptr, false);
+        Check(addedDepCard.value("ok", false), "p1 reg: CardAdd with after succeeds");
+        const nlohmann::json editedDepCard = nlohmann::json::parse(
+            crudTm.CardEdit("task_crud", "200-2", false, "", false, "", true, {"200-1"},
+                            false, "", false, "", "sess_crud", crudErr),
+            nullptr, false);
+        Check(editedDepCard.value("ok", false), "p1 reg: CardEdit with after succeeds");
+
+        {
+            std::string lqErr;
+            const std::string lqJobs = R"([
+                {"id":"lk_hold","command":"powershell -NoProfile -Command \"Start-Sleep -Milliseconds 400\"","summary":"Hold lock","timeoutSec":30,"resources":{"write":["repo:main"]},"callerId":"dev-1"},
+                {"id":"lk_wait","command":"cmd /c echo done","summary":"Wait lock","timeoutSec":30,"resources":{"write":["repo:main"]},"callerId":"dev-2"}
+            ])";
+            const nlohmann::json addRes = nlohmann::json::parse(
+                crudTm.TaskQueueAdd("p1_lockq", lqJobs, 2, "", lqErr), nullptr, false);
+            Check(addRes.value("ok", false), "p1 reg: lock test jobs added");
+            Check(WaitForState(crudTm, "lk_wait", "succeeded", 15000), "p1 reg: lk_wait finished");
+            const nlohmann::json gWait = nlohmann::json::parse(crudTm.TaskQueueGet("lk_wait", false, 0, lqErr), nullptr, false);
+            Check(gWait.value("ok", false) && gWait["job"].value("caller_id", std::string()) == "dev-2",
+                  "p1 reg: caller_id persisted on job");
+            const auto& atts = gWait["job"]["attempts"];
+            Check(atts.is_array() && !atts.empty() &&
+                  atts[0].value("lock_wait_ms", int64_t(0)) > 0 &&
+                  atts[0].contains("lock_held_ms"),
+                  "p1 reg: lock_wait_ms > 0 and lock_held_ms recorded on contended job");
+            const std::string evText = ReadFileUtf8Wide(TaskQueueManager::GetTaskEventsFileWide("p1_lockq"));
+            Check(evText.find("\"caller_id\":\"dev-2\"") != std::string::npos &&
+                  evText.find("\"lock_wait_ms\":") != std::string::npos &&
+                  evText.find("\"lock_held_ms\":") != std::string::npos,
+                  "p1 reg: .events.jsonl includes caller_id, lock_wait_ms, lock_held_ms");
+        }
+
+        // Verify TaskLog contains CRUD entries
+        const nlohmann::json taskShown = nlohmann::json::parse(crudTm.TaskShow("task_crud", 200, crudErr), nullptr, false);
+        bool sawCreated = false, sawUpdated = false, sawDeleted = false;
+        bool sawCardAddedAfter = false, sawCardEditedAfter = false;
+        for (const auto& entry : taskShown.value("log", nlohmann::json::array())) {
+            const std::string k = entry.value("kind", std::string());
+            if (k == "direction_created") sawCreated = true;
+            if (k == "direction_updated") sawUpdated = true;
+            if (k == "direction_deleted") sawDeleted = true;
+            if (k == "card_added" && entry.value("cardNumber", std::string()) == "200-2" &&
+                entry.contains("after") && entry["after"].is_array() && !entry["after"].empty() &&
+                entry["after"][0] == "200-1") {
+                sawCardAddedAfter = true;
+            }
+            if (k == "card_edited" && entry.value("cardNumber", std::string()) == "200-2" &&
+                entry.contains("after") && entry["after"].is_array() && !entry["after"].empty() &&
+                entry["after"][0] == "200-1") {
+                sawCardEditedAfter = true;
+            }
+        }
+        Check(sawCreated, "dir crud: task log records direction_created");
+        Check(sawUpdated, "dir crud: task log records direction_updated");
+        Check(sawDeleted, "dir crud: task log records direction_deleted");
+        Check(sawCardAddedAfter, "p1 reg: task log card_added records after array");
+        Check(sawCardEditedAfter, "p1 reg: task log card_edited records after array");
+
+        // Verify audit log (hancho_YYYY-MM-DD.log) contains CRUD entries
+        const std::string today = GetCurrentTimestampStr().substr(0, 10);
+        const std::wstring auditPath = PathJoinWide(GetLogsDirectoryWide(), Utf8ToWide("hancho_" + today + ".log"));
+        const std::string auditContent = ReadFileUtf8Wide(auditPath);
+        Check(auditContent.find("[DIRECTION_CREATE]") != std::string::npos,
+              "dir crud: audit log records DIRECTION_CREATE");
+        Check(auditContent.find("[DIRECTION_ADD]") != std::string::npos,
+              "dir crud: audit log records DIRECTION_ADD");
+        Check(auditContent.find("[DIRECTION_UPDATE]") != std::string::npos,
+              "dir crud: audit log records DIRECTION_UPDATE");
+        Check(auditContent.find("[DIRECTION_DELETE]") != std::string::npos,
+              "dir crud: audit log records DIRECTION_DELETE");
+
+        crudTm.ShutdownTaskQueueManager();
+        crudTm.SetProcessManager(nullptr);
+        SetDataDirectoryOverride(dir);
+
+        // Phase 2: Engine maxConcurrent + 429 AIMD throttling & recovery
+        {
+            TaskQueueManager aimdTm;
+            aimdTm.SetEngineMaxConcurrent("claude", 4);
+            Check(aimdTm.EffectiveEngineMaxConcurrent("claude") == 4, "p2 aimd: initial maxConcurrent=4");
+            aimdTm.OnEngineRateLimited("claude");
+            Check(aimdTm.EffectiveEngineMaxConcurrent("claude") == 2, "p2 aimd: halves to 2 on rate_limit");
+            aimdTm.OnEngineRateLimited("claude");
+            Check(aimdTm.EffectiveEngineMaxConcurrent("claude") == 1, "p2 aimd: floors at 1");
+            for (int i = 0; i < 4; ++i) aimdTm.OnEngineSucceeded("claude");
+            Check(aimdTm.EffectiveEngineMaxConcurrent("claude") == 1, "p2 aimd: stays at 1 before 5 successes");
+            aimdTm.OnEngineSucceeded("claude");
+            Check(aimdTm.EffectiveEngineMaxConcurrent("claude") == 2, "p2 aimd: recovers to 2 after 5 successes");
+        }
+    }
+
     TestCardMarkdown();
     TestCardMarkdownForms();
     TestCardMarkdownTranslation();

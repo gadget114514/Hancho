@@ -37,6 +37,7 @@
     jobs: [],
     tasks: [],
     directions: [],
+    uiTerms: { task: 'task', direction: 'direction', card: 'card', job: 'job', priority: 'llm' },
     tqViewMode: 'jobs',
     expandedTasks: {},
     tqFilter: 'all',
@@ -330,6 +331,38 @@
       return;
     }
 
+    // Config response (picks up ui_terms, llm_ui_terms and ui_term_priority)
+    if (data.ok && data.config && typeof data.config === 'object') {
+      const prio = (typeof data.config.ui_term_priority === 'string' && data.config.ui_term_priority.trim())
+        ? data.config.ui_term_priority.trim() : 'llm';
+      const src = (prio === 'llm' && data.config.llm_ui_terms && typeof data.config.llm_ui_terms === 'object')
+        ? data.config.llm_ui_terms
+        : ((data.config.ui_terms && typeof data.config.ui_terms === 'object') ? data.config.ui_terms : {});
+      const next = {
+        task: (typeof src.task === 'string' && src.task.trim()) ? src.task.trim() : 'task',
+        direction: (typeof src.direction === 'string' && src.direction.trim()) ? src.direction.trim() : 'direction',
+        card: (typeof src.card === 'string' && src.card.trim()) ? src.card.trim()
+            : ((typeof data.config.card_term === 'string' && data.config.card_term.trim()) ? data.config.card_term.trim() : 'card'),
+        job: (typeof src.job === 'string' && src.job.trim()) ? src.job.trim() : 'job',
+        task_prefix: (typeof src.task_prefix === 'string') ? src.task_prefix.trim() : '',
+        direction_prefix: (typeof src.direction_prefix === 'string') ? src.direction_prefix.trim() : '',
+        card_prefix: (typeof src.card_prefix === 'string') ? src.card_prefix.trim() : '',
+        job_prefix: (typeof src.job_prefix === 'string') ? src.job_prefix.trim() : '',
+        priority: prio
+      };
+      const prev = state.uiTerms;
+      if (prev.task !== next.task || prev.direction !== next.direction || prev.card !== next.card ||
+          prev.job !== next.job || prev.priority !== next.priority ||
+          (prev.task_prefix || '') !== next.task_prefix ||
+          (prev.direction_prefix || '') !== next.direction_prefix ||
+          (prev.card_prefix || '') !== next.card_prefix ||
+          (prev.job_prefix || '') !== next.job_prefix) {
+        state.uiTerms = next;
+        if (state.activeTab === 'taskqueue') renderTaskQueueTable();
+      }
+      return;
+    }
+
     // Direction list response
     if (data.directions && Array.isArray(data.directions) && !data.task) {
       state.directions = data.directions;
@@ -515,6 +548,7 @@
       sendWsRequest({ action: 'task_list' });
       sendWsRequest({ action: 'direction_list' });
       sendWsRequest({ action: 'taskqueue_resource_locks' });
+      sendWsRequest({ action: 'config_get' });
     } else if (state.activeTab === 'monitor') {
       sendWsRequest({ action: 'list' });
       sendWsRequest({ action: 'get_usage_history', since_sec: 86400 });
@@ -756,7 +790,7 @@
   function getBadgeClass(stateStr) {
     const s = (stateStr || '').toLowerCase();
     if (s === 'running') return 'badge badge-running';
-    if (s === 'pending' || s === 'queued' || s === 'waiting' || s === 'planned' || s === 'waitingforllm' || s === 'paused') return 'badge badge-planned';
+    if (s === 'pending' || s === 'queued' || s === 'waiting' || s === 'planned' || s === 'standby' || s === 'waitingforllm' || s === 'paused') return 'badge badge-planned';
     if (s === 'blocked') return 'badge badge-blocked';
     if (s === 'completed' || s === 'succeeded') return 'badge badge-completed';
     if (s === 'failed' || s === 'timed_out' || s === 'idle_timed_out' || s === 'startup_timed_out') return 'badge badge-failed';
@@ -1007,28 +1041,31 @@
     const taskInfo = getJobTaskInfo(job);
     let taskCell = '<span class="text-muted">-</span>';
     if (taskInfo.id) {
-      const taskLabel = taskInfo.title ? `${taskInfo.title} (${taskInfo.id})` : taskInfo.id;
+      const dispTaskId = formatUiId(taskInfo.id);
+      const taskLabel = taskInfo.title ? `${taskInfo.title} (${dispTaskId})` : dispTaskId;
       if (taskInfo.hasRecord) {
-        taskCell = `<a class="task-link" data-task-id="${escapeHtml(taskInfo.id)}" title="${escapeHtml(taskLabel)}">${escapeHtml(D(taskInfo.title || '') || taskInfo.id)}</a>`;
+        taskCell = `<a class="task-link" data-task-id="${escapeHtml(taskInfo.id)}" title="${escapeHtml(taskLabel)}">${escapeHtml(D(taskInfo.title || '') || dispTaskId)}</a>`;
       } else {
-        taskCell = `<span class="text-muted" title="${escapeHtml(taskLabel)}">${escapeHtml(taskInfo.id)}</span>`;
+        taskCell = `<span class="text-muted" title="${escapeHtml(taskLabel)}">${escapeHtml(dispTaskId)}</span>`;
       }
     }
 
     let lineageBadge = '';
-    if (supFrom) lineageBadge += ` <span class="text-muted" title="Supersedes ${escapeHtml(supFrom)}">↩ ${escapeHtml(supFrom)}</span>`;
-    if (supBy) lineageBadge += ` <span class="text-muted" title="Superseded by ${escapeHtml(supBy)}">→ ${escapeHtml(supBy)}</span>`;
+    if (supFrom) lineageBadge += ` <span class="text-muted" title="Supersedes ${escapeHtml(supFrom)}">↩ ${escapeHtml(formatUiId(supFrom))}</span>`;
+    if (supBy) lineageBadge += ` <span class="text-muted" title="Superseded by ${escapeHtml(supBy)}">→ ${escapeHtml(formatUiId(supBy))}</span>`;
 
     const indentLevel = typeof indent === 'number' ? indent : (indent ? 1 : 0);
     const padStyle = indentLevel > 0 ? ` style="padding-left: ${indentLevel * 24}px;"` : '';
     const rowClass = isSuperseded ? ' class="row-superseded"' : '';
+    const dispKey = escapeHtml(formatUiId(job.key || job.id || '-'));
+    const dispQueue = escapeHtml(formatUiId(job.taskqueue || job.queue || '-'));
 
     return `<tr${rowClass} data-job-key="${key}">
       <td>${stateBadge}</td>
-      <td class="job-key font-mono"${padStyle} title="${key}">${indentLevel > 0 ? '↳ ' : ''}${key}${lineageBadge}</td>
+      <td class="job-key font-mono"${padStyle} title="${key}">${indentLevel > 0 ? '↳ ' : ''}${dispKey}${lineageBadge}</td>
       <td class="job-task">${taskCell}</td>
       <td class="job-name" title="${name}">${name}</td>
-      <td>${queue}</td>
+      <td>${dispQueue}</td>
       <td class="job-cmd" title="${cmd}">${cmd}</td>
       <td>${exitCode}</td>
       <td>${duration}</td>
@@ -1273,16 +1310,17 @@
           taskExpanded = state.expandedTasks[gid] !== undefined ? state.expandedTasks[gid] : defaultExp;
           const arrow = taskExpanded ? '▾' : '▸';
           const compact = formatTaskResultsCompact(dirStateObjs);
-          const titleText = g.title ? `${D(g.title)} (${gid})` : gid;
+          const dispGid = formatUiId(gid);
+          const titleText = g.title ? `${D(g.title)} (${dispGid})` : dispGid;
           const stateBadge = `<span class="${getBadgeClass(taskState)}">${escapeHtml(taskState)}</span>`;
           const detailsBtn = g.hasRecord
-            ? `<button class="btn btn-sm btn-task-details" data-task-id="${escapeHtml(gid)}">Task Details</button>`
+            ? `<button class="btn btn-sm btn-task-details" data-task-id="${escapeHtml(gid)}">${escapeHtml(uiTermLabel('task', true))} Details</button>`
             : '';
 
           html += `<tr class="task-heading-row" data-task-id="${escapeHtml(gid)}">
             <td>${stateBadge}</td>
             <td class="font-mono" colspan="2"><strong>${arrow} ${escapeHtml(titleText)}</strong></td>
-            <td colspan="3"><span class="font-mono">${escapeHtml(compact)}</span> <span class="text-muted">(${totalRealJobs} job${totalRealJobs === 1 ? '' : 's'})</span></td>
+            <td colspan="3"><span class="font-mono">${escapeHtml(compact)}</span> <span class="text-muted">(${totalRealJobs} ${escapeHtml(uiTermLabel('job', false))}${uiLang === 'ja' || totalRealJobs === 1 ? '' : 's'})</span></td>
             <td colspan="5"></td>
             <td style="text-align: center;">${detailsBtn}</td>
           </tr>`;
@@ -1304,8 +1342,13 @@
             const dExpanded = state.expandedTasks[dirKey] !== undefined ? state.expandedTasks[dirKey] : dExpDef;
             const dArrow = dExpanded ? '▾' : '▸';
             const dCompact = formatTaskResultsCompact(d.realJobs);
-            const dTitle = d.title ? `${D(d.title)} (${dirKey})` : dirKey;
-            const dBadge = `<span class="${getBadgeClass(d.state)}">${escapeHtml(d.state)}</span>`;
+            const dispDirKey = formatUiId(dirKey);
+            const dTitle = d.title ? `${D(d.title)} (${dispDirKey})` : dispDirKey;
+            const dStLower = (d.state || '').toLowerCase();
+            const dDispState = d.supersededBy ? 'continued'
+              : (!d.isCard && d.kind === 'bt' && dStLower === 'planned') ? 'standby'
+              : d.state;
+            const dBadge = `<span class="${getBadgeClass(dDispState)}">${escapeHtml(dDispState)}</span>`;
             let redoDepth = 0;
             let curSup = d.supersedes;
             const seenSup = new Set();
@@ -1317,7 +1360,6 @@
             }
             const effIndent = baseIndent + redoDepth;
             const dPad = effIndent > 0 ? ` style="padding-left: ${effIndent * 24}px;"` : '';
-            const dStLower = (d.state || '').toLowerCase();
             if (d.isCard) {
               const dispState = d.supersededBy ? 'continued' : ((dStLower === 'planned' && d.waitingFor.length > 0) ? 'waiting' : d.state);
               const cBadge = `<span class="${getBadgeClass(dispState)}">${escapeHtml(dispState)}</span>`;
@@ -1325,11 +1367,11 @@
               const cTitle = d.title ? `${d.cardNumber} ${D(d.title)}` : d.cardNumber;
               const waitTxt = d.waitingFor.length > 0 ? `<span class="text-muted">(waiting: ${escapeHtml(d.waitingFor.join(', '))})</span> ` : '';
               const dimStyle = (dStLower === 'planned' || d.supersededBy) ? ' style="opacity: 0.65;"' : '';
-              const cBtn = `<button class="btn btn-sm btn-card-details" data-dir-id="${escapeHtml(d.id)}" data-task-id="${escapeHtml(gid)}">Card</button>`;
+              const cBtn = `<button class="btn btn-sm btn-card-details" data-dir-id="${escapeHtml(d.id)}" data-task-id="${escapeHtml(gid)}">${escapeHtml(cardTermLabel(true))}</button>`;
               html += `<tr class="direction-heading-row card-direction-row" data-direction-id="${escapeHtml(dirKey)}" data-card-id="${escapeHtml(d.id)}" data-task-id="${escapeHtml(gid)}" data-card-number="${escapeHtml(d.cardNumber)}" data-card-state="${escapeHtml(dStLower)}"${dimStyle}>
                 <td>${cBadge}</td>
                 <td class="font-mono" colspan="2"${dPad}><strong>${cArrow} ${escapeHtml(cTitle)}</strong></td>
-                <td colspan="3">${waitTxt}<span class="font-mono">${escapeHtml(dCompact)}</span> <span class="text-muted">(${d.realJobs.length} job${d.realJobs.length === 1 ? '' : 's'})</span></td>
+                <td colspan="3">${waitTxt}<span class="font-mono">${escapeHtml(dCompact)}</span> <span class="text-muted">(${d.realJobs.length} ${escapeHtml(uiTermLabel('job', false))}${uiLang === 'ja' || d.realJobs.length === 1 ? '' : 's'})</span></td>
                 <td colspan="5"></td>
                 <td style="text-align: center;">${cBtn}</td>
               </tr>`;
@@ -1342,7 +1384,7 @@
               html += `<tr class="direction-heading-row" data-direction-id="${escapeHtml(dirKey)}">
                 <td>${dBadge}</td>
                 <td class="font-mono" colspan="2"${dPad}><strong>${dArrow} ${escapeHtml(dTitle)}</strong></td>
-                <td colspan="3"><span class="text-muted">${T('direction')} (${escapeHtml(d.kind)})</span> <span class="font-mono">${escapeHtml(dCompact)}</span> <span class="text-muted">(${d.realJobs.length} job${d.realJobs.length === 1 ? '' : 's'})</span></td>
+                <td colspan="3"><span class="text-muted">${escapeHtml(uiTermLabel('direction', false))} (${escapeHtml(d.kind)})</span> <span class="font-mono">${escapeHtml(dCompact)}</span> <span class="text-muted">(${d.realJobs.length} ${escapeHtml(uiTermLabel('job', false))}${uiLang === 'ja' || d.realJobs.length === 1 ? '' : 's'})</span></td>
                 <td colspan="5"></td>
                 <td style="text-align: center;">${dRetryBtn} ${dCancelBtn}</td>
               </tr>`;
@@ -1587,10 +1629,103 @@
     elModalTaskDetails.classList.remove('hidden');
   }
 
+  function uiTermLabel(slot, capitalized = true) {
+    const t = state.uiTerms || { task: 'task', direction: 'direction', card: 'card', job: 'job', priority: 'llm' };
+    const raw = (t.priority === 'hancho') ? slot : ((t[slot] || slot).trim() || slot);
+    const low = raw.toLowerCase();
+    const lang = uiLang || 'en';
+    const presets = {
+      task:      { ja: 'タスク',       en: ['Task', 'task'],           es: ['Tarea', 'tarea'] },
+      epic:      { ja: 'エピック',     en: ['Epic', 'epic'],           es: ['Épica', 'épica'] },
+      goal:      { ja: 'ゴール',       en: ['Goal', 'goal'],           es: ['Objetivo', 'objetivo'] },
+      project:   { ja: 'プロジェクト', en: ['Project', 'project'],     es: ['Proyecto', 'proyecto'] },
+      direction: { ja: '指示',         en: ['Direction', 'direction'], es: ['Dirección', 'dirección'] },
+      workflow:  { ja: 'ワークフロー', en: ['Workflow', 'workflow'],   es: ['Flujo', 'flujo'] },
+      plan:      { ja: 'プラン',       en: ['Plan', 'plan'],           es: ['Plan', 'plan'] },
+      order:     { ja: 'オーダー',     en: ['Order', 'order'],         es: ['Orden', 'orden'] },
+      card:      { ja: 'カード',       en: ['Card', 'card'],           es: ['Tarjeta', 'tarjeta'] },
+      ticket:    { ja: 'チケット',     en: ['Ticket', 'ticket'],       es: ['Ticket', 'ticket'] },
+      issue:     { ja: 'イシュー',     en: ['Issue', 'issue'],         es: ['Incidencia', 'incidencia'] },
+      job:       { ja: 'ジョブ',       en: ['Job', 'job'],             es: ['Trabajo', 'trabajo'] },
+      step:      { ja: 'ステップ',     en: ['Step', 'step'],           es: ['Paso', 'paso'] },
+      run:       { ja: '実行',         en: ['Run', 'run'],             es: ['Ejecución', 'ejecución'] },
+      work:      { ja: '作業',         en: ['Work', 'work'],           es: ['Labor', 'labor'] },
+    };
+    if (presets[low]) {
+      if (lang === 'ja') return presets[low].ja;
+      if (lang === 'es') return capitalized ? presets[low].es[0] : presets[low].es[1];
+      return capitalized ? presets[low].en[0] : presets[low].en[1];
+    }
+    return raw;
+  }
+
+  function cardTermLabel(capitalized = true) {
+    return uiTermLabel('card', capitalized);
+  }
+
+  function formatUiId(rawId) {
+    if (!rawId || typeof rawId !== 'string') return rawId || '';
+    const t = state.uiTerms || { task: 'task', direction: 'direction', card: 'card', job: 'job', priority: 'llm' };
+    if (t.priority === 'hancho') return rawId;
+    const taskTok = (t.task || 'task').trim() || 'task';
+    const dirTok = (t.direction || 'direction').trim() || 'direction';
+    const cardTok = (t.card || 'card').trim() || 'card';
+    const jobTok = (t.job || 'job').trim() || 'job';
+    const taskPref = (t.task_prefix || '').trim();
+    const dirPref = (t.direction_prefix || '').trim();
+    const cardPref = (t.card_prefix || '').trim();
+    const jobPref = (t.job_prefix || '').trim();
+    const hasCustomTask = !!taskPref || taskTok !== 'task';
+    const hasCustomDir = !!dirPref || dirTok !== 'direction';
+    const hasCustomCard = !!cardPref || cardTok !== 'card';
+    const hasCustomJob = !!jobPref || jobTok !== 'job';
+    if (!hasCustomTask && !hasCustomDir && !hasCustomCard && !hasCustomJob) return rawId;
+    const effTaskPref = taskPref || `${taskTok}_`;
+    const effDirPref = dirPref || `${dirTok}_`;
+    const effDirColon = dirPref || `${dirTok}:`;
+    const effCardDash = cardPref || `${cardTok}-`;
+    const effCardsDash = cardPref || (/^[A-Za-z]+$/.test(cardTok) ? `${cardTok}s-` : `${cardTok}-`);
+    const effCardUnder = cardPref || `${cardTok}_`;
+    const effJobUnder = jobPref || `${jobTok}_`;
+    const effJobDash = jobPref || `${jobTok}-`;
+    const effJobColon = jobPref || `${jobTok}:`;
+
+    let cur = rawId;
+    let prefixOut = '';
+    if (cur.startsWith('direction:')) {
+      cur = cur.slice(10);
+      if (hasCustomDir) {
+        if (cur.startsWith('dir_')) { prefixOut = effDirPref; cur = cur.slice(4); }
+        else { prefixOut = effDirColon; }
+      } else { prefixOut = 'direction:'; }
+    } else if (cur.startsWith('job:')) { prefixOut = hasCustomJob ? effJobColon : 'job:'; cur = cur.slice(4); }
+    else if (cur.startsWith('task:')) { prefixOut = hasCustomTask ? (taskPref || `${taskTok}:`) : 'task:'; cur = cur.slice(5); }
+    else if (cur.startsWith('card:')) { prefixOut = hasCustomCard ? (cardPref || `${cardTok}:`) : 'card:'; cur = cur.slice(5); }
+
+    if (hasCustomTask && cur.startsWith('task_')) cur = `${effTaskPref}${cur.slice(5)}`;
+    else if (hasCustomDir && cur.startsWith('dir_')) cur = `${effDirPref}${cur.slice(4)}`;
+    else if (hasCustomCard && cur.startsWith('cards-')) cur = `${effCardsDash}${cur.slice(6)}`;
+    else if (hasCustomCard && cur.startsWith('card-')) cur = `${effCardDash}${cur.slice(5)}`;
+    else if (hasCustomCard && cur.startsWith('card_')) cur = `${effCardUnder}${cur.slice(5)}`;
+    else if (hasCustomJob && cur.startsWith('job_')) cur = `${effJobUnder}${cur.slice(4)}`;
+    else if (hasCustomJob && cur.startsWith('job-')) cur = `${effJobDash}${cur.slice(4)}`;
+
+    if (hasCustomTask) cur = cur.split('-task_').join(`-${effTaskPref}`);
+    return prefixOut + cur;
+  }
+
+  function formatUiIdWithCanonical(rawId) {
+    if (!rawId) return '-';
+    const disp = formatUiId(rawId);
+    if (disp === rawId) return rawId;
+    const tag = (uiLang === 'ja') ? '本名' : (uiLang === 'es') ? 'canónico' : 'canonical';
+    return `${disp} (${tag}: ${rawId})`;
+  }
+
   function cardTitleOf(data) {
     const dir = data.direction || {};
     const card = data.card || {};
-    return `Card ${card.number || dir.id || '-'}: ${D(card.title || '', 'card.title')}`;
+    return `${cardTermLabel(true)} ${card.number || dir.id || '-'}: ${D(card.title || '', 'card.title')}`;
   }
 
   function cardDetailHtml(data) {
@@ -1601,13 +1736,14 @@
     const st = status.state || 'planned';
     const dispState = (st === 'planned' && waiting.length > 0) ? 'waiting' : st;
     let html = '';
+    const numLabel = (uiLang === 'ja') ? `${cardTermLabel(true)}番号` : `${cardTermLabel(true)} Number`;
     const fields = [
-      ['Card Number', card.number || '-'],
-      ['Direction ID', dir.id || '-'],
-      ['Task ID', dir.taskId || '-'],
+      [numLabel, card.number || '-'],
+      [`${uiTermLabel('direction', true)} ID`, formatUiIdWithCanonical(dir.id || '')],
+      [`${uiTermLabel('task', true)} ID`, formatUiIdWithCanonical(dir.taskId || '')],
       ['State', dispState],
       ['Template', card.template || 'card'],
-      ['Waiting For', waiting.length ? waiting.join(', ') : '-']
+      ['Waiting For', waiting.length ? waiting.map(w => formatUiId(w)).join(', ') : '-']
     ];
     for (const [k, v] of fields) {
       html += `<div class="detail-row">
@@ -1633,26 +1769,27 @@
       btn.addEventListener('click', () => { menu.remove(); fn(); });
       menu.appendChild(btn);
     };
+    const termLow = cardTermLabel(false);
     if (card.state === 'planned') {
-      addItem('Run card', () => {
+      addItem(`Run ${termLow}`, () => {
         sendWsRequest({ action: 'direction_run', taskId: card.taskId, number: card.number });
         setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
       });
     }
     if (card.state === 'failed' || card.state === 'closed' || card.state === 'cancelled' || card.state === 'succeeded') {
-      addItem('Redo card (rescue)', () => {
+      addItem(`Redo ${termLow} (rescue)`, () => {
         sendWsRequest({ action: 'direction_redo', taskId: card.taskId, number: card.number, run: true });
         setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
       });
     }
     if (card.state !== 'closed') {
-      addItem('Close direction', () => {
+      addItem(`Close ${uiTermLabel('direction', false)}`, () => {
         sendWsRequest({ action: 'direction_close', id: card.id, result: 'ignored', reason: 'closed from webui' });
         setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
       });
     }
     const many = Array.isArray(selectedCards) && selectedCards.length > 1;
-    addItem(many ? `Show ${selectedCards.length} card bodies in tabs` : 'Show card body',
+    addItem(many ? `Show ${selectedCards.length} ${termLow} bodies in tabs` : `Show ${termLow} body`,
       () => (many ? openCardTabs(selectedCards) : openCardDetails(card.id, card.taskId)));
     document.body.appendChild(menu);
     const closeMenu = () => { menu.remove(); document.removeEventListener('click', closeMenu); };
@@ -1666,11 +1803,11 @@
     const log = Array.isArray(data.log) ? data.log : [];
     const st = status.state || t.state || 'open';
 
-    elTaskModalTitle.textContent = `Task: ${D(t.title || '') || t.id || '-'}`;
+    elTaskModalTitle.textContent = `${uiTermLabel('task', true)}: ${D(t.title || '') || formatUiId(t.id || '') || '-'}`;
 
     let html = '';
     const fields = [
-      ['Task ID', t.id || '-'],
+      [`${uiTermLabel('task', true)} ID`, formatUiIdWithCanonical(t.id || '')],
       ['Title', D(t.title || '') || '-'],
       ['State', st + (status.paused ? ' (paused)' : '')],
       ['Created At', t.createdAt || '-'],
@@ -1739,12 +1876,13 @@
     if (!job) return;
 
     state.selectedJob = job;
-    document.getElementById('job-modal-title').textContent = `Job: ${job.name || key}`;
+    const rawJobId = job.key || job.id || key;
+    document.getElementById('job-modal-title').textContent = `${uiTermLabel('job', true)}: ${job.name || formatUiId(rawJobId)}`;
 
     const fields = [
-      ['Job Key / ID', job.key || job.id],
+      [`${uiTermLabel('job', true)} Key / ID`, formatUiIdWithCanonical(rawJobId)],
       ['Name', job.name],
-      ['Queue', job.taskqueue || job.queue || 'default'],
+      ['Queue', formatUiIdWithCanonical(job.taskqueue || job.queue || 'default')],
       ['State', job.state],
       ['Command', job.commandLine || job.cmd],
       ['Working Dir', job.workingDir || job.cwd || '-'],

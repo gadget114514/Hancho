@@ -3,9 +3,13 @@
 // Embedded behavior-tree templates for `hancho-cli bt template` and MCP `bt_template`
 // (doc/obsoleted/HanchoExpectations.md 8.4). No files are looked up at runtime.
 
+#include "common.h"
 #include "nlohmann/json.hpp"
 
+#include <cstdlib>
+#include <functional>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -465,6 +469,617 @@ inline int RunBtTemplateCommand(const std::vector<std::string>& args, bool jsonO
                   << def.dump(2) << "\n";
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: BT Node Macro Templates (`type: "template"`, 1-level expansion)
+// ---------------------------------------------------------------------------
+
+inline const char* const kMacroTestFixRetest = R"JSON({
+  "schemaVersion": 1,
+  "name": "test-fix-retest",
+  "description": "Run tests, and on failure repeat fix worker + rebuild + retest up to maxRetries, escalating if still failing.",
+  "params": {
+    "testCommand": { "type": "string", "required": true },
+    "buildCommand": { "type": "string", "default": "" },
+    "fixPrompt": { "type": "string", "default": "Fix the test failure using ${test.logFile} without weakening test assertions." },
+    "maxRetries": { "type": "integer", "default": 2 }
+  },
+  "root": {
+    "type": "fallback",
+    "id": "guard",
+    "children": [
+      {
+        "type": "exec",
+        "id": "test",
+        "command": "${params.testCommand}",
+        "summary": "Run test suite",
+        "timeoutSec": 600,
+        "maxAttempts": 1
+      },
+      {
+        "type": "sequence",
+        "id": "fix_and_retest",
+        "children": [
+          {
+            "type": "agent",
+            "id": "fix",
+            "prompt": "${params.fixPrompt}",
+            "summary": "Fix failing test",
+            "timeoutSec": 1800,
+            "maxAttempts": 1
+          },
+          {
+            "type": "exec",
+            "id": "retest",
+            "command": "${params.testCommand}",
+            "summary": "Re-run test suite after fix",
+            "timeoutSec": 600,
+            "maxAttempts": 1
+          }
+        ]
+      },
+      {
+        "type": "escalate",
+        "id": "escalate_test_fail",
+        "question": "Test failed even after fix attempt (exit ${test.exitCode}). How should we proceed?",
+        "expect": ["retry", "stop"],
+        "include": { "logs": ["test", "retest"], "lines": 80 },
+        "timeoutSec": 3600
+      }
+    ]
+  }
+})JSON";
+
+inline const char* const kMacroImplementReviewVerify = R"JSON({
+  "schemaVersion": 1,
+  "name": "implement-review-verify",
+  "description": "Mode 1 (serial/exclusive): implement worker -> locked verify job -> Fresh-Eyes review worker -> smoke job.",
+  "params": {
+    "taskPrompt": { "type": "string", "required": true },
+    "verifyCommand": { "type": "string", "required": true },
+    "smokeCommand": { "type": "string", "required": true },
+    "verifyResource": { "type": "string", "default": "unity-editor" }
+  },
+  "root": {
+    "type": "sequence",
+    "id": "flow",
+    "children": [
+      {
+        "type": "agent",
+        "id": "impl",
+        "prompt": "${params.taskPrompt}",
+        "summary": "Implement task",
+        "timeoutSec": 3600,
+        "maxAttempts": 1
+      },
+      {
+        "type": "exec",
+        "id": "verify",
+        "command": "${params.verifyCommand}",
+        "resources": { "write": ["${params.verifyResource}"] },
+        "summary": "Verify implementation under exclusive lock",
+        "timeoutSec": 1800,
+        "maxAttempts": 1
+      },
+      {
+        "type": "agent",
+        "id": "review",
+        "prompt": "Perform a Fresh-Eyes review of the changes and verification log (${verify.logFile}). Output JSON {approved: boolean, feedback: string} to PC_BT_RESULT_FILE.",
+        "summary": "Fresh-Eyes independent review",
+        "timeoutSec": 900,
+        "maxAttempts": 1
+      },
+      {
+        "type": "exec",
+        "id": "smoke",
+        "command": "${params.smokeCommand}",
+        "summary": "Run regression smoke check",
+        "timeoutSec": 600,
+        "maxAttempts": 1
+      }
+    ]
+  }
+})JSON";
+
+inline const char* const kMacroImplementReviewLand = R"JSON({
+  "schemaVersion": 1,
+  "name": "implement-review-land",
+  "description": "Mode 2 (parallel team): off-lock impl & verify -> Fresh-Eyes review -> short-lock land with off-lock conflict resolution on exit 4 -> post-land verify.",
+  "params": {
+    "taskPrompt": { "type": "string", "required": true },
+    "testCommand": { "type": "string", "required": true },
+    "landCommand": { "type": "string", "required": true },
+    "postLandCommand": { "type": "string", "required": true }
+  },
+  "root": {
+    "type": "sequence",
+    "id": "flow",
+    "children": [
+      {
+        "type": "agent",
+        "id": "impl",
+        "prompt": "${params.taskPrompt}",
+        "summary": "Implement task in isolated workspace",
+        "timeoutSec": 3600,
+        "maxAttempts": 1
+      },
+      {
+        "type": "exec",
+        "id": "verify",
+        "command": "${params.testCommand}",
+        "summary": "Run off-lock full verification",
+        "timeoutSec": 900,
+        "maxAttempts": 1
+      },
+      {
+        "type": "agent",
+        "id": "review",
+        "prompt": "Fresh-Eyes review of changes and test log (${verify.logFile}). Check correctness, regressions, and edge cases.",
+        "summary": "Fresh-Eyes independent review",
+        "timeoutSec": 900,
+        "maxAttempts": 1
+      },
+      {
+        "type": "fallback",
+        "id": "land_guard",
+        "children": [
+          {
+            "type": "exec",
+            "id": "land",
+            "command": "${params.landCommand}",
+            "resources": { "write": ["repo:main"] },
+            "summary": "Land changes onto main under short lock",
+            "timeoutSec": 300,
+            "maxAttempts": 1
+          },
+          {
+            "type": "if",
+            "id": "on_conflict",
+            "cond": { "type": "exitCode", "node": "land", "eq": 4 },
+            "then": {
+              "type": "sequence",
+              "id": "resolve_and_reland",
+              "children": [
+                {
+                  "type": "agent",
+                  "id": "resolve_conflict",
+                  "prompt": "Rebase conflict occurred during land (exit 4). Rebase onto origin/main off-lock and resolve conflicts. CRITICAL: Preserve the intent of BOTH sides; NEVER overwrite whole files with --ours or --theirs.",
+                  "summary": "Resolve rebase conflict off-lock preserving both sides",
+                  "timeoutSec": 1800,
+                  "maxAttempts": 1
+                },
+                {
+                  "type": "exec",
+                  "id": "reverify",
+                  "command": "${params.testCommand}",
+                  "summary": "Re-verify off-lock after conflict resolution",
+                  "timeoutSec": 900,
+                  "maxAttempts": 1
+                },
+                {
+                  "type": "exec",
+                  "id": "reland",
+                  "command": "${params.landCommand}",
+                  "resources": { "write": ["repo:main"] },
+                  "summary": "Re-land changes onto main under short lock",
+                  "timeoutSec": 300,
+                  "maxAttempts": 1
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "type": "exec",
+        "id": "post_land_verify",
+        "command": "${params.postLandCommand}",
+        "summary": "Post-land full re-verification",
+        "timeoutSec": 900,
+        "maxAttempts": 1
+      }
+    ]
+  }
+})JSON";
+
+inline const char* const kMacroSweepAndReport = R"JSON({
+  "schemaVersion": 1,
+  "name": "sweep-and-report",
+  "description": "Phase 3: Run multi-perspective exploration via forEach with maxItems/concurrency caps and aggregate into a deduplicated report.",
+  "params": {
+    "prepareCommand": { "type": "string", "required": true },
+    "probeCommand": { "type": "string", "required": true },
+    "reportPrompt": { "type": "string", "default": "Summarize and deduplicate findings from ${sweep.resultsFile}." },
+    "concurrency": { "type": "integer", "default": 2 },
+    "maxItems": { "type": "integer", "default": 10 }
+  },
+  "root": {
+    "type": "sequence",
+    "id": "flow",
+    "children": [
+      {
+        "type": "exec",
+        "id": "prepare",
+        "command": "${params.prepareCommand}",
+        "outputJsonFile": "sweep-targets.json",
+        "summary": "Generate bounded sweep target list",
+        "timeoutSec": 120,
+        "maxAttempts": 1
+      },
+      {
+        "type": "forEach",
+        "id": "sweep",
+        "items": "${prepare.output.items}",
+        "keyExpr": "${item.id}",
+        "concurrency": "${params.concurrency}",
+        "maxItems": "${params.maxItems}",
+        "onItemFailure": "allowPartial",
+        "minSuccessRatio": 0.5,
+        "body": {
+          "type": "exec",
+          "id": "probe",
+          "command": "${params.probeCommand}",
+          "summary": "Sweep ${item.id}",
+          "timeoutSec": 300,
+          "maxAttempts": 1
+        }
+      },
+      {
+        "type": "agent",
+        "id": "report",
+        "prompt": "${params.reportPrompt}",
+        "summary": "Write deduplicated sweep report",
+        "timeoutSec": 600,
+        "maxAttempts": 1
+      }
+    ]
+  }
+})JSON";
+
+inline const char* const kMacroLiveServiceCheck = R"JSON({
+  "schemaVersion": 1,
+  "name": "live-service-check",
+  "description": "Phase 3: Verify prompt or external API changes across multiple live variations using forEach allowPartial.",
+  "params": {
+    "casesFile": { "type": "string", "required": true },
+    "checkCommand": { "type": "string", "required": true },
+    "minSuccessRatio": { "type": "number", "default": 0.8 },
+    "concurrency": { "type": "integer", "default": 2 }
+  },
+  "root": {
+    "type": "forEach",
+    "id": "live_cases",
+    "itemsFile": "${params.casesFile}",
+    "keyExpr": "${item.id}",
+    "concurrency": "${params.concurrency}",
+    "onItemFailure": "allowPartial",
+    "minSuccessRatio": "${params.minSuccessRatio}",
+    "body": {
+      "type": "exec",
+      "id": "run_case",
+      "command": "${params.checkCommand}",
+      "summary": "Live check ${item.id}",
+      "timeoutSec": 300,
+      "maxAttempts": 1
+    }
+  }
+})JSON";
+
+inline std::vector<std::string> BuiltinMacroTemplateNames() {
+    return {"test-fix-retest", "implement-review-verify", "implement-review-land",
+            "live-service-check", "sweep-and-report"};
+}
+
+inline nlohmann::json BuiltinMacroTemplateDef(const std::string& name) {
+    const char* raw = nullptr;
+    if (name == "test-fix-retest") raw = kMacroTestFixRetest;
+    else if (name == "implement-review-verify") raw = kMacroImplementReviewVerify;
+    else if (name == "implement-review-land") raw = kMacroImplementReviewLand;
+    else if (name == "live-service-check") raw = kMacroLiveServiceCheck;
+    else if (name == "sweep-and-report") raw = kMacroSweepAndReport;
+    else return nullptr;
+    return nlohmann::json::parse(raw, nullptr, false);
+}
+
+inline std::wstring UserConfigBtTemplatesDirWide() {
+#ifdef _WIN32
+    wchar_t* appData = nullptr;
+    size_t len = 0;
+    if (_wdupenv_s(&appData, &len, L"APPDATA") == 0 && appData) {
+        std::wstring base(appData);
+        free(appData);
+        return PathJoinWide(PathJoinWide(base, L"hancho"), L"bt-templates");
+    }
+#else
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg) {
+        return PathJoinWide(PathJoinWide(Utf8ToWide(xdg), L"hancho"), L"bt-templates");
+    }
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+        return PathJoinWide(PathJoinWide(PathJoinWide(Utf8ToWide(home), L".config"), L"hancho"), L"bt-templates");
+    }
+#endif
+    return L"";
+}
+
+inline bool LoadBtMacroTemplate(const std::string& name,
+                                const std::wstring& dataDirW,
+                                nlohmann::json& outDef,
+                                std::string& outErr) {
+    outErr.clear();
+    if (name.empty()) {
+        outErr = "template name must not be empty";
+        return false;
+    }
+    const std::wstring fileName = Utf8ToWide(SanitizeFileNameComponent(name) + ".json");
+    std::vector<std::wstring> candidates;
+    if (!dataDirW.empty()) {
+        candidates.push_back(PathJoinWide(PathJoinWide(dataDirW, L"bt-templates"), fileName));
+    }
+    const std::wstring userDir = UserConfigBtTemplatesDirWide();
+    if (!userDir.empty()) {
+        candidates.push_back(PathJoinWide(userDir, fileName));
+    }
+    for (const auto& p : candidates) {
+        if (PathExistsWide(p)) {
+            const std::string raw = ReadFileUtf8Wide(p);
+            nlohmann::json j = nlohmann::json::parse(raw, nullptr, false);
+            if (j.is_discarded() || !j.is_object() || !j.contains("root") || !j["root"].is_object()) {
+                outErr = "invalid template file: " + WideToUtf8(p);
+                return false;
+            }
+            outDef = std::move(j);
+            return true;
+        }
+    }
+    nlohmann::json builtin = BuiltinMacroTemplateDef(name);
+    if (!builtin.is_null()) {
+        outDef = std::move(builtin);
+        return true;
+    }
+    outErr = "unknown bt template: " + name;
+    return false;
+}
+
+inline nlohmann::json BtMacroTemplatesListJson(const std::wstring& dataDirW) {
+    nlohmann::json arr = nlohmann::json::array();
+    std::set<std::string> seen;
+    auto addFromDir = [&](const std::wstring& dir, const std::string& source) {
+        if (dir.empty() || !PathExistsWide(dir)) return;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(dir), ec)) {
+            if (!entry.is_regular_file()) continue;
+            if (entry.path().extension() != ".json") continue;
+            const std::string raw = ReadFileUtf8Wide(entry.path().wstring());
+            nlohmann::json j = nlohmann::json::parse(raw, nullptr, false);
+            if (!j.is_object()) continue;
+            std::string name = j.value("name", entry.path().stem().string());
+            if (!seen.insert(name).second) continue;
+            arr.push_back({
+                {"name", name},
+                {"source", source},
+                {"description", j.value("description", std::string())},
+                {"params", j.value("params", nlohmann::json::object())}
+            });
+        }
+    };
+    if (!dataDirW.empty()) addFromDir(PathJoinWide(dataDirW, L"bt-templates"), "dataDir");
+    addFromDir(UserConfigBtTemplatesDirWide(), "userConfig");
+    for (const auto& name : BuiltinMacroTemplateNames()) {
+        if (!seen.insert(name).second) continue;
+        nlohmann::json j = BuiltinMacroTemplateDef(name);
+        arr.push_back({
+            {"name", name},
+            {"source", "builtin"},
+            {"description", j.value("description", std::string())},
+            {"params", j.value("params", nlohmann::json::object())}
+        });
+    }
+    return nlohmann::json{{"ok", true}, {"templates", std::move(arr)}};
+}
+
+inline bool ContainsTemplateNode(const nlohmann::json& node) {
+    if (!node.is_object()) return false;
+    if (node.value("type", std::string()) == "template") return true;
+    for (const char* k : {"children", "handlers"}) {
+        if (node.contains(k) && node[k].is_array()) {
+            for (const auto& c : node[k]) {
+                if (ContainsTemplateNode(c)) return true;
+            }
+        }
+    }
+    for (const char* k : {"child", "cond", "then", "else", "until", "otherwise", "do", "body"}) {
+        if (node.contains(k) && node[k].is_object() && ContainsTemplateNode(node[k])) return true;
+    }
+    return false;
+}
+
+inline void CollectLocalTemplateIds(const nlohmann::json& node, std::set<std::string>& outIds) {
+    if (!node.is_object()) return;
+    if (node.contains("id") && node["id"].is_string() && !node["id"].get<std::string>().empty()) {
+        outIds.insert(node["id"].get<std::string>());
+    }
+    for (const char* k : {"children", "handlers"}) {
+        if (node.contains(k) && node[k].is_array()) {
+            for (const auto& c : node[k]) CollectLocalTemplateIds(c, outIds);
+        }
+    }
+    for (const char* k : {"child", "cond", "then", "else", "until", "otherwise", "do", "body"}) {
+        if (node.contains(k) && node[k].is_object()) CollectLocalTemplateIds(node[k], outIds);
+    }
+}
+
+inline void ReplaceStringAll(std::string& s, const std::string& from, const std::string& to) {
+    if (from.empty()) return;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+inline bool ExpandSingleTemplateNode(const nlohmann::json& callNode,
+                                     const std::string& fallbackNs,
+                                     const std::wstring& dataDirW,
+                                     nlohmann::json& outNode,
+                                     std::string& outErr) {
+    const std::string tmplName = callNode.value("template", std::string());
+    if (tmplName.empty()) {
+        outErr = "template node requires non-empty 'template' name";
+        return false;
+    }
+    nlohmann::json tmplDef;
+    if (!LoadBtMacroTemplate(tmplName, dataDirW, tmplDef, outErr)) {
+        return false;
+    }
+    const nlohmann::json tmplRoot = tmplDef.value("root", nlohmann::json());
+    if (!tmplRoot.is_object()) {
+        outErr = "template '" + tmplName + "' has no 'root' object";
+        return false;
+    }
+    if (ContainsTemplateNode(tmplRoot)) {
+        outErr = "nested 'template' inside '" + tmplName + "' is not allowed";
+        return false;
+    }
+
+    // Resolve parameters
+    nlohmann::json resolvedParams = nlohmann::json::object();
+    const nlohmann::json withObj = callNode.contains("with") && callNode["with"].is_object()
+        ? callNode["with"] : nlohmann::json::object();
+    const nlohmann::json paramSchema = tmplDef.contains("params") && tmplDef["params"].is_object()
+        ? tmplDef["params"] : nlohmann::json::object();
+
+    for (auto it = paramSchema.begin(); it != paramSchema.end(); ++it) {
+        const std::string& pname = it.key();
+        const nlohmann::json& pspec = it.value();
+        if (withObj.contains(pname)) {
+            resolvedParams[pname] = withObj[pname];
+        } else if (pspec.is_object() && pspec.contains("default")) {
+            resolvedParams[pname] = pspec["default"];
+        } else if (pspec.is_object() && pspec.value("required", false)) {
+            outErr = "template '" + tmplName + "' missing required parameter '" + pname + "'";
+            return false;
+        }
+    }
+    for (auto it = withObj.begin(); it != withObj.end(); ++it) {
+        if (!resolvedParams.contains(it.key())) resolvedParams[it.key()] = it.value();
+    }
+
+    std::string ns = callNode.value("id", std::string());
+    if (ns.empty()) ns = fallbackNs;
+
+    std::set<std::string> localIds;
+    CollectLocalTemplateIds(tmplRoot, localIds);
+
+    outNode = tmplRoot;
+    std::function<void(nlohmann::json&, bool)> rewrite = [&](nlohmann::json& cur, bool isParentCond) {
+        if (cur.is_string()) {
+            std::string s = cur.get<std::string>();
+            // If the whole string is "${params.<key>}" and the resolved value is non-string (int/number/bool),
+            // preserve its JSON type so numeric fields like concurrency / minSuccessRatio stay valid.
+            if (s.rfind("${params.", 0) == 0 && s.size() > 10 && s.back() == '}') {
+                const std::string pname = s.substr(9, s.size() - 10);
+                if (resolvedParams.contains(pname) && !resolvedParams[pname].is_string()) {
+                    cur = resolvedParams[pname];
+                    return;
+                }
+            }
+            for (auto pit = resolvedParams.begin(); pit != resolvedParams.end(); ++pit) {
+                std::string pval = pit.value().is_string() ? pit.value().get<std::string>() : pit.value().dump();
+                ReplaceStringAll(s, "${params." + pit.key() + "}", pval);
+            }
+            for (const auto& lid : localIds) {
+                ReplaceStringAll(s, "${" + lid + ".", "${" + ns + "/" + lid + ".");
+            }
+            cur = s;
+            return;
+        }
+        if (cur.is_array()) {
+            for (auto& el : cur) rewrite(el, false);
+            return;
+        }
+        if (!cur.is_object()) return;
+
+        if (cur.contains("id") && cur["id"].is_string() && !cur["id"].get<std::string>().empty()) {
+            const std::string oldId = cur["id"].get<std::string>();
+            if (localIds.count(oldId)) cur["id"] = ns + "/" + oldId;
+        }
+        if (cur.contains("blame") && cur["blame"].is_string()) {
+            const std::string b = cur["blame"].get<std::string>();
+            if (localIds.count(b)) cur["blame"] = ns + "/" + b;
+        }
+        if (isParentCond) {
+            for (const char* refKey : {"node", "source"}) {
+                if (cur.contains(refKey) && cur[refKey].is_string()) {
+                    const std::string r = cur[refKey].get<std::string>();
+                    if (localIds.count(r)) cur[refKey] = ns + "/" + r;
+                }
+            }
+        }
+        if (cur.contains("include") && cur["include"].is_object() &&
+            cur["include"].contains("logs") && cur["include"]["logs"].is_array()) {
+            for (auto& lg : cur["include"]["logs"]) {
+                if (lg.is_string() && localIds.count(lg.get<std::string>())) {
+                    lg = ns + "/" + lg.get<std::string>();
+                }
+            }
+        }
+        for (auto it = cur.begin(); it != cur.end(); ++it) {
+            rewrite(it.value(), it.key() == "cond");
+        }
+    };
+    rewrite(outNode, false);
+
+    if (callNode.contains("workspace") && callNode["workspace"].is_object()) {
+        outNode["workspace"] = callNode["workspace"];
+    }
+    return true;
+}
+
+inline bool ExpandBtTemplatesInNode(nlohmann::json& node,
+                                    const std::string& pathNs,
+                                    const std::wstring& dataDirW,
+                                    std::string& outErr) {
+    if (!node.is_object()) return true;
+    if (node.value("type", std::string()) == "template") {
+        nlohmann::json expanded;
+        if (!ExpandSingleTemplateNode(node, pathNs, dataDirW, expanded, outErr)) {
+            return false;
+        }
+        node = std::move(expanded);
+        return true;
+    }
+    for (const char* k : {"children", "handlers"}) {
+        if (node.contains(k) && node[k].is_array()) {
+            for (size_t i = 0; i < node[k].size(); ++i) {
+                if (!ExpandBtTemplatesInNode(node[k][i], pathNs + "_" + k + "_" + std::to_string(i), dataDirW, outErr)) {
+                    return false;
+                }
+            }
+        }
+    }
+    for (const char* k : {"child", "cond", "then", "else", "until", "otherwise", "do", "body"}) {
+        if (node.contains(k) && node[k].is_object()) {
+            if (!ExpandBtTemplatesInNode(node[k], pathNs + "_" + k, dataDirW, outErr)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool ExpandBtTemplates(const nlohmann::json& btDoc,
+                              const std::wstring& dataDirW,
+                              nlohmann::json& outExpanded,
+                              std::string& outErr) {
+    outErr.clear();
+    outExpanded = btDoc;
+    if (!outExpanded.is_object() || !outExpanded.contains("root") || !outExpanded["root"].is_object()) {
+        return true;
+    }
+    return ExpandBtTemplatesInNode(outExpanded["root"], "tmpl", dataDirW, outErr);
 }
 
 } // namespace pc

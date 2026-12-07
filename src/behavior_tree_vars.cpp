@@ -310,6 +310,20 @@ void BehaviorTree::Impl::ApplyCaptures(BehaviorTree& bt, BtNode& node, const std
     }
 }
 
+void BehaviorTree::Impl::StoreJsonOutputVars(BehaviorTree& bt,
+                                              BtNode& node,
+                                              const json& parsed,
+                                              int64_t nowMs) {
+    std::string prefix = !node.id.empty() ? node.id : node.nodeKey;
+    FlattenJsonRecursive(bt.vars_, prefix + ".output", parsed);
+    if (parsed.is_object()) {
+        for (auto it = parsed.begin(); it != parsed.end(); ++it) {
+            std::string sub = prefix + ".output." + it.key();
+            bt.EmitEvent(nowMs, "varSet", node.nodeKey, "succeeded", "", node.runs, sub, JsonScalarOrDump(it.value()));
+        }
+    }
+}
+
 void BehaviorTree::Impl::StoreWorkerOutputs(BehaviorTree& bt,
                                             BtNode& node,
                                             const std::string& finalResponse,
@@ -323,13 +337,7 @@ void BehaviorTree::Impl::StoreWorkerOutputs(BehaviorTree& bt,
     if (!resultFileJson.empty()) {
         json parsed = json::parse(resultFileJson, nullptr, false);
         if (!parsed.is_discarded()) {
-            FlattenJsonRecursive(bt.vars_, prefix + ".output", parsed);
-            if (parsed.is_object()) {
-                for (auto it = parsed.begin(); it != parsed.end(); ++it) {
-                    std::string sub = prefix + ".output." + it.key();
-                    bt.EmitEvent(nowMs, "varSet", node.nodeKey, "succeeded", "", node.runs, sub, JsonScalarOrDump(it.value()));
-                }
-            }
+            StoreJsonOutputVars(bt, node, parsed, nowMs);
         }
     }
 }

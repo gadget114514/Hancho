@@ -35,7 +35,7 @@ Hand Hancho one command, a queue of ordered jobs, or a whole behavior tree. It r
 
 In Hancho 0.10.0, work is organized in four distinct hierarchical layers:
 1. **`task`**: High-level goal or user request grouping multiple directions, jobs, and execution logs (`task create/update/show/list/note/close/reopen/delete/purge/wait`, MCP `task_*`).
-2. **`direction` (`指示`)**: Work packages within a task, including behavior trees and planned task cards (`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`, MCP `direction_*`).
+2. **`direction` (`指示`)**: Work packages within a task, including behavior trees and planned task cards (`direction create/add/list/show/update/edit/delete/remove/move/run/redo/import/export/translate/close/reopen/purge`, MCP `direction_*`). All CRUD mutations are recorded in both the task log and audit log, and automatic IDs (`task_<N>`, `dir_<N>`) are persisted monotonically so deleted IDs are never reused. UI display labels and ID prefixes are configurable with `term`.
 3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`). Validate a queue without registering it with `taskqueue add --dry-run`.
 4. **`attempt`**: A single runtime execution of a job with isolated logs, events, and failure analysis records.
 
@@ -78,6 +78,7 @@ Large tasks are split into cards (planned directions) inside a task:
 - **Run Ready Cards**: Advance dependency-satisfied cards with `hancho-cli direction run --ready --task <id> [--max <n>]` (or run a specific card with `direction run <num>`).
 - **Rescue & Redo**: Rescue failed, cancelled, or closed cards with `hancho-cli direction redo <num> --task <id> [--run] [--force]`, creating an explicit superseding `<number>-r<n>` card.
 - **Export & Translate**: Export task cards back to Markdown with `direction export --task <id> [--lang <en|ja|es>]`, and translate stored non-English cards with `direction translate --task <id>`.
+- **UI Technical Terms (`term`) & Authoritative ID Prefixes**: Display labels and optional UI ID prefixes (any JSON-safe UTF-8 including emojis) for `task`, `direction`, `card`, and `job` can be customized on the UI only via Settings → Terms, `hancho-cli term [show|set|reset]`, or MCP `term` (detail views always show both the display ID and canonical ID). Separately, Settings → ID Prefixes (`config.json` `id_prefixes`) lets you configure the authoritative stored ASCII prefixes (`task_` / `dir_` / `card-` / `job_`) for newly created records without affecting existing IDs. All APIs stay strictly canonical, reserved Hancho terms cannot override a different slot, and Supervisor LLM notifications (`llm_ui_terms`) are preserved separately from manual Settings (`ui_terms`) with configurable priority (`hancho` / `manual` / `llm`).
 
 ### Modernized Behavior Tree Nodes (exec & agent)
 
@@ -85,7 +86,7 @@ Behavior tree leaf types are aligned around modern terminology:
 - **`exec`**: Runs a single OS command (alias: `job`).
 - **`agent`**: Delegates work to an LLM agent with engine, model, and automatic engine switching (alias: `worker`).
 - Saved workflows can be registered as named **routines** (`routine list/show/run/save/check/ask/approve/reject`) and executed repeatedly with unique run IDs without LLM intervention. Each run is one direction under a task: pass `--task <id>` (`routine_run` MCP: `task`) to attach it to an existing open task, or omit it to have Hancho create a task automatically. See [Routines](doc/obsoleted/routines.md).
-- A standalone BT definition can be registered as a **planned direction** of an existing task without starting it: `hancho-cli bt register --file plan.json --task <id>` (MCP `bt_register`). No jobs are created, and a later `bt start` with the same definition reuses the direction.
+- A standalone BT definition can be registered without starting it: `hancho-cli bt register --file plan.json --task <id>` (MCP `bt_register`). No jobs are created, and the UI displays it as **Standby** (`待機`, with its own color slot in Settings → Colors) to distinguish it from unstarted task cards (**Planned** / `予定`). A later `bt start` with the same definition reuses the direction.
 - Running or planned trees can be structurally edited node-by-node without rewriting the entire JSON:
   - `hancho-cli bt append --id <id> [--node <parent>] --bt '<node_json>'` (MCP `bt_append`): append a child node to a composite (defaults to `root`).
   - `hancho-cli bt insert --id <id> --after <node> --bt '<node_json>'` (MCP `bt_insert`): insert a sibling node immediately after `<node>` in its parent composite.
@@ -339,7 +340,7 @@ The application icons are modeled on the character "Telephone Cat" (電話猫, D
 
 ### v0.10.0
 - **`task` → `direction` (指示) → `job` → `attempt` Architecture**: Full domain model hierarchy separating high-level tasks, execution directions/cards, queued jobs, and individual run attempts.
-- **`direction` CLI & MCP Suite**: Complete card workflow (`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`, MCP `direction_*`) with Markdown import/export, dependency-ready dispatch (`direction run --ready`), and redo rescue (`direction redo`).
+- **`direction` CLI & MCP Suite**: Complete direction & card CRUD workflow (`direction create/add/list/show/update/edit/delete/remove/move/run/redo/import/export/translate/close/reopen/purge`, MCP `direction_*`, plus standalone `term` for UI technical terms) with Markdown import/export, dependency-ready dispatch (`direction run --ready`), and redo rescue (`direction redo`).
 - **`exec` / `agent` Behavior Tree Nodes**: Modernized BT leaf names to `exec` (single command, alias `job`) and `agent` (LLM worker, alias `worker`), matching `run_agent` and `llm list --list agent`.
 - **3-Row KPI Cards & Settings KPI Tab**: Split dashboard KPI cards into three configurable rows (Process, Task, Job), toggleable in the Settings dialog's KPI tab (`Show Process KPI row`, `Show Task KPI row`, `Show Job KPI row`).
 - **Routine Management Dialog**: Dedicated dialog accessed from the toolbar `Routines` (`ルーチン`) button to view, execute, check, and manage reusable behavior trees.

@@ -1,5 +1,6 @@
 #include "bt_manager.h"
 #include "bt_templates.h"
+#include "task_lineage_view.h"
 #include "common.h"
 #include "engine_health.h"
 #include "nlohmann/json.hpp"
@@ -361,6 +362,15 @@ json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view) {
 
 std::string BtManager::Validate(const std::string& jsonText, bool strict) {
     std::lock_guard<std::mutex> lock(mutex_);
+    json doc = json::parse(jsonText, nullptr, false);
+    if (doc.is_object()) {
+        json expanded;
+        std::string expErr;
+        if (!ExpandBtTemplates(doc, GetEffectiveDataDirectoryWide(), expanded, expErr)) {
+            return json{{"ok", false}, {"valid", false}, {"error", expErr}, {"errors", json::array({expErr})}, {"warnings", json::array()}}.dump();
+        }
+        return BehaviorTree::ValidateResponse(expanded.dump(), this, strict);
+    }
     return BehaviorTree::ValidateResponse(jsonText, this, strict);
 }
 
@@ -384,16 +394,25 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
     // (C:\WINDOWS\system32 when the core runs as a service-like process), and scripts that use
     // relative paths or git failed there.
     std::string jsonText = jsonTextIn;
+    json expandedDoc;
+    bool hasExpandedDoc = false;
     {
         json def = json::parse(jsonTextIn, nullptr, false);
-        if (def.is_object() && def.contains("id") && def["id"].is_string() &&
-            !(def.contains("cwd") && def["cwd"].is_string() && !def["cwd"].get<std::string>().empty())) {
-            json origin = json::parse(tqm_.BtOriginJson(def["id"].get<std::string>()), nullptr, false);
-            if (origin.is_object() && origin.contains("cwd") && origin["cwd"].is_string() &&
-                !origin["cwd"].get<std::string>().empty()) {
-                def["cwd"] = origin["cwd"];
-                jsonText = def.dump();
+        if (def.is_object()) {
+            if (def.contains("id") && def["id"].is_string() &&
+                !(def.contains("cwd") && def["cwd"].is_string() && !def["cwd"].get<std::string>().empty())) {
+                json origin = json::parse(tqm_.BtOriginJson(def["id"].get<std::string>()), nullptr, false);
+                if (origin.is_object() && origin.contains("cwd") && origin["cwd"].is_string() &&
+                    !origin["cwd"].get<std::string>().empty()) {
+                    def["cwd"] = origin["cwd"];
+                }
             }
+            std::string expErr;
+            if (!ExpandBtTemplates(def, GetEffectiveDataDirectoryWide(), expandedDoc, expErr)) {
+                return MakeErrorJson(expErr);
+            }
+            hasExpandedDoc = true;
+            jsonText = expandedDoc.dump();
         }
     }
 
@@ -454,6 +473,15 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
     tree->SetJobRunner(this);
     tree->SetProber(this);
     tree->SetEngineHealth(this);
+    {
+        std::wstring btDir = PathJoinWide(GetBtDirectoryWide(), Utf8ToWide(SanitizeFileNameComponent(btId)));
+        EnsureDirectoryWide(btDir);
+        tree->SetResultsDir(WideToUtf8(btDir));
+        tree->SetDataDir(WideToUtf8(GetEffectiveDataDirectoryWide()));
+        if (hasExpandedDoc) {
+            WriteFileAtomicWide(PathJoinWide(btDir, L"expanded.json"), expandedDoc.dump(2) + "\n");
+        }
+    }
     auto entry = std::make_unique<TreeEntry>();
     entry->tree = std::move(tree);
     TreeEntry* entryPtr = entry.get();
@@ -617,6 +645,11 @@ std::string BtManager::Register(const std::string& jsonTextIn, const std::string
     tree->SetJobRunner(this);
     tree->SetProber(this);
     tree->SetEngineHealth(this);
+    {
+        std::wstring btDir = PathJoinWide(GetBtDirectoryWide(), Utf8ToWide(SanitizeFileNameComponent(btId)));
+        EnsureDirectoryWide(btDir);
+        tree->SetResultsDir(WideToUtf8(btDir));
+    }
     tree->MarkPlanned(NowEpochMs());
 
     RemoveFileWide(GetBtEventsFileWide(btId));
@@ -1173,7 +1206,15 @@ bool BuildCardBtDefinition(const std::string& taskId,
         }
     }
 
-    outBtId = "card-" + taskId + "-" + number;
+    std::string cardBtPrefix = "card-";
+    {
+        const std::string cfgRaw = ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"));
+        if (!cfgRaw.empty()) {
+            const nlohmann::json cfg = nlohmann::json::parse(cfgRaw, nullptr, false);
+            cardBtPrefix = ParseIdPrefixesFromConfigJson(cfg).card;
+        }
+    }
+    outBtId = cardBtPrefix + taskId + "-" + number;
     btDef["id"] = outBtId;
     btDef["taskId"] = taskId;
     btDef["directionId"] = outDirId;

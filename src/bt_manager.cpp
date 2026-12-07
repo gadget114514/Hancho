@@ -194,16 +194,19 @@ bool BtManager::ReloadEngines(std::string& outError) {
     std::lock_guard<std::mutex> lock(mutex_);
     engines_.ResetToBuiltins();
     std::wstring enginesPath = PathJoinWide(GetLogsDirectoryWide(), L"engines.json");
-    if (!PathExistsWide(enginesPath)) {
-        return true;
+    bool ok = true;
+    if (PathExistsWide(enginesPath)) {
+        std::string text = ReadFileUtf8Wide(enginesPath);
+        if (!engines_.LoadFromJson(text, outError)) {
+            WriteAuditLog("BT_ENGINES_LOAD", "Failed to load engines.json: " + outError);
+            engines_.ResetToBuiltins();
+            ok = false;
+        }
     }
-    std::string text = ReadFileUtf8Wide(enginesPath);
-    if (!engines_.LoadFromJson(text, outError)) {
-        WriteAuditLog("BT_ENGINES_LOAD", "Failed to load engines.json: " + outError);
-        engines_.ResetToBuiltins();
-        return false;
+    for (const auto& [name, def] : engines_.Engines()) {
+        tqm_.SetEngineMaxConcurrent(name, def.maxConcurrent);
     }
-    return true;
+    return ok;
 }
 
 std::string BtManager::DefaultEngine() const {
@@ -428,15 +431,38 @@ std::string BtManager::StartWorker(const BtWorkerSpec& spec) {
     RemoveFileWide(resultFileW);
     const std::string resultPathUtf8 = WideToUtf8(resultFileW);
 
-    // The node's outputSchema is checked when the worker exits, so the worker has to
-    // see it; without it the worker guesses the shape and the node fails outputInvalid.
+    const WorkerEngineDef* engDef = engines_.Find(spec.engine);
+    int effTimeout = spec.timeoutSec > 0
+        ? spec.timeoutSec
+        : (engDef && engDef->defaultTimeoutSec > 0 ? engDef->defaultTimeoutSec : 1800);
+    BtJobIdle effIdle = spec.idle;
+    if (engDef && engDef->idleTimeoutSec > 0 && !effIdle.configured) {
+        effIdle.configured = true;
+        effIdle.outputSec = engDef->idleTimeoutSec;
+        effIdle.cpuSec = 1;
+    }
+    std::string effOutputSchema = spec.outputSchema;
     std::string instructions = spec.prompt;
-    if (!spec.outputSchema.empty()) {
+    if (engDef && engDef->resultContract == "bounded-swarm-v1") {
+        const int softSec = engDef->softTimeoutRatio > 0.0
+            ? static_cast<int>(effTimeout * engDef->softTimeoutRatio)
+            : static_cast<int>(effTimeout * 0.8);
+        instructions +=
+            "\n\n---\n## Bounded Swarm Contract\n"
+            "1. Complete ONLY the bounded scope above; do not run open-ended sweeps after tasks finish. Close all workers and exit immediately.\n"
+            "2. Soft timeout budget: " + std::to_string(softSec) + "s. Stop starting new tasks after this budget, land in-flight work, and exit.\n"
+            "3. Never pause for interactive user confirmation. If blocked by ambiguity, write status=\"blocked\" and blockedQuestion to PC_BT_RESULT_FILE and exit immediately.\n";
+        if (effOutputSchema.empty()) {
+            effOutputSchema =
+                R"({"type":"object","properties":{"status":{"type":"string","enum":["completed","partial","blocked"]},"completedItems":{"type":"array","items":{"type":"string"}},"failedItems":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"reason":{"type":"string"},"branch":{"type":"string"}},"required":["id","reason"]}},"blockedQuestion":{"type":"string"},"touchedFiles":{"type":"array","items":{"type":"string"}},"summary":{"type":"string"}},"required":["status","completedItems","failedItems","summary"]})";
+        }
+    }
+    if (!effOutputSchema.empty()) {
         instructions +=
             "\n\n---\n## Required result file\n"
             "When you finish, write your result as a JSON value to the file named by the "
             "PC_BT_RESULT_FILE environment variable (" + resultPathUtf8 + "). "
-            "It must match this JSON Schema:\n```json\n" + spec.outputSchema + "\n```\n";
+            "It must match this JSON Schema:\n```json\n" + effOutputSchema + "\n```\n";
     }
 
     std::wstring instrFileW = TaskQueueManager::GetInstructionsFileWide(queueName, jobId, 1);
@@ -451,7 +477,6 @@ std::string BtManager::StartWorker(const BtWorkerSpec& spec) {
     std::string streamType;
     std::string adapterName;
     std::string err;
-    int effTimeout = spec.timeoutSec > 0 ? spec.timeoutSec : 1800;
     if (!engines_.BuildCommand(spec.engine, spec.model, launchPrompt, effTimeout, cmd, streamType, err, &adapterName)) {
         WriteAuditLog("BT_WORKER_ERR", "BuildCommand for '" + jobId + "' failed: " + err);
         return "";
@@ -473,7 +498,7 @@ std::string BtManager::StartWorker(const BtWorkerSpec& spec) {
          env,
         spec.resources,
         spec.success,
-        spec.idle);
+        effIdle);
     const std::string taskId = LookupTaskIdForBtLocked(spec.btId);
     if (!taskId.empty()) jobJson["task_id"] = taskId;
     const std::string directionId = LookupDirectionIdForBtLocked(spec.btId);
@@ -705,6 +730,16 @@ void BtManager::OnTaskQueueJobFinished(const TaskQueueJob& job, const std::strin
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = trees_.find(job.bt.id);
     if (it == trees_.end() || !it->second || !it->second->tree) return;
+
+    if (finalState != "succeeded" && !job.cwd.empty() &&
+        job.command.find("agy-swarm") != std::string::npos) {
+        std::wstring indexLockW = PathJoinWide(PathJoinWide(Utf8ToWide(job.cwd), L".git"), L"index.lock");
+        if (PathExistsWide(indexLockW)) {
+            WriteAuditLog("SWARM_INDEX_LOCK_LEFT",
+                          "agy-swarm job '" + job.id + "' ended (" + finalState +
+                          ") with leftover .git/index.lock at " + WideToUtf8(indexLockW));
+        }
+    }
 
     DeliverJobOutcomeLocked(*it->second, job, finalState, NowEpochMs(), extractedPtr);
     PersistEntryLocked(*it->second);

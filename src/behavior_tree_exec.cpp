@@ -250,7 +250,186 @@ std::string ForeachQueueHash(const std::string& s) {
     std::snprintf(buf, sizeof(buf), "%08x", h);
     return buf;
 }
+
+std::string SanitizeForeachKey(const std::string& raw, size_t index) {
+    std::string out;
+    out.reserve(48);
+    for (unsigned char c : raw) {
+        if (std::isalnum(c) || c == '_' || c == '-') out.push_back(static_cast<char>(c));
+        else out.push_back('_');
+        if (out.size() >= 48) break;
+    }
+    if (out.empty()) out = std::to_string(index);
+    return out;
+}
+
+std::string JsonValToString(const json& v) {
+    if (v.is_string()) return v.get<std::string>();
+    if (v.is_boolean()) return v.get<bool>() ? "true" : "false";
+    if (v.is_number_integer()) return std::to_string(v.get<int64_t>());
+    if (v.is_null()) return "";
+    return v.dump();
+}
+
+std::string LookupJsonDotPath(const json& rootVal, const std::string& dotPath) {
+    if (dotPath.empty()) return JsonValToString(rootVal);
+    const json* cur = &rootVal;
+    size_t pos = 0;
+    while (pos < dotPath.size()) {
+        size_t dot = dotPath.find('.', pos);
+        std::string seg = (dot == std::string::npos) ? dotPath.substr(pos) : dotPath.substr(pos, dot - pos);
+        if (cur->is_object() && cur->contains(seg)) {
+            cur = &(*cur)[seg];
+        } else if (cur->is_array()) {
+            char* endp = nullptr;
+            unsigned long idx = std::strtoul(seg.c_str(), &endp, 10);
+            if (endp && *endp == '\0' && idx < cur->size()) cur = &(*cur)[idx];
+            else return "";
+        } else {
+            return "";
+        }
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    return JsonValToString(*cur);
+}
+
+std::string SubstituteArrayForeachText(const std::string& input,
+                                       const std::string& itemVar,
+                                       const std::string& indexVar,
+                                       const json& itemVal,
+                                       size_t index) {
+    std::string s = input;
+    ReplaceAll(s, "${" + indexVar + "}", std::to_string(index));
+    const std::string itemPrefix = "${" + itemVar + ".";
+    size_t pos = 0;
+    while ((pos = s.find(itemPrefix, pos)) != std::string::npos) {
+        size_t end = s.find('}', pos + itemPrefix.size());
+        if (end == std::string::npos) break;
+        std::string field = s.substr(pos + itemPrefix.size(), end - (pos + itemPrefix.size()));
+        std::string val = LookupJsonDotPath(itemVal, field);
+        s.replace(pos, end - pos + 1, val);
+        pos += val.size();
+    }
+    ReplaceAll(s, "${" + itemVar + "}", JsonValToString(itemVal));
+    return s;
+}
+
+json SubstituteArrayForeachFields(json j,
+                                  const std::string& itemVar,
+                                  const std::string& indexVar,
+                                  const json& itemVal,
+                                  size_t index) {
+    std::function<void(json&)> walk = [&](json& cur) {
+        if (cur.is_string()) {
+            cur = SubstituteArrayForeachText(cur.get<std::string>(), itemVar, indexVar, itemVal, index);
+        } else if (cur.is_object() || cur.is_array()) {
+            for (auto it = cur.begin(); it != cur.end(); ++it) walk(it.value());
+        }
+    };
+    walk(j);
+    return j;
+}
+
+void MarkForeachSubtree(BtNode& node) {
+    node.isForeachChild = true;
+    for (auto& c : node.children) if (c) MarkForeachSubtree(*c);
+    if (node.condChild) MarkForeachSubtree(*node.condChild);
+    if (node.thenChild) MarkForeachSubtree(*node.thenChild);
+    if (node.elseChild) MarkForeachSubtree(*node.elseChild);
+    if (node.singleChild) MarkForeachSubtree(*node.singleChild);
+    if (node.untilChild) MarkForeachSubtree(*node.untilChild);
+    if (node.otherwiseChild) MarkForeachSubtree(*node.otherwiseChild);
+    for (auto& h : node.catchHandlers) if (h.doNode) MarkForeachSubtree(*h.doNode);
+}
+
 } // namespace
+
+void BehaviorTree::Impl::WriteArrayForeachResults(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
+    int succ = 0;
+    int fail = 0;
+    json itemsArr = json::array();
+    for (size_t i = 0; i < node.children.size(); ++i) {
+        const auto& c = node.children[i];
+        if (!c) continue;
+        if (c->state == "succeeded") succ++;
+        else if (c->state == "failed") fail++;
+        const std::string k = (i < node.foreachItemKeys.size()) ? node.foreachItemKeys[i] : std::to_string(i);
+        itemsArr.push_back({
+            {"index", static_cast<int>(i)},
+            {"key", k},
+            {"state", c->state},
+            {"nodeKey", c->nodeKey},
+            {"detail", c->detail}
+        });
+    }
+    node.foreachTotalCount = static_cast<int>(node.children.size());
+    node.foreachSucceededCount = succ;
+    node.foreachFailedCount = fail;
+
+    std::string baseDir = !bt.ResultsDir().empty()
+        ? bt.ResultsDir()
+        : (bt.Cwd() + "/.hancho-bt/" + bt.Id());
+    std::wstring dirW = Utf8ToWide(baseDir);
+    EnsureDirectoryWide(dirW);
+    std::string safeKey = SanitizeForeachKey(node.nodeKey, 0);
+    std::wstring fileW = PathJoinWide(dirW, Utf8ToWide(safeKey + ".results.json"));
+    node.foreachResultsFile = WideToUtf8(fileW);
+
+    json doc = {
+        {"nodeId", node.nodeKey},
+        {"totalCount", node.foreachTotalCount},
+        {"succeededCount", node.foreachSucceededCount},
+        {"failedCount", node.foreachFailedCount},
+        {"items", std::move(itemsArr)}
+    };
+    WriteFileAtomicWide(fileW, doc.dump(2) + "\n");
+
+    const std::string prefix = !node.id.empty() ? node.id : node.nodeKey;
+    bt.vars_[prefix + ".resultsFile"] = node.foreachResultsFile;
+    bt.vars_[prefix + ".totalCount"] = std::to_string(node.foreachTotalCount);
+    bt.vars_[prefix + ".succeededCount"] = std::to_string(node.foreachSucceededCount);
+    bt.vars_[prefix + ".failedCount"] = std::to_string(node.foreachFailedCount);
+    bt.EmitEvent(nowMs, "varSet", node.nodeKey, node.state, "", node.runs, prefix + ".resultsFile", node.foreachResultsFile);
+}
+
+static void PropagateWorkspaceCwd(BtNode& node, const std::string& wsCwd) {
+    if (node.inheritedWorkspaceCwd.empty()) node.inheritedWorkspaceCwd = wsCwd;
+    for (auto& c : node.children) if (c && !c->workspace.configured) PropagateWorkspaceCwd(*c, wsCwd);
+    if (node.condChild && !node.condChild->workspace.configured) PropagateWorkspaceCwd(*node.condChild, wsCwd);
+    if (node.thenChild && !node.thenChild->workspace.configured) PropagateWorkspaceCwd(*node.thenChild, wsCwd);
+    if (node.elseChild && !node.elseChild->workspace.configured) PropagateWorkspaceCwd(*node.elseChild, wsCwd);
+    if (node.singleChild && !node.singleChild->workspace.configured) PropagateWorkspaceCwd(*node.singleChild, wsCwd);
+    if (node.untilChild && !node.untilChild->workspace.configured) PropagateWorkspaceCwd(*node.untilChild, wsCwd);
+    if (node.otherwiseChild && !node.otherwiseChild->workspace.configured) PropagateWorkspaceCwd(*node.otherwiseChild, wsCwd);
+    for (auto& h : node.catchHandlers) {
+        if (h.doNode && !h.doNode->workspace.configured) PropagateWorkspaceCwd(*h.doNode, wsCwd);
+    }
+}
+
+void BehaviorTree::Impl::ReleaseCompletedWorkspaces(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
+    if (node.workspaceAcquired &&
+        (node.state == "succeeded" || node.state == "failed" || node.state == "skipped")) {
+        const bool ok = (node.state == "succeeded");
+        std::string relStatus, relWarn;
+        ReleaseWorkspace(node.activeWorkspace, node.workspace.cleanup, ok,
+                         bt.Id(), node.nodeKey, bt.DataDir(), relStatus, relWarn);
+        node.workspaceAcquired = false;
+        if (!relWarn.empty()) {
+            bt.EmitEvent(nowMs, "workspacePendingPrune", node.nodeKey, node.state, relWarn, node.runs);
+        }
+    }
+    for (auto& c : node.children) if (c) ReleaseCompletedWorkspaces(bt, *c, nowMs);
+    if (node.condChild) ReleaseCompletedWorkspaces(bt, *node.condChild, nowMs);
+    if (node.thenChild) ReleaseCompletedWorkspaces(bt, *node.thenChild, nowMs);
+    if (node.elseChild) ReleaseCompletedWorkspaces(bt, *node.elseChild, nowMs);
+    if (node.singleChild) ReleaseCompletedWorkspaces(bt, *node.singleChild, nowMs);
+    if (node.untilChild) ReleaseCompletedWorkspaces(bt, *node.untilChild, nowMs);
+    if (node.otherwiseChild) ReleaseCompletedWorkspaces(bt, *node.otherwiseChild, nowMs);
+    for (auto& h : node.catchHandlers) {
+        if (h.doNode) ReleaseCompletedWorkspaces(bt, *h.doNode, nowMs);
+    }
+}
 
 bool BehaviorTree::Impl::ExpandForeachNode(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
     auto fail = [&](const std::string& detail) {
@@ -263,6 +442,81 @@ bool BehaviorTree::Impl::ExpandForeachNode(BehaviorTree& bt, BtNode& node, int64
     if (!node.doChild) {
         fail("foreach: missing 'do' template");
         return false;
+    }
+
+    if (node.foreachIsArrayMode) {
+        std::string rawItems;
+        std::string undefVar;
+        if (!node.foreachItemsExpr.empty()) {
+            if (!ExpandString(bt, node.foreachItemsExpr, false, rawItems, undefVar)) {
+                fail("foreach: undefined variable '" + undefVar + "' in items");
+                return false;
+            }
+        } else if (!node.foreachItemsFile.empty()) {
+            std::string relPath;
+            if (!ExpandString(bt, node.foreachItemsFile, false, relPath, undefVar)) {
+                fail("foreach: undefined variable '" + undefVar + "' in itemsFile");
+                return false;
+            }
+            std::wstring fW = ResolveBtPathWide(bt.cwd_, relPath);
+            if (!PathExistsWide(fW)) {
+                fail("foreach: itemsFile not found: " + relPath);
+                return false;
+            }
+            rawItems = ReadFileUtf8Wide(fW);
+        }
+
+        json arr = json::parse(rawItems, nullptr, false);
+        if (arr.is_discarded() || !arr.is_array()) {
+            fail("foreach: items must resolve to a valid JSON array");
+            return false;
+        }
+        if (static_cast<int>(arr.size()) > node.foreachMaxItems) {
+            fail("foreach: items count (" + std::to_string(arr.size()) + ") exceeds maxItems (" +
+                 std::to_string(node.foreachMaxItems) + ")");
+            return false;
+        }
+        if (arr.empty() && node.foreachEmptyBehavior == "fail") {
+            fail("foreach: items array is empty (emptyBehavior=fail)");
+            return false;
+        }
+
+        node.children.clear();
+        node.foreachItemKeys.clear();
+        std::set<std::string> seenKeys;
+        const std::string queueBase = bt.taskqueue_.empty() ? node.queueName : bt.taskqueue_;
+        for (size_t i = 0; i < arr.size(); ++i) {
+            std::string rawKey = SubstituteArrayForeachText(
+                node.foreachKeyExpr, node.foreachItemVar, node.foreachIndexVar, arr[i], i);
+            std::string key = SanitizeForeachKey(rawKey, i);
+            if (!seenKeys.insert(key).second) {
+                key = SanitizeForeachKey(key + "_" + std::to_string(i), i);
+                seenKeys.insert(key);
+            }
+            node.foreachItemKeys.push_back(key);
+
+            json def = SubstituteArrayForeachFields(
+                node.doChild->rawDef, node.foreachItemVar, node.foreachIndexVar, arr[i], i);
+            const std::string childKey = node.nodeKey + "[" + key + "]";
+            def["id"] = childKey;
+            std::string childPath = node.pathKey + ".children[" + std::to_string(i) + "]";
+            std::string childQueue = queueBase + ".f" + ForeachQueueHash(node.pathKey) + "." + std::to_string(i);
+
+            std::string err;
+            auto child = ParseSingleNodeJson(def, childPath, "", node.depth + 1, nullptr,
+                                             bt.defaults_, bt.cwd_, {}, 0, queueBase, childQueue, err);
+            if (!child) {
+                node.children.clear();
+                node.foreachItemKeys.clear();
+                fail("foreach: invalid expanded child at index " + std::to_string(i) + ": " + err);
+                return false;
+            }
+            MarkForeachSubtree(*child);
+            node.children.push_back(std::move(child));
+        }
+        node.foreachExpanded = true;
+        if (arr.empty()) node.detail = "foreach: 0 items";
+        return true;
     }
 
     std::vector<std::string> matches;
@@ -577,6 +831,40 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
     if (node.state == "succeeded" || node.state == "failed" || node.state == "skipped") return;
     if (node.waitingForEngine) return;
 
+    if (node.workspace.configured && !node.workspaceAcquired && node.state == "idle" &&
+        node.workspace.mode != "inherit" && !node.workspace.mode.empty()) {
+        BtWorkspacePolicy pol = node.workspace;
+        std::string undef;
+        if (!pol.branch.empty()) {
+            std::string expBr;
+            if (!ExpandString(bt, pol.branch, false, expBr, undef)) {
+                node.hasStatus = true;
+                node.state = "failed";
+                node.detail = "undefinedVar: " + undef;
+                bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+                return;
+            }
+            pol.branch = expBr;
+        }
+        std::string baseCwd = !node.cwd.empty() ? node.cwd
+            : (!node.inheritedWorkspaceCwd.empty() ? node.inheritedWorkspaceCwd : bt.cwd_);
+        std::string wsErr;
+        if (!AcquireWorkspace(pol, baseCwd, bt.Id(), node.nodeKey, bt.DataDir(), node.activeWorkspace, wsErr)) {
+            node.hasStatus = true;
+            node.state = "failed";
+            node.detail = "workspaceFailed: " + wsErr;
+            bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+            return;
+        }
+        node.workspaceAcquired = true;
+        PropagateWorkspaceCwd(node, node.activeWorkspace.worktreePath);
+        const std::string prefix = !node.id.empty() ? node.id : node.nodeKey;
+        bt.vars_[prefix + ".workspacePath"] = node.activeWorkspace.worktreePath;
+        bt.vars_[prefix + ".workspaceBranch"] = node.activeWorkspace.branch;
+        bt.EmitEvent(nowMs, "varSet", node.nodeKey, "running", "", node.runs,
+                     prefix + ".workspacePath", node.activeWorkspace.worktreePath);
+    }
+
     const std::string& t = node.type;
     if (IsConditionType(t)) {
         EvaluateCondition(bt, node, nowMs);
@@ -672,8 +960,10 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
         node.detail.clear();
 
         std::string expSummary, expCwd, undefVar;
+        const std::string rawCwd = !node.cwd.empty() ? node.cwd
+            : (!node.inheritedWorkspaceCwd.empty() ? node.inheritedWorkspaceCwd : bt.cwd_);
         if (!ExpandString(bt, node.summary, false, expSummary, undefVar) ||
-            !ExpandString(bt, node.cwd.empty() ? bt.cwd_ : node.cwd, false, expCwd, undefVar)) {
+            !ExpandString(bt, rawCwd, false, expCwd, undefVar)) {
             failNodeUndef(undefVar);
             return;
         }
@@ -718,7 +1008,13 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
         node.lastStartTimestamp = FormatEpochMsIso(nowMs);
 
         std::string jobId;
+        std::string expOutputJsonFile;
         if (t == "exec") {
+            if (!node.outputJsonFile.empty()) {
+                std::string relOut;
+                if (!ExpandString(bt, node.outputJsonFile, false, relOut, undefVar)) { failNodeUndef(undefVar); return; }
+                expOutputJsonFile = WideToUtf8(ResolveBtPathWide(expCwd, relOut));
+            }
             std::string rawInstr = node.instructionsText;
             if (rawInstr.empty() && !node.instructionsFile.empty()) {
                 std::string relF;
@@ -882,7 +1178,8 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
         node.activeJobId = jobId;
         node.jobs.push_back(jobId);
         runningJobs[jobId] = RunningJobInfo{&node, false, node.isWorkerJob, expCwd,
-                                            expSuccess.testReport, expSuccess.contentFile};
+                                            expSuccess.testReport, expSuccess.contentFile,
+                                            expOutputJsonFile};
         bt.EmitEvent(nowMs, "nodeStarted", node.nodeKey, node.state, jobId, node.runs);
         return;
     }
@@ -896,9 +1193,82 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
             bt.EmitEvent(nowMs, "nodeStarted", node.nodeKey, node.state, "", node.runs);
             if (node.children.empty()) {
                 node.state = "succeeded";
+                if (node.foreachIsArrayMode) WriteArrayForeachResults(bt, node, nowMs);
                 bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
                 return;
             }
+        }
+        if (node.foreachIsArrayMode) {
+            int runningCount = 0;
+            for (const auto& c : node.children) {
+                if (c && c->state == "running") runningCount++;
+            }
+            bool anyRunningOrIdle = false;
+            std::string firstFailDetail;
+            for (const auto& child : node.children) {
+                if (!child) continue;
+                if (child->state == "running") {
+                    TickNode(bt, *child, nowMs);
+                    if (bt.state_ == "failed" || bt.state_ == "cancelled") return;
+                } else if (child->state == "idle" && runningCount < node.foreachConcurrency) {
+                    const bool rampBlocked = node.foreachRampUpSec > 0 && node.foreachLastLaunchMs > 0 &&
+                        (nowMs - node.foreachLastLaunchMs) < static_cast<int64_t>(node.foreachRampUpSec) * 1000;
+                    if (!rampBlocked) {
+                        TickNode(bt, *child, nowMs);
+                        if (bt.state_ == "failed" || bt.state_ == "cancelled") return;
+                        if (child->state == "running") {
+                            runningCount++;
+                            node.foreachLastLaunchMs = nowMs;
+                        }
+                    }
+                }
+                if (child->state == "running" || child->state == "idle") anyRunningOrIdle = true;
+                if (child->state == "failed") {
+                    if (firstFailDetail.empty()) firstFailDetail = child->detail;
+                    if (node.foreachOnItemFailure == "failFast") {
+                        for (auto& other : node.children) {
+                            if (!other || other.get() == child.get()) continue;
+                            if (other->state == "idle" || other->state == "running") {
+                                CancelSubtreeJobs(bt, *other, true);
+                            }
+                        }
+                        node.state = "failed";
+                        node.detail = firstFailDetail;
+                        WriteArrayForeachResults(bt, node, nowMs);
+                        bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+                        return;
+                    }
+                }
+            }
+            if (anyRunningOrIdle) return;
+            if (!firstFailDetail.empty()) {
+                if (node.foreachOnItemFailure == "allowPartial") {
+                    int succ = 0;
+                    int total = 0;
+                    for (const auto& c : node.children) {
+                        if (!c) continue;
+                        total++;
+                        if (c->state == "succeeded") succ++;
+                    }
+                    const double ratio = total > 0 ? static_cast<double>(succ) / static_cast<double>(total) : 1.0;
+                    if (ratio >= node.foreachMinSuccessRatio) {
+                        node.state = "succeeded";
+                        node.detail = "partial success (" + std::to_string(succ) + "/" + std::to_string(total) + ")";
+                    } else {
+                        node.state = "failed";
+                        node.detail = "success ratio " + std::to_string(succ) + "/" + std::to_string(total) + " below minSuccessRatio";
+                    }
+                } else {
+                    node.state = "failed";
+                    node.detail = firstFailDetail;
+                }
+            } else {
+                node.state = "succeeded";
+                node.detail.clear();
+            }
+            WriteArrayForeachResults(bt, node, nowMs);
+            bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+            return;
         }
         const bool serial = (node.foreachMode == "sequence");
         bool anyRunning = false;

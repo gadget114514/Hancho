@@ -2876,6 +2876,9 @@ BriefResult BuildBrief(const BriefOptions& options) {
                     if (a.second != b.second) return a.second > b.second;
                     return a.first < b.first;
                 });
+                if (!ordered.empty() && ordered[0].second >= 2) {
+                    result.promoteToInstructionsHint = true;
+                }
                 std::string line = "- ";
                 for (size_t i = 0; i < ordered.size(); ++i) {
                     if (i) line += " / ";
@@ -2965,6 +2968,7 @@ std::string BriefJson(const BriefOptions& options) {
     o["chars"] = r.chars;
     o["budgetChars"] = r.budgetChars;
     o["truncated"] = r.truncated;
+    o["promoteToInstructionsHint"] = r.promoteToInstructionsHint;
     return JsonDump(o);
 }
 

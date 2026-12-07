@@ -380,6 +380,11 @@ struct TaskQueueAttempt {
     std::map<std::string, int> toolCounts;
     // Per-attempt diagnosis (doc/obsoleted/design-v3.md 4.3). Empty for a succeeded attempt.
     TaskQueueFailureDiagnostic failure;
+    // Resource lock wait/hold durations (doc/20261204-hancho-11-design.md 3.5).
+    int64_t lockWaitMs = 0;
+    int64_t lockHeldMs = 0;
+    // Transient (not persisted): launch tick clock used to compute lockHeldMs.
+    int64_t startTickMs = 0;
     // Transient (not persisted): launch wall clock used by filesNewer checks.
     uint64_t startFiletime = 0;
     // Transient (not persisted): seq of the jobStarted event, used as launch_error evidence.
@@ -698,6 +703,8 @@ struct TaskQueueJob {
     int permissionResumeLimit = 2;
     TaskQueueBtRef bt;
     TaskQueueOrigin origin;
+    std::string callerId; // Optional caller tag (e.g. swarm worker name)
+    int64_t resourceWaitStartMs = 0; // Transient: tick ms when ready job started waiting for a resource lock
     // Task lineage (doc/task-lineage-plan.md). A job added to redo a failed job names it in
     // `supersedes`; every job of one lineage shares `taskId` (the first job's id). The redone
     // job records the job that took over in `supersededBy`. Empty taskId = the job is its own task.
@@ -989,6 +996,10 @@ public:
     void SetBtCancelCallback(BtCancelCallback cb);
     void SetSuspendCallback(SuspendCallback cb);
     void SetProcessManager(ProcessManager* pm);
+    void SetEngineMaxConcurrent(const std::string& engine, int maxConcurrent);
+    void OnEngineRateLimited(const std::string& engine);
+    void OnEngineSucceeded(const std::string& engine);
+    int EffectiveEngineMaxConcurrent(const std::string& engine) const;
     // Installed by IpcServer. Passing empty callbacks makes remote jobs fail to launch.
     void SetRemoteCallbacks(RemoteStartCallback start, RemotePollCallback poll,
                             RemoteKillCallback kill);
@@ -1143,9 +1154,22 @@ public:
                           const std::string& reason, std::string& outError);
     // Direction state & operations (doc/direction-cards.md, card 103-2).
     nlohmann::json DirectionState(const std::string& id) const;
+    std::string DirectionCreate(const std::string& taskId, const std::string& title,
+                                const std::string& kind, const std::string& number,
+                                const std::string& body, const std::vector<std::string>& after,
+                                const std::string& tmpl, const std::string& paramsJson,
+                                bool hasTriage, bool triage, const std::string& originJson,
+                                std::string& outError, bool afterAutoRun = true);
     std::string DirectionShow(const std::string& id, std::string& outError);
     std::string DirectionList(const std::string& taskIdFilter, const std::string& stateFilter,
                               int64_t limit, std::string& outError, int64_t sinceVersion = -1);
+    std::string DirectionUpdate(const std::string& id, const std::string& taskId,
+                                bool hasTitle, const std::string& title,
+                                bool hasTriage, bool triage,
+                                bool hasBody, const std::string& body,
+                                const std::string& session, std::string& outError);
+    std::string DirectionDelete(const std::string& id, const std::string& taskId,
+                                const std::string& session, std::string& outError);
     std::string DirectionClose(const std::string& id, const std::string& result,
                                const std::string& reason, std::string& outError,
                                const nlohmann::json& decision = nullptr);
@@ -1383,6 +1407,16 @@ private:
 #ifdef _WIN32
     void* clientWatchWakeEvent_ = nullptr;
 #endif
+    struct EngineConcurrencyState {
+        int configuredMax = 0;
+        int effectiveMax = 0;
+        int consecutiveSuccesses = 0;
+    };
+    std::map<std::string, EngineConcurrencyState> engineConcurrency_;
+    void OnEngineRateLimitedLocked(const std::string& engine);
+    void OnEngineSucceededLocked(const std::string& engine);
+    int EffectiveEngineMaxConcurrentLocked(const std::string& engine) const;
+
     // Power monitor state, guarded by mutex_.
     std::string powerPhase_; // empty/idle, waiting_target, waiting_others, countdown
     int64_t powerDueMs_ = 0;

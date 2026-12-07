@@ -401,10 +401,27 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
     AddItem(info["background"], "attemptHistory", attemptHistory,
             "attempt history: " + attemptHistory.dump());
     json dependents = json::array();
+    std::unordered_set<std::string> depIds;
     for (const auto& other : in.jobs) {
-        if (!other.is_object() || String(other, "blocked_by") != jobId) continue;
-        dependents.push_back(String(other, "id"));
+        if (!other.is_object()) continue;
+        const std::string oid = String(other, "id");
+        if (oid.empty() || oid == jobId) continue;
+        const std::string ost = String(other, "state");
+        bool isBlockedByThis = (String(other, "blocked_by") == jobId);
+        if (!isBlockedByThis && (ost == "pending" || ost == "blocked")) {
+            for (const auto& dep : Array(other, "depends_on")) {
+                if ((dep.is_string() && dep.get<std::string>() == jobId) ||
+                    (dep.is_object() && String(dep, "id") == jobId)) {
+                    isBlockedByThis = true;
+                    break;
+                }
+            }
+        }
+        if (isBlockedByThis && depIds.insert(oid).second) {
+            dependents.push_back(oid);
+        }
     }
+    const long long blockingCount = static_cast<long long>(dependents.size());
     if (!dependents.empty())
         AddItem(info["background"], "blockedDependents", {{"count", dependents.size()}, {"ids", dependents}},
                 "dependent blocked: " + dependents.dump());
@@ -653,9 +670,39 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
     AddItem(info["reason"], "recommendationRationale", {{"key", rationaleKey}, {"params", rationaleParams}},
             "recommendation: " + rationale);
 
+    bool promoteHint = false;
+    if (!failureClass.empty()) {
+        int sameSigFailures = 0;
+        for (const auto& other : in.jobs) {
+            if (!other.is_object() || String(other, "state") != "failed") continue;
+            if (String(other, "name", String(other, "id")) == name &&
+                FailureClass(FailureFor(other)) == failureClass) {
+                sameSigFailures++;
+            }
+        }
+        if (sameSigFailures >= 2) {
+            promoteHint = true;
+            AddItem(info["reason"], "promoteToInstructionsHint",
+                    {{"failureClass", failureClass}, {"occurrences", sameSigFailures}},
+                    "Repeated failure (" + std::to_string(sameSigFailures) +
+                        "x " + failureClass + "): consider promoting a rule to instructionsFile.");
+        }
+    }
+    const bool highImpactBlocker = (blockingCount >= 2);
+    if (highImpactBlocker) {
+        AddItem(info["reason"], "highImpactBlocker", blockingCount,
+                "High-impact blocker: " + std::to_string(blockingCount) + " downstream jobs waiting.");
+        if (!String(job, "cwd").empty()) {
+            AddCandidate(candidates, "recover_workspace", "Recover from existing workspace",
+                         ("Resume or fix inside existing cwd/worktree (" + String(job, "cwd") + ") rather than restarting from scratch.").c_str(),
+                         false);
+        }
+    }
+
     const json btInfo = Object(job, "bt");
     json target = {{"jobId", jobId}, {"queue", String(job, "taskqueue")}, {"name", name},
                    {"originalTimeoutSec", timeoutSec}};
+    if (blockingCount > 0) target["blockingCount"] = blockingCount;
     if (!String(btInfo, "id").empty()) target["btId"] = String(btInfo, "id");
     json card = {{"id", TriageCardIdFromKey(key)}, {"key", key}, {"kind", "job_failure"},
                  {"target", std::move(target)}, {"createdAt", in.now}, {"updatedAt", in.now},
@@ -664,7 +711,9 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
                                       {"confidence", recConfidence}, {"rationale", rationale},
                                       {"rationaleKey", rationaleKey}, {"rationaleParams", rationaleParams}}},
                  {"advice", nullptr}, {"adviceState", "none"}, {"decision", nullptr},
-                 {"flags", {{"needsHuman", needsHuman}, {"timeoutPattern", pattern}}}};
+                 {"flags", {{"needsHuman", needsHuman}, {"timeoutPattern", pattern},
+                            {"highImpactBlocker", highImpactBlocker},
+                            {"promoteToInstructionsHint", promoteHint}}}};
     return card;
 }
 
@@ -930,6 +979,20 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
     const json btFailures = in.btFailures.is_array() ? in.btFailures : json::array();
     const json btStates = in.btStates.is_object() ? in.btStates : json::object();
 
+    auto foreachParentKey = [](const std::string& nodeKey) -> std::string {
+        const size_t lb = nodeKey.find('[');
+        if (lb == std::string::npos || lb == 0) return "";
+        const size_t rb = nodeKey.find(']', lb + 1);
+        if (rb == std::string::npos) return "";
+        return nodeKey.substr(0, lb);
+    };
+    struct ForeachGroup {
+        std::string btId;
+        std::string parentKey;
+        std::vector<const json*> failedJobs;
+    };
+    std::map<std::string, ForeachGroup> foreachGroups;
+
     for (const auto& job : jobs) {
         if (!job.is_object() || Bool(job, "virtual") || String(job, "taskqueue") == "_triage" ||
             String(job, "taskqueue") == "quickfix") continue;
@@ -950,8 +1013,18 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
         }
         // 102-10: a failed job that belongs to a direction is reported on the direction's card.
         if (JobDirectionId(job).empty() &&
-            String(job, "state") == "failed" && btFailed && !IsJobInsideEscalation(job, btFailures))
-            fresh.push_back(BuildJobFailureCard(job, in));
+            String(job, "state") == "failed" && btFailed && !IsJobInsideEscalation(job, btFailures)) {
+            const std::string parentKey = !btId.empty() ? foreachParentKey(String(bt, "node")) : "";
+            if (!parentKey.empty()) {
+                const std::string gkey = btId + ":" + parentKey;
+                auto& g = foreachGroups[gkey];
+                g.btId = btId;
+                g.parentKey = parentKey;
+                g.failedJobs.push_back(&job);
+            } else {
+                fresh.push_back(BuildJobFailureCard(job, in));
+            }
+        }
 
         const json timing = Object(job, "timing_feedback");
         const std::string accuracy = String(timing, "accuracy");
@@ -1061,6 +1134,47 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
                  {"name", String(job, "name", jobId)}, {"resourceWait", resourceWait}},
                 info, candidates, "wait", "medium", "Let the resource scheduler continue while recording the wait.", in.now));
         }
+    }
+
+    for (const auto& [gkey, g] : foreachGroups) {
+        (void)gkey;
+        if (g.failedJobs.empty()) continue;
+        const std::string key = "foreach:" + g.btId + ":" + g.parentKey;
+        json info = {{"intent", json::array()}, {"cause", json::array()}, {"background", json::array()},
+                     {"environment", json::array()}, {"conditions", json::array()},
+                     {"reason", json::array()}};
+        AddItem(info["intent"], "btForeach", {{"btId", g.btId}, {"node", g.parentKey}},
+                "BT " + g.btId + " forEach " + g.parentKey);
+        AddItem(info["cause"], "failedCount", static_cast<long long>(g.failedJobs.size()),
+                "failed items in forEach: " + std::to_string(g.failedJobs.size()));
+        json failedItems = json::array();
+        std::string repLog;
+        for (const json* jptr : g.failedJobs) {
+            const json& fj = *jptr;
+            const json last = LastAttempt(fj);
+            const std::string lf = String(last, "log_file");
+            if (repLog.empty() && !lf.empty()) repLog = lf;
+            failedItems.push_back({
+                {"jobId", String(fj, "id")},
+                {"node", String(Object(fj, "bt"), "node")},
+                {"failureClass", FailureClass(FailureFor(fj))},
+                {"summary", String(fj, "summary")},
+                {"logFile", lf}
+            });
+        }
+        AddItem(info["cause"], "failedItems", failedItems, "failed items: " + failedItems.dump());
+        if (!repLog.empty()) {
+            AddItem(info["environment"], "representativeLog", repLog, "representative log: " + repLog);
+        }
+        json candidates = json::array();
+        AddCandidate(candidates, "retry", "Retry failed forEach items",
+                     ("Run bt retry --id " + g.btId + " --from " + g.parentKey + " (succeeded items are skipped).").c_str(), true);
+        AddCandidate(candidates, "cancel", "Cancel BT", "Cancel the remaining behavior tree.", false);
+        fresh.push_back(BuildSimpleCard(
+            key, "bt_foreach_failure",
+            {{"btId", g.btId}, {"node", g.parentKey}, {"failedCount", static_cast<long long>(g.failedJobs.size())}},
+            info, candidates, "retry", "high",
+            "Retry only failed items in forEach '" + g.parentKey + "' via bt retry.", in.now));
     }
 
     // 100-8: Detect repeated failures along a job lineage (default threshold 3, configurable via

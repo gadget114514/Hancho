@@ -207,7 +207,15 @@ void WorkerEngineRegistry::ResetToBuiltins() {
     agy.stream = "agy";
     agy.permissionArgs = "--dangerously-skip-permissions";
     agy.advicePermissionArgs = "--mode plan";
-    engines_["agy"] = std::move(agy);
+    engines_["agy"] = agy;
+
+    WorkerEngineDef agySwarm = agy;
+    agySwarm.maxConcurrent = 1;
+    agySwarm.defaultTimeoutSec = 3600;
+    agySwarm.idleTimeoutSec = 600;
+    agySwarm.softTimeoutRatio = 0.8;
+    agySwarm.resultContract = "bounded-swarm-v1";
+    engines_["agy-swarm"] = std::move(agySwarm);
 
     WorkerEngineDef claude;
     claude.command = "claude -p {prompt} --output-format stream-json --verbose --model {model} {permissionArgs} {permitArgs}";
@@ -358,6 +366,41 @@ bool WorkerEngineRegistry::LoadFromJson(const std::string& jsonText, std::string
                     return false;
                 }
                 def.adapter = obj["adapter"].get<std::string>();
+            }
+            if (obj.contains("maxConcurrent")) {
+                if (!obj["maxConcurrent"].is_number_integer() || obj["maxConcurrent"].get<int>() < 0) {
+                    err = "engine '" + name + "': 'maxConcurrent' must be a non-negative integer";
+                    return false;
+                }
+                def.maxConcurrent = obj["maxConcurrent"].get<int>();
+            }
+            if (obj.contains("defaultTimeoutSec")) {
+                if (!obj["defaultTimeoutSec"].is_number_integer() || obj["defaultTimeoutSec"].get<int>() < 0) {
+                    err = "engine '" + name + "': 'defaultTimeoutSec' must be a non-negative integer";
+                    return false;
+                }
+                def.defaultTimeoutSec = obj["defaultTimeoutSec"].get<int>();
+            }
+            if (obj.contains("idleTimeoutSec")) {
+                if (!obj["idleTimeoutSec"].is_number_integer() || obj["idleTimeoutSec"].get<int>() < 0) {
+                    err = "engine '" + name + "': 'idleTimeoutSec' must be a non-negative integer";
+                    return false;
+                }
+                def.idleTimeoutSec = obj["idleTimeoutSec"].get<int>();
+            }
+            if (obj.contains("softTimeoutRatio")) {
+                if (!obj["softTimeoutRatio"].is_number()) {
+                    err = "engine '" + name + "': 'softTimeoutRatio' must be a number";
+                    return false;
+                }
+                def.softTimeoutRatio = obj["softTimeoutRatio"].get<double>();
+            }
+            if (obj.contains("resultContract")) {
+                if (!obj["resultContract"].is_string()) {
+                    err = "engine '" + name + "': 'resultContract' must be a string";
+                    return false;
+                }
+                def.resultContract = obj["resultContract"].get<std::string>();
             }
             if (obj.contains("capabilities")) {
                 const json& caps = obj["capabilities"];

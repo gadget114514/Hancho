@@ -366,7 +366,8 @@ static std::string NormalizeJobJsonKeys(const std::string& in) {
         {"directionId", "direction_id"},
         {"supersededBy", "superseded_by"},
         {"supersedeReason", "supersede_reason"},
-        {"requiredTools", "required_tools"}
+        {"requiredTools", "required_tools"},
+        {"callerId", "caller_id"}
     };
     std::string out = in;
     for (const auto& pair : kPairs) {
@@ -2153,6 +2154,8 @@ static std::string AttemptToJson(const TaskQueueAttempt& a) {
         }
         oss << "}";
     }
+    if (a.lockWaitMs > 0) oss << ",\"lock_wait_ms\":" << a.lockWaitMs;
+    if (a.lockHeldMs > 0) oss << ",\"lock_held_ms\":" << a.lockHeldMs;
     if (!a.failure.Empty()) oss << ",\"failure\":" << TaskQueueFailureDiagnosticToJson(a.failure);
     oss << "}";
     return oss.str();
@@ -2421,6 +2424,8 @@ static TaskQueueAttempt ParseAttempt(const std::string& j) {
             }
         }
     }
+    a.lockWaitMs = JsonFieldInt(j, "lock_wait_ms", 0);
+    a.lockHeldMs = JsonFieldInt(j, "lock_held_ms", 0);
     std::string failureObj = JsonFieldObj(j, "failure", "");
     if (!failureObj.empty()) a.failure = ParseFailureDiagnostic(failureObj);
     return a;
@@ -2520,6 +2525,7 @@ static TaskQueueJob ParseJob(const std::string& j) {
     job.permissionResumeCount = static_cast<int>(JsonFieldInt(j, "permission_resume_count", 0));
     job.permissionResumeLimit = static_cast<int>(JsonFieldInt(j, "permission_resume_limit", 2));
     job.supersedes = JsonFieldStr(j, "supersedes", "");
+    job.callerId = JsonFieldStr(j, "caller_id", "");
     job.taskId = JsonFieldStr(j, "task_id", "");
     job.directionId = JsonFieldStr(j, "direction_id", "");
     job.supersededBy = JsonFieldStr(j, "superseded_by", "");
@@ -2601,6 +2607,7 @@ static TaskQueueJob ParseJob(const std::string& j) {
     if (HasJsonKey(j, "origin")) {
         job.origin = TaskQueueManager::ParseOriginJson(JsonFieldObj(j, "origin", ""));
     }
+    job.callerId = JsonFieldStr(j, "caller_id", "");
     const int64_t parsedRev = JsonFieldInt(j, "rev", 0);
     job.rev = parsedRev > 0 ? static_cast<uint64_t>(parsedRev) : 0;
     return job;
@@ -2828,6 +2835,57 @@ void TaskQueueManager::FlushFinishedCallbacks() {
     for (const auto& [snap, state] : items) {
         cb(snap, state);
     }
+}
+
+void TaskQueueManager::SetEngineMaxConcurrent(const std::string& engine, int maxConcurrent) {
+    if (engine.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& st = engineConcurrency_[engine];
+    st.configuredMax = maxConcurrent > 0 ? maxConcurrent : 0;
+    st.effectiveMax = st.configuredMax;
+    st.consecutiveSuccesses = 0;
+}
+
+void TaskQueueManager::OnEngineRateLimitedLocked(const std::string& engine) {
+    if (engine.empty()) return;
+    auto it = engineConcurrency_.find(engine);
+    if (it == engineConcurrency_.end() || it->second.configuredMax <= 0) return;
+    it->second.effectiveMax = std::max(1, it->second.effectiveMax / 2);
+    it->second.consecutiveSuccesses = 0;
+}
+
+void TaskQueueManager::OnEngineSucceededLocked(const std::string& engine) {
+    if (engine.empty()) return;
+    auto it = engineConcurrency_.find(engine);
+    if (it == engineConcurrency_.end() || it->second.configuredMax <= 0) return;
+    if (it->second.effectiveMax < it->second.configuredMax) {
+        it->second.consecutiveSuccesses++;
+        if (it->second.consecutiveSuccesses >= 5) {
+            it->second.effectiveMax = std::min(it->second.configuredMax, it->second.effectiveMax + 1);
+            it->second.consecutiveSuccesses = 0;
+        }
+    }
+}
+
+int TaskQueueManager::EffectiveEngineMaxConcurrentLocked(const std::string& engine) const {
+    auto it = engineConcurrency_.find(engine);
+    if (it == engineConcurrency_.end()) return 0;
+    return it->second.effectiveMax;
+}
+
+void TaskQueueManager::OnEngineRateLimited(const std::string& engine) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    OnEngineRateLimitedLocked(engine);
+}
+
+void TaskQueueManager::OnEngineSucceeded(const std::string& engine) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    OnEngineSucceededLocked(engine);
+}
+
+int TaskQueueManager::EffectiveEngineMaxConcurrent(const std::string& engine) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return EffectiveEngineMaxConcurrentLocked(engine);
 }
 
 void TaskQueueManager::RequestSchedulerTick() {
@@ -3349,6 +3407,23 @@ void TaskQueueManager::EmitEventLocked(TaskQueue& tq, const std::string& type, c
             oss << ",\"task_id\":\"" << JsonEscape(j.taskId) << "\"";
             LogAttemptToTaskLocked(j, type, attempt);
         }
+        if (!j.callerId.empty()) {
+            oss << ",\"caller_id\":\"" << JsonEscape(j.callerId) << "\"";
+        }
+        if (!j.resources.empty()) {
+            const TaskQueueAttempt* attPtr = nullptr;
+            for (const auto& att : j.attempts) {
+                if (att.n == attempt) { attPtr = &att; break; }
+            }
+            if (attPtr) {
+                if (type == "jobStarted") {
+                    oss << ",\"lock_wait_ms\":" << attPtr->lockWaitMs;
+                } else if (type == "jobSucceeded" || type == "jobAttemptFailed" ||
+                           type == "jobFailed" || type == "jobCancelled") {
+                    oss << ",\"lock_held_ms\":" << attPtr->lockHeldMs;
+                }
+            }
+        }
         break;
     }
     if (failure && !failure->Empty()) {
@@ -3714,6 +3789,7 @@ std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeIns
             << "\",\"run\":" << job.bt.run << "}";
     }
     if (!job.origin.empty()) oss << ",\"origin\":" << OriginToJson(job.origin);
+    if (!job.callerId.empty()) oss << ",\"caller_id\":\"" << JsonEscape(job.callerId) << "\"";
     std::string tf = TimingFeedbackToJson(job);
     if (!tf.empty()) oss << ",\"timing_feedback\":" << tf;
     oss << ",\"rev\":" << job.rev << "}";
@@ -4786,6 +4862,7 @@ static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue
     if (job.permissionResumeLimit < 0) job.permissionResumeLimit = 0;
     // Task lineage: only `supersedes` comes from the caller; task_id / superseded_by are set by Hancho.
     job.supersedes = JsonFieldStr(j, "supersedes", "");
+    job.callerId = JsonFieldStr(j, "caller_id", "");
     // A reason only means something with `supersedes`; without it the value is dropped silently.
     job.supersedeReason = JsonFieldStr(j, "supersede_reason", "");
     if (job.supersedes.empty()) {
@@ -5093,9 +5170,15 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
         job.taskId.clear();
         job.directionId.clear();
         job.supersededBy.clear();
-        if (job.id.rfind("task_", 0) == 0) {
-            outError = "job '" + job.id + "': ids starting with 'task_' are reserved for tasks";
-            return BuildError(outError);
+        {
+            const std::string activeTaskPref = TaskStore::ActiveIdPrefix();
+            if (job.id.rfind("task_", 0) == 0 ||
+                (!activeTaskPref.empty() && job.id.rfind(activeTaskPref, 0) == 0)) {
+                outError = "job '" + job.id + "': ids starting with '" +
+                           (job.id.rfind("task_", 0) == 0 ? std::string("task_") : activeTaskPref) +
+                           "' are reserved for tasks";
+                return BuildError(outError);
+            }
         }
         if (!taskId.empty()) {
             if (job.hidden) {
@@ -5251,6 +5334,10 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
             for (auto& j : newJobs) {
                 if (!j.hidden) j.directionId = dirId;
             }
+            WriteAuditLog("DIRECTION_CREATE",
+                          "id=" + dirId + " kind=jobs task=" + (taskId.empty() ? "-" : taskId) +
+                          " title=\"" + JsonEscape(dirTitle) + "\" jobs=" + std::to_string(newJobs.size()) +
+                          (origin.session.empty() ? "" : (" session=" + origin.session)));
         } else {
             dirId.clear();
         }
@@ -6288,9 +6375,15 @@ std::string TaskQueueManager::TaskQueueSupersede(const std::string& id, const st
 
     std::string finalNewId = newId;
     if (!finalNewId.empty()) {
-        if (finalNewId.rfind("task_", 0) == 0) {
-            outError = "job '" + finalNewId + "': ids starting with 'task_' are reserved for tasks";
-            return BuildError(outError);
+        {
+            const std::string activeTaskPref = TaskStore::ActiveIdPrefix();
+            if (finalNewId.rfind("task_", 0) == 0 ||
+                (!activeTaskPref.empty() && finalNewId.rfind(activeTaskPref, 0) == 0)) {
+                outError = "job '" + finalNewId + "': ids starting with '" +
+                           (finalNewId.rfind("task_", 0) == 0 ? std::string("task_") : activeTaskPref) +
+                           "' are reserved for tasks";
+                return BuildError(outError);
+            }
         }
         if (FindJobConst(finalNewId) != nullptr) {
             outError = "duplicate job id '" + finalNewId + "'";
@@ -8129,6 +8222,15 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
     a.reason = reason;
     a.exitCode = exitCode;
     a.checkDetail = checkDetail;
+    if (!job.resources.empty() && a.startTickMs > 0) {
+        const int64_t nowTick = static_cast<int64_t>(GetNowTickMs());
+        a.lockHeldMs = (nowTick >= a.startTickMs) ? (nowTick - a.startTickMs) : 0;
+        if (a.lockHeldMs > 180000) {
+            WriteAuditLog("LONG_LOCK_HOLD",
+                          "job '" + job.id + "' held resource lock for " +
+                          std::to_string(a.lockHeldMs) + "ms");
+        }
+    }
     job.updatedAt = a.end;
     MarkJobChangedLocked(job);
 
@@ -8157,6 +8259,7 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
         if (JobEngineModel(job, eng, mod)) {
             engine_health::MarkSuccess(engine_health::DefaultPath(), eng, mod,
                                        engine_health::NowEpochMs());
+            OnEngineSucceededLocked(eng);
         }
         job.state = "succeeded";
         job.blockedBy.clear();
@@ -8284,6 +8387,12 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
         decision.action = TaskQueueRetryAction::GiveUp;
     }
     if (decision.action == TaskQueueRetryAction::WaitForRateLimit) {
+        {
+            std::string rlEng, rlMod;
+            if (JobEngineModel(job, rlEng, rlMod)) {
+                OnEngineRateLimitedLocked(rlEng);
+            }
+        }
         int deferrals = 0;
         for (const auto& att : job.attempts) {
             if (att.reason == "deferred") deferrals++;
@@ -8770,10 +8879,17 @@ void TaskQueueManager::ProcessSchedulerTick() {
         struct Candidate { TaskQueue* tq; TaskQueueJob* job; };
         std::vector<Candidate> ready;
         std::map<std::string, int> running;
+        std::map<std::string, int> runningEngine;
         for (auto& [name, tq] : queues_) {
             int r = 0;
             for (const auto& j : tq.jobs) {
-                if (j.state == "running") r++;
+                if (j.state == "running") {
+                    r++;
+                    std::string rEng, rMod;
+                    if (JobEngineModel(j, rEng, rMod)) {
+                        runningEngine[rEng]++;
+                    }
+                }
             }
             running[name] = r;
             if (tq.paused) continue;
@@ -8794,7 +8910,12 @@ void TaskQueueManager::ProcessSchedulerTick() {
             TaskQueue& tq = *c.tq;
             TaskQueueJob& job = *c.job;
             std::string holder, resource;
+            std::string jobEng, jobMod;
+            const bool hasEng = JobEngineModel(job, jobEng, jobMod);
+            const int engCap = hasEng ? EffectiveEngineMaxConcurrentLocked(jobEng) : 0;
+            const bool engFull = (engCap > 0 && runningEngine[jobEng] >= engCap);
             bool wait = running[tq.name] >= tq.concurrency ||
+                        engFull ||
                         FindRunningResourceConflictLocked(job, holder, resource);
             for (size_t w = 0; !wait && locks && w < waiters.size(); ++w) {
                 wait = FindResourceConflict(job.resources, job.cwd, job.host,
@@ -8802,7 +8923,25 @@ void TaskQueueManager::ProcessSchedulerTick() {
                                             waiters[w]->host, resource);
             }
             if (wait) {
-                if (!job.resources.empty()) waiters.push_back(&job);
+                if (!job.resources.empty()) {
+                    if (job.resourceWaitStartMs == 0) {
+                        std::string dummyHolder, dummyRes;
+                        const bool resConflict = FindRunningResourceConflictLocked(job, dummyHolder, dummyRes) ||
+                            [&]() {
+                                if (!locks) return false;
+                                std::string r;
+                                for (const auto* w : waiters) {
+                                    if (FindResourceConflict(job.resources, job.cwd, job.host,
+                                                             w->resources, w->cwd, w->host, r)) {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }();
+                        if (resConflict) job.resourceWaitStartMs = now;
+                    }
+                    waiters.push_back(&job);
+                }
                 continue;
             }
             int n = static_cast<int>(job.attempts.size()) + 1;
@@ -8814,8 +8953,14 @@ void TaskQueueManager::ProcessSchedulerTick() {
             a.instructionsRev = job.instructions.rev;
             a.memoryRefs = item.memoryRefs;
             a.startFiletime = NowFiletime();
+            a.startTickMs = now;
+            if (!job.resources.empty() && job.resourceWaitStartMs > 0 && now >= job.resourceWaitStartMs) {
+                a.lockWaitMs = now - job.resourceWaitStartMs;
+            }
+            job.resourceWaitStartMs = 0;
             job.attempts.push_back(a);
             job.state = "running";
+            if (hasEng) runningEngine[jobEng]++;
             job.updatedAt = a.start;
             MarkJobChangedLocked(job);
             RefreshJobStateChainLocked(job.directionId, job.taskId);
@@ -10024,6 +10169,11 @@ bool TaskQueueManager::EnsureBtDirection(const std::string& btId,
         nlohmann::json extra = {{"directionId", outDirectionId}, {"directionKind", "bt"}, {"title", dirTitle}};
         TaskLog(taskId, "direction_started", "", btId, dirTitle, origin.session, &extra);
     }
+    WriteAuditLog("DIRECTION_CREATE",
+                  "id=" + outDirectionId + " kind=bt bt=" + btId +
+                  " task=" + (taskId.empty() ? "-" : taskId) +
+                  " title=\"" + JsonEscape(dirTitle) + "\"" +
+                  (origin.session.empty() ? "" : (" session=" + origin.session)));
     return true;
 }
 
@@ -10223,9 +10373,10 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
         const std::string s = ts.value("state", std::string());
         if (!s.empty() && s != "open" && s != "planned") return ts;
     }
-    // "planned" is only for a card direction waiting for its first job. A BT-bound direction
-    // with no recorded state is merely unstarted ("open").
-    return nlohmann::json{{"state", boundBtId.empty() ? "planned" : "open"}};
+    // "planned" is only for a card direction waiting for its first job. A BT-bound or empty
+    // jobs direction with no recorded state is merely unstarted ("open").
+    const bool isCardKind = record.is_object() && record.value("kind", std::string()) == "card";
+    return nlohmann::json{{"state", (boundBtId.empty() && isCardKind) ? "planned" : "open"}};
 }
 
 nlohmann::json TaskQueueManager::DirectionState(const std::string& id) const {
@@ -10627,6 +10778,10 @@ std::string TaskQueueManager::DirectionCloseUnlocked(const std::string& id, cons
         TaskLog(taskId, "direction_closed", "", record.value("btId", std::string()),
                 result + ": " + reason, "", &extra);
     }
+    WriteAuditLog("DIRECTION_CLOSE",
+                  "id=" + id + " kind=" + record.value("kind", std::string()) +
+                  " task=" + (taskId.empty() ? "-" : taskId) +
+                  " result=" + result + " reason=\"" + JsonEscape(reason) + "\"");
     return nlohmann::json{{"ok", true}, {"id", id}, {"state", "closed"}, {"result", result}}.dump();
 }
 
@@ -10717,6 +10872,10 @@ std::string TaskQueueManager::DirectionReopen(const std::string& id, const std::
         TaskLog(taskId, "direction_reopened", "", record.value("btId", std::string()),
                 reason, "", &extra);
     }
+    WriteAuditLog("DIRECTION_REOPEN",
+                  "id=" + id + " kind=" + record.value("kind", std::string()) +
+                  " task=" + (taskId.empty() ? "-" : taskId) +
+                  " reason=\"" + JsonEscape(reason) + "\"");
     const nlohmann::json status = DirectionStateLocked(id);
     return nlohmann::json{{"ok", true}, {"id", id}, {"state", status.value("state", std::string())}}.dump();
 }
@@ -10825,8 +10984,352 @@ std::string TaskQueueManager::DirectionMove(const std::string& id, const std::st
     };
     refreshTaskState(fromTaskId);
     refreshTaskState(toTaskId);
+    WriteAuditLog("DIRECTION_MOVE",
+                  "id=" + dirId + " kind=" + record.value("kind", std::string()) +
+                  " from=" + (fromTaskId.empty() ? "-" : fromTaskId) + " to=" + toTaskId);
     return nlohmann::json{{"ok", true}, {"id", dirId}, {"taskId", toTaskId},
                           {"fromTaskId", fromTaskId}}.dump();
+}
+
+std::string TaskQueueManager::DirectionCreate(const std::string& taskId, const std::string& title,
+                                              const std::string& kind, const std::string& number,
+                                              const std::string& body, const std::vector<std::string>& after,
+                                              const std::string& tmpl, const std::string& paramsJson,
+                                              bool hasTriage, bool triage, const std::string& originJson,
+                                              std::string& outError, bool afterAutoRun) {
+    outError.clear();
+    const std::string effKind = !kind.empty() ? kind : (!number.empty() ? std::string("card") : std::string("jobs"));
+    if (effKind == "card") {
+        std::string resp = CardAdd(taskId, number, title, body, after, tmpl, paramsJson, originJson, outError, afterAutoRun);
+        if (!outError.empty()) return resp;
+        if (hasTriage && !triage) {
+            nlohmann::json parsed = nlohmann::json::parse(resp, nullptr, false);
+            const std::string dirId = parsed.is_object() ? parsed.value("id", std::string()) : std::string();
+            if (!dirId.empty()) {
+                std::string tErr;
+                SetDirectionTriage(dirId, false, tErr);
+            }
+        }
+        return resp;
+    }
+    if (effKind != "jobs") {
+        outError = (effKind == "bt")
+            ? "kind 'bt' directions must be created via bt start or bt register"
+            : ("unsupported direction kind: " + effKind + " (expected 'jobs' or 'card')");
+        return BuildError(outError);
+    }
+    if (title.empty()) {
+        outError = "title is required";
+        return BuildError(outError);
+    }
+    if (!DirectionStore::ValidateSize("title", title, DirectionStore::kTitleMaxBytes, outError)) {
+        return BuildError(outError);
+    }
+    if (!taskId.empty() && !ValidateTaskActive(taskId, outError)) {
+        return BuildError(outError);
+    }
+
+    const TaskQueueOrigin origin = ParseOriginJson(originJson);
+    nlohmann::json originRecord = nlohmann::json::parse(OriginToJson(origin), nullptr, false);
+    if (!originRecord.is_object()) originRecord = nlohmann::json::object();
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string newId = directionStore_.NextId();
+    const std::string now = GetCurrentTimestampStr();
+    nlohmann::json record = {
+        {"id", newId},
+        {"kind", "jobs"},
+        {"taskId", taskId},
+        {"btId", ""},
+        {"title", title},
+        {"createdAt", now},
+        {"updatedAt", now},
+        {"origin", originRecord},
+        {"closed", nullptr},
+        {"removedJobs", nlohmann::json::array()},
+        {"rev", BumpRevLocked()}
+    };
+    if (hasTriage) {
+        record["triage"] = triage;
+    }
+    if (!directionStore_.Create(record, outError)) return BuildError(outError);
+    if (!taskId.empty()) {
+        nlohmann::json extra = {{"directionId", newId}, {"directionKind", "jobs"}, {"title", title}};
+        TaskLog(taskId, "direction_created", "", "", title, origin.session, &extra);
+    }
+    WriteAuditLog("DIRECTION_CREATE",
+                  "id=" + newId + " kind=jobs task=" + (taskId.empty() ? "-" : taskId) +
+                  " title=\"" + JsonEscape(title) + "\"" +
+                  (hasTriage ? (std::string(" triage=") + (triage ? "true" : "false")) : "") +
+                  (origin.session.empty() ? "" : (" session=" + origin.session)));
+    return nlohmann::json{
+        {"ok", true},
+        {"id", newId},
+        {"directionId", newId},
+        {"taskId", taskId},
+        {"kind", "jobs"},
+        {"title", title},
+        {"state", DirectionStateLocked(newId).value("state", std::string("open"))}
+    }.dump();
+}
+
+std::string TaskQueueManager::DirectionUpdate(const std::string& id, const std::string& taskId,
+                                              bool hasTitle, const std::string& title,
+                                              bool hasTriage, bool triage,
+                                              bool hasBody, const std::string& body,
+                                              const std::string& session, std::string& outError) {
+    outError.clear();
+    if (id.empty()) {
+        outError = "direction id is required";
+        return BuildError(outError);
+    }
+    if (!hasTitle && !hasTriage && !hasBody) {
+        outError = "at least one field (title, triage, body) is required";
+        return BuildError(outError);
+    }
+    if (hasTitle) {
+        if (title.empty()) {
+            outError = "title cannot be empty";
+            return BuildError(outError);
+        }
+        if (!DirectionStore::ValidateSize("title", title, DirectionStore::kTitleMaxBytes, outError)) {
+            return BuildError(outError);
+        }
+    }
+    if (hasBody && !DirectionStore::ValidateSize("body", body, DirectionStore::kCardBodyMaxBytes, outError)) {
+        return BuildError(outError);
+    }
+
+    std::string rawId = id;
+    if (rawId.rfind("direction:", 0) == 0) rawId = rawId.substr(10);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string dirId = rawId;
+    nlohmann::json record;
+    if (directionStore_.Get(dirId, record)) {
+        if (!taskId.empty() && record.value("taskId", std::string()) != taskId) {
+            outError = "direction not found: " + id;
+            return BuildError(outError);
+        }
+    } else {
+        if (dirId.rfind("job:", 0) == 0) {
+            outError = "implicit job direction cannot be updated: " + id;
+            return BuildError(outError);
+        }
+        std::vector<std::string> heads;
+        for (const auto& rec : directionStore_.All()) {
+            if (!rec.is_object() || !rec.contains("card") || !rec["card"].is_object()) continue;
+            if (!taskId.empty() && rec.value("taskId", std::string()) != taskId) continue;
+            if (rec["card"].value("number", std::string()) != rawId) continue;
+            const std::string headId = FollowCardHeadLocked(directionStore_, rec).value("id", std::string());
+            if (!headId.empty() && std::find(heads.begin(), heads.end(), headId) == heads.end()) {
+                heads.push_back(headId);
+            }
+        }
+        if (heads.empty()) {
+            outError = "direction not found: " + id;
+            return BuildError(outError);
+        }
+        if (heads.size() > 1) {
+            outError = "card number '" + rawId + "' is ambiguous; specify --task <id> or a direction id";
+            return BuildError(outError);
+        }
+        dirId = heads.front();
+        if (!directionStore_.Get(dirId, record)) {
+            outError = "direction not found: " + id;
+            return BuildError(outError);
+        }
+    }
+
+    const std::string kind = record.value("kind", std::string());
+    const std::string state = DirectionStateLocked(dirId).value("state", std::string());
+    if (hasBody) {
+        if (!record.contains("card") || !record["card"].is_object() || kind != "card" || state != "planned") {
+            outError = "body can only be updated on a planned card direction (kind=" + kind + ", state=" + state + ")";
+            return BuildError(outError);
+        }
+    }
+
+    const std::string oldTitle = record.value("title", std::string());
+    std::vector<std::string> changed;
+    if (hasTitle) {
+        record["title"] = title;
+        if (record.contains("card") && record["card"].is_object()) {
+            record["card"]["title"] = title;
+        }
+        changed.push_back("title");
+    }
+    if (hasTriage) {
+        record["triage"] = triage;
+        changed.push_back("triage");
+    }
+    if (hasBody) {
+        record["card"]["body"] = body;
+        changed.push_back("body");
+    }
+    record["updatedAt"] = GetCurrentTimestampStr();
+    record["rev"] = BumpRevLocked();
+    if (!directionStore_.Save(record, outError)) return BuildError(outError);
+
+    const std::string recTaskId = record.value("taskId", std::string());
+    const std::string btId = record.value("btId", std::string());
+    const std::string newTitle = record.value("title", std::string());
+    std::string changedStr;
+    for (size_t i = 0; i < changed.size(); ++i) {
+        if (i > 0) changedStr += ",";
+        changedStr += changed[i];
+    }
+    if (!recTaskId.empty()) {
+        nlohmann::json extra = {
+            {"directionId", dirId},
+            {"directionKind", kind},
+            {"fields", changed},
+            {"title", newTitle}
+        };
+        if (hasTitle && oldTitle != newTitle) extra["oldTitle"] = oldTitle;
+        if (hasTriage) extra["triage"] = triage;
+        if (record.contains("card") && record["card"].is_object()) {
+            const std::string cardNum = record["card"].value("number", std::string());
+            if (!cardNum.empty()) extra["cardNumber"] = cardNum;
+        }
+        TaskLog(recTaskId, "direction_updated", "", btId,
+                dirId + " (" + changedStr + "): " + newTitle, session, &extra);
+    }
+    WriteAuditLog("DIRECTION_UPDATE",
+                  "id=" + dirId + " kind=" + kind +
+                  " task=" + (recTaskId.empty() ? "-" : recTaskId) +
+                  " fields=" + changedStr +
+                  " title=\"" + JsonEscape(newTitle) + "\"" +
+                  (hasTriage ? (std::string(" triage=") + (triage ? "true" : "false")) : "") +
+                  (session.empty() ? "" : (" session=" + session)));
+    return nlohmann::json{
+        {"ok", true},
+        {"id", dirId},
+        {"directionId", dirId},
+        {"taskId", recTaskId},
+        {"kind", kind},
+        {"title", newTitle},
+        {"direction", record}
+    }.dump();
+}
+
+std::string TaskQueueManager::DirectionDelete(const std::string& id, const std::string& taskId,
+                                              const std::string& session, std::string& outError) {
+    outError.clear();
+    if (id.empty()) {
+        outError = "direction id is required";
+        return BuildError(outError);
+    }
+    std::string rawId = id;
+    if (rawId.rfind("direction:", 0) == 0) rawId = rawId.substr(10);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string dirId = rawId;
+    nlohmann::json record;
+    if (directionStore_.Get(dirId, record)) {
+        if (!taskId.empty() && record.value("taskId", std::string()) != taskId) {
+            outError = "direction not found: " + id;
+            return BuildError(outError);
+        }
+    } else {
+        if (dirId.rfind("job:", 0) == 0) {
+            outError = "implicit job direction cannot be deleted: " + id;
+            return BuildError(outError);
+        }
+        std::vector<std::string> heads;
+        for (const auto& rec : directionStore_.All()) {
+            if (!rec.is_object() || !rec.contains("card") || !rec["card"].is_object()) continue;
+            if (!taskId.empty() && rec.value("taskId", std::string()) != taskId) continue;
+            if (rec["card"].value("number", std::string()) != rawId) continue;
+            const std::string headId = FollowCardHeadLocked(directionStore_, rec).value("id", std::string());
+            if (!headId.empty() && std::find(heads.begin(), heads.end(), headId) == heads.end()) {
+                heads.push_back(headId);
+            }
+        }
+        if (heads.empty()) {
+            outError = "direction not found: " + id;
+            return BuildError(outError);
+        }
+        if (heads.size() > 1) {
+            outError = "card number '" + rawId + "' is ambiguous; specify --task <id> or a direction id";
+            return BuildError(outError);
+        }
+        dirId = heads.front();
+        if (!directionStore_.Get(dirId, record)) {
+            outError = "direction not found: " + id;
+            return BuildError(outError);
+        }
+    }
+
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& job : tq.jobs) {
+            if (job.directionId != dirId) continue;
+            if (IsJobUnfinishedForDirection(job)) {
+                outError = "direction '" + dirId + "' has active job '" + job.id + "'; cancel it first";
+                return BuildError(outError);
+            }
+        }
+    }
+    const std::string kind = record.value("kind", std::string());
+    const std::string btId = record.value("btId", std::string());
+    if (kind == "bt" && !btId.empty()) {
+        std::string btState = ReadBtStateFromFile(btId);
+        if (btState.empty()) btState = record.value("btState", std::string());
+        if (btState == "running" || btState == "paused" ||
+            btState == "waitingForLlm" || btState == "waitingForUser") {
+            outError = "direction '" + dirId + "' behavior tree '" + btId +
+                       "' is still " + btState + "; cancel it first";
+            return BuildError(outError);
+        }
+    }
+
+    const std::string recTaskId = record.value("taskId", std::string());
+    const std::string title = record.value("title", std::string());
+    std::string cardNumber;
+    if (record.contains("card") && record["card"].is_object()) {
+        cardNumber = record["card"].value("number", std::string());
+    }
+    if (!directionStore_.Remove(dirId, outError)) return BuildError(outError);
+    BumpRevLocked();
+
+    const std::string now = GetCurrentTimestampStr();
+    if (!recTaskId.empty()) {
+        nlohmann::json extra = {{"directionId", dirId}, {"directionKind", kind}, {"title", title}};
+        if (!cardNumber.empty()) extra["cardNumber"] = cardNumber;
+        TaskLog(recTaskId, "direction_deleted", "", btId, title, session, &extra);
+
+        nlohmann::json task;
+        if (taskStore_.Get(recTaskId, task)) {
+            const std::string oldState = task.value("state", std::string());
+            const std::string newState = TaskStateLocked(recTaskId).value("state", std::string());
+            if (!newState.empty() && newState != oldState) {
+                task["state"] = newState;
+                task["updatedAt"] = now;
+                task["rev"] = BumpRevLocked();
+                std::string saveErr;
+                taskStore_.Save(task, saveErr);
+            }
+        }
+    }
+    WriteAuditLog("DIRECTION_DELETE",
+                  "id=" + dirId + " kind=" + kind +
+                  " task=" + (recTaskId.empty() ? "-" : recTaskId) +
+                  (btId.empty() ? "" : (" bt=" + btId)) +
+                  (cardNumber.empty() ? "" : (" card=" + cardNumber)) +
+                  " title=\"" + JsonEscape(title) + "\"" +
+                  (session.empty() ? "" : (" session=" + session)));
+    nlohmann::json out = {
+        {"ok", true},
+        {"id", dirId},
+        {"directionId", dirId},
+        {"taskId", recTaskId},
+        {"kind", kind},
+        {"deleted", true}
+    };
+    if (!btId.empty()) out["btId"] = btId;
+    if (!cardNumber.empty()) out["number"] = cardNumber;
+    return out.dump();
 }
 
 std::string TaskQueueManager::DirectionPurgeOlderThan(int64_t olderThanSec, std::string& outError) {
@@ -10838,6 +11341,7 @@ std::string TaskQueueManager::DirectionPurgeOlderThan(int64_t olderThanSec, std:
     std::lock_guard<std::mutex> lock(mutex_);
     const int64_t cutoff = GetNowEpochSec() - olderThanSec;
     int64_t purged = 0;
+    std::vector<std::string> purgedIds;
     for (const auto& record : directionStore_.All()) {
         const std::string id = record.value("id", std::string());
         bool shouldPurge = false;
@@ -10856,8 +11360,21 @@ std::string TaskQueueManager::DirectionPurgeOlderThan(int64_t olderThanSec, std:
         std::string err;
         if (directionStore_.Remove(id, err)) {
             ++purged;
+            purgedIds.push_back(id);
             BumpRevLocked();
         }
+    }
+    if (purged > 0) {
+        std::string idList;
+        for (size_t i = 0; i < purgedIds.size() && i < 20; ++i) {
+            if (i > 0) idList += ",";
+            idList += purgedIds[i];
+        }
+        if (purgedIds.size() > 20) idList += ",...";
+        WriteAuditLog("DIRECTION_PURGE",
+                      "purged=" + std::to_string(purged) +
+                      " older_than_sec=" + std::to_string(olderThanSec) +
+                      " ids=" + idList);
     }
     return nlohmann::json{{"ok", true}, {"purged", purged}}.dump();
 }
@@ -11216,7 +11733,10 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
             }
             nlohmann::json extra = nlohmann::json::object();
             const std::string blockedBy = job.blockedBy.empty() ? unsatisfiedDep : job.blockedBy;
-            if (!blockedBy.empty()) { if (blockedBy.rfind("task_", 0) == 0) extra["taskId"] = blockedBy; else extra["jobId"] = blockedBy; }
+            if (!blockedBy.empty()) {
+                if (taskStore_.Exists(blockedBy) || blockedBy.rfind("task_", 0) == 0) extra["taskId"] = blockedBy;
+                else extra["jobId"] = blockedBy;
+            }
             if (!job.holdReason.empty()) extra["holdReason"] = job.holdReason;
             if (job.retryAtMs > 0) extra["retryAtMs"] = job.retryAtMs;
             const std::string resourceWait = ResourceWaitLocked(job, allSat, nowMs);
@@ -12021,6 +12541,10 @@ std::string TaskQueueManager::CardAdd(const std::string& taskId, const std::stri
     nlohmann::json extra = {{"directionId", newId}, {"cardNumber", number}, {"title", title},
                             {"after", afterArr}};
     TaskLog(taskId, "card_added", "", "", number + ": " + title, origin.session, &extra);
+    WriteAuditLog("DIRECTION_ADD",
+                  "id=" + newId + " kind=card task=" + taskId + " card=" + number +
+                  " title=\"" + JsonEscape(title) + "\"" +
+                  (origin.session.empty() ? "" : (" session=" + origin.session)));
     return nlohmann::json{
         {"ok", true},
         {"id", newId},
@@ -12301,6 +12825,10 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
     nlohmann::json extra = {{"directionId", dirId}, {"cardNumber", number}, {"title", newTitle},
                             {"after", logAfter}};
     TaskLog(taskId, "card_edited", "", "", number + ": " + newTitle, session, &extra);
+    WriteAuditLog("DIRECTION_EDIT",
+                  "id=" + dirId + " kind=card task=" + taskId + " card=" + number +
+                  " title=\"" + JsonEscape(newTitle) + "\"" +
+                  (session.empty() ? "" : (" session=" + session)));
     return nlohmann::json{
         {"ok", true},
         {"id", dirId},
@@ -12337,6 +12865,10 @@ std::string TaskQueueManager::CardRemove(const std::string& taskId, const std::s
     BumpRevLocked();
     nlohmann::json extra = {{"directionId", dirId}, {"cardNumber", number}, {"title", title}};
     TaskLog(taskId, "card_removed", "", "", number + ": " + title, session, &extra);
+    WriteAuditLog("DIRECTION_REMOVE",
+                  "id=" + dirId + " kind=card task=" + taskId + " card=" + number +
+                  " title=\"" + JsonEscape(title) + "\"" +
+                  (session.empty() ? "" : (" session=" + session)));
     return nlohmann::json{
         {"ok", true},
         {"id", dirId},
@@ -12553,6 +13085,11 @@ std::string TaskQueueManager::CardRedo(const std::string& taskId, const std::str
     const std::string logText = newNumber + " supersedes " + headNumber +
                                 (reason.empty() ? std::string() : (": " + reason));
     TaskLog(taskId, "card_redone", "", "", logText, origin.session, &extra);
+    WriteAuditLog("DIRECTION_REDO",
+                  "id=" + newId + " kind=card task=" + taskId + " card=" + newNumber +
+                  " supersedes=" + headId + " title=\"" + JsonEscape(title) + "\"" +
+                  (reason.empty() ? "" : (" reason=\"" + JsonEscape(reason) + "\"")) +
+                  (origin.session.empty() ? "" : (" session=" + origin.session)));
 
     nlohmann::json out = {
         {"ok", true},

@@ -853,15 +853,24 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
         if (lower == "running") return "\x1b[32;1m" + st + "\x1b[0m";
         if (lower == "completed" || lower == "succeeded") return "\x1b[36m" + st + "\x1b[0m";
         if (lower == "failed" || lower == "timed_out" || lower == "idle_timed_out" || lower == "startup_timed_out" || lower == "killed") return "\x1b[31;1m" + st + "\x1b[0m";
-        if (lower == "waiting" || lower == "pending" || lower == "queued") return "\x1b[33m" + st + "\x1b[0m";
+        if (lower == "waiting" || lower == "pending" || lower == "queued" || lower == "standby") return "\x1b[33m" + st + "\x1b[0m";
         if (lower == "blocked") return "\x1b[35m" + st + "\x1b[0m";
         return st;
     };
     auto dispDirectionState = [](const pc::TaskDisplayRow& r) -> std::string {
-        if (r.isSuperseded) return "continued";
-        if (r.directionState == "planned" && !r.waitingFor.empty()) return "waiting";
-        return r.directionState;
+        return pc::DirectionDisplayState(r);
     };
+    const std::string cfgText = ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"));
+    const nlohmann::json cfgDoc = cfgText.empty() ? nlohmann::json::object()
+                                                  : nlohmann::json::parse(cfgText, nullptr, false);
+    const pc::UiTerms effTerms = pc::EffectiveUiTerms(
+        pc::ParseUiTermsFromConfigJson(cfgDoc), pc::ParseLlmUiTermsFromConfigJson(cfgDoc));
+    const std::string taskTermCap = pc::FormatUiTerm(pc::UiTermSlot::Task, effTerms.task, "en", true);
+    const std::string dirTermCap = pc::FormatUiTerm(pc::UiTermSlot::Direction, effTerms.direction, "en", true);
+    const std::string cardTermRaw = effTerms.card;
+    const std::string cardTermCap = pc::FormatUiTerm(pc::UiTermSlot::Card, effTerms.card, "en", true);
+    const std::string jobTermLow = pc::FormatUiTerm(pc::UiTermSlot::Job, effTerms.job, "en", false);
+    const std::string jobTermCap = pc::FormatUiTerm(pc::UiTermSlot::Job, effTerms.job, "en", true);
 
     // 1. Header Bar
     out << bold("Hancho Top") << "  "
@@ -1044,17 +1053,19 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
 
                 if (state.queueGroupByTask) {
                     if (r.kind == pc::TaskDisplayRowKind::TaskHeading) {
+                        const std::string dispTaskId = pc::FormatUiId(r.taskId, effTerms);
                         std::string label = std::string(r.expanded ? "v " : "> ") +
-                                            (!r.taskTitle.empty() ? state.Shown(r.taskTitle) : r.taskId);
-                        std::string countStr = std::to_string(r.jobCount) + (r.jobCount == 1 ? " job" : " jobs");
+                                            (!r.taskTitle.empty() ? state.Shown(r.taskTitle) : dispTaskId);
+                        std::string countStr = std::to_string(r.jobCount) + " " + jobTermLow + (r.jobCount == 1 ? "" : "s");
                         row << PadOrTruncate(label, 24) << " "
                             << PadOrTruncate("-", 14) << " "
                             << PadOrTruncate(r.taskState, 11) << " "
                             << PadOrTruncate(r.resultsCompact.empty() ? "-" : r.resultsCompact, 11) << " "
-                            << PadOrTruncate(countStr + (!r.taskTitle.empty() ? (" (" + r.taskId + ")") : ""),
+                            << PadOrTruncate(countStr + (!r.taskTitle.empty() ? (" (" + dispTaskId + ")") : ""),
                                              static_cast<size_t>(std::max(10, width - 66)));
                     } else if (r.kind == pc::TaskDisplayRowKind::DirectionHeading) {
                         std::string indentStr(static_cast<size_t>(r.indent) * 2, ' ');
+                        const std::string dispDirKey = pc::FormatUiId("direction:" + r.directionId, effTerms);
                         if (r.isCard) {
                             std::string prefix = r.jobCount > 0 ? std::string(r.expanded ? "v " : "> ") : "  ";
                             std::string cardLabel = indentStr + prefix + r.cardNumber +
@@ -1065,29 +1076,29 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                                 infoCol = "waiting:";
                                 for (size_t wi = 0; wi < r.waitingFor.size(); ++wi) {
                                     if (wi > 0) infoCol += ",";
-                                    infoCol += " " + r.waitingFor[wi];
+                                    infoCol += " " + pc::FormatUiId(r.waitingFor[wi], effTerms);
                                 }
                                 infoCol += " ";
                             }
                             if (r.jobCount > 0) {
-                                infoCol += std::to_string(r.jobCount) + (r.jobCount == 1 ? " job " : " jobs ");
+                                infoCol += std::to_string(r.jobCount) + " " + jobTermLow + (r.jobCount == 1 ? " " : "s ");
                             }
-                            infoCol += "(direction:" + r.directionId + ")";
+                            infoCol += "(" + dispDirKey + ")";
                             row << PadOrTruncate(cardLabel, 24) << " "
-                                << PadOrTruncate("card", 14) << " "
+                                << PadOrTruncate(cardTermRaw, 14) << " "
                                 << PadOrTruncate(stCol, 11) << " "
                                 << PadOrTruncate(r.resultsCompact.empty() ? "-" : r.resultsCompact, 11) << " "
                                 << PadOrTruncate(infoCol, static_cast<size_t>(std::max(10, width - 66)));
                         } else {
                             std::string dirLabel = indentStr + std::string(r.expanded ? "v " : "> ") +
-                                                   (!r.directionTitle.empty() ? r.directionTitle : ("direction:" + r.directionId));
-                            std::string kindCol = "dir:" + (r.directionKind.empty() ? "jobs" : r.directionKind);
-                            std::string countStr = std::to_string(r.jobCount) + (r.jobCount == 1 ? " job" : " jobs");
+                                                   (!r.directionTitle.empty() ? r.directionTitle : dispDirKey);
+                            std::string kindCol = effTerms.direction + ":" + (r.directionKind.empty() ? "jobs" : r.directionKind);
+                            std::string countStr = std::to_string(r.jobCount) + " " + jobTermLow + (r.jobCount == 1 ? "" : "s");
                             row << PadOrTruncate(dirLabel, 24) << " "
                                 << PadOrTruncate(kindCol, 14) << " "
                                 << PadOrTruncate(dispDirectionState(r), 11) << " "
                                 << PadOrTruncate(r.resultsCompact.empty() ? "-" : r.resultsCompact, 11) << " "
-                                << PadOrTruncate(countStr + " (direction:" + r.directionId + ")",
+                                << PadOrTruncate(countStr + " (" + dispDirKey + ")",
                                                  static_cast<size_t>(std::max(10, width - 66)));
                         }
                     } else if (r.kind == pc::TaskDisplayRowKind::MoreJobs) {
@@ -1095,8 +1106,8 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                         row << PadOrTruncate(indentStr + "... (+" + std::to_string(r.hiddenJobCount) + " older)", 24);
                     } else {
                         const auto& j = r.jobJson;
-                        std::string jid = j.value("id", j.value("key", "-"));
-                        std::string rawQueue = j.value("taskqueue", j.value("queue", "default"));
+                        std::string jid = pc::FormatUiId(j.value("id", j.value("key", "-")), effTerms);
+                        std::string rawQueue = pc::FormatUiId(j.value("taskqueue", j.value("queue", "default")), effTerms);
                         std::string host = GetJobHost(j);
                         std::string queueCol = FormatQueueColumn(rawQueue, host);
                         std::string st = j.value("state", "pending");
@@ -1106,8 +1117,8 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                         }
                         std::string summary = j.contains("summary") ? state.Shown(j.value("summary", std::string()))
                                                      : j.value("commandLine", std::string());
-                        if (!r.supersedes.empty()) summary = "[<- " + pc::ShortJobRef(r.supersedes) + "] " + summary;
-                        if (!r.supersededBy.empty()) summary = "[-> " + pc::ShortJobRef(r.supersededBy) + "] " + summary;
+                        if (!r.supersedes.empty()) summary = "[<- " + pc::FormatUiId(pc::ShortJobRef(r.supersedes), effTerms) + "] " + summary;
+                        if (!r.supersededBy.empty()) summary = "[-> " + pc::FormatUiId(pc::ShortJobRef(r.supersededBy), effTerms) + "] " + summary;
 
                         std::string indentStr(static_cast<size_t>(r.indent) * 4, ' ');
                         row << PadOrTruncate(indentStr + jid, 24) << " "
@@ -1118,10 +1129,11 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                     }
                 } else {
                     const auto& j = r.jobJson;
-                    std::string jid = j.value("id", j.value("key", "-"));
+                    std::string rawJid = j.value("id", j.value("key", "-"));
+                    std::string jid = pc::FormatUiId(rawJid, effTerms);
                     std::string taskCol = !r.taskTitle.empty() ? state.Shown(r.taskTitle)
-                                        : ((r.hasTaskRecord || (!r.taskId.empty() && r.taskId != jid)) ? r.taskId : "-");
-                    std::string rawQueue = j.value("taskqueue", j.value("queue", "default"));
+                                        : ((r.hasTaskRecord || (!r.taskId.empty() && r.taskId != rawJid)) ? pc::FormatUiId(r.taskId, effTerms) : "-");
+                    std::string rawQueue = pc::FormatUiId(j.value("taskqueue", j.value("queue", "default")), effTerms);
                     std::string host = GetJobHost(j);
                     std::string queueCol = FormatQueueColumn(rawQueue, host);
                     std::string st = j.value("state", "pending");
@@ -1157,9 +1169,9 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                 linesRendered++;
 
                 if (selRow.kind == pc::TaskDisplayRowKind::TaskHeading) {
-                    out << bold("[Task Detail: " + selRow.taskId + "]")
+                    out << bold("[" + taskTermCap + " Detail: " + selRow.taskId + "]")
                         << "  State: " << colorState(selRow.taskState)
-                        << "  Jobs: " << selRow.jobCount;
+                        << "  " << jobTermCap << "s: " << selRow.jobCount;
                     if (!selRow.resultsCompact.empty()) out << "  Results: " << selRow.resultsCompact;
                     out << "\n";
                     linesRendered++;
@@ -1168,14 +1180,12 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                         linesRendered++;
                     }
                 } else if (selRow.kind == pc::TaskDisplayRowKind::DirectionHeading) {
+                    const std::string stDisp = dispDirectionState(selRow);
                     if (selRow.isCard) {
-                        const std::string stDisp = (selRow.directionState == "planned" && !selRow.waitingFor.empty())
-                                                       ? "waiting"
-                                                       : selRow.directionState;
-                        out << bold("[Card Detail: " + selRow.cardNumber + "]")
+                        out << bold("[" + cardTermCap + " Detail: " + selRow.cardNumber + "]")
                             << "  State: " << colorState(stDisp)
-                            << "  Direction: " << selRow.directionId;
-                        if (selRow.jobCount > 0) out << "  Jobs: " << selRow.jobCount;
+                            << "  " << dirTermCap << ": " << selRow.directionId;
+                        if (selRow.jobCount > 0) out << "  " << jobTermCap << "s: " << selRow.jobCount;
                         if (!selRow.resultsCompact.empty()) out << "  Results: " << selRow.resultsCompact;
                         out << "\n";
                         linesRendered++;
@@ -1189,10 +1199,10 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                             linesRendered++;
                         }
                     } else {
-                        out << bold("[Direction Detail: direction:" + selRow.directionId + "]")
+                        out << bold("[" + dirTermCap + " Detail: direction:" + selRow.directionId + "]")
                             << "  Kind: " << (selRow.directionKind.empty() ? "jobs" : selRow.directionKind)
-                            << "  State: " << colorState(selRow.directionState)
-                            << "  Jobs: " << selRow.jobCount;
+                            << "  State: " << colorState(stDisp)
+                            << "  " << jobTermCap << "s: " << selRow.jobCount;
                         if (!selRow.resultsCompact.empty()) out << "  Results: " << selRow.resultsCompact;
                         out << "\n";
                         linesRendered++;
