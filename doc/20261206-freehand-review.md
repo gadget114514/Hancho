@@ -238,7 +238,6 @@ lines = [..., f"shell: {shell} (commands run in bash -lc)", ...]
 ### 9.1 実施済み: スキルを FreeHand から見える場所に置き、分割した
 
 - `skills/hancho/SKILL.md`（46 KB）を **5.2 KB の目次**にし、本文は `skills/hancho/reference/` へ 6 分割（EN と JA で 12 ファイル）。
-<<<<<<< HEAD
 - FreeHand のスキル探索は `~/.freehand/skills`、`<repo>/.agents/skills`、`<repo>/.freehand/skills` のみ（`session.py:1013-1020`）。`skills/` は対象外だったため、`.agents/skills/hancho/SKILL.md`（798 B、description 343 文字）を追加して `freehand skills` で認識されることを確認した。
 - 目次には「投入前に `reference/02-supervisor-rules.md` を読む」と明記し、1 ジョブ 1 コマンド・必須フィールド・結果ファイル形式・成功条件・ポーリング禁止という契約へ最短で到達できるようにした。
 - description は FreeHand が 500 文字で切り詰めるため、555 → 343 文字（JA は 195 文字）に短縮し、3 つの `SKILL.md` で同じ文面にした。`README.md` / `README-ja.md` のスキル節に FreeHand の探索場所と junction 手順を追記した。
@@ -247,15 +246,6 @@ lines = [..., f"shell: {shell} (commands run in bash -lc)", ...]
 ### 9.2 実施済み（Hancho 側）: 書く前に検証する（`--dry-run` と検証の統一）
 
 > 追記（2026-12-06、stable 0.10.13）: 以下のうち `taskqueue add --dry-run`（CLI / IPC / MCP）と `bt validate` / `bt register` / `bt start` の leaf `command` 検証は実装した。詳細と残項目は `doc/20261206-review.md` の 11 章を参照。FreeHand 本体の 4.1〜4.5 は `tools/freehand` がある `main` 側の作業。
-=======
-- FreeHand のスキル探索は `~/.freehand/skills`、`<repo>/.agents/skills`、`<repo>/.freehand/skills` のみ（`session.py:1013-1020`）。`skills/` は対象外だったため、`.agents/skills/hancho/SKILL.md`（817 B、description 376 文字）を追加して `freehand skills` で認識されることを確認した。
-- 目次には「投入前に `reference/02-supervisor-rules.md` を読む」と明記し、1 ジョブ 1 コマンド・必須フィールド・結果ファイル形式・成功条件・ポーリング禁止という契約へ最短で到達できるようにした。
-- 検証: 分割前の非空行がすべて残っていること（欠落 0 行）、コードフェンスが各ファイルで閉じていること。
-
-### 9.2 実施済み（Hancho 側）: 書く前に検証する（`--dry-run` と検証の統一）
-
-> 追記（2026-12-06、stable 0.10.13）: 以下のうち `taskqueue add --dry-run`（CLI / IPC / MCP）と `bt validate` / `bt register` / `bt start` の leaf `command` 検証は実装した。詳細と残項目は `doc/20261206-review.md` の 11 章を参照。FreeHand 本体の 4.1〜4.5 は `tools/freehand` がある `main` 側の作業。
->>>>>>> origin/stable
 
 詳細設計は `doc/20261206-review.md`（チェーンガード統一と投入前検証の設計）を参照。
 
