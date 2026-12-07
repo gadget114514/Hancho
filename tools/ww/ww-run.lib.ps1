@@ -566,7 +566,7 @@ function New-HanchoCliJob {
         $Reads = @(),
         [string[]]$DependsOn = @()
     )
-    $title = if ($CardName) { [System.IO.Path]::GetFileNameWithoutExtension($CardName) } else { $Task }
+    $title =if ($CardName) { [System.IO.Path]::GetFileNameWithoutExtension($CardName) } else { $Task }
     $parts = @((Format-CmdArg $RunCmd), $Task, $(if ($Worktree) { "-Worktree" } else { "-Shared" }), "-Engine", $Engine)
     if ($Provider) { $parts += @("-Provider", (Format-CmdArg $Provider)) }
     if ($Model) { $parts += @("-Model", (Format-CmdArg $Model)) }

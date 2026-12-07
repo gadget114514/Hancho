@@ -10,6 +10,15 @@
 - **Regression coverage**:
   - New `tests/regression` scenarios `taskqueue.add-dry-run` and `bt.chain-guard` run the dry run and leaf validation through core IPC, `hancho-cli` and both MCP configurations (Claude and opencode).
   - The regression runner now supports `expect: invalid` / `expect: error` with `contains`, and pins `HANCHO_MCP_TOOLS=*` so the MCP tools-list goldens cover the full advertised tool set.
+- **Supervisor status digest and narrower output**:
+  - `hancho-cli status --brief --json` returns one compact block (`counts`, `tasks`, `jobs`, `trees`, `triage`, `last_failure`) instead of four separate list calls.
+  - `--limit <n>` caps each list (default 20, or 5 with `--brief`); `--fields counts,jobs.running,last_failure` keeps only the requested JSON paths. Omitted items are reported through `truncated`.
+- **Wait results report changes**:
+  - `taskqueue wait` adds `timedOut`, `rev` and `changes` (changed jobs and removed ids since the wait started).
+  - `bt wait` adds `eventSeq` and `changes` (recent tree events), and `--since-event-seq <n>` resumes from the previous reply.
+- **ww card dependencies and task close job**:
+  - `tools/ww` card lines accept `Depends on: 012, 013` (also `Requires:`, `依存:`, `前提:`; `none` or `-` means no dependency) so `ww-<id>` waits for the named cards.
+  - `-HanchoTask <taskId>` adds the jobs under an existing task and appends a `ww-close` job that closes the task after every card and `ww-verify` succeed.
 
 ### 変更（日本語）
 - **タスクキューの投入前検証**:
@@ -21,3 +30,12 @@
 - **回帰テスト**:
   - `tests/regression` に `taskqueue.add-dry-run` と `bt.chain-guard` を追加し、コア IPC・`hancho-cli`・Claude/opencode 両方の MCP 設定で dry-run と葉の検証を確認します。
   - 回帰ランナーが `expect: invalid` / `expect: error` と `contains` に対応し、`HANCHO_MCP_TOOLS=*` を固定して MCP tools-list の golden が全ツール定義を対象にするようにしました。
+- **Supervisor 向けステータスダイジェストと出力の絞り込み**:
+  - `hancho-cli status --brief --json` が 4 つの一覧の代わりに 1 ブロックの要約（`counts` / `tasks` / `jobs` / `trees` / `triage` / `last_failure`）を返します。
+  - `--limit <n>` で各一覧の件数（既定 20、`--brief` では 5）、`--fields counts,jobs.running,last_failure` で必要な JSON 項目だけを残せます。省略した件数は `truncated` で分かります。
+- **wait が変更内容を返す**:
+  - `taskqueue wait` が `timedOut`・`rev`・`changes`（待機開始後に変わったジョブと削除 ID）を追加しました。
+  - `bt wait` が `eventSeq` と `changes`（直近のツリーイベント）を追加し、`--since-event-seq <n>` で前回の続きから取得できます。
+- **ww のカード依存関係とタスク終了ジョブ**:
+  - `tools/ww` のカード行で `Depends on: 012, 013`（`Requires:` / `依存:` / `前提:` も可、`none` / `-` は依存なし）を書くと `ww-<id>` が指定カードを待つようになりました。
+  - `-HanchoTask <taskId>` でジョブを既存タスクに追加し、全カードと `ww-verify` の成功後にタスクを閉じる `ww-close` ジョブを追加します。
