@@ -11044,6 +11044,26 @@ static void LayoutControls(DashboardState* st, int width, int height) {
     LayoutTerminalViews(st);
 }
 
+static void DeferTaskCaptionControls(HDWP& hdwp, HWND hwnd, DashboardState* st, int taskTop) {
+    if (!hdwp || !st) return;
+    HWND ctrls[] = {
+        st->hwndSearchTaskBtn,
+        st->hwndBtnTaskViewMode,
+        st->hwndBtnCollapseAllTasks,
+        st->hwndSearchTaskEdit,
+        st->hwndTaskOriginCombo,
+    };
+    for (HWND ctrl : ctrls) {
+        if (!ctrl || !IsWindowVisible(ctrl)) continue;
+        RECT rcCtrl = {};
+        GetWindowRect(ctrl, &rcCtrl);
+        MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&rcCtrl), 2);
+        hdwp = DeferWindowPos(hdwp, ctrl, nullptr, rcCtrl.left, taskTop + 2,
+                              rcCtrl.right - rcCtrl.left, rcCtrl.bottom - rcCtrl.top,
+                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    }
+}
+
 static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
     if (!st) return;
 
@@ -11073,14 +11093,11 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
         int splitterTop = topList + procH;
         int taskTop = splitterTop + kRowSplitterH;
 
-        RECT oldSplitter = st->rcRowsSplitter;
-        RECT oldTaskCaption = st->rcTaskCaption;
-
         st->rcRowsSplitter = {margin, splitterTop, width - margin, splitterTop + kRowSplitterH};
         st->rcProcCaption = {margin, topList, width - margin, topList + kListCaptionH};
         st->rcTaskCaption = {margin, taskTop, width - margin, taskTop + kListCaptionH};
 
-        HDWP hdwp = BeginDeferWindowPos(5);
+        HDWP hdwp = BeginDeferWindowPos(8);
         if (hdwp && st->hwndList) {
             hdwp = DeferWindowPos(hdwp, st->hwndList, nullptr, margin, topList + kListCaptionH,
                                   width - margin * 2, (std::max)(0, procH - kListCaptionH),
@@ -11091,59 +11108,11 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
                                   width - margin * 2, (std::max)(0, taskH - kListCaptionH),
                                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
         }
-        if (hdwp && st->hwndSearchTaskBtn && IsWindowVisible(st->hwndSearchTaskBtn)) {
-            RECT rcBtn = {};
-            GetWindowRect(st->hwndSearchTaskBtn, &rcBtn);
-            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&rcBtn), 2);
-            hdwp = DeferWindowPos(hdwp, st->hwndSearchTaskBtn, nullptr, rcBtn.left, taskTop + 2,
-                                  rcBtn.right - rcBtn.left, rcBtn.bottom - rcBtn.top,
-                                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-        }
-        if (hdwp && st->hwndBtnTaskViewMode && IsWindowVisible(st->hwndBtnTaskViewMode)) {
-            RECT rcBtn = {};
-            GetWindowRect(st->hwndBtnTaskViewMode, &rcBtn);
-            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&rcBtn), 2);
-            hdwp = DeferWindowPos(hdwp, st->hwndBtnTaskViewMode, nullptr, rcBtn.left, taskTop + 2,
-                                  rcBtn.right - rcBtn.left, rcBtn.bottom - rcBtn.top,
-                                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-        }
-        if (hdwp && st->hwndBtnCollapseAllTasks && IsWindowVisible(st->hwndBtnCollapseAllTasks)) {
-            RECT rcBtn = {};
-            GetWindowRect(st->hwndBtnCollapseAllTasks, &rcBtn);
-            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&rcBtn), 2);
-            hdwp = DeferWindowPos(hdwp, st->hwndBtnCollapseAllTasks, nullptr, rcBtn.left, taskTop + 2,
-                                  rcBtn.right - rcBtn.left, rcBtn.bottom - rcBtn.top,
-                                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-        }
-        if (hdwp && st->hwndSearchTaskEdit && IsWindowVisible(st->hwndSearchTaskEdit)) {
-            RECT rcEdit = {};
-            GetWindowRect(st->hwndSearchTaskEdit, &rcEdit);
-            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&rcEdit), 2);
-            hdwp = DeferWindowPos(hdwp, st->hwndSearchTaskEdit, nullptr, rcEdit.left, taskTop + 2,
-                                  rcEdit.right - rcEdit.left, rcEdit.bottom - rcEdit.top,
-                                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-        }
-        if (hdwp && st->hwndTaskOriginCombo && IsWindowVisible(st->hwndTaskOriginCombo)) {
-            RECT rcCombo = {};
-            GetWindowRect(st->hwndTaskOriginCombo, &rcCombo);
-            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&rcCombo), 2);
-            hdwp = DeferWindowPos(hdwp, st->hwndTaskOriginCombo, nullptr, rcCombo.left, taskTop + 2,
-                                  rcCombo.right - rcCombo.left, rcCombo.bottom - rcCombo.top,
-                                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-        }
+        DeferTaskCaptionControls(hdwp, hwnd, st, taskTop);
         if (hdwp) EndDeferWindowPos(hdwp);
 
-        RECT rcDirty = {};
-        UnionRect(&rcDirty, &oldSplitter, &st->rcRowsSplitter);
-        rcDirty.top -= 2;
-        rcDirty.bottom += 2;
-        InvalidateRect(hwnd, &rcDirty, FALSE);
-
-        RECT rcCapDirty = {};
-        UnionRect(&rcCapDirty, &oldTaskCaption, &st->rcTaskCaption);
-        rcCapDirty.top -= 2;
-        rcCapDirty.bottom += 2;
-        InvalidateRect(hwnd, &rcCapDirty, FALSE);
+        RECT rcBand = {0, topList, width, topList + availForRows + kRowSplitterH};
+        InvalidateRect(hwnd, &rcBand, FALSE);
         return;
     }
 
@@ -11210,10 +11179,21 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
             activeTerminalHwnd = g_appTabs[g_activeAppTab].hwnd;
         }
 
-        HDWP hdwp = BeginDeferWindowPos(8);
+        HDWP hdwp = BeginDeferWindowPos(12);
         if (st->listDisplayMode == ListDisplayMode::TwoRows) {
             int availForRows = listH - kRowSplitterH;
-            if (availForRows >= kMinRowListH * 2) {
+            if (availForRows < kMinRowListH * 2) {
+                st->rcRowsSplitter = {};
+                st->rcTaskCaption = {};
+                if (st->hwndTaskList) ShowWindow(st->hwndTaskList, SW_HIDE);
+                int captionH = (std::min)(kListCaptionH, listH);
+                st->rcProcCaption = {margin, topList, width - margin, topList + captionH};
+                if (hdwp && st->hwndList) {
+                    hdwp = DeferWindowPos(hdwp, st->hwndList, nullptr, margin, topList + captionH,
+                                          width - margin * 2, (std::max)(0, listH - captionH),
+                                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+                }
+            } else {
                 st->lastTotalListHeight = availForRows;
                 int procH = static_cast<int>(availForRows * st->procRowRatio);
                 if (procH < kMinRowListH) procH = kMinRowListH;
@@ -11230,6 +11210,9 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
                 st->rcProcCaption = {margin, topList, width - margin, topList + kListCaptionH};
                 st->rcTaskCaption = {margin, taskTop, width - margin, taskTop + kListCaptionH};
 
+                if (st->hwndTaskList && !IsWindowVisible(st->hwndTaskList)) {
+                    ShowWindow(st->hwndTaskList, SW_SHOW);
+                }
                 if (hdwp && st->hwndList) {
                     hdwp = DeferWindowPos(hdwp, st->hwndList, nullptr, margin, topList + kListCaptionH,
                                           width - margin * 2, (std::max)(0, procH - kListCaptionH),
@@ -11240,30 +11223,7 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
                                           width - margin * 2, (std::max)(0, taskH - kListCaptionH),
                                           SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
                 }
-                if (hdwp && st->hwndSearchTaskBtn && IsWindowVisible(st->hwndSearchTaskBtn)) {
-                    RECT rcBtn = {};
-                    GetWindowRect(st->hwndSearchTaskBtn, &rcBtn);
-                    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&rcBtn), 2);
-                    hdwp = DeferWindowPos(hdwp, st->hwndSearchTaskBtn, nullptr, rcBtn.left, taskTop + 2,
-                                          rcBtn.right - rcBtn.left, rcBtn.bottom - rcBtn.top,
-                                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-                }
-                if (hdwp && st->hwndSearchTaskEdit && IsWindowVisible(st->hwndSearchTaskEdit)) {
-                    RECT rcEdit = {};
-                    GetWindowRect(st->hwndSearchTaskEdit, &rcEdit);
-                    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&rcEdit), 2);
-                    hdwp = DeferWindowPos(hdwp, st->hwndSearchTaskEdit, nullptr, rcEdit.left, taskTop + 2,
-                                          rcEdit.right - rcEdit.left, rcEdit.bottom - rcEdit.top,
-                                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-                }
-                if (hdwp && st->hwndTaskOriginCombo && IsWindowVisible(st->hwndTaskOriginCombo)) {
-                    RECT rcCombo = {};
-                    GetWindowRect(st->hwndTaskOriginCombo, &rcCombo);
-                    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&rcCombo), 2);
-                    hdwp = DeferWindowPos(hdwp, st->hwndTaskOriginCombo, nullptr, rcCombo.left, taskTop + 2,
-                                          rcCombo.right - rcCombo.left, rcCombo.bottom - rcCombo.top,
-                                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-                }
+                DeferTaskCaptionControls(hdwp, hwnd, st, taskTop);
             }
         } else if (st->listDisplayMode == ListDisplayMode::ProcessOnly) {
             if (hdwp && st->hwndList) {
@@ -11294,45 +11254,18 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
         }
         if (hdwp) EndDeferWindowPos(hdwp);
 
-        RECT rcDirty = {};
-        UnionRect(&rcDirty, &oldSplitter, &st->rcSplitter);
-        rcDirty.top -= 2; rcDirty.bottom += 2;
-        InvalidateRect(hwnd, &rcDirty, FALSE);
-
-        if (oldBanner.bottom > oldBanner.top || rcBanner.bottom > rcBanner.top) {
-            RECT rcBannerDirty = {};
-            UnionRect(&rcBannerDirty, &oldBanner, &rcBanner);
-            rcBannerDirty.top -= 2; rcBannerDirty.bottom += 2;
-            InvalidateRect(hwnd, &rcBannerDirty, FALSE);
-        }
-        if (st->listDisplayMode == ListDisplayMode::TwoRows) {
-            if (oldRowsSplitter.bottom > oldRowsSplitter.top || st->rcRowsSplitter.bottom > st->rcRowsSplitter.top) {
-                RECT rcRowsDirty = {};
-                UnionRect(&rcRowsDirty, &oldRowsSplitter, &st->rcRowsSplitter);
-                rcRowsDirty.top -= 2; rcRowsDirty.bottom += 2;
-                InvalidateRect(hwnd, &rcRowsDirty, FALSE);
-            }
-            if (oldTaskCaption.bottom > oldTaskCaption.top || st->rcTaskCaption.bottom > st->rcTaskCaption.top) {
-                RECT rcCapDirty = {};
-                UnionRect(&rcCapDirty, &oldTaskCaption, &st->rcTaskCaption);
-                rcCapDirty.top -= 2; rcCapDirty.bottom += 2;
-                InvalidateRect(hwnd, &rcCapDirty, FALSE);
-            }
-        }
-        if (oldStreamSplitter.bottom > oldStreamSplitter.top || st->rcStreamSplitter.bottom > st->rcStreamSplitter.top) {
-            RECT rcStreamDirty = {};
-            UnionRect(&rcStreamDirty, &oldStreamSplitter, &st->rcStreamSplitter);
-            rcStreamDirty.top -= 2; rcStreamDirty.bottom += 2;
-            InvalidateRect(hwnd, &rcStreamDirty, FALSE);
-        }
+        RECT rcBand = {0, topList, width, (std::max)(termBottom + 2, height - kStatusBarH)};
+        InvalidateRect(hwnd, &rcBand, FALSE);
         return;
     }
 
     if (st->streamSplitterDragging) {
         if (st->streamPaneBottom <= 0) return;
+        int topList = st->processListTop;
+        int areaH = st->streamPaneBottom - topList;
+        if (areaH <= 0) return;
         int newH = st->streamPaneBottom - pt.y - kRowSplitterH / 2;
         if (newH < kMinStreamPaneH) newH = kMinStreamPaneH;
-        int areaH = st->processListHeight;
         int maxPaneH = areaH - kMinListH - kRowSplitterH;
         if (maxPaneH >= kMinStreamPaneH && newH > maxPaneH) newH = maxPaneH;
         st->streamPaneHeight = newH;
@@ -11341,7 +11274,6 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
         GetClientRect(hwnd, &rcClient);
         int width = rcClient.right;
         int margin = 10;
-        int topList = st->processListTop;
 
         int paneH = (std::clamp)(st->streamPaneHeight, kMinStreamPaneH, (std::max)(kMinStreamPaneH, maxPaneH));
         int listH = areaH - paneH - kRowSplitterH;
@@ -11353,7 +11285,7 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
 
         st->rcStreamSplitter = {margin, splitTop, width - margin, splitTop + kRowSplitterH};
 
-        HDWP hdwp = BeginDeferWindowPos(4);
+        HDWP hdwp = BeginDeferWindowPos(10);
         if (hdwp && st->hwndStreamPane) {
             hdwp = DeferWindowPos(hdwp, st->hwndStreamPane, nullptr, margin, splitTop + kRowSplitterH,
                                   width - margin * 2, paneH,
@@ -11388,6 +11320,7 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
                                           width - margin * 2, (std::max)(0, taskH - kListCaptionH),
                                           SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
                 }
+                DeferTaskCaptionControls(hdwp, hwnd, st, taskTop);
             }
         } else if (st->listDisplayMode == ListDisplayMode::ProcessOnly) {
             if (hdwp && st->hwndList) {
@@ -11404,25 +11337,8 @@ static void ApplySplitterDragLayout(HWND hwnd, DashboardState* st, POINT pt) {
         }
         if (hdwp) EndDeferWindowPos(hdwp);
 
-        RECT rcDirty = {};
-        UnionRect(&rcDirty, &oldSplitter, &st->rcStreamSplitter);
-        rcDirty.top -= 2; rcDirty.bottom += 2;
-        InvalidateRect(hwnd, &rcDirty, FALSE);
-
-        if (st->listDisplayMode == ListDisplayMode::TwoRows) {
-            if (oldRowsSplitter.bottom > oldRowsSplitter.top || st->rcRowsSplitter.bottom > st->rcRowsSplitter.top) {
-                RECT rcRowsDirty = {};
-                UnionRect(&rcRowsDirty, &oldRowsSplitter, &st->rcRowsSplitter);
-                rcRowsDirty.top -= 2; rcRowsDirty.bottom += 2;
-                InvalidateRect(hwnd, &rcRowsDirty, FALSE);
-            }
-            if (oldTaskCaption.bottom > oldTaskCaption.top || st->rcTaskCaption.bottom > st->rcTaskCaption.top) {
-                RECT rcCapDirty = {};
-                UnionRect(&rcCapDirty, &oldTaskCaption, &st->rcTaskCaption);
-                rcCapDirty.top -= 2; rcCapDirty.bottom += 2;
-                InvalidateRect(hwnd, &rcCapDirty, FALSE);
-            }
-        }
+        RECT rcBand = {0, topList, width, st->streamPaneBottom};
+        InvalidateRect(hwnd, &rcBand, FALSE);
         return;
     }
 
@@ -15113,6 +15029,7 @@ static LRESULT CALLBACK LlmStreamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_PAINT: {
             PAINTSTRUCT ps = {};
             HDC hdc = BeginPaint(hwnd, &ps);
+            FillRect(hdc, &ps.rcPaint, g_dialogBgBrush);
             if (ds) {
                 int selIdx = ds->hwndList ? ListView_GetNextItem(ds->hwndList, -1, LVNI_SELECTED) : -1;
                 if (ds->embedded) {
