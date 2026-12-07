@@ -20623,9 +20623,13 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 18, 14, 440, 22, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->hwndTitle, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
 
+            RECT rcDlgClient = {};
+            GetClientRect(hwnd, &rcDlgClient);
+            const int tabW = (std::max)(894, static_cast<int>(rcDlgClient.right - rcDlgClient.left - 16));
+            const int tabH = (std::max)(760, static_cast<int>(rcDlgClient.bottom - rcDlgClient.top - 16));
             ds->tabCtrl = CreateWindowExW(0, WC_TABCONTROLW, L"",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | TCS_TABS | TCS_SINGLELINE | TCS_OWNERDRAWFIXED,
-                8, 8, 894, 760, hwnd, (HMENU)IDC_SET_TAB, hInst, nullptr);
+                8, 8, tabW, tabH, hwnd, (HMENU)IDC_SET_TAB, hInst, nullptr);
             SendMessageW(ds->tabCtrl, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
             SetWindowSubclass(ds->tabCtrl, SettingsTabSubclassProc, 1, 0);
             for (int t = 0; t < kSettingsTabCount; ++t) {
@@ -21746,6 +21750,33 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             SendMessageW(ds->hwndAboutVersion, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
             SendMessageW(ds->hwndAboutDesc, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
             SendMessageW(ds->hwndAboutCopyright, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
+            {
+                RECT rcPage = {};
+                GetClientRect(ds->tabCtrl, &rcPage);
+                TabCtrl_AdjustRect(ds->tabCtrl, FALSE, &rcPage);
+                MapWindowPoints(ds->tabCtrl, hwnd, reinterpret_cast<POINT*>(&rcPage), 2);
+                int boldH = 22;
+                int uiH = 20;
+                if (HDC hdc = GetDC(hwnd)) {
+                    TEXTMETRICW tm = {};
+                    HGDIOBJ of = SelectObject(hdc, ds->dash->hFontUiBold ? static_cast<HGDIOBJ>(ds->dash->hFontUiBold) : GetStockObject(DEFAULT_GUI_FONT));
+                    if (GetTextMetricsW(hdc, &tm)) boldH = (std::max)(22, static_cast<int>(tm.tmHeight + tm.tmExternalLeading + 6));
+                    SelectObject(hdc, ds->dash->hFontUi ? static_cast<HGDIOBJ>(ds->dash->hFontUi) : GetStockObject(DEFAULT_GUI_FONT));
+                    if (GetTextMetricsW(hdc, &tm)) uiH = (std::max)(20, static_cast<int>(tm.tmHeight + tm.tmExternalLeading + 4));
+                    SelectObject(hdc, of);
+                    ReleaseDC(hwnd, hdc);
+                }
+                const int aboutX = (std::max)(18, static_cast<int>(rcPage.left) + 12);
+                const int aboutW = (std::max)(480, static_cast<int>(rcPage.right) - aboutX - 16);
+                int aboutY = (std::max)(48, static_cast<int>(rcPage.top) + 12);
+                MoveWindow(ds->hwndAboutTitle, aboutX, aboutY, aboutW, boldH, FALSE);
+                aboutY += boldH + 8;
+                MoveWindow(ds->hwndAboutVersion, aboutX, aboutY, aboutW, uiH, FALSE);
+                aboutY += uiH + 8;
+                MoveWindow(ds->hwndAboutDesc, aboutX, aboutY, aboutW, uiH, FALSE);
+                aboutY += uiH + 12;
+                MoveWindow(ds->hwndAboutCopyright, aboutX, aboutY, aboutW, uiH * 5 + 8, FALSE);
+            }
             SendMessageW(ds->hwndPowerPrivilege, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
 
             // LLM lists page (091-3): three independent, pre-approved candidate lists.
