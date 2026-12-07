@@ -4598,7 +4598,8 @@ static bool RefreshJobSummaryTranslation(TaskQueueJob& job) {
 
 static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue,
                         int defaultMaxAttempts, int maxTimeoutSec,
-                        TaskQueueJob& job, std::string& err) {
+                        TaskQueueJob& job, std::string& err,
+                        bool skipTranslation = false) {
     const std::string j = NormalizeJobJsonKeys(rawJson);
     job = TaskQueueJob();
     job.id = JsonFieldStr(j, "id", "");
@@ -4624,7 +4625,7 @@ static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue
     // Card 106-5: a summary that is not English is kept as the original, and its English translation
     // replaces it once the core has one. source_lang names the language of Latin-script text.
     const std::string summarySourceLang = JsonFieldStr(j, "source_lang", "");
-    if (IsForeignText(job.summary, summarySourceLang)) {
+    if (!skipTranslation && IsForeignText(job.summary, summarySourceLang)) {
         nlohmann::json obj = {{"summary", job.summary}};
         NormalizeEnglishField(obj, "summary", summarySourceLang, "", ActiveTranslationStore());
         CopySummaryNormalization(job, obj);
@@ -4879,7 +4880,8 @@ static std::wstring ResolveJobPathWide(const TaskQueueJob& job, const std::strin
 
 std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const std::string& jobsJson,
                                            int64_t concurrency, const std::string& notifyFile, std::string& outError,
-                                           const std::string& originJson, const std::string& taskId, bool triage) {
+                                           const std::string& originJson, const std::string& taskId, bool triage,
+                                           bool dryRun) {
     outError.clear();
     const TaskQueueOrigin origin = ParseOriginJson(originJson);
     if (taskqueue.empty()) {
@@ -4915,6 +4917,167 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
             return BuildError(outError);
         }
     }
+
+    // dry-run: parse and validate exactly like the real add, but collect every problem
+    // instead of stopping at the first one, and never touch queues, directions or events.
+    if (dryRun) {
+        nlohmann::json errors = nlohmann::json::array();
+        nlohmann::json warnings = nlohmann::json::array();
+        nlohmann::json jobsOut = nlohmann::json::array();
+        std::vector<TaskQueueJob> parsed;
+        std::vector<std::string> failedJobIds;
+        auto addError = [&errors](const std::string& code, const std::string& jobId,
+                                  const std::string& detail, const std::string& fix) {
+            nlohmann::json e = {{"code", code}, {"job", jobId}, {"detail", detail}};
+            if (!fix.empty()) e["fix"] = fix;
+            errors.push_back(std::move(e));
+        };
+        const std::string chainFix =
+            "Split the command into one job per command and connect them with dependsOn, "
+            "or write the script to a .ps1 and run it with powershell -NoProfile -File <name>.ps1.";
+        for (const auto& jo : jobObjs) {
+            const std::string normalized = NormalizeJobJsonKeys(jo);
+            const std::string jobId = JsonFieldStr(normalized, "id", "");
+            TaskQueueJob job;
+            std::string err;
+            if (!ParseNewJob(jo, taskqueue, tq.defaultMaxAttempts, tq.maxTimeoutSec, job, err,
+                             /*skipTranslation=*/true)) {
+                std::string detail = err;
+                const std::string prefix = "job '" + jobId + "': ";
+                if (detail.rfind(prefix, 0) == 0) detail = detail.substr(prefix.size());
+                std::string code = "invalid-job";
+                std::string fix;
+                if (detail.find("Chained command detected") != std::string::npos) {
+                    code = "chained-command";
+                    fix = chainFix;
+                } else if (detail.find("Waiting loop detected") != std::string::npos) {
+                    code = "wait-loop";
+                    fix = "Remove the polling loop and declare the dependency with dependsOn; "
+                          "use taskqueue wait / bt wait to wait for other work.";
+                } else if (detail.find("command is required") != std::string::npos) {
+                    code = "empty-command";
+                } else if (detail.find("content_regex") != std::string::npos ||
+                           detail.find("contentRegex") != std::string::npos) {
+                    code = "content-file-without-regex";
+                }
+                addError(code, jobId, detail, fix);
+                if (!jobId.empty()) failedJobIds.push_back(jobId);
+                continue;
+            }
+            // Same external-add restrictions as the real path.
+            job.taskId.clear();
+            job.directionId.clear();
+            job.supersededBy.clear();
+            if (job.id.rfind("task_", 0) == 0) {
+                addError("reserved-id", job.id,
+                         "ids starting with 'task_' are reserved for tasks", "");
+                failedJobIds.push_back(job.id);
+                continue;
+            }
+            if (!taskId.empty() && job.hidden) {
+                addError("hidden-task", job.id, "a hidden job cannot belong to a task", "");
+                failedJobIds.push_back(job.id);
+                continue;
+            }
+            if (FindJob(job.id, nullptr) != nullptr) {
+                addError("duplicate-id", job.id,
+                         "duplicate job id '" + job.id + "' (already registered)", "");
+                continue;
+            }
+            bool duplicateInRequest = false;
+            for (const auto& other : parsed) {
+                if (other.id == job.id) { duplicateInRequest = true; break; }
+            }
+            if (duplicateInRequest) {
+                addError("duplicate-id", job.id,
+                         "duplicate job id '" + job.id + "' in this request", "");
+                continue;
+            }
+            if (!job.supersedes.empty() && FindJob(job.supersedes, nullptr) == nullptr) {
+                addError("unknown-supersedes", job.id,
+                         "unknown supersedes job '" + job.supersedes + "'", "");
+            }
+            if (IsForeignText(job.summary, JsonFieldStr(normalized, "source_lang", ""))) {
+                warnings.push_back(nlohmann::json{
+                    {"code", "summary-not-english"}, {"job", job.id},
+                    {"fix", "Write summary in English. Hancho translates it for display, but an "
+                            "English summary keeps the queue readable and avoids a translation round trip."}});
+            }
+            parsed.push_back(job);
+        }
+
+        TaskQueue merged = tq;
+        for (const auto& j : parsed) merged.jobs.push_back(j);
+        for (const auto& job : parsed) {
+            for (const auto& dep : job.dependsOn) {
+                bool exists = false;
+                for (const auto& mj : merged.jobs) {
+                    if (mj.id == dep.id) { exists = true; break; }
+                }
+                if (!exists &&
+                    std::find(failedJobIds.begin(), failedJobIds.end(), dep.id) == failedJobIds.end()) {
+                    addError("unknown-dependency", job.id,
+                             "unknown dependency '" + dep.id + "'", "");
+                }
+            }
+            if (HasDependencyCycle(merged, job.id, job.dependsOn, "")) {
+                addError("dependency-cycle", job.id, "dependency cycle detected", "");
+            }
+
+            const bool hasSuccessCheck =
+                !job.success.filesNewer.empty() || !job.success.outputRegex.empty() ||
+                !job.success.testReport.empty() || !job.success.contentFile.empty() ||
+                !job.success.contentRegex.empty() || job.success.minBytes > 0 ||
+                job.success.engineResult;
+            nlohmann::json row = {
+                {"id", job.id},
+                {"command", job.command},
+                {"summary", job.summary},
+                {"timeoutSec", job.timeoutSec},
+                {"estimateSec", job.estimateSec > 0 ? job.estimateSec : job.timeoutSec}};
+            if (!job.dependsOn.empty()) {
+                nlohmann::json deps = nlohmann::json::array();
+                for (const auto& d : job.dependsOn) deps.push_back(d.id);
+                row["dependsOn"] = std::move(deps);
+            }
+            nlohmann::json success = nlohmann::json::object();
+            if (!job.success.filesNewer.empty()) success["filesNewer"] = job.success.filesNewer;
+            if (!job.success.outputRegex.empty()) success["outputRegex"] = job.success.outputRegex;
+            if (!job.success.testReport.empty()) success["testReport"] = job.success.testReport;
+            if (!job.success.contentFile.empty()) success["contentFile"] = job.success.contentFile;
+            if (!job.success.contentRegex.empty()) success["contentRegex"] = job.success.contentRegex;
+            if (job.success.minBytes > 0) success["minBytes"] = job.success.minBytes;
+            if (job.success.engineResult) success["engineResult"] = true;
+            if (!success.empty()) row["success"] = std::move(success);
+            jobsOut.push_back(std::move(row));
+            if (!hasSuccessCheck) {
+                warnings.push_back(nlohmann::json{
+                    {"code", "missing-success-check"}, {"job", job.id},
+                    {"fix", "Add success.filesNewer, success.contentFile + success.contentRegex, "
+                            "success.outputRegex or success.testReport so a wrong result is not "
+                            "reported as success."}});
+            }
+        }
+
+        int64_t totalEstimate = 0;
+        for (const auto& row : jobsOut) {
+            totalEstimate += row.value("estimateSec", int64_t{0});
+        }
+        nlohmann::json out;
+        out["ok"] = true;
+        out["dryRun"] = true;
+        out["valid"] = errors.empty();
+        out["taskqueue"] = taskqueue;
+        if (!taskId.empty()) out["task_id"] = taskId;
+        out["concurrency"] = tq.concurrency;
+        out["data_dir"] = WideToUtf8(GetEffectiveDataDirectoryWide());
+        out["jobs"] = std::move(jobsOut);
+        out["errors"] = std::move(errors);
+        out["warnings"] = std::move(warnings);
+        out["estimateSec"] = totalEstimate;
+        return out.dump();
+    }
+
     std::vector<TaskQueueJob> newJobs;
     for (const auto& jo : jobObjs) {
         TaskQueueJob job;
@@ -6755,15 +6918,237 @@ std::string TaskQueueManager::TaskQueuePause(const std::string& taskqueue, bool 
 
 namespace pc {
 
+std::string TaskQueueManager::StatusDigest(int maxItems, bool brief) const {
+    if (maxItems < 1) maxItems = 1;
+    if (maxItems > 100) maxItems = 100;
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    struct TaskJobCounts {
+        int total = 0;
+        int running = 0;
+        int failed = 0;
+        int blocked = 0;
+    };
+    std::unordered_map<std::string, TaskJobCounts> taskJobCounts;
+
+    std::vector<const TaskQueueJob*> runningJobs;
+    std::vector<const TaskQueueJob*> blockedJobs;
+    std::vector<const TaskQueueJob*> failedJobs;
+    std::vector<const TaskQueueJob*> waitingJobs;
+    int pendingJobs = 0;
+    int waitingJobsCount = 0;
+    int waitingForPermit = 0;
+    int waitingForUser = 0;
+    int plannedJobs = 0;
+    int totalJobs = 0;
+
+    for (const auto& [queueName, tq] : queues_) {
+        (void)queueName;
+        for (const auto& job : tq.jobs) {
+            if (job.hidden) continue;
+            ++totalJobs;
+            const std::string effectiveTask = job.taskId.empty() ? job.id : job.taskId;
+            TaskJobCounts& tc = taskJobCounts[effectiveTask];
+            ++tc.total;
+            if (job.state == "running") {
+                ++tc.running;
+                runningJobs.push_back(&job);
+            } else if (job.state == "failed") {
+                ++tc.failed;
+                failedJobs.push_back(&job);
+            } else if (job.state == "blocked") {
+                ++tc.blocked;
+                blockedJobs.push_back(&job);
+            } else if (job.state == "pending") {
+                ++pendingJobs;
+                waitingJobs.push_back(&job);
+            } else if (job.state == "waiting") {
+                ++waitingJobsCount;
+                waitingJobs.push_back(&job);
+            } else if (job.state == "waitingForPermit") {
+                ++waitingForPermit;
+                waitingJobs.push_back(&job);
+            } else if (job.state == "waitingForUser") {
+                ++waitingForUser;
+                waitingJobs.push_back(&job);
+            } else if (job.state == "planned") {
+                ++plannedJobs;
+                waitingJobs.push_back(&job);
+            }
+        }
+    }
+
+    auto byUpdatedDesc = [](const TaskQueueJob* a, const TaskQueueJob* b) {
+        const std::string& at = a->updatedAt.empty() ? a->createdAt : a->updatedAt;
+        const std::string& bt = b->updatedAt.empty() ? b->createdAt : b->updatedAt;
+        if (at != bt) return at > bt;
+        return a->id > b->id;
+    };
+    auto byCreatedAsc = [](const TaskQueueJob* a, const TaskQueueJob* b) {
+        const std::string& at = a->createdAt.empty() ? a->updatedAt : a->createdAt;
+        const std::string& bt = b->createdAt.empty() ? b->updatedAt : b->createdAt;
+        if (at != bt) return at < bt;
+        return a->id < b->id;
+    };
+    std::stable_sort(runningJobs.begin(), runningJobs.end(), byCreatedAsc);
+    std::stable_sort(blockedJobs.begin(), blockedJobs.end(), byUpdatedDesc);
+    std::stable_sort(failedJobs.begin(), failedJobs.end(), byUpdatedDesc);
+    std::stable_sort(waitingJobs.begin(), waitingJobs.end(), byCreatedAsc);
+
+    auto truncateText = [](std::string text, size_t maxChars) {
+        if (text.size() <= maxChars) return text;
+        size_t cut = maxChars;
+        while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+        return text.substr(0, cut) + "...";
+    };
+
+    auto failureOf = [](const TaskQueueJob& job) -> const TaskQueueFailureDiagnostic* {
+        if (job.attempts.empty()) return nullptr;
+        const TaskQueueFailureDiagnostic& failure = job.attempts.back().failure;
+        return failure.Empty() ? nullptr : &failure;
+    };
+
+    auto jobItem = [&](const TaskQueueJob& job) {
+        nlohmann::json item;
+        item["id"] = job.id;
+        item["state"] = job.state;
+        item["taskqueue"] = job.taskqueue;
+        item["task_id"] = job.taskId.empty() ? job.id : job.taskId;
+        item["summary"] = brief ? truncateText(job.summary, 120) : job.summary;
+        if (!job.name.empty()) item["name"] = job.name;
+        if (!job.blockedBy.empty()) item["blocked_by"] = job.blockedBy;
+        item["attempts"] = static_cast<int>(job.attempts.size());
+        if (const TaskQueueFailureDiagnostic* failure = failureOf(job)) {
+            if (!failure->failureClass.empty()) item["failure_class"] = failure->failureClass;
+        }
+        if (!job.bt.id.empty()) {
+            item["bt"] = {{"id", job.bt.id}, {"node", job.bt.node}, {"run", job.bt.run}};
+        }
+        if (!brief) {
+            item["created_at"] = job.createdAt;
+            item["updated_at"] = job.updatedAt;
+            if (!job.directionId.empty()) item["direction_id"] = job.directionId;
+            if (!job.attempts.empty()) item["exit_code"] = job.attempts.back().exitCode;
+            if (!job.supersededBy.empty()) item["superseded_by"] = job.supersededBy;
+        }
+        return item;
+    };
+
+    auto buildSection = [&](const std::vector<const TaskQueueJob*>& jobs, nlohmann::json& out,
+                            int& truncated) {
+        out = nlohmann::json::array();
+        const size_t limit = static_cast<size_t>(maxItems);
+        for (size_t i = 0; i < jobs.size() && i < limit; ++i) out.push_back(jobItem(*jobs[i]));
+        if (jobs.size() > limit) truncated += static_cast<int>(jobs.size() - limit);
+    };
+
+    int truncatedJobs = 0;
+    nlohmann::json sections = nlohmann::json::object();
+    buildSection(runningJobs, sections["running"], truncatedJobs);
+    buildSection(blockedJobs, sections["blocked"], truncatedJobs);
+    buildSection(failedJobs, sections["failed"], truncatedJobs);
+    buildSection(waitingJobs, sections["waiting"], truncatedJobs);
+
+    nlohmann::json tasks = nlohmann::json::array();
+    int openTasks = 0;
+    int failedTasks = 0;
+    int runningTasks = 0;
+    std::vector<std::pair<std::string, nlohmann::json>> taskRows;
+    for (const auto& record : taskStore_.All()) {
+        const std::string id = record.value("id", std::string());
+        if (id.empty()) continue;
+        const nlohmann::json status = TaskStateLocked(id);
+        const std::string state = status.value("state", std::string());
+        if (IsFinishedTaskState(state)) continue;
+        ++openTasks;
+        if (state == "failed") ++failedTasks;
+        if (state == "running") ++runningTasks;
+        nlohmann::json item;
+        item["id"] = id;
+        item["title"] = brief ? truncateText(record.value("title", std::string()), 120)
+                              : record.value("title", std::string());
+        item["state"] = state;
+        auto cit = taskJobCounts.find(id);
+        if (cit != taskJobCounts.end()) {
+            item["jobs"] = {{"total", cit->second.total},
+                            {"running", cit->second.running},
+                            {"failed", cit->second.failed},
+                            {"blocked", cit->second.blocked}};
+        }
+        if (!brief) {
+            item["created_at"] = record.value("createdAt", std::string());
+            item["updated_at"] = record.value("updatedAt", std::string());
+        }
+        const std::string sortTs = record.value("updatedAt", record.value("createdAt", std::string()));
+        taskRows.emplace_back(sortTs, std::move(item));
+    }
+    std::stable_sort(taskRows.begin(), taskRows.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second.value("id", std::string()) > b.second.value("id", std::string());
+    });
+    int truncatedTasks = 0;
+    for (size_t i = 0; i < taskRows.size(); ++i) {
+        if (i < static_cast<size_t>(maxItems)) tasks.push_back(taskRows[i].second);
+        else ++truncatedTasks;
+    }
+
+    nlohmann::json lastFailure = nullptr;
+    const TaskQueueJob* latestFailure = failedJobs.empty() ? nullptr : failedJobs.front();
+    if (latestFailure) {
+        const TaskQueueFailureDiagnostic* failure = failureOf(*latestFailure);
+        lastFailure = nlohmann::json{
+            {"job", latestFailure->id},
+            {"task_id", latestFailure->taskId.empty() ? latestFailure->id : latestFailure->taskId},
+            {"taskqueue", latestFailure->taskqueue},
+            {"failure_class", failure ? failure->failureClass : std::string()},
+            {"summary", failure ? failure->summary : std::string()},
+            {"updated_at", latestFailure->updatedAt}};
+        if (failure) {
+            if (!failure->confidence.empty()) lastFailure["confidence"] = failure->confidence;
+            if (!failure->suggestedAction.empty()) lastFailure["suggested_action"] = failure->suggestedAction;
+            if (!failure->retryAt.empty()) lastFailure["retry_at"] = failure->retryAt;
+        }
+    }
+
+    nlohmann::json out;
+    out["ok"] = true;
+    out["brief"] = brief;
+    out["rev"] = currentRev_;
+    out["counts"] = {
+        {"tasks_open", openTasks},
+        {"tasks_running", runningTasks},
+        {"tasks_failed", failedTasks},
+        {"jobs_total", totalJobs},
+        {"jobs_running", static_cast<int>(runningJobs.size())},
+        {"jobs_pending", pendingJobs},
+        {"jobs_waiting", waitingJobsCount},
+        {"jobs_blocked", static_cast<int>(blockedJobs.size())},
+        {"jobs_failed", static_cast<int>(failedJobs.size())},
+        {"jobs_waiting_for_permit", waitingForPermit},
+        {"jobs_waiting_for_user", waitingForUser},
+        {"jobs_planned", plannedJobs}};
+    out["tasks"] = std::move(tasks);
+    out["jobs"] = std::move(sections);
+    out["last_failure"] = std::move(lastFailure);
+    out["truncated"] = {{"tasks", truncatedTasks}, {"jobs", truncatedJobs}};
+    return out.dump();
+}
+
 std::string TaskQueueManager::TaskQueueWait(const std::string& taskqueue, int sinceVersion, int timeoutMs, std::string& outError) {
     outError.clear();
+    uint64_t startRev = 0;
+    bool timedOut = false;
     uint64_t start = GetNowTickMs();
     std::unique_lock<std::mutex> lock(mutex_);
+    startRev = currentRev_;
     while (true) {
         auto it = queues_.find(taskqueue);
         int64_t ver = (it == queues_.end()) ? 0 : it->second.version;
         if (ver != sinceVersion) break;
-        if (timeoutMs >= 0 && static_cast<int64_t>(GetNowTickMs() - start) >= timeoutMs) break;
+        if (timeoutMs >= 0 && static_cast<int64_t>(GetNowTickMs() - start) >= timeoutMs) {
+            timedOut = true;
+            break;
+        }
         cv_.wait_for(lock, std::chrono::milliseconds(100));
     }
     auto it = queues_.find(taskqueue);
@@ -6771,10 +7156,39 @@ std::string TaskQueueManager::TaskQueueWait(const std::string& taskqueue, int si
         outError = "task queue not found: " + taskqueue;
         return BuildError(outError);
     }
+    nlohmann::json changes = nlohmann::json::object();
+    changes["jobs"] = nlohmann::json::array();
+    int changedMore = 0;
+    for (const auto& job : it->second.jobs) {
+        if (job.hidden || job.rev <= startRev) continue;
+        if (changes["jobs"].size() >= 50) {
+            ++changedMore;
+            continue;
+        }
+        changes["jobs"].push_back({{"id", job.id},
+                                   {"state", job.state},
+                                   {"taskqueue", job.taskqueue},
+                                   {"rev", job.rev}});
+    }
+    changes["removed"] = nlohmann::json::array();
+    for (const auto& tombstone : tombstones_) {
+        if (tombstone.rev <= startRev) continue;
+        if (changes["removed"].size() >= 50) {
+            ++changedMore;
+            continue;
+        }
+        changes["removed"].push_back(tombstone.id);
+    }
+    if (changedMore > 0) changes["more"] = changedMore;
+
     std::ostringstream oss;
     oss << "{\"ok\":true,\"taskqueue\":\"" << JsonEscape(taskqueue) << "\""
         << ",\"version\":" << it->second.version
-        << ",\"since_version\":" << sinceVersion << ",\"jobs\":[";
+        << ",\"since_version\":" << sinceVersion
+        << ",\"rev\":" << currentRev_
+        << ",\"timedOut\":" << (timedOut ? "true" : "false")
+        << ",\"changes\":" << changes.dump()
+        << ",\"jobs\":[";
     for (size_t i = 0; i < it->second.jobs.size(); ++i) {
         if (i > 0) oss << ",";
         oss << JobToJson(it->second.jobs[i], false);

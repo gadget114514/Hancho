@@ -1,0 +1,36 @@
+## よくある失敗
+
+- コマンドを連結する（`cmd1 && cmd2`）→ 拒否される。ジョブを分けて `dependsOn`。
+- `summary` か `timeoutSec` を忘れる。
+- ループでポーリングする → `* wait` を使う。
+- リトライや成功判定が必要な仕事を `start` で済ませる → キューを使う。
+- 呼び出しごとに data-dir が違う → 毎回同じ `--data-dir` を付ける。
+- exit 0 だけで成果物があると決めつける → `success.filesNewer` を足す。
+- キュー実行を止めたいのに `kill_process` → `taskqueue_cancel` を使う。
+- LLM 応答待ちを pause で直そうとする → pause は実行を止めるだけ。escalate は回答か `bt retry`、LLM 側の失敗は原因を直して `taskqueue retry`、無理なら cancel。resume しても同じリクエストが続く。
+- `start` で `opencode run` が終わらない → `--close-stdin` を付ける。
+- 1文字修正なのにコーディングエージェントを起動して数十分待つ → `quickfix` を使う。
+- 監督に直接ファイルを編集させる → 置換・パッチ・ジョブを出させ、適用は Hancho に任せる。
+- モデルを勝手に切り替える → `taskqueue update --approve-model-change --reason "..."` で人の承認を記録する。
+- BT を書くときにハング対策を入れ忘れる → `bt template resilient-agent` から始め、`bt validate --strict` で警告ゼロにしてから `bt start` する（agent / consult の候補は `llm list --list agent` で選び、未承認なら承認をもらう）。
+- ワーカーがハングしたら委任をやめて自分で書く → `taskqueue takeover --id <id> --reason "..."`（BT なら `bt resume --answer takeover --rationale "..."`）で記録してから実装する。
+- 「supervisor 自身にコードを書かせない」ルールの例外は、この記録付きの引き取り（`takenOver`）だけ。黙って自分で書くのは禁止。
+
+## CI での実行（すべてオプトイン）
+
+CI オプション・環境変数を付けない限り、既定のふるまい（GUI 自動起動、キュー全体待ち、`hancho-cli` 終了後もジョブ継続）は変わりません。詳しくは `doc/ci-ja.md` / `doc/ci.md` を参照してください。
+
+- **使い捨てコア（推奨）**: `hancho-cli run --ephemeral --file jobs.json`（または `--bt plan.json`）。`--seed-from <dir>` で設定を引き継ぎ、`--triage` なしでトリアージ無効。Job Object で包まれるため CI 中止時にコアとジョブが即終了します。
+- **共有コア**: `HANCHO_AUTOSTART=off`（または `--no-autostart`）、`HANCHO_NO_DIALOGS=1`、および `--wait-scope direction --cancel-on-exit`。
+- **進捗・ログ・レポート・制限時間**: `--follow`（進捗 1 行ずつ + 失敗末尾 20 行）、`--logs-dir <dir>`、`--report <junit.xml>` + `--report-output`（`<system-out>` 出力）、`--timeout <秒>`（超過時はキャンセルして終了コード 2）、`--task <id>`。
+- **ヘッドレス自動起動**: `HANCHO_AUTOSTART=headless`（または `off` / `gui`）。
+
+## 別名（0.9.x まで）
+
+後方互換のため以下の旧名も別名として受け付け続けます:
+
+- BT ノード `type`: `exec` ← `job`、`agent` ← `worker`（`defaults.exec` / `defaults.agent` ← `defaults.job` / `defaults.worker`、テンプレート `resilient-agent` ← `resilient-worker`）
+- LLM リスト: `--list agent` ← `--list worker`
+- 一覧仮想行: `direction:<id>` ← `group:<id>`
+- CLI / MCP: `run_agent` ← `run_worker`、`agent stream/probe/health` ← `worker stream/probe/health`、引数 `engine` ← `agent_type`
+- Chat: `chat hosts` ← `chat peers`、`--from-peer` / `--to-peer` / `--audience peer` ← `--from-agent` / `--to-agent` / `--audience agent`、JSON `flow` ← `direction`

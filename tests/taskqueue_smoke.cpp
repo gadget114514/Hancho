@@ -931,6 +931,86 @@ int main() {
     Check(CheckChainGuard("run.exe \"x && y\"", guardMsg), "chain guard allows quoted operator");
     Check(!CheckChainGuard("while(-not (Test-Path X)){Start-Sleep 20}", guardMsg), "chain guard rejects wait loop");
     Check(!CheckChainGuard("powershell -Command \"a; b\"", guardMsg), "chain guard rejects powershell semicolon");
+    Check(CheckChainGuard("powershell -Command \"Start-Sleep -Seconds 1; Write-Output x\"", guardMsg),
+          "chain guard allows a trailing output statement");
+    Check(CheckChainGuard("powershell -NoProfile -Command \"if (Test-Path X) { exit 1 }; Write-Output verified\"", guardMsg),
+          "chain guard allows a block plus trailing output");
+    Check(CheckChainGuard("powershell -Command \"a; Write-Output b; Write-Host c\"", guardMsg),
+          "chain guard allows output-only statements after semicolons");
+    Check(!CheckChainGuard("powershell -Command \"if (Test-Path X) { exit 1 }; Remove-Item Y\"", guardMsg),
+          "chain guard rejects real work after a semicolon");
+    Check(!CheckChainGuard("powershell -Command \"a; Write-Output b; c\"", guardMsg),
+          "chain guard rejects when a later statement is work");
+    Check(CheckChainGuard("powershell -Command \"Write-Output 'a;b'\"", guardMsg),
+          "chain guard allows a semicolon inside a single-quoted string");
+    Check(!CheckChainGuard("powershell -Command \"a; Write-Output b && Remove-Item c\"", guardMsg),
+          "chain guard rejects && after trailing output statement");
+    Check(!CheckChainGuard("powershell -Command \"a; Write-Output b\nRemove-Item c\"", guardMsg),
+          "chain guard rejects newline work after trailing output statement");
+    Check(!CheckChainGuard("powershell -Command \"Write-Output \\\"C:\\dir\\\\\"; Remove-Item x\"", guardMsg),
+          "chain guard does not treat backslash before quote as escape in PowerShell");
+    Check(!CheckChainGuard("powershell -Command \"if (Test-Path X) { exit 1 }; Write-Output \\\"C:\\dir\\\\\"; Remove-Item x\"", guardMsg),
+          "chain guard tail check does not treat backslash before quote as escape in PowerShell");
+
+    // --- dry-run validates the plan and leaves no state behind --------------------------------------
+    {
+        std::string dryErr;
+        const std::string dryJobs = R"([
+          {"id":"dry_a","command":"cmd /c exit 0","summary":"first step","timeoutSec":30,"estimateSec":10},
+          {"id":"dry_b","command":"cmd /c exit 0","summary":"second step","timeoutSec":30,"estimateSec":20,
+           "dependsOn":["dry_a"],"success":{"filesNewer":["out.txt"]}}
+        ])";
+        const std::string dryResp = tqm.TaskQueueAdd("dryq", dryJobs, 0, "", dryErr, "", "", true, true);
+        Check(JsonGetBool(dryResp, "ok", false) && JsonGetBool(dryResp, "dryRun", false) &&
+                  JsonGetBool(dryResp, "valid", true),
+              "dry-run accepts a valid plan: " + dryErr);
+        Check(GetState(tqm, "dry_a").empty(), "dry-run registers no job");
+        nlohmann::json dry = nlohmann::json::parse(dryResp, nullptr, false);
+        Check(dry.contains("jobs") && dry["jobs"].is_array() && dry["jobs"].size() == 2,
+              "dry-run returns the normalized jobs");
+        Check(dry.value("estimateSec", 0) == 30, "dry-run sums estimateSec");
+        bool missingSuccess = false;
+        for (const auto& w : dry.value("warnings", nlohmann::json::array())) {
+            if (w.value("code", std::string()) == "missing-success-check" &&
+                w.value("job", std::string()) == "dry_a") {
+                missingSuccess = true;
+            }
+        }
+        Check(missingSuccess, "dry-run warns about a job with only the exit-code success check");
+
+        const std::string chainedDry =
+            R"([{"id":"dry_c","command":"cmd /c exit 0 && cmd /c exit 0","summary":"chain","timeoutSec":10}])";
+        const std::string badDry = tqm.TaskQueueAdd("dryq", chainedDry, 0, "", dryErr, "", "", true, true);
+        Check(JsonGetBool(badDry, "ok", false) && JsonGetBool(badDry, "dryRun", false) &&
+                  !JsonGetBool(badDry, "valid", true),
+              "dry-run reports a chained command as invalid");
+        nlohmann::json bad = nlohmann::json::parse(badDry, nullptr, false);
+        Check(bad.contains("errors") && bad["errors"].is_array() && !bad["errors"].empty() &&
+                  bad["errors"][0].value("code", std::string()) == "chained-command",
+              "dry-run error carries the chained-command code");
+        Check(GetState(tqm, "dry_c").empty(), "invalid dry-run registers no job");
+
+        const std::string cascadeDry = R"([
+          {"id":"dry_bad_dep","command":"cmd /c exit 0 && cmd /c exit 0","summary":"chain","timeoutSec":10},
+          {"id":"dry_child","command":"cmd /c exit 0","summary":"child","timeoutSec":10,"dependsOn":["dry_bad_dep"]}
+        ])";
+        const std::string cascadeResp = tqm.TaskQueueAdd("dryq", cascadeDry, 0, "", dryErr, "", "", true, true);
+        nlohmann::json cascade = nlohmann::json::parse(cascadeResp, nullptr, false);
+        bool hasChainErr = false;
+        bool hasSpuriousDepErr = false;
+        for (const auto& e : cascade.value("errors", nlohmann::json::array())) {
+            if (e.value("code", std::string()) == "chained-command" &&
+                e.value("job", std::string()) == "dry_bad_dep") {
+                hasChainErr = true;
+            }
+            if (e.value("code", std::string()) == "unknown-dependency" &&
+                e.value("job", std::string()) == "dry_child") {
+                hasSpuriousDepErr = true;
+            }
+        }
+        Check(hasChainErr && !hasSpuriousDepErr,
+              "dry-run does not emit spurious unknown-dependency when dependency failed in same request");
+    }
 
     // --- Failure classifier (doc/obsoleted/design-v3.md 4.2-4.4) -------------------------------------
     // Rules are ordered and deterministic; every record must point at an event seq or log line.

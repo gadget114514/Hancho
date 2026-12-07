@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.13）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.11.0）。
 
 ### 対象ユーザー
 
@@ -33,8 +33,28 @@ Hancho には、1 コマンドだけ、順番のあるジョブのキュー、�
 Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 1. **`task`**: 複数の direction、ジョブ、進捗ログを束ねる上位の依頼・目標（`task create/update/show/list/note/close/reopen/delete/purge/wait`、MCP `task_*`）。
 2. **`direction`（`指示`）**: タスク内の作業パッケージ、ビヘイビアツリー計画、またはタスクカード（`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`、MCP `direction_*`）。
-3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。
+3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。登録せずに検証するときは `taskqueue add --dry-run` を使います。
 4. **`attempt`**: 独立したログ、イベント、失敗診断を持つジョブの 1 回の実行試行。
+
+### Supervisor 向けステータスダイジェスト
+
+`hancho-cli status --brief --json` は、監督役の LLM が 4 つの一覧を毎回読む代わりに使える 1 ブロックの要約です:
+
+```text
+{
+  "counts": {"tasks_open": 1, "jobs_running": 1, "jobs_failed": 1, "triage_pending": 1},
+  "tasks": [{"id": "task_...", "state": "running", "title": "...", "jobs": {"total": 3, "running": 1, "failed": 1, "blocked": 0}}],
+  "jobs": {"running": [...], "blocked": [...], "failed": [...], "waiting": [...]},
+  "trees": [{"id": "bt-...", "state": "waitingForLlm", "current_node": "ask-user", "summary": "..."}],
+  "triage": {"counts": {"pendingTask": 1}, "cards": [...]},
+  "last_failure": {"job": "...", "failure_class": "exit_nonzero", "summary": "...", "suggested_action": "retry"}
+}
+```
+
+- `--limit <n>` は各一覧の件数上限（既定 20、`--brief` では 5）。`--brief` は ID・状態・1 行要約だけを残し、通常版は日時・詳細・見積もりも含みます。省略した件数は `truncated` で分かります。
+- `--fields counts,jobs.running,last_failure` は必要な JSON 項目だけを残します（ドットパス可。`ok`・`error`・`hint` は常に残ります）。
+- `status` は独立したコマンドで、`list` は従来どおりプロセス一覧です。
+- 長い待機は変更内容も返します。`taskqueue wait` は `timedOut`・`rev`・待機開始後に変わったジョブと削除 ID（`changes`）を追加。`bt wait` は `eventSeq` と直近のツリーイベント（`changes`）を追加し、`--since-event-seq <n>` で前回の続きから取得できます。
 
 ### Direction とタスクカードのワークフロー
 
@@ -130,7 +150,14 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\hanc
 # Claude Code: プロジェクト単位
 New-Item -ItemType Directory -Force .claude\skills | Out-Null
 New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path skills\hancho)
+
+# FreeHand: プロジェクト単位（.agents\skills は FreeHand が読む場所のひとつ）
+Remove-Item -Recurse -Force .agents\skills\hancho -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force .agents\skills | Out-Null
+New-Item -ItemType Junction -Path .agents\skills\hancho -Target (Resolve-Path skills\hancho)
 ```
+
+FreeHand は `~/.freehand/skills` と、信頼したリポジトリの `.agents/skills` / `.freehand/skills` を読みます。このリポジトリには `.agents/skills/hancho/SKILL.md` の案内が入っているので、実体を 1 つにしたい場合は上のジャンクションで置き換えてください。
 
 `hancho` フォルダをそのままコピーしてもかまいません（ジャンクションなら実体を 1 つに保てます）。opencode では `opencode.json` に `"skills": ["./skills"]` を追加する方法もあります。
 
@@ -173,6 +200,22 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 アプリアイコンには、くまみねのキャラクター「電話猫」をモデルに用いました。くまみねのキャラクター「電話猫」を顔部分に使っています。
 
 ## リリースノート
+
+### v0.11.0（未リリース）
+- **タスクキューの投入前検証**: `hancho-cli taskqueue add --file jobs.json --dry-run --json`（MCP の `taskqueue_add` は `dryRun: true`）で、ジョブを登録せずに正規化した計画・エラー（`code` / `job` / `detail` / `fix`）・警告（`missing-success-check`、`summary-not-english`）・`estimateSec` を返します。direction の作成、ID 採番、イベント出力も行いません。計画が不正なら終了コード 1 です。通常の `taskqueue add` は従来どおり連結コマンドを登録時に拒否します。
+- **ビヘイビアツリーの葉を起動前に検証**: `bt validate` / `bt register` / `bt start` / `routine save` が、`exec`（別名 `job`）の `command` にタスクキューと同じ 1 ジョブ 1 コマンドの ChainGuard を適用し、ノード ID 付きで返すようになりました。連結した葉はジョブ起動前に拒否されます。`if (...) { exit 1 }; Write-Output ...` のような検証イディオムは、末尾が出力だけなので引き続き許可します。
+- **回帰テスト**: `tests/regression` に `taskqueue.add-dry-run` と `bt.chain-guard` を追加し、コア IPC・`hancho-cli`・Claude/opencode 両方の MCP 設定で dry-run と葉の検証を確認します。
+
+### v0.10.15（未リリース）
+- **Supervisor 向けステータスダイジェスト**: `hancho-cli status [--brief] [--json]` を追加しました。open なタスク、running/blocked/failed のジョブ、実行中のビヘイビアツリー（現在のノード付き）、未処理のトリアージカード、直近の失敗クラスを 1 ブロックで返します。`--limit <n>` は各一覧の件数上限、`--brief` は ID・状態・1 行要約だけに絞り、毎ターンの LLM への注入に向きます。`status` は独立したコマンドになり、`list` は従来どおりプロセス一覧です。
+- **JSON を必要な分だけに絞る**: `--brief` は主要な一覧応答（`taskqueue list` / `wait` / `changes`、`task list`、`bt list`、`direction list`、`triage list`、`list`）を必要な項目だけに縮め、`--fields <a,b,...>` は指定したトップレベルの項目だけを残します（`counts,jobs.running,last_failure` のようなドットパスも可）。`ok` は常に残すため、成功判定は変わりません。
+- **待機結果に変更内容を追加**: `taskqueue wait` は `timedOut`、`rev`、待機開始後に変わったジョブと削除された ID（`changes`）も返します。`bt wait` は `eventSeq` と直近のツリーイベント（`changes`）を返し、`--since-event-seq <n>` で前回の続きから取得できます。
+- **回帰テスト**: コア IPC と `hancho-cli` でダイジェストを確認する `status.basic` シナリオを追加しました。
+
+### v0.10.14
+- **タスクキューの投入前検証**: `hancho-cli taskqueue add --file jobs.json --dry-run --json`（MCP の `taskqueue_add` は `dryRun: true`）で、ジョブを登録せずに正規化した計画・エラー（`code` / `job` / `detail` / `fix`）・警告（`missing-success-check`、`summary-not-english`）・`estimateSec` を返します。direction の作成、ID 採番、イベント出力も行いません。計画が不正なら終了コード 1 です。通常の `taskqueue add` は従来どおり連結コマンドを登録時に拒否します。
+- **ビヘイビアツリーの葉を起動前に検証**: `bt validate` / `bt register` / `bt start` / `routine save` が、`exec`（別名 `job`）の `command` にタスクキューと同じ 1 ジョブ 1 コマンドの ChainGuard を適用し、ノード ID 付きで返すようになりました。連結した葉はジョブ起動前に拒否されます。`if (...) { exit 1 }; Write-Output ...` のような検証イディオムは、末尾が出力だけなので引き続き許可します。
+- **回帰テスト**: `tests/regression` に `taskqueue.add-dry-run` と `bt.chain-guard` を追加し、コア IPC・`hancho-cli`・Claude/opencode 両方の MCP 設定で dry-run と葉の検証を確認します。
 
 ### v0.10.13
 - **レポート 1 行目 `Status: DONE` の厳格化**: `tools/ww-unity/ww-enqueue.ps1` や CLI / BT 例示の正規表現（`^Status:\s*DONE\b`）で単語境界 `\b` により `Status: DONE (partly: ...)` が通過してしまう不具合を修正し、行末まで余計な文字列を許さない厳格な一致に変更しました。`ww-run.ps1` のプロンプトでも 1 行目への追記・括弧書きを禁止しました。

@@ -12,6 +12,7 @@
         },
         "direction": {
           "after": [],
+          "afterAutoRun": true,
           "card": {
             "body": "This is a direction card body for regression testing.",
             "number": "1",

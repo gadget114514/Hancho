@@ -433,6 +433,23 @@ Set-Content -LiteralPath $noEstCard -Value "# 908`n`nNo limit here.`n" -Encoding
 Check ($null -eq (Get-EstimateMinutes -CardPath $noEstCard)) "missing estimate returns null"
 Check ($null -eq (Get-EstimateMinutes -CardPath (Join-Path $base "does-not-exist.md"))) "missing card returns null"
 
+Write-Host "`n== 7b. card dependencies, -HanchoTask close job ==" -ForegroundColor Cyan
+$depCard = Join-Path $base "dep-card.md"
+Set-Content -LiteralPath $depCard -Value "# 912`n`nDepends on: 910, ``911```n依存: 910`n" -Encoding UTF8
+$depIds = @(Get-CardDependsOn -CardPath $depCard)
+Check (($depIds -join ',') -eq '910,911') "Depends on / 依存 lines give each card id once (910,911)"
+$noDepCard = Join-Path $base "nodep-card.md"
+Set-Content -LiteralPath $noDepCard -Value "# 913`n`nDepends on: none`n" -Encoding UTF8
+Check (@(Get-CardDependsOn -CardPath $noDepCard).Count -eq 0) "'Depends on: none' means no dependency"
+$depJob = New-HanchoCliJob -Task "912" -Root "C:\proj" -RunCmd "C:\proj\tools\ww\ww-run.cmd" -Engine opencode -DependsOn $depIds
+Check ((@($depJob.dependsOn | ForEach-Object { $_.id }) -join ',') -eq 'ww-910,ww-911') "card job dependsOn ww-910 and ww-911"
+$noDepJob = New-HanchoCliJob -Task "913" -Root "C:\proj" -RunCmd "C:\proj\tools\ww\ww-run.cmd" -Engine opencode
+Check (-not ($noDepJob.PSObject.Properties.Name -contains 'dependsOn')) "card job without dependencies has no dependsOn"
+$closeJob = New-HanchoCliCloseJob -HanchoTask "task_7" -HanchoCli "C:\Program Files\Hancho\hancho-cli.exe" -Root "C:\proj" -HanchoDataDir "C:\proj\.hancho" -After @("ww-912", "ww-verify")
+Check ($closeJob.id -eq 'ww-close') "close job id is ww-close"
+Check ([bool]($closeJob.command -match '^"C:\\Program Files\\Hancho\\hancho-cli\.exe" --data-dir C:\\proj\\\.hancho task close task_7 --result succeeded --reason "')) "close job runs hancho-cli task close <task> --result succeeded"
+Check ((@($closeJob.dependsOn | ForEach-Object { $_.id }) -join ',') -eq 'ww-912,ww-verify') "close job waits for every card and ww-verify"
+
 Write-Host "`n== 8. dead-run-record cleanup ==" -ForegroundColor Cyan
 $cleanData = Join-Path $base "clean"
 $cleanRun = Join-Path $cleanData "running"

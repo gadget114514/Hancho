@@ -1,0 +1,19 @@
+{
+  "concurrency": 1,
+  "data_dir": "<data>",
+  "dryRun": true,
+  "errors": [
+    {
+      "code": "chained-command",
+      "detail": "Chained command detected: operator '&&' at position 8.\nA job must be exactly one command. Register one job per command with taskqueue_add (timeouts are per job and are never summed):\n  {\"taskqueue\":\"main\",\"jobs\":[\n    {\"id\":\"step1\",\"command\":\"exit 0\",\"summary\":\"<one line summary>\",\"timeoutSec\":1800},\n    {\"id\":\"step2\",\"command\":\"cmd /c exit 0\",\"summary\":\"<one line summary>\",\"timeoutSec\":1800,\"dependsOn\":[\"step1\"]}\n  ]}\n",
+      "fix": "Split the command into one job per command and connect them with dependsOn, or write the script to a .ps1 and run it with powershell -NoProfile -File <name>.ps1.",
+      "job": "dry-bad"
+    }
+  ],
+  "estimateSec": 0,
+  "jobs": [],
+  "ok": true,
+  "taskqueue": "regress-dry",
+  "valid": false,
+  "warnings": []
+}

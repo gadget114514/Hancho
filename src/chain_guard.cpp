@@ -84,6 +84,58 @@ std::vector<std::string> SplitOnOperator(const std::string& inner, const std::st
     return parts;
 }
 
+// True when one PowerShell statement only writes text. A trailing statement made of
+// these cmdlets does not run a second command, so `Build-It; Write-Output done`
+// still counts as one job.
+bool IsPowerShellOutputStatement(const std::string& raw) {
+    const std::string s = Trim(raw);
+    if (s.empty()) return true;
+    const std::string lower = Lower(s);
+    static const char* const kOutputStatements[] = {
+        "write-output", "write-host", "write-verbose", "write-information", "echo"};
+    for (const char* name : kOutputStatements) {
+        const std::string prefix(name);
+        if (lower.size() < prefix.size()) continue;
+        if (lower.compare(0, prefix.size(), prefix) != 0) continue;
+        if (lower.size() == prefix.size()) return true;
+        const unsigned char next = static_cast<unsigned char>(lower[prefix.size()]);
+        if (std::isspace(next) || next == '(') return true;
+    }
+    return false;
+}
+
+// True when every statement after `start` (split on top-level ';') only writes output.
+// This allows the verify-leaf idiom `if (...) { exit 1 }; Write-Output ok` without
+// allowing `...; <another command>`.
+bool PowerShellTailIsOutputOnly(const std::string& script, size_t start) {
+    size_t segStart = start;
+    bool inStr = false;
+    bool inSingle = false;
+    bool escaped = false;
+    for (size_t i = start; i < script.size(); ++i) {
+        const char c = script[i];
+        if (inSingle) {
+            if (c == '\'') inSingle = false;
+            continue;
+        }
+        if (inStr) {
+            if (escaped) escaped = false;
+            else if (c == '`') escaped = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '\'') { inSingle = true; continue; }
+        if (c == '"') { inStr = true; continue; }
+        if (c == '&') return false;
+        if (c == '|' && i + 1 < script.size() && script[i + 1] == '|') return false;
+        if (c == ';' || c == '\n' || c == '\r') {
+            if (!IsPowerShellOutputStatement(script.substr(segStart, i - segStart))) return false;
+            segStart = i + 1;
+        }
+    }
+    return IsPowerShellOutputStatement(script.substr(segStart));
+}
+
 std::string BuildTaskqueueHint(const std::vector<std::string>& parts) {
     std::ostringstream oss;
     oss << "Register one job per command with taskqueue_add (timeouts are per job and are never summed):\n";
@@ -125,15 +177,21 @@ bool CheckChainGuard(const std::string& command, std::string& outError) {
     }
 
     bool inStr = false;
+    bool inSingle = false;
     bool escaped = false;
     for (size_t i = 0; i < inner.size(); ++i) {
         char c = inner[i];
+        if (inSingle) {
+            if (c == '\'') inSingle = false;
+            continue;
+        }
         if (inStr) {
             if (escaped) escaped = false;
-            else if (c == '\\') escaped = true;
+            else if (isPowerShell ? (c == '`') : (c == '\\')) escaped = true;
             else if (c == '"') inStr = false;
             continue;
         }
+        if (isPowerShell && c == '\'') { inSingle = true; continue; }
         if (c == '"') { inStr = true; continue; }
         if (c == '^') { ++i; continue; }
 
@@ -145,8 +203,10 @@ bool CheckChainGuard(const std::string& command, std::string& outError) {
             if (i + 1 < inner.size() && inner[i + 1] == '|') { op = "||"; i++; }
             else continue; // single pipe is allowed
         } else if (c == '\n' || c == '\r') {
+            if (isPowerShell && PowerShellTailIsOutputOnly(inner, i + 1)) continue;
             op = "newline";
         } else if (c == ';' && isPowerShell) {
+            if (PowerShellTailIsOutputOnly(inner, i + 1)) continue;
             op = ";";
         }
         if (op.empty()) continue;

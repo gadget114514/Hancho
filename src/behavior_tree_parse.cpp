@@ -1,7 +1,9 @@
 #include "behavior_tree_internal.h"
+#include "chain_guard.h"
 #include "common.h"
 #include "permit_config.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -1184,6 +1186,36 @@ void ValidateFailureNodeReferences(const BtNode& node, ParseContext& ctx) {
     if (node.otherwiseChild) ValidateFailureNodeReferences(*node.otherwiseChild, ctx);
 }
 
+// ChainGuard applies to the definition itself: bt validate / bt register / bt start
+// must reject a chained command here instead of failing later at job launch
+// (behavior_tree_exec.cpp sets detail="launchFailed" when the job cannot be added).
+void ValidateChainGuards(const BtNode& node, ParseContext& ctx) {
+    if (node.type == "exec" && !node.command.empty()) {
+        std::string chainError;
+        if (!CheckChainGuard(node.command, chainError)) {
+            // Keep the diagnosis short here; the taskqueue_add example in the full
+            // ChainGuard message is wrong for a BT (the steps are separate exec nodes).
+            const size_t nl = chainError.find('\n');
+            if (nl != std::string::npos) chainError.resize(nl);
+            const std::string nodeLabel = node.id.empty() ? node.pathKey : node.id;
+            ctx.AddError(node.pathKey + ".command",
+                         "ChainGuard (node '" + nodeLabel + "'): " + chainError +
+                             " Split the steps into separate exec nodes.");
+        }
+    }
+    for (const auto& c : node.children) ValidateChainGuards(*c, ctx);
+    if (node.condChild) ValidateChainGuards(*node.condChild, ctx);
+    if (node.thenChild) ValidateChainGuards(*node.thenChild, ctx);
+    if (node.elseChild) ValidateChainGuards(*node.elseChild, ctx);
+    if (node.singleChild) ValidateChainGuards(*node.singleChild, ctx);
+    if (node.untilChild) ValidateChainGuards(*node.untilChild, ctx);
+    for (const auto& h : node.catchHandlers) {
+        if (h.doNode) ValidateChainGuards(*h.doNode, ctx);
+    }
+    if (node.doChild) ValidateChainGuards(*node.doChild, ctx);
+    if (node.otherwiseChild) ValidateChainGuards(*node.otherwiseChild, ctx);
+}
+
 void ParseDefaultsBlock(const json& doc, ParseContext& ctx, std::vector<BtWarning>* warnings = nullptr) {
     if (!doc.contains("defaults")) return;
     if (!doc["defaults"].is_object()) {
@@ -1314,7 +1346,10 @@ bool ParseTreeDocument(const std::string& jsonText, const IBtEngineCatalog* cata
     if (!doc.contains("root") || !doc["root"].is_object()) ctx.AddError("root", "missing required object 'root'");
     else {
         parsedRoot = ParseNode(doc["root"], "root", "", 1, ctx, std::string());
-        if (parsedRoot) ValidateFailureNodeReferences(*parsedRoot, ctx);
+        if (parsedRoot) {
+            ValidateFailureNodeReferences(*parsedRoot, ctx);
+            ValidateChainGuards(*parsedRoot, ctx);
+        }
     }
 
     if (!ctx.errors.empty()) { outErrors = std::move(ctx.errors); return false; }

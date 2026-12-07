@@ -104,6 +104,8 @@ The C++ core gets two options in place of compile-time branches:
 
 Isolation: on Windows the pipe name is derived from the data directory (`src/common.cpp` `GetPipeNameWide`), so each scenario has its own pipe and scenarios can run in parallel.
 
+MCP tool list: the runner sets `HANCHO_MCP_TOOLS=*` for the core and clients, so every `tools/list` golden covers the full advertised set instead of the small starter set. A new tool or schema change therefore shows up as a golden diff in every MCP scenario.
+
 ## 6. Determinism
 
 | Source | Control |
@@ -156,7 +158,9 @@ Scenario (`scenarios/<area>/<id>.json`):
 
 - `op` is abstract. `op-map.json` maps it to an L1 action, an L2 command, and an L3 tool name. A layer without the operation is written as `"not-applicable"`.
 - `$job[a]` refers to a value captured from an earlier response.
-- `expect` is `ok` or `error`. An expected error is recorded as a golden too.
+- `expect` is `ok` (default), `invalid` (the response is `ok:true` with `valid:false`, used by dry-run), `error` (the response is `ok:false`, used by validation errors) or `any` (no check). An expected error is recorded as a golden too.
+- `contains` / `not_contains` are substrings that must (or must not) appear in the parsed response. They keep negative scenarios (for example `chained-command` and the node id) explicit.
+- `capture` copies a value from the response into a scenario variable, either by dotted path or by matching an item in a list.
 
 Golden (`golden/<layer>/<id>/<step>.json`): UTF-8, JSON with sorted keys and 2-space indentation, LF line endings. Written only by `record`.
 

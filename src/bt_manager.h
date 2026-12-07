@@ -99,7 +99,10 @@ public:
     std::string Register(const std::string& json, const std::string& taskId, bool triage = true);
     std::string Get(const std::string& id, bool compact = false);
     std::string List();
-    std::string Wait(const std::string& id, uint64_t sinceVersion, int timeoutMs, bool compact = false);
+    // Compact supervisor digest of non-terminal trees: state, current node and counts.
+    std::string StatusDigest(bool brief, int maxItems);
+    std::string Wait(const std::string& id, uint64_t sinceVersion, int timeoutMs, bool compact = false,
+                     int64_t sinceEventSeq = -1);
     std::string Resume(const std::string& id,
                        const std::string& node,
                        const std::string& answer,

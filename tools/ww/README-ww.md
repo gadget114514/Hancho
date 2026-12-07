@@ -177,6 +177,24 @@ If the dashboard was started with `--data-dir`, pass the same directory with
 `-HanchoDataDir <dir>` (or set `HANCHO_LOG_DIR`) so `ww-run`/`ww-enqueue` add jobs to the core the
 dashboard is watching. `taskqueue add` prints the `data_dir` it used; compare it with the data
 directory in the dashboard title when a job does not appear.
+
+**Card dependencies.** A card line `Depends on: 012, 013` (also `Requires:`, `依存:`, `前提:`;
+`none` or `-` means no dependency) makes job `ww-<id>` wait for `ww-012` and `ww-013`
+(`dependsOn` with `on: done`). Every card it names must be in the same `-Jobs` list. Without it,
+cards that touch the same files only run one at a time, in no guaranteed order.
+
+**Hancho task (`-HanchoTask <taskId>`).** Create the task first, then pass its id:
+
+```powershell
+hancho-cli.exe task create --title "Text stats" --intent "Cards 901-902" --json   # -> task_7
+tools\ww\ww-run.cmd -Jobs 901,902 -Engine opencode -Verify "python -m unittest" -Queue ww -HanchoTask task_7
+```
+
+The jobs are added with `--task <id>` (so they appear under that task, not as loose "Job" rows),
+and a last job `ww-close` runs `hancho-cli task close <id> --result succeeded` once every card
+and `ww-verify` are done. A failed card blocks `ww-close`, so the task stays open for whoever
+designed the cards to look at (`taskqueue why <jobId>`, the card's report and stall file).
+
 The hand-written equivalent; hancho-cli never starts jobs whose `resources` overlap (on by default;
 Settings checkbox):
 

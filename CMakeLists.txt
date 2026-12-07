@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Hancho VERSION 0.10.13 LANGUAGES CXX)
+project(Hancho VERSION 0.11.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -942,6 +942,7 @@ add_executable(behavior_tree_smoke
     src/behavior_tree_escalate.cpp
     src/behavior_tree_state.cpp
     src/behavior_tree_runtime.cpp
+    src/chain_guard.cpp
     src/worker_engines.cpp
     src/permit_config.cpp
     src/platform/platform_windows.cpp
@@ -979,6 +980,7 @@ add_executable(bt_regression_smoke
     src/behavior_tree_escalate.cpp
     src/behavior_tree_state.cpp
     src/behavior_tree_runtime.cpp
+    src/chain_guard.cpp
     src/worker_engines.cpp
     src/permit_config.cpp
     src/platform/platform_windows.cpp
@@ -1607,6 +1609,7 @@ add_executable(hancho_test
     src/behavior_tree_escalate.cpp
     src/behavior_tree_state.cpp
     src/behavior_tree_runtime.cpp
+    src/chain_guard.cpp
     src/worker_engines.cpp
     src/permit_config.cpp
     src/platform/platform_windows.cpp

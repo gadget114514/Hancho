@@ -5,10 +5,25 @@
     "cli": {"argv": ["taskqueue", "add", "--file", "{jobs_file}", "--taskqueue", "{queue}"]},
     "mcp": {"tool": "taskqueue_add", "args": {"taskqueue": "{queue}", "jobs": "{jobs}", "triage": "{triage}"}}
   },
+  "taskqueue.add_dry_run": {
+    "core": {"action": "taskqueue_add", "args": {"taskqueue": "{queue}", "jobs": "{jobs}", "triage": "{triage}", "dryRun": true}},
+    "cli": {"argv": ["taskqueue", "add", "--file", "{jobs_file}", "--taskqueue", "{queue}", "--dry-run"], "jobs_var": "jobs"},
+    "mcp": {"tool": "taskqueue_add", "args": {"taskqueue": "{queue}", "jobs": "{jobs}", "triage": "{triage}", "dryRun": true}}
+  },
+  "taskqueue.add_dry_run_invalid": {
+    "core": {"action": "taskqueue_add", "args": {"taskqueue": "{queue}", "jobs": "{bad_jobs}", "triage": "{triage}", "dryRun": true}},
+    "cli": {"argv": ["taskqueue", "add", "--file", "{jobs_file}", "--taskqueue", "{queue}", "--dry-run"], "jobs_var": "bad_jobs"},
+    "mcp": {"tool": "taskqueue_add", "args": {"taskqueue": "{queue}", "jobs": "{bad_jobs}", "triage": "{triage}", "dryRun": true}}
+  },
   "taskqueue.wait": {
     "core": {"action": "taskqueue_wait", "args": {"taskqueue": "{queue}", "since_version": "{since_version}", "timeout_ms": "{timeout_ms}"}},
     "cli": {"argv": ["taskqueue", "wait", "{queue}", "--since", "{since_version}", "--timeout-ms", "{timeout_ms}"]},
     "mcp": {"tool": "taskqueue_wait", "args": {"taskqueue": "{queue}", "sinceVersion": "{since_version}", "timeoutMs": "{timeout_ms}"}}
+  },
+  "status": {
+    "core": {"action": "status", "args": {"brief": true, "fields": ["counts.jobs_failed", "counts.tasks_open", "tasks", "jobs.failed", "last_failure"]}},
+    "cli": {"argv": ["status", "--brief", "--fields", "counts.jobs_failed,counts.tasks_open,tasks,jobs.failed,last_failure"]},
+    "mcp": "not-applicable"
   },
   "taskqueue.list": {
     "core": {"action": "taskqueue_list", "args": {"taskqueue": "{queue}"}},
@@ -94,6 +109,11 @@
     "core": {"action": "bt_validate", "args": {"bt": "{bt_def}"}},
     "cli": {"argv": ["bt", "validate", "--file", "{bt_file}"]},
     "mcp": {"tool": "bt_validate", "args": {"bt": "{bt_def}"}}
+  },
+  "bt.validate_ok": {
+    "core": {"action": "bt_validate", "args": {"bt": "{bt_def_ok}"}},
+    "cli": {"argv": ["bt", "validate", "--file", "{bt_file_ok}"]},
+    "mcp": {"tool": "bt_validate", "args": {"bt": "{bt_def_ok}"}}
   },
   "bt.start": {
     "core": {"action": "bt_start", "args": {"bt": "{bt_def}", "triage": false}},

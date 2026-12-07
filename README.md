@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.13).
+Check the version with `hancho-cli.exe --version` (current: 0.11.0).
 
 ### Who is this for?
 
@@ -36,8 +36,28 @@ Hand Hancho one command, a queue of ordered jobs, or a whole behavior tree. It r
 In Hancho 0.10.0, work is organized in four distinct hierarchical layers:
 1. **`task`**: High-level goal or user request grouping multiple directions, jobs, and execution logs (`task create/update/show/list/note/close/reopen/delete/purge/wait`, MCP `task_*`).
 2. **`direction` (`指示`)**: Work packages within a task, including behavior trees and planned task cards (`direction add/list/show/edit/remove/run/redo/import/export/translate/close/reopen/purge`, MCP `direction_*`).
-3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`).
+3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`). Validate a queue without registering it with `taskqueue add --dry-run`.
 4. **`attempt`**: A single runtime execution of a job with isolated logs, events, and failure analysis records.
+
+### Supervisor status digest
+
+`hancho-cli status --brief --json` gives a supervising LLM one compact block instead of four separate list calls:
+
+```text
+{
+  "counts": {"tasks_open": 1, "jobs_running": 1, "jobs_failed": 1, "triage_pending": 1},
+  "tasks": [{"id": "task_...", "state": "running", "title": "...", "jobs": {"total": 3, "running": 1, "failed": 1, "blocked": 0}}],
+  "jobs": {"running": [...], "blocked": [...], "failed": [...], "waiting": [...]},
+  "trees": [{"id": "bt-...", "state": "waitingForLlm", "current_node": "ask-user", "summary": "..."}],
+  "triage": {"counts": {"pendingTask": 1}, "cards": [...]},
+  "last_failure": {"job": "...", "failure_class": "exit_nonzero", "summary": "...", "suggested_action": "retry"}
+}
+```
+
+- `--limit <n>` caps each list (default 20, or 5 with `--brief`). `--brief` keeps ids, states and one-line summaries; the full form also carries timestamps, detail and estimates. `truncated` reports how many items were left out.
+- `--fields counts,jobs.running,last_failure` keeps only the JSON fields you need (dot paths work; `ok`, `error` and `hint` are always kept).
+- `status` is its own command; `list` remains the process list.
+- Long polls report what changed. `taskqueue wait` adds `timedOut`, `rev` and `changes` (changed jobs and removed ids since the wait started). `bt wait` adds `eventSeq` and `changes` (recent tree events); pass `--since-event-seq <n>` to continue from the previous reply.
 
 ### Direction & Task Card Workflow
 
@@ -133,7 +153,14 @@ New-Item -ItemType Junction -Path "$env:USERPROFILE\.config\opencode\skills\hanc
 # Claude Code: project scope
 New-Item -ItemType Directory -Force .claude\skills | Out-Null
 New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path skills\hancho)
+
+# FreeHand: project scope (.agents\skills is one of the folders FreeHand reads)
+Remove-Item -Recurse -Force .agents\skills\hancho -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force .agents\skills | Out-Null
+New-Item -ItemType Junction -Path .agents\skills\hancho -Target (Resolve-Path skills\hancho)
 ```
+
+FreeHand reads skills from `~/.freehand/skills` and, in a trusted repository, `.agents/skills` and `.freehand/skills`. This repository ships a small pointer at `.agents/skills/hancho/SKILL.md`; the junction above replaces it when you want a single source of truth.
 
 A plain copy of the `hancho` folder works too; a junction keeps one source of truth. On opencode, adding `"skills": ["./skills"]` to `opencode.json` is an alternative to linking.
 
@@ -177,6 +204,22 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 The application icons are modeled on the character "Telephone Cat" (電話猫, Denwa Neko) by Kumamine. The face portion uses Kumamine's character "Telephone Cat".
 
 ## Release Notes
+
+### v0.11.0 (unreleased)
+- **Preflight validation for the task queue**: `hancho-cli taskqueue add --file jobs.json --dry-run --json` (MCP `taskqueue_add` with `dryRun: true`) validates the jobs and returns the normalized plan, errors (`code` / `job` / `detail` / `fix`), warnings (`missing-success-check`, `summary-not-english`) and `estimateSec` without registering jobs, creating a direction, assigning ids or writing events. The command exits 1 when the plan is not valid. `taskqueue add` still rejects a chained command at registration.
+- **Behavior-tree leaves are checked before start**: `bt validate`, `bt register`, `bt start` and `routine save` now apply the same one-command ChainGuard to `exec` (alias `job`) leaf commands and report the node id, so a chained leaf is rejected before a job is launched. The PowerShell verify idiom `if (...) { exit 1 }; Write-Output ...` remains allowed because the trailing statements only write output.
+- **Regression coverage**: new `tests/regression` scenarios `taskqueue.add-dry-run` and `bt.chain-guard` run the dry run and leaf validation through core IPC, `hancho-cli` and both MCP configurations.
+
+### v0.10.15 (unreleased)
+- **Supervisor status digest**: new `hancho-cli status [--brief] [--json]` returns one compact block with open tasks, running/blocked/failed jobs, active behavior trees (including the current node), pending triage cards and the latest failure class. `--limit <n>` caps each list; `--brief` keeps ids, states and one-line summaries for injecting into an LLM each turn. `status` is now its own command; `list` remains the process list.
+- **Narrow JSON without losing the payload**: `--brief` shrinks known list responses (`taskqueue list` / `wait` / `changes`, `task list`, `bt list`, `direction list`, `triage list`, `list`) to the useful fields, and `--fields <a,b,...>` keeps only the requested top-level fields (dot paths such as `counts,jobs.running,last_failure` work). `ok` is always kept so callers can still check success.
+- **Waits report what changed**: `taskqueue wait` now also returns `timedOut`, `rev` and `changes` (changed jobs plus removed ids since the wait started). `bt wait` returns `eventSeq` and `changes` (recent tree events); pass `--since-event-seq <n>` to continue from the previous `eventSeq`.
+- **Regression coverage**: new `status.basic` scenario runs the digest through the core IPC and `hancho-cli`.
+
+### v0.10.14
+- **Preflight validation for the task queue**: `hancho-cli taskqueue add --file jobs.json --dry-run --json` (MCP `taskqueue_add` with `dryRun: true`) validates the jobs and returns the normalized plan, errors (`code` / `job` / `detail` / `fix`), warnings (`missing-success-check`, `summary-not-english`) and `estimateSec` without registering jobs, creating a direction, assigning ids or writing events. The command exits 1 when the plan is not valid. `taskqueue add` still rejects a chained command at registration.
+- **Behavior-tree leaves are checked before start**: `bt validate`, `bt register`, `bt start` and `routine save` now apply the same one-command ChainGuard to `exec` (alias `job`) leaf commands and report the node id, so a chained leaf is rejected before a job is launched. The PowerShell verify idiom `if (...) { exit 1 }; Write-Output ...` remains allowed because the trailing statements only write output.
+- **Regression coverage**: new `tests/regression` scenarios `taskqueue.add-dry-run` and `bt.chain-guard` run the dry run and leaf validation through core IPC, `hancho-cli` and both MCP configurations.
 
 ### v0.10.13
 - **Strict `Status: DONE` report regex**: fixed the `\b` word-boundary bug in `tools/ww-unity/ww-enqueue.ps1` and CLI/BT examples (`^Status:\s*DONE\b`) so partial reports such as `Status: DONE (partly: ...)` are no longer accepted as `succeeded`. `ww-run.ps1` prompts also explicitly forbid extra text on line 1.

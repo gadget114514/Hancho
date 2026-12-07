@@ -1,0 +1,75 @@
+{
+  "id": "bt.chain-guard",
+  "description": "BT validation applies the one-command rule to exec leaves before start; the verify idiom with trailing Write-Output is allowed.",
+  "covers": {
+    "core": ["bt_validate", "bt_start"],
+    "cli": ["bt validate", "bt start"],
+    "mcp": ["bt_validate", "bt_start"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {
+    "demo": true,
+    "now": "2026-11-21 15:00:00",
+    "files": {
+      "bt-chain.json": {
+        "id": "regress-bt-chain",
+        "summary": "regression chained BT",
+        "triage": false,
+        "root": {
+          "type": "exec",
+          "id": "verify-hello",
+          "summary": "verify hello",
+          "command": "powershell -NoProfile -Command \"if (Test-Path hello.txt) { exit 1 }; Remove-Item x\"",
+          "timeoutSec": 60
+        }
+      },
+      "bt-ok.json": {
+        "id": "regress-bt-verify",
+        "summary": "regression verify idiom",
+        "triage": false,
+        "root": {
+          "type": "exec",
+          "id": "verify-hello",
+          "summary": "verify hello",
+          "command": "powershell -NoProfile -Command \"if (Test-Path hello.txt) { exit 1 }; Write-Output verified\"",
+          "timeoutSec": 60
+        }
+      }
+    }
+  },
+  "vars": {
+    "bt_def": {
+      "id": "regress-bt-chain",
+      "summary": "regression chained BT",
+      "triage": false,
+      "root": {
+        "type": "exec",
+        "id": "verify-hello",
+        "summary": "verify hello",
+        "command": "powershell -NoProfile -Command \"if (Test-Path hello.txt) { exit 1 }; Remove-Item x\"",
+        "timeoutSec": 60
+      }
+    },
+    "bt_file": "{data}/bt-chain.json",
+    "bt_def_ok": {
+      "id": "regress-bt-verify",
+      "summary": "regression verify idiom",
+      "triage": false,
+      "root": {
+        "type": "exec",
+        "id": "verify-hello",
+        "summary": "verify hello",
+        "command": "powershell -NoProfile -Command \"if (Test-Path hello.txt) { exit 1 }; Write-Output verified\"",
+        "timeoutSec": 60
+      }
+    },
+    "bt_file_ok": "{data}/bt-ok.json"
+  },
+  "operations": [
+    {"op": "bt.validate", "expect": "error", "keep": true, "contains": ["ChainGuard", "verify-hello"]},
+    {"op": "bt.validate_ok", "expect": "ok", "keep": true},
+    {"op": "bt.start", "expect": "error", "keep": true, "contains": ["ChainGuard"]}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "startedAt", "finishedAt", "updatedAt", "createdAt", "registeredAt", "compact"]
+}

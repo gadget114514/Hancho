@@ -1,0 +1,37 @@
+{
+  "counts": {
+    "jobs_failed": 1,
+    "tasks_open": 1
+  },
+  "jobs": {
+    "failed": [
+      {
+        "attempts": 1,
+        "failure_class": "exit_nonzero",
+        "id": "digest-fail",
+        "name": "digest-fail",
+        "state": "failed",
+        "summary": "fail on purpose for the status digest",
+        "task_id": "digest-fail",
+        "taskqueue": "regress-status-digest"
+      }
+    ]
+  },
+  "last_failure": {
+    "confidence": "high",
+    "failure_class": "exit_nonzero",
+    "job": "digest-fail",
+    "suggested_action": "retry",
+    "summary": "Exited with code 1 (expected 0).",
+    "task_id": "digest-fail",
+    "taskqueue": "regress-status-digest"
+  },
+  "ok": true,
+  "tasks": [
+    {
+      "id": "task_regress-status-digest",
+      "state": "open",
+      "title": "status digest regression task"
+    }
+  ]
+}
