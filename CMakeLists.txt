@@ -763,6 +763,16 @@ target_link_libraries(bt_debug_view_smoke PRIVATE
     crypt32
 )
 
+# Regression test for Win32 pipe handle inheritance: a concurrent process must not
+# inherit another process's stdout write end.
+add_executable(pipe_handle_inheritance_smoke
+    tests/pipe_handle_inheritance_smoke.cpp
+)
+
+if(MSVC)
+    target_compile_options(pipe_handle_inheritance_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
 # Headless test for the Windows command line wrapper that runs npm .cmd shims via cmd.exe (src/win_command.h).
 add_executable(win_command_smoke
     tests/win_command_smoke.cpp
