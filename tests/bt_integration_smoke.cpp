@@ -331,6 +331,84 @@ int main() {
                   waitDone["tree"]["vars"].value("chosen_env", "") == "prod",
                   "gate.answer and extra vars set by Resume");
         }
+
+        // 6. WaitMany: one call reports every ready tree; seen versions do not return again.
+        {
+            auto escTree = [&](const std::string& id) {
+                return json{
+                    {"id", id},
+                    {"intent", "WaitMany test"},
+                    {"cwd", tempDirUtf8},
+                    {"root", {
+                        {"type", "sequence"},
+                        {"children", json::array({
+                            {{"type", "escalate"}, {"id", "gate"}, {"question", "Go?"},
+                             {"expect", json::array({"go"})}, {"timeoutSec", 300}},
+                            {{"type", "job"}, {"id", "after"}, {"summary", "after gate"},
+                             {"command", "cmd.exe /c echo WM_DONE"}, {"timeoutSec", 30}}
+                        })}
+                    }}
+                };
+            };
+            h.btm->Start(escTree("bt-wm-a").dump());
+            h.btm->Start(escTree("bt-wm-b").dump());
+            const std::vector<std::string> ids = {"bt-wm-a", "bt-wm-b", "bt-wm-missing"};
+
+            // Both trees escalate; one call must list both (polling until both have reached it).
+            json r1;
+            for (int i = 0; i < 50; ++i) {
+                r1 = json::parse(h.btm->WaitMany(ids, "", {}, 5000), nullptr, false);
+                if (r1.value("ready", json::array()).size() == 2) break;
+                Sleep(100);
+            }
+            Check(r1.value("ok", false) && r1["ready"].size() == 2,
+                  "WaitMany lists both escalated trees in ready");
+            Check(r1["ready"].size() == 2 && r1["ready"][0].contains("escalation") &&
+                  r1["ready"][0].value("reason", "") == "waitingForLlm",
+                  "WaitMany ready entries carry reason and escalation packet");
+            Check(r1["missing"].size() == 1 && r1["missing"][0] == "bt-wm-missing",
+                  "WaitMany reports unknown ids in missing");
+
+            std::map<std::string, uint64_t> since;
+            for (const auto& e : r1["ready"]) since[e.value("id", "")] = e.value("version", 0ull);
+
+            // Nothing changed: times out with a small reply.
+            json r2 = json::parse(h.btm->WaitMany(ids, "", since, 200), nullptr, false);
+            Check(r2.value("timedOut", false) && r2["ready"].empty() && r2["others"].size() == 2,
+                  "WaitMany times out when every tree is at a seen version");
+
+            // Resume a; it finishes and is reported once.
+            h.btm->Resume("bt-wm-a", "gate", "go", "test", "");
+            bool aDone = false;
+            bool bReturned = false;
+            for (int i = 0; i < 50 && !aDone; ++i) {
+                json r3 = json::parse(h.btm->WaitMany(ids, "", since, 15000), nullptr, false);
+                for (const auto& e : r3.value("ready", json::array())) {
+                    const std::string rid = e.value("id", "");
+                    if (rid == "bt-wm-b") bReturned = true;
+                    if (rid != "bt-wm-a") continue;
+                    since["bt-wm-a"] = e.value("version", 0ull);
+                    if (e.value("state", "") == "succeeded") aDone = true;
+                }
+            }
+            Check(aDone, "WaitMany returns the resumed tree once it succeeds");
+            Check(!bReturned, "WaitMany does not return the still-waiting tree at a seen version");
+
+            json r4 = json::parse(h.btm->WaitMany(ids, "", since, 200), nullptr, false);
+            Check(r4.value("timedOut", false) && r4["ready"].empty(),
+                  "WaitMany does not return a finished tree whose version was seen");
+
+            // ids omitted: only trees not yet finished (b) are waited on, a is not reported.
+            json r5 = json::parse(h.btm->WaitMany({}, "", since, 200), nullptr, false);
+            bool hasA = false, hasB = false;
+            for (const auto& k : {"ready", "others"}) {
+                for (const auto& e : r5.value(k, json::array())) {
+                    if (e.value("id", "") == "bt-wm-a") hasA = true;
+                    if (e.value("id", "") == "bt-wm-b") hasB = true;
+                }
+            }
+            Check(hasB && !hasA, "WaitMany without ids waits on live trees only");
+        }
     }
 
     // 091-1: a timed-out dummy job with no events yields startup_hang and its diagnostic is

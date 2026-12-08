@@ -8,6 +8,14 @@ hancho-cli.exe bt get --id <btid> --compact
 hancho-cli.exe bt retry --id <btid> --from <node>
 ```
 
+Several trees at once: one wait instead of one per tree.
+
+```powershell
+hancho-cli.exe bt wait --all --timeout-ms 600000                       # exits on the first change; ready[] lists every tree that finished or escalated
+hancho-cli.exe bt wait --all --since-map '{"bt-a":5,"bt-b":7}'        # versions from ready/others: seen trees do not return again
+hancho-cli.exe bt wait --all --follow                                    # one JSON line per change until every tree finished (for a monitor)
+```
+
 Example: test → on failure, fix → rebuild → re-test:
 
 ```json

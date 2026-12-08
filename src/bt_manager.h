@@ -103,6 +103,13 @@ public:
     std::string StatusDigest(bool brief, int maxItems);
     std::string Wait(const std::string& id, uint64_t sinceVersion, int timeoutMs, bool compact = false,
                      int64_t sinceEventSeq = -1);
+    // Wait on several trees at once (see doc/20261208-bt-wait-many-plan.md). ids empty:
+    // every tree that is not finished when the call starts (narrowed by taskqueue if set).
+    // Returns when any tree is finished or waiting at a version other than since[id];
+    // a finished tree whose version equals since[id] has been seen and does not return.
+    std::string WaitMany(const std::vector<std::string>& ids, const std::string& taskqueue,
+                         const std::map<std::string, uint64_t>& since, int timeoutMs,
+                         bool compact = true);
     std::string Resume(const std::string& id,
                        const std::string& node,
                        const std::string& answer,

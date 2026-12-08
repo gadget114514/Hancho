@@ -2340,7 +2340,9 @@ void PrintCliUsage() {
 "                                     Keep only the JSON fields you need (dot paths allowed).\n"
 "  hancho-cli taskqueue wait <name>   Returns timedOut, rev and changes since the wait started.\n"
 "  hancho-cli bt wait --id <id>       Returns eventSeq and changes (recent tree events);\n"
-"                                     --since-event-seq <n> continues from a previous reply.\n\n"
+"                                     --since-event-seq <n> continues from a previous reply.\n"
+"  hancho-cli bt wait --all [--follow]  Wait on every running tree at once; returns ready\n"
+"                                     (finished or escalated trees) and others (id/state/version).\n\n"
 "MORE HELP:\n"
 "  hancho-cli help <command> [sub]   Show command-specific options\n"
 "  hancho-cli --help all / help topics   Show full guide, concepts, and MCP reference\n";
@@ -2956,6 +2958,11 @@ BEHAVIOR TREES (for LLM agents; next step depends on results):
   bt register --file <bt.json> --task <id>            Register a standalone BT as a planned direction (no jobs)
   bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]
       Long-poll until the tree finishes or waits for your decision (escalate).
+  bt wait --all | --ids <a,b> | --taskqueue <q> [--since-map <json>] [--timeout-ms <ms>] [--follow]
+      Wait on several trees at once; returns ready (finished or waiting trees) and
+      others (id/state/version). Pass {"<id>": <version>} from both as --since-map.
+      --follow: keep waiting and print one JSON line per change until every tree has
+      finished (for a line monitor); without it the command exits on the first change.
   bt resume --id <id> --node <node> --answer <a> --rationale <why> [--vars <json>]
   bt get --id <id> [--compact]  |  bt list
       bt get also reports pendingEstimateSec (unstarted work on the current
@@ -3113,7 +3120,7 @@ SETUP FOR LLM AGENTS:
 "                  taskqueue_pause_job, taskqueue_resume_job, taskqueue_wait,\n"
 "                  taskqueue_purge, taskqueue_link, taskqueue_unlink, taskqueue_graph\n"
 "      Behavior tree: bt_validate, bt_start, bt_register, bt_get, bt_list, bt_wait,\n"
-"                  bt_resume, bt_retry, bt_update, bt_append, bt_insert, bt_replace, bt_prune, bt_cancel, bt_pause\n"
+"                  bt_wait_many, bt_resume, bt_retry, bt_update, bt_append, bt_insert, bt_replace, bt_prune, bt_cancel, bt_pause\n"
 "      Power:      power_suspend, power_shutdown, power_cancel, power_status\n"
 "      Chat:       chat_status, chat_hosts (alias: chat_peers), chat_refresh,\n"
 "                  chat_send, chat_get, chat_inbox, chat_wait, chat_read,\n"
@@ -3495,6 +3502,7 @@ void PrintCliUsageJson() {
         {"name": "start", "usage": "hancho-cli bt start --file <bt.json> | --bt <json> [--paused true|false] [--task <id>]", "description": "Register and start a tree. --paused true registers it paused without creating any jobs. --task attaches the tree and its jobs to an open task."},
         {"name": "register", "usage": "hancho-cli bt register --file <bt.json> | --bt <json> --task <id>", "description": "Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction."},
         {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitingForLlm, with the decision packet). The reply also carries eventSeq and changes (recent tree events); pass eventSeq back as sinceEventSeq to continue."},
+        {"name": "wait --all", "usage": "hancho-cli bt wait --all | --ids <a,b> | --taskqueue <q> [--since-map <json>] [--timeout-ms <ms>] [--follow]", "description": "Wait on several trees at once (MCP/IPC: bt_wait_many). Returns ready (every tree that finished or waits for a decision) and others (id/state/version). Build the next --since-map {\"<id>\": <version>} from both; a finished tree already in it does not return again. --follow keeps waiting and prints one JSON line per change until every tree has finished."},
         {"name": "resume", "usage": "hancho-cli bt resume --id <id> --node <node> --answer <answer> --rationale <text> [--vars <json>]", "description": "Answer an escalate node; rationale is required."},
         {"name": "get", "usage": "hancho-cli bt get --id <id> [--compact]", "description": "Node states, runs, variables and jobs; --compact prints one line per node."},
         {"name": "tasks", "usage": "hancho-cli bt tasks --id <id> [--json]", "description": "List every task-queue job of the tree across its parallel branch queues."},
@@ -3799,7 +3807,7 @@ void PrintCliUsageJson() {
           }
         }
       },
-      "tools": ["dashboard_snapshot", "start_process", "run_agent", "run_worker", "wait_agent", "wait_worker", "get_agent_stream", "get_worker_stream", "get_agent_state", "get_worker_state", "update_agent_info", "update_worker_info", "list_processes", "get_process_output", "send_process_input", "kill_process", "wait_process", "taskqueue_add", "quickfix", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "task_create", "task_update", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_create", "direction_show", "direction_list", "direction_update", "direction_delete", "direction_close", "direction_reopen", "direction_purge", "direction_add", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "term", "bt_validate", "bt_start", "bt_register", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "bt_get", "bt_list", "bt_wait", "bt_resume", "bt_retry", "bt_update", "bt_append", "bt_insert", "bt_replace", "bt_prune", "bt_cancel", "bt_pause", "memory_search", "memory_get", "memory_stats", "memory_brief", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "translate_get", "translate_status", "translate_clear", "triage_list", "triage_get", "triage_decide", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_hosts", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "llm_list", "llm_add", "llm_remove", "llm_set_enabled", "llm_approve", "permit_list", "permit_request", "permit_approve", "permit_revoke", "agent_probe", "worker_probe", "agent_health", "worker_health"]
+      "tools": ["dashboard_snapshot", "start_process", "run_agent", "run_worker", "wait_agent", "wait_worker", "get_agent_stream", "get_worker_stream", "get_agent_state", "get_worker_state", "update_agent_info", "update_worker_info", "list_processes", "get_process_output", "send_process_input", "kill_process", "wait_process", "taskqueue_add", "quickfix", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "task_create", "task_update", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_create", "direction_show", "direction_list", "direction_update", "direction_delete", "direction_close", "direction_reopen", "direction_purge", "direction_add", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "term", "bt_validate", "bt_start", "bt_register", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "bt_get", "bt_list", "bt_wait", "bt_wait_many", "bt_resume", "bt_retry", "bt_update", "bt_append", "bt_insert", "bt_replace", "bt_prune", "bt_cancel", "bt_pause", "memory_search", "memory_get", "memory_stats", "memory_brief", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "translate_get", "translate_status", "translate_clear", "triage_list", "triage_get", "triage_decide", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_hosts", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "llm_list", "llm_add", "llm_remove", "llm_set_enabled", "llm_approve", "permit_list", "permit_request", "permit_approve", "permit_revoke", "agent_probe", "worker_probe", "agent_health", "worker_health"]
     }
   },
   "leaving": {
@@ -3902,7 +3910,7 @@ void PrintCliUsageJson() {
       "when": "Use instead of taskqueue_add when the next step depends on results: if/else, build -> fix -> rebuild, test -> fix -> retest, file/JSON/log checks, worker LLM steps, or a decision you must make mid-way.",
       "flow": [
         "Optionally bt_validate, then bt_start with {bt: {...}} or {file: \"plan.json\"}.",
-        "Loop on bt_wait {id, sinceVersion, timeoutMs, compact}; it returns on finish or when state is waitingForLlm with a decision packet. Pass compact=true to omit the heavy tree JSON and save tokens. It returns at once on those events, so long timeouts are fine: timeoutMs defaults to 600000 for the MCP tool (a client cancel stops it) and 60000 for hancho-cli bt wait; on timeout it returns only {state, version, nodeRuns, timedOut: true}.",
+        "Loop on bt_wait {id, sinceVersion, timeoutMs, compact}; it returns on finish or when state is waitingForLlm with a decision packet. With several trees, call bt_wait_many {ids?, since: {id: version}} once instead of one bt_wait per tree; it lists every ready tree in ready and the rest in others. Pass compact=true to omit the heavy tree JSON and save tokens. It returns at once on those events, so long timeouts are fine: timeoutMs defaults to 600000 for the MCP tool (a client cancel stops it) and 60000 for hancho-cli bt wait; on timeout it returns only {state, version, nodeRuns, timedOut: true}.",
         "Answer with bt_resume {id, node, answer, rationale}. The packet contains the intent, question, guidance, allowed answers, path, and the logs/vars/files you listed in include, so you can decide without earlier context.",
         "On failure read bt_get {id, compact: true}; fix the cause (bt_update changes a non-running node's definition) and call bt_retry {id, from}."
       ],
@@ -11426,6 +11434,11 @@ if (subcmd == "start" || subcmd == "run") {
         uint64_t sinceVersion = 0;
         int64_t sinceEventSeq = -1;
         int timeoutMs = 60000;
+        bool waitAll = false;
+        std::string waitIds;
+        std::string waitQueue;
+        std::string sinceMapRaw;
+        bool waitFollow = false;
 
         for (size_t i = 3; i < args.size(); ++i) {
             const std::string& a = args[i];
@@ -11440,6 +11453,11 @@ if (subcmd == "start" || subcmd == "run") {
             else if (a == "--vars" && i + 1 < args.size()) varsRaw = args[++i];
             else if (a == "--from" && i + 1 < args.size()) fromNode = args[++i];
             else if (a == "--task" && i + 1 < args.size()) taskId = args[++i];
+            else if (a == "--all") waitAll = true;
+            else if (a == "--ids" && i + 1 < args.size()) { waitIds = args[++i]; waitAll = true; }
+            else if (a == "--taskqueue" && i + 1 < args.size()) { waitQueue = args[++i]; waitAll = true; }
+            else if (a == "--since-map" && i + 1 < args.size()) sinceMapRaw = args[++i];
+            else if (a == "--follow") { waitFollow = true; waitAll = true; }
             else if (a == "--reset-counters") {
                 resetCounters = true;
                 if (i + 1 < args.size() && (args[i + 1] == "true" || args[i + 1] == "false")) {
@@ -11585,8 +11603,61 @@ if (subcmd == "start" || subcmd == "run") {
         } else if (op == "list") {
             jReq["action"] = "bt_list";
             subcmd = "bt_list";
+        } else if (op == "wait" && waitAll) {
+            jReq["action"] = "bt_wait_many";
+            if (!waitIds.empty()) jReq["ids"] = waitIds;
+            if (!waitQueue.empty()) jReq["taskqueue"] = waitQueue;
+            if (!sinceMapRaw.empty()) {
+                auto sm = nlohmann::json::parse(sinceMapRaw, nullptr, false);
+                if (sm.is_discarded() || !sm.is_object()) return failWith("--since-map must be a JSON object {\"<id>\": <version>}");
+                jReq["since"] = std::move(sm);
+            }
+            jReq["timeoutMs"] = timeoutMs;
+            jReq["compact"] = true;
+            subcmd = "bt_wait_many";
+            if (waitFollow) {
+                // One JSON line per change; keeps waiting until every tree has finished and been
+                // reported (or none is left). Meant for a monitor that reads lines as they come.
+                if (!jReq.contains("since")) jReq["since"] = nlohmann::json::object();
+                while (true) {
+                    std::string resp, err;
+                    if (!SendIpcRequest(jReq.dump(), resp, err, true)) {
+                        std::cout << nlohmann::json{{"ok", false}, {"error", err}}.dump() << std::endl;
+                        return 2;
+                    }
+                    nlohmann::json r = nlohmann::json::parse(resp, nullptr, false);
+                    if (r.is_discarded() || !r.is_object() || !r.value("ok", false)) {
+                        std::cout << (r.is_object() ? r.dump() : std::string("{\"ok\":false,\"error\":\"invalid bt_wait_many response\"}")) << std::endl;
+                        return 1;
+                    }
+                    const auto ready = r.value("ready", nlohmann::json::array());
+                    const auto others = r.value("others", nlohmann::json::array());
+                    for (const auto& k : {ready, others}) {
+                        for (const auto& e : k) {
+                            if (e.contains("id") && e.contains("version")) jReq["since"][e["id"].get<std::string>()] = e["version"];
+                        }
+                    }
+                    if (!ready.empty()) {
+                        r.erase("others");
+                        std::cout << r.dump() << std::endl;
+                    }
+                    bool anyLive = false;
+                    for (const auto& e : others) {
+                        const std::string st = e.value("state", std::string());
+                        if (st != "succeeded" && st != "failed" && st != "cancelled") anyLive = true;
+                    }
+                    for (const auto& e : ready) {
+                        const std::string st = e.value("state", std::string());
+                        if (st != "succeeded" && st != "failed" && st != "cancelled") anyLive = true;
+                    }
+                    if (!anyLive) {
+                        std::cout << nlohmann::json{{"ok", true}, {"done", true}, {"hint", "No behavior tree left to wait on."}}.dump() << std::endl;
+                        return 0;
+                    }
+                }
+            }
         } else if (op == "wait") {
-            if (id.empty()) return failWith("wait requires --id <id>");
+            if (id.empty()) return failWith("wait requires --id <id> (or --all / --ids / --taskqueue to wait on several trees)");
             jReq["action"] = "bt_wait";
             jReq["id"] = id;
             jReq["sinceVersion"] = sinceVersion;

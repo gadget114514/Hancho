@@ -8,6 +8,14 @@ hancho-cli.exe bt get --id <btid> --compact
 hancho-cli.exe bt retry --id <btid> --from <node>
 ```
 
+複数のツリーを動かすときは、ツリーごとではなく 1 本の待機で見張る。
+
+```powershell
+hancho-cli.exe bt wait --all --timeout-ms 600000                       # 最初の変化で終了。終わったツリーと escalate したツリーをすべて ready[] に返す
+hancho-cli.exe bt wait --all --since-map '{"bt-a":5,"bt-b":7}'        # ready/others の version を渡すと、見たツリーではもう返らない
+hancho-cli.exe bt wait --all --follow                                    # すべてのツリーが終わるまで、変化のたびに JSON を 1 行出す（見張り役向け）
+```
+
 test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 
 ```json

@@ -1367,6 +1367,17 @@ int RunMcpServer() {
                 << "},\"required\":[\"id\"]}"
                 << "},"
                 << "{"
+                << "\"name\":\"bt_wait_many\","
+                << "\"description\":\"Wait (long poll) on several behavior trees at once. Returns when any of them finishes or reaches waitingForLlm/waitingForUser/paused at a version other than since[id]; every tree that is ready is listed in ready, the rest in others (id/state/version). Omit ids to wait on every tree not yet finished. Build the next since from ready and others; a finished tree whose version is in since does not return again.\","
+                << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+                << "\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Behavior tree ids (default: every tree not yet finished)\"},"
+                << "\"taskqueue\":{\"type\":\"string\",\"description\":\"Only trees in this taskqueue\"},"
+                << "\"since\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\"},\"description\":\"Version last seen per tree id\"},"
+                << "\"timeoutMs\":{\"type\":\"integer\",\"description\":\"Max wait in milliseconds (default 600000 = 10 min; negative = no limit)\"},"
+                << "\"compact\":{\"type\":\"boolean\",\"description\":\"Omit the tree JSON of ready trees (default true)\"}"
+                << "}}"
+                << "},"
+                << "{"
                 << "\"name\":\"bt_resume\","
                 << "\"description\":\"Answer an active escalate node (stored in ${<node>.answer}) and resume the tree branch. Requires answer and rationale.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
@@ -2921,7 +2932,7 @@ int RunMcpServer() {
                         argsObj["bt"] = fss.str();
                     }
                 }
-                if (toolName == "bt_wait") {
+                if (toolName == "bt_wait" || toolName == "bt_wait_many") {
                     // Long waits run off the read loop so that notifications/cancelled
                     // (and other calls) are still read while this one is waiting.
                     waits.Start(rpcId, toolName, argsObj);

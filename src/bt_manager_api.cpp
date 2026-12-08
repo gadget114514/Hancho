@@ -857,6 +857,111 @@ std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int ti
     return out.dump();
 }
 
+std::string BtManager::WaitMany(const std::vector<std::string>& idsIn, const std::string& taskqueue,
+                                const std::map<std::string, uint64_t>& since, int timeoutMs,
+                                bool compact) {
+    auto isTerminalState = [](const std::string& st) {
+        return st == "succeeded" || st == "failed" || st == "cancelled";
+    };
+    auto isWaitingState = [](const std::string& st) {
+        return st == "waitingForLlm" || st == "waitingForUser" || st == "paused";
+    };
+    auto sinceOf = [&since](const std::string& id) -> std::pair<bool, uint64_t> {
+        auto it = since.find(id);
+        if (it == since.end()) return {false, 0};
+        return {true, it->second};
+    };
+    auto isReady = [&](const BehaviorTree& tree) {
+        const std::string st = tree.State();
+        const auto [seen, ver] = sinceOf(tree.Id());
+        if (isTerminalState(st)) return !seen || ver != tree.Version();
+        if (isWaitingState(st)) return tree.Version() != ver;
+        return false;
+    };
+
+    const uint64_t startTick = GetNowTickMs();
+    std::unique_lock<std::mutex> lock(mutex_);
+
+    // Fix the set of trees before waiting; trees started later are left to the next call.
+    std::vector<std::string> ids;
+    if (idsIn.empty()) {
+        for (const auto& [id, entry] : trees_) {
+            if (!entry || !entry->tree) continue;
+            const BehaviorTree& t = *entry->tree;
+            if (!taskqueue.empty() && t.TaskQueueName() != taskqueue) continue;
+            // A tree already finished is left out unless the caller saw it before it finished
+            // (it is in since at another version): that finish is news and must be reported.
+            if (isTerminalState(t.State()) && !(sinceOf(id).first && isReady(t))) continue;
+            ids.push_back(id);
+        }
+    } else {
+        for (const auto& id : idsIn) {
+            if (id.empty()) continue;
+            if (!taskqueue.empty()) {
+                auto it = trees_.find(id);
+                if (it != trees_.end() && it->second && it->second->tree &&
+                    it->second->tree->TaskQueueName() != taskqueue) continue;
+            }
+            ids.push_back(id);
+        }
+    }
+
+    bool timedOut = false;
+    while (!stopped_.load()) {
+        bool anyReady = false;
+        bool anyAlive = false;
+        for (const auto& id : ids) {
+            auto it = trees_.find(id);
+            if (it == trees_.end() || !it->second || !it->second->tree) continue;
+            anyAlive = true;
+            if (isReady(*it->second->tree)) { anyReady = true; break; }
+        }
+        if (anyReady || !anyAlive) break;
+        if (timeoutMs >= 0) {
+            const int64_t elapsed = static_cast<int64_t>(GetNowTickMs() - startTick);
+            if (elapsed >= timeoutMs) { timedOut = true; break; }
+            waitCv_.wait_for(lock, std::chrono::milliseconds(std::min<int64_t>(100, timeoutMs - elapsed)));
+        } else {
+            waitCv_.wait_for(lock, std::chrono::milliseconds(100));
+        }
+    }
+
+    json ready = json::array();
+    json others = json::array();
+    json missing = json::array();
+    for (const auto& id : ids) {
+        auto it = trees_.find(id);
+        if (it == trees_.end() || !it->second || !it->second->tree) {
+            missing.push_back(id);
+            continue;
+        }
+        const BehaviorTree& tree = *it->second->tree;
+        if (isReady(tree)) {
+            json item = BuildTreeResponseJson(tree, compact ? TreeView::Summary : TreeView::TrimmedVars);
+            item.erase("ok");
+            item["reason"] = tree.State();
+            item["eventSeq"] = tree.LastEventSeq();
+            ready.push_back(std::move(item));
+        } else {
+            json item;
+            item["id"] = tree.Id();
+            item["state"] = tree.State();
+            item["version"] = tree.Version();
+            others.push_back(std::move(item));
+        }
+    }
+
+    json out;
+    out["ok"] = true;
+    out["timedOut"] = timedOut;
+    out["ready"] = std::move(ready);
+    out["others"] = std::move(others);
+    out["missing"] = std::move(missing);
+    if (ids.empty()) out["hint"] = "No behavior trees to wait on.";
+    else if (timedOut) out["hint"] = "Nothing changed; call bt_wait_many again with since built from others.";
+    return out.dump();
+}
+
 std::string BtManager::Resume(const std::string& id,
                               const std::string& node,
                               const std::string& answer,

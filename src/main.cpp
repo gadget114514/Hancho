@@ -193,9 +193,9 @@ MCP SERVER SETUP:
       direction_translate
     UI technical terms (display-only; APIs stay canonical task/direction/card/job):
       term
-    Behavior tree (10):
-      bt_validate, bt_start, bt_get, bt_list, bt_wait, bt_resume, bt_retry,
-      bt_update, bt_cancel, bt_pause
+    Behavior tree (11):
+      bt_validate, bt_start, bt_get, bt_list, bt_wait, bt_wait_many, bt_resume,
+      bt_retry, bt_update, bt_cancel, bt_pause
     Power (4):
       power_suspend, power_shutdown, power_cancel, power_status
     Chat (11):
@@ -238,6 +238,8 @@ MCP SERVER SETUP:
       1. bt_validate (optional), then bt_start {bt: {...}} or {file: "plan.json"}.
       2. Loop on bt_wait {id, sinceVersion, timeoutMs}. It returns when the tree
          finishes or waits for you (state "waitingForLlm" + a decision packet).
+         Running several trees? Use one bt_wait_many {ids?, since: {id: version}}
+         instead of one bt_wait per tree; it lists every ready tree at once.
       3. Answer with bt_resume {id, node, answer, rationale}. The packet holds the
          question, guidance, allowed answers and the logs/files/vars you asked to
          include, so you can decide even after your context was compacted.

@@ -4470,6 +4470,36 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 sinceEventSeq = req["since_event_seq"].get<int64_t>();
             }
             resp = btm_->Wait(id, sinceVer, timeoutMs, compact, sinceEventSeq);
+        } else if (action == "bt_wait_many") {
+            std::vector<std::string> ids;
+            if (req.contains("ids")) {
+                const auto& v = req["ids"];
+                if (v.is_array()) {
+                    for (const auto& x : v) if (x.is_string()) ids.push_back(x.get<std::string>());
+                } else if (v.is_string()) {
+                    std::string cur;
+                    for (char c : v.get<std::string>() + ",") {
+                        if (c == ',') { if (!cur.empty()) ids.push_back(cur); cur.clear(); }
+                        else if (c != ' ') cur += c;
+                    }
+                }
+            }
+            std::map<std::string, uint64_t> since;
+            if (req.contains("since") && req["since"].is_object()) {
+                for (auto it = req["since"].begin(); it != req["since"].end(); ++it) {
+                    if (it.value().is_number_unsigned() || it.value().is_number_integer()) {
+                        since[it.key()] = it.value().get<uint64_t>();
+                    }
+                }
+            }
+            int timeoutMs = 60000;
+            if (req.contains("timeoutMs") && req["timeoutMs"].is_number_integer()) {
+                timeoutMs = req["timeoutMs"].get<int>();
+            } else if (req.contains("timeout_ms") && req["timeout_ms"].is_number_integer()) {
+                timeoutMs = req["timeout_ms"].get<int>();
+            }
+            resp = btm_->WaitMany(ids, req.value("taskqueue", std::string()), since, timeoutMs,
+                                  req.value("compact", true));
         } else if (action == "bt_resume") {
             std::string id = req.value("id", std::string());
             std::string node = req.value("node", std::string());
