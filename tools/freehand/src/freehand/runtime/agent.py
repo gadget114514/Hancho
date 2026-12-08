@@ -212,6 +212,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "compaction": dict(_compaction.DEFAULTS),
     "workdir": "/app",
     "bash_timeout_s": 120,
+    "bash_background_timeout_s": 3600,
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
@@ -249,6 +250,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+        "bash_background_timeout_s": "default seconds before a bash command run with run_in_background is killed",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -316,6 +318,16 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
             "properties": {
                 "command": {"type": "string"},
                 "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": (
+                        "Start the command and return at once with a job id, its pid and its output file, instead of "
+                        "waiting for it. You may keep working or end your turn: when it exits, a [harness] note with "
+                        "its exit code and the end of its output arrives (a new turn starts for it if you are idle). "
+                        "Use it for long waits such as `hancho-cli bt wait ...`; do not poll it with sleep. "
+                        "timeout_s defaults to bash_background_timeout_s here."
+                    ),
+                },
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -387,6 +399,9 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
     t = args.get("timeout_s") if name == "bash" else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
         return "bash: timeout_s must be a number of seconds; nothing was run"
+    bg = args.get("run_in_background") if name == "bash" else None
+    if bg is not None and not isinstance(bg, bool) and str(bg).lower() not in ("true", "false"):
+        return "bash: run_in_background must be true or false; nothing was run"
     return None
 
 
@@ -751,6 +766,12 @@ class Agent:
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
         self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
+        self._bg: dict[str, dict[str, Any]] = {}       # background bash jobs still running, by job id
+        self._bg_done: list[str] = []                  # notices of background jobs that exited, not yet delivered
+        self._bg_lock = threading.Lock()
+        self._bg_changed = threading.Event()           # set whenever a background job exits
+        self._bg_seq = 0
+        self.on_background_done: Callable[[], Any] | None = None   # an interface: start a turn for the notice if idle
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -1512,8 +1533,10 @@ class Agent:
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
         cmd = str(args.get("command") or "")
-        raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
+        background = args.get("run_in_background") is True or str(args.get("run_in_background")).lower() == "true"
+        default_timeout = (self.cfg.get("bash_background_timeout_s") or 3600) if background else (
             self.cfg.get("bash_timeout_s") or 120)
+        raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else default_timeout
         try:
             timeout = int(float(raw_timeout))
         except (TypeError, ValueError):
@@ -1534,6 +1557,8 @@ class Agent:
             argv = _wincompat.shell_argv(cmd)
         except RuntimeError as exc:
             return str(exc)
+        if background:
+            return self._start_background(cmd, argv, cwd, env, outfile, timeout)
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
@@ -1566,6 +1591,14 @@ class Agent:
                 self.post_bash_hook(cmd, rc, dur)
             except Exception:  # noqa: BLE001
                 pass
+        text = self._read_output(outfile, cmd)
+        self.meta["bash_calls"] += 1
+        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
+        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
+        tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
+        return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+
+    def _read_output(self, outfile: Path, cmd: str) -> str:
         size = outfile.stat().st_size
         with open(outfile, "rb") as f:
             if size <= 4_000_000:
@@ -1575,12 +1608,106 @@ class Agent:
                 f.seek(size - 2_000_000)
                 raw += f.read()
         text = decode_shell_output(raw, cmd)
-        text = self.redact(text)               # the model and the journal never see a common secret format
+        return self.redact(text)               # the model and the journal never see a common secret format
+
+    # ---- background bash -------------------------------------------------------------------------------------------- #
+    def _start_background(self, cmd: str, argv: list[str], cwd: str, env: dict[str, str], outfile: Path,
+                          timeout: int) -> str:
+        """Run *cmd* without waiting. A watcher thread waits for it and queues a notice for the model."""
+        with self._bg_lock:
+            self._bg_seq += 1
+            job_id = f"bg{self._bg_seq}"
+        outfile = outfile.with_name(f"{outfile.stem}_{job_id}{outfile.suffix}")
+        f = open(outfile, "wb")
+        f.write(f"$ {cmd}\n".encode())
+        f.flush()
+        try:
+            p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
+                                 **_wincompat.popen_new_group_kwargs())
+        except Exception:
+            f.close()
+            raise
+        job = {"id": job_id, "cmd": cmd, "proc": p, "out": outfile, "t0": now(), "timeout": timeout}
+        with self._bg_lock:
+            self._bg[job_id] = job
         self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
-        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
-        tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
-        return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+        self.journal("background_start", job=job_id, pid=p.pid, output=str(outfile), command=cmd[:2000])
+        threading.Thread(target=self._watch_background, args=(job, f), name=f"freehand-{job_id}", daemon=True).start()
+        return (f"[started in the background as {job_id}, pid {p.pid}; output: {outfile}]\n"
+                f"A [harness] note will tell you when it exits. Kill it early with: "
+                + (f"taskkill /T /F /PID {p.pid}" if os.name == "nt" else f"kill -- -{p.pid}"))
+
+    def _watch_background(self, job: dict[str, Any], f: Any) -> None:
+        p, killed = job["proc"], False
+        try:
+            try:
+                rc = p.wait(timeout=job["timeout"])
+            except subprocess.TimeoutExpired:
+                killed = True
+                _wincompat.kill_process_tree(p, force=True)
+                rc = p.wait()
+        finally:
+            f.close()
+        dur = now() - job["t0"]
+        try:
+            text = self._read_output(job["out"], job["cmd"])
+        except Exception as exc:  # noqa: BLE001
+            text = f"(output could not be read: {exc})"
+        if self.post_bash_hook:
+            try:
+                self.post_bash_hook(job["cmd"], rc, dur)
+            except Exception:  # noqa: BLE001
+                pass
+        limit = min(int(self.cfg.get("tool_output_max_chars") or 40000), 8000)
+        shown = truncate_middle(text, limit, str(job["out"]))
+        status = f"killed after {job['timeout']}s timeout" if killed else f"exit {rc}, {dur:.1f}s"
+        notice = (f"[harness] background job {job['id']} finished ({status}); full output: {job['out']}\n"
+                  + (shown.rstrip("\n") + "\n" if shown.strip() else ""))
+        with self._bg_lock:
+            self._bg.pop(job["id"], None)
+            self._bg_done.append(notice)
+        self._bg_changed.set()
+        # Not journaled here: a journal growing between turns reads as another process's turn (see control.watch).
+        self.observe("background_end", job=job["id"], exit_code=rc, killed=killed)
+        if self.on_background_done:
+            try:
+                self.on_background_done()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def background_running(self) -> list[str]:
+        with self._bg_lock:
+            return list(self._bg)
+
+    def has_background_notices(self) -> bool:
+        with self._bg_lock:
+            return bool(self._bg_done)
+
+    def take_background_notices(self) -> list[str]:
+        with self._bg_lock:
+            taken, self._bg_done = self._bg_done, []
+            self._bg_changed.clear()
+            return taken
+
+    def collect_background(self) -> None:
+        """Queue the notices of background jobs that exited as harness notes for the next model call."""
+        notices = self.take_background_notices()
+        for notice in notices:
+            self.journal("background_end", notice=notice[:2000])
+        self.notes.extend(notices)
+
+    def kill_background(self) -> None:
+        """Kill every background job (the session is closing)."""
+        with self._bg_lock:
+            jobs = list(self._bg.values())
+        for job in jobs:
+            _wincompat.kill_process_tree(job["proc"], force=True)
+
+    def wait_background(self) -> None:
+        """Headless: block until a background job exits (or the run is cancelled)."""
+        while not self.has_background_notices() and self.background_running():
+            self._bg_changed.wait(0.5)
+            self._check_cancel()
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
@@ -1661,6 +1788,7 @@ class Agent:
             self._check_cancel()
             self.sync()
             self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+            self.collect_background()
             self.flush_notes()
             self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
             self.journal("user", text=text, images=len(images or []))
@@ -1702,6 +1830,7 @@ class Agent:
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             self._check_cancel()
             self.load_transcript_if_edited()
+            self.collect_background()
             self.flush_notes()
             for text, images in self.take_pending():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
@@ -1856,6 +1985,12 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
+                if not interactive and (self.has_background_notices() or self.background_running()):
+                    # Headless: nobody would start the next turn, so wait here for a background job to exit and
+                    # go on with its notice. Interactive interfaces start a turn from on_background_done instead.
+                    self.log(f"waiting for background job(s): {', '.join(self.background_running()) or 'done'}")
+                    self.wait_background()
+                    continue
                 return ("replied" if interactive else "done"), reply
 
 

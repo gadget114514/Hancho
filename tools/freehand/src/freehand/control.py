@@ -196,6 +196,7 @@ class Controller:
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
+        self.agent.on_background_done = self.wake_for_background
         hooks.attach(self.agent, session_dir, cwd)
         resumed = bool(self.agent.start())
         self.fresh = not resumed or not self.agent.items
@@ -626,6 +627,22 @@ class Controller:
                 if stopped is not None:
                     self.emit({**stopped, "state": state})
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
+            if self.agent.has_background_notices():
+                # A job exited just as the turn ended, after the loop's last look: start a turn for it.
+                threading.Thread(target=self.wake_for_background, name="freehand-bg-wake", daemon=True).start()
+
+    BACKGROUND_WAKE = "[harness] a background command finished; its result is in the note above. Continue the work."
+
+    def wake_for_background(self) -> None:
+        """A background bash job exited. A running turn picks its notice up at its next model call; when idle,
+        start a turn so the model hears of it, as when Claude Code is woken by a background command."""
+        with self.lock:
+            if self.busy or self.closed or self.stopping or not self.agent.has_background_notices():
+                return
+        try:
+            self.send(self.BACKGROUND_WAKE)
+        except ControlError as exc:
+            self.agent.log(f"a background command finished, but no turn could start: {exc}")
 
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
