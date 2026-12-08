@@ -23,6 +23,11 @@ link_libraries(zlibstatic)
 
 add_definitions(-DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DECODE_ENABLE_SIXEL)
 
+if(MSVC)
+    # Recursive JSON + BT parsing up to depth 32 can exceed the default 1 MB stack in Debug (/Od).
+    add_link_options(/STACK:4194304)
+endif()
+
 # Version macros for C++ (PC_VERSION) and the VERSIONINFO resource (src/version_info.rc2).
 set(PC_VERSION_DEFINITIONS
     PC_VERSION="${PROJECT_VERSION}"
