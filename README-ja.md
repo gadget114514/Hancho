@@ -194,6 +194,12 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 
 ## リリースノート
 
+### v0.10.16（未リリース）
+- **パイプハンドル継承リーク修正と終了時出力ドレイン (`src/process_manager.cpp`)**: `StartProcess` が `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` で子プロセスに継承させるハンドルを `{hChildStdinRead, hChildStdoutWrite}` に限定し、並行起動した別プロセスが stdout 書き込み端を掴み続ける問題を防ぎました。`~ManagedProcess` では `CancelSynchronousIo` と `readerThread.join()` の後に `hStdoutRead` を閉じ、`MonitorThreadFunc` は Pipe モード終了時に最大 250ms 末尾出力のドレインを待ちます。回帰テスト `pipe_handle_inheritance_smoke` を追加しました。
+- **escalate 既定 supervisor フォールバック・`stop` 失敗扱い・auto-run の `origin` 引き継ぎ (`src/behavior_tree_escalate.cpp`, `src/bt_manager_api.cpp`)**: `escalate` で `fallback` を省略した場合も、`config.json` の `escalate_fallback_after_sec`（既定 60 秒、0 で無効）と `escalate_fallback_list`（既定 `supervisor`）に従い承認済みで健全な LLM が自動回答します（`fallback.list` で `consult` / `supervisor` を選択可、`list` のみ指定時は `defaults.worker` のカタログ登録不要）。`"stop"` 回答は `escalate` ノードおよびツリーを `failed` にし、`catch`/`otherwise` で成功に化けなくなりました。`--after` による auto-run カードは `direction.origin` の `cwd` を引き継ぎ、フォールバック不可時は `escalationUnattended` で即失敗します。
+- **一時停止 (`paused`) 状態集約の修正 (`src/taskqueue.cpp`)**: `ComputeTaskState` / `DirectionStateLocked` / `TaskStateLocked` で、残りの作業がすべて一時停止中なら `state: "paused"`（`paused: true`）を返し、未停止の実行中ジョブと一時停止中ジョブが混在する場合のみ `state: "running", paused: true` を返すようにしました。
+- **ダッシュボード・設定ダイアログのレイアウト修正 (`src/gui_dashboard.cpp`)**: スプリッタドラッグ時の再描画、サブタスクストリームペインの背景塗りつぶし、タスクキャプションボタン位置、設定ダイアログ「バージョン情報」タブの動的レイアウトを修正しました。
+
 ### v0.10.15
 - **ww のタスク終了・カード依存条件を `on: "success"` に修正**: `tools/ww/ww-run.lib.ps1` の `New-HanchoCliJob` と `New-HanchoCliCloseJob` が `on: "done"` ではなく `on: "success"` を使うようにし、失敗・キャンセルされたカードがある場合に後続カードや `ww-close` が起動してタスクを `succeeded` で閉じてしまう不具合を修正しました。
 - **トップレベル JSON キー検索（`FindValPos`）の修正**: `src/taskqueue.cpp` の `FindValPos` がネスト深さと文字列リテラルを考慮するようにし、`depends_on` 内の `"id"` などをジョブ自身の `"id"` と誤認しないようにしました。

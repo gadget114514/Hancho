@@ -3444,7 +3444,7 @@ void PrintCliUsageJson() {
         {"name": "start", "usage": "hancho-cli bt start --file <bt.json> | --bt <json> [--paused true|false] [--task <id>]", "description": "Register and start a tree. --paused true registers it paused without creating any jobs. --task attaches the tree and its jobs to an open task."},
         {"name": "register", "usage": "hancho-cli bt register --file <bt.json> | --bt <json> --task <id>", "description": "Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction."},
         {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitingForLlm, with the decision packet). The reply also carries eventSeq and changes (recent tree events); pass eventSeq back as sinceEventSeq to continue."},
-        {"name": "resume", "usage": "hancho-cli bt resume --id <id> --node <node> --answer <answer> --rationale <text> [--vars <json>]", "description": "Answer an escalate node; rationale is required."},
+        {"name": "resume", "usage": "hancho-cli bt resume --id <id> --node <node> --answer <answer> --rationale <text> [--vars <json>]", "description": "Answer an escalate node; rationale is required. 'stop' fails the tree; 'takeover' is always allowed. Without fallback, an approved healthy supervisor LLM answers after escalate_fallback_after_sec (default 60s)."},
         {"name": "get", "usage": "hancho-cli bt get --id <id> [--compact]", "description": "Node states, runs, variables and jobs; --compact prints one line per node."},
         {"name": "tasks", "usage": "hancho-cli bt tasks --id <id> [--json]", "description": "List every task-queue job of the tree across its parallel branch queues."},
         {"name": "list", "usage": "hancho-cli bt list", "description": "All trees and their states."},
@@ -3856,7 +3856,7 @@ void PrintCliUsageJson() {
         "On failure read bt_get {id, compact: true}; fix the cause (bt_update changes a non-running node's definition) and call bt_retry {id, from}."
       ],
       "nodes": {
-        "leaves": "exec {command, summary, timeoutSec, success, capture, blame; alias: job}, agent {prompt, summary, timeoutSec, engine, model, engines, switchEngineOn, switchLimits, onSwitch, outputSchema; alias: worker}, wait {sec}, set {var, value}, escalate {question, guidance, expect, include, timeoutSec, fallback {afterSec, engine, model}}, fail, succeed",
+        "leaves": "exec {command, summary, timeoutSec, success, capture, blame; alias: job}, agent {prompt, summary, timeoutSec, engine, model, engines, switchEngineOn, switchLimits, onSwitch, outputSchema; alias: worker}, wait {sec}, set {var, value}, escalate {question, guidance, expect, include, timeoutSec, responder, fallback {afterSec, engine, model, list}}, fail, succeed",
         "composites": "sequence, fallback (selector), parallel {success: all|any|n}, if {cond, then, else}",
         "decorators": "retry {max}, repeat {max, until}, invert, forceSuccess, forceFailure, timeout {sec}",
         "conditions": "fileExists, fileNewer, outputMatches, exitCode, jsonValue, var, nodeState"
@@ -3868,6 +3868,7 @@ void PrintCliUsageJson() {
       "rules": [
         "Write intent (the goal) and, on escalate, question + guidance for your future self.",
         "Do not use taskqueue_retry/taskqueue_update on BT jobs; use bt_retry/bt_update.",
+        "An escalate answer of 'stop' fails the node and tree; if fallback is omitted, config.json escalate_fallback_after_sec (default 60, 0 disables) uses escalate_fallback_list (default supervisor).",
         "subtree is not supported yet."
       ],
       "example": {"id": "fix-build", "summary": "Build and fix", "intent": "Release build passes", "cwd": "D:/repo",
@@ -10920,7 +10921,7 @@ if (subcmd == "start" || subcmd == "run") {
                 << "  wait      --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]\n"
                 << "                                                     Wait for completion or escalation; returns eventSeq and changes\n"
                 << "  resume    --id <id> --node <node> --answer <ans> --rationale <text> [--vars <json>]\n"
-                << "                                                     Answer an active escalate node\n"
+                << "                                                     Answer an active escalate node ('stop' fails tree; 'takeover' allowed)\n"
                 << "  retry     --id <id> [--from <node>] [--reset-counters]\n"
                 << "                                                     Retry from failed leaf or specified node\n"
                 << "  update    --id <id> [--node <node>] (--file <path> | --bt <json> | --patch <json>)\n"
