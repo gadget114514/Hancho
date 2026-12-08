@@ -1,0 +1,40 @@
+{
+  "content": [
+    {
+      "json": {
+        "directions": [
+          {
+            "after": [],
+            "btId": "",
+            "card": {
+              "number": "1",
+              "template": "card",
+              "title": "regression card"
+            },
+            "kind": "card",
+            "state": "planned",
+            "taskId": "task_regress-card-format-1",
+            "title": "regression card",
+            "waitingFor": []
+          },
+          {
+            "after": [],
+            "btId": "",
+            "card": {
+              "number": "3",
+              "template": "card",
+              "title": "regression card"
+            },
+            "kind": "card",
+            "state": "planned",
+            "taskId": "task_regress-card-format-1",
+            "title": "regression card",
+            "waitingFor": []
+          }
+        ],
+        "ok": true,
+        "version": 2
+      }
+    }
+  ]
+}

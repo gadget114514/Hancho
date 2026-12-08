@@ -11641,7 +11641,7 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
         if (paused) anyPaused = true;
         if (s == "running" || s == "paused" || s == "idle" || (s == "waitingForLlm" || s == "waitingForUser")) {
             anyRunning = true;
-            if (!paused) anyUnpausedActive = true;
+            if (s != "paused") anyUnpausedActive = true;
         } else if (s == "planned" || s == "open") {
             anyPlanned = true;
         }
@@ -12705,17 +12705,29 @@ std::string TaskQueueManager::CardAdd(const std::string& taskId, const std::stri
             return BuildError(outError);
         }
     }
-    // Card format check: send the card back now instead of failing when it runs.
-    if (!ValidateCardTemplateFormat(effTmpl, outError) || !ValidateCardEscalateFallback(paramsObj, outError)) {
-        outError = "card '" + number + "' was sent back: " + outError;
-        return BuildError(outError);
-    }
     const std::vector<std::string> dedupAfter = DedupeAfterList(after);
     const TaskQueueOrigin origin = ParseOriginJson(originJson);
     nlohmann::json originRecord = nlohmann::json::parse(OriginToJson(origin), nullptr, false);
     if (!originRecord.is_object()) originRecord = nlohmann::json::object();
 
     std::lock_guard<std::mutex> lock(mutex_);
+    nlohmann::json effectiveParams = paramsObj;
+    nlohmann::json taskRec;
+    if (TaskGet(taskId, taskRec) && taskRec.contains("cardDefaults") &&
+        taskRec["cardDefaults"].is_object()) {
+        for (auto it = taskRec["cardDefaults"].begin(); it != taskRec["cardDefaults"].end(); ++it) {
+            if (!effectiveParams.contains(it.key())) effectiveParams[it.key()] = it.value();
+        }
+    }
+    // Card format check: send the card back now instead of failing when it runs. The card's own
+    // params win over the task's cardDefaults when computing the effective destination.
+    if (!RequireTaskEscalateFallback(taskId, taskRec, outError) ||
+        !ValidateCardTemplateFormat(effTmpl, outError) ||
+        !ValidateCardEscalateFallback(effectiveParams, outError) ||
+        !ValidateCardEscalateDestination(effTmpl, effectiveParams, outError)) {
+        outError = "card '" + number + "' was sent back: " + outError;
+        return BuildError(outError);
+    }
     nlohmann::json existing;
     if (FindExactCardInTask(directionStore_, taskId, number, existing)) {
         outError = "card '" + number + "' already exists in task '" + taskId + "'";
@@ -12993,12 +13005,6 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
             return BuildError(outError);
         }
     }
-    if ((hasTemplate && !ValidateCardTemplateFormat(tmpl, outError)) ||
-        (hasParams && !ValidateCardEscalateFallback(paramsObj, outError))) {
-        outError = "card '" + number + "' was sent back: " + outError;
-        return BuildError(outError);
-    }
-
     std::lock_guard<std::mutex> lock(mutex_);
     nlohmann::json record;
     if (!FindExactCardInTask(directionStore_, taskId, number, record)) {
@@ -13011,7 +13017,6 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
         outError = "card '" + number + "' can only be edited while planned (current state: " + state + ")";
         return BuildError(outError);
     }
-
     if (hasAfter) {
         const std::vector<std::string> dedupAfter = DedupeAfterList(after);
         for (const auto& dep : dedupAfter) {
@@ -13038,6 +13043,32 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
     }
 
     nlohmann::json card = record["card"];
+    if (hasTemplate || hasParams) {
+        const std::string effTmpl = hasTemplate ? tmpl : card.value("template", std::string());
+        nlohmann::json effectiveParams = nlohmann::json::object();
+        nlohmann::json taskRec;
+        if (TaskGet(taskId, taskRec) && taskRec.contains("cardDefaults") &&
+            taskRec["cardDefaults"].is_object()) {
+            effectiveParams = taskRec["cardDefaults"];
+        }
+        if (card.contains("params") && card["params"].is_object()) {
+            for (auto it = card["params"].begin(); it != card["params"].end(); ++it) {
+                effectiveParams[it.key()] = it.value();
+            }
+        }
+        if (hasParams) {
+            for (auto it = paramsObj.begin(); it != paramsObj.end(); ++it) {
+                effectiveParams[it.key()] = it.value();
+            }
+        }
+        if (!RequireTaskEscalateFallback(taskId, taskRec, outError) ||
+            !ValidateCardTemplateFormat(effTmpl, outError) ||
+            !ValidateCardEscalateFallback(effectiveParams, outError) ||
+            !ValidateCardEscalateDestination(effTmpl, effectiveParams, outError)) {
+            outError = "card '" + number + "' was sent back: " + outError;
+            return BuildError(outError);
+        }
+    }
     if (hasTitle) {
         card["title"] = title;
         record["title"] = title;

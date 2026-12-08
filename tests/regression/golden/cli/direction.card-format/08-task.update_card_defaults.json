@@ -1,0 +1,4 @@
+{
+  "error": "cardDefaults: escalateFallback.afterSec must be a positive integer",
+  "ok": false
+}

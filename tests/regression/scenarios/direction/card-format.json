@@ -21,12 +21,15 @@
     "card_params": "{\"escalateFallback\":{\"afterSec\":300,\"list\":\"consult\"}}",
     "bad_card_params": "{\"escalateFallback\":{\"engine\":\"claude\"}}",
     "card_defaults": "{\"escalateFallback\":{\"afterSec\":0}}",
+    "good_card_defaults": "{\"escalateFallback\":{\"afterSec\":300,\"engine\":\"opencode\",\"model\":\"opencode/hy4-flash-free\"}}",
     "task_result": "succeeded",
     "task_close_reason": "regression test complete"
   },
   "operations": [
     {"op": "task.create", "expect": "ok", "keep": false},
-    {"op": "direction.add", "expect": "ok", "keep": false},
+    {"op": "direction.add", "expect": "error", "contains": ["cardDefaults.escalateFallback"], "keep": false},
+    {"op": "task.update_card_defaults_good", "expect": "ok", "keep": false},
+    {"op": "direction.add_with_defaults", "expect": "ok", "keep": false},
     {"op": "direction.add_template", "expect": "error", "keep": true},
     {"op": "direction.add_params", "expect": "ok", "keep": false},
     {"op": "direction.add_bad_params", "expect": "error", "keep": true},

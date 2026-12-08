@@ -14,11 +14,12 @@
     "card_number": "1",
     "card_title": "regression direction card",
     "card_body": "This is a direction card body for regression testing.",
+    "good_card_defaults": "{\"escalateFallback\":{\"afterSec\":300,\"engine\":\"opencode\",\"model\":\"opencode/hy4-flash-free\"}}",
     "task_result": "succeeded",
     "task_close_reason": "regression test complete"
   },
   "operations": [
-    {"op": "task.create", "expect": "ok", "keep": false},
+    {"op": "task.create_with_defaults", "expect": "ok", "keep": false},
     {"op": "task.list", "expect": "ok", "keep": true},
     {"op": "direction.add", "expect": "ok", "keep": false, "capture": {"card_id": "id"}},
     {"op": "direction.list", "expect": "ok", "keep": true},

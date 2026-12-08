@@ -6,6 +6,7 @@
 #include "../src/llm_config.h"
 #include "../src/memory_search.h"
 #include "../src/card_markdown.h"
+#include "../src/bt_templates.h"
 #include <windows.h>
 #include <ctime>
 #include <cstdio>
@@ -28,6 +29,8 @@ void SetRemoteFilesCheckCallback(RemoteFilesCheckCallback cb);
 }
 
 using namespace pc;
+
+static const std::string kFallbackParams = R"({"escalateFallback":{"afterSec":300}})";
 
 static int g_failures = 0;
 
@@ -4210,23 +4213,23 @@ int main() {
         };
 
         // Create: automatic and explicit ids, and the id and size checks.
-        const nlohmann::json autoT = parse(tm.TaskCreate("first", "intent", "", "", e));
+        const nlohmann::json autoT = parse(tm.TaskCreate("first", "intent", "", "", e, kFallbackParams));
         Check(autoT.value("ok", false) && autoT.value("id", std::string()).rfind("task_", 0) == 0,
               "100-2a: task create picks an automatic task_ id");
         const std::string tA = "task_a" + ts;
         const std::string tB = "task_b" + ts;
         const std::string tC = "task_c" + ts;
-        Check(parse(tm.TaskCreate("A", "", tA, "", e)).value("ok", false), "100-2a: task create with --id");
-        Check(!parse(tm.TaskCreate("A again", "", tA, "", e)).value("ok", true), "100-2a: duplicate task id is rejected");
-        Check(parse(tm.TaskCreate("B", "", tB, "", e)).value("ok", false), "100-2a: second task created");
-        Check(parse(tm.TaskCreate("C", "", tC, "", e)).value("ok", false), "100-2a: third task created");
-        Check(!parse(tm.TaskCreate("bad", "", "nope", "", e)).value("ok", true), "100-2a: task id must start with task_");
-        Check(!parse(tm.TaskCreate("bad", "", "task_a b", "", e)).value("ok", true), "100-2a: task id rejects spaces");
-        Check(!parse(tm.TaskCreate("bad", "", "task_" + std::string(60, 'x'), "", e)).value("ok", true),
+        Check(parse(tm.TaskCreate("A", "", tA, "", e, kFallbackParams)).value("ok", false), "100-2a: task create with --id");
+        Check(!parse(tm.TaskCreate("A again", "", tA, "", e, kFallbackParams)).value("ok", true), "100-2a: duplicate task id is rejected");
+        Check(parse(tm.TaskCreate("B", "", tB, "", e, kFallbackParams)).value("ok", false), "100-2a: second task created");
+        Check(parse(tm.TaskCreate("C", "", tC, "", e, kFallbackParams)).value("ok", false), "100-2a: third task created");
+        Check(!parse(tm.TaskCreate("bad", "", "nope", "", e, kFallbackParams)).value("ok", true), "100-2a: task id must start with task_");
+        Check(!parse(tm.TaskCreate("bad", "", "task_a b", "", e, kFallbackParams)).value("ok", true), "100-2a: task id rejects spaces");
+        Check(!parse(tm.TaskCreate("bad", "", "task_" + std::string(60, 'x'), "", e, kFallbackParams)).value("ok", true),
               "100-2a: task id over 64 characters is rejected");
-        Check(!parse(tm.TaskCreate(std::string(201, 'x'), "", "", "", e)).value("ok", true),
+        Check(!parse(tm.TaskCreate(std::string(201, 'x'), "", "", "", e, kFallbackParams)).value("ok", true),
               "100-2a: title over 200 bytes is rejected");
-        Check(!parse(tm.TaskCreate("big", std::string(16 * 1024 + 1, 'x'), "", "", e)).value("ok", true),
+        Check(!parse(tm.TaskCreate("big", std::string(16 * 1024 + 1, 'x'), "", "", e, kFallbackParams)).value("ok", true),
               "100-2a: intent over 16 KB is rejected");
         Check(tm.TaskState(tA).value("state", std::string()) == "open", "100-2a: a task with no jobs is open");
 
@@ -4234,7 +4237,7 @@ int main() {
         {
             const std::string pj = "TKP_" + ts;
             const std::string pTask = "task_p" + ts;
-            Check(parse(tm.TaskCreate("P", "", pTask, "", e)).value("ok", false), "20261208: paused-state task created");
+            Check(parse(tm.TaskCreate("P", "", pTask, "", e, kFallbackParams)).value("ok", false), "20261208: paused-state task created");
             Check(parse(addTask(jobJson(pj, "ping -n 30 127.0.0.1", ""), pTask)).value("ok", false),
                   "20261208: long job added to task P");
             Check(WaitForState(tm, pj, "running", 8000), "20261208: job in task P is running");
@@ -4247,6 +4250,30 @@ int main() {
             Check(tm.TaskState(pTask).value("state", std::string()) == "running", "20261208: resumed task is running again");
             std::string ce;
             tm.TaskQueueCancel(pj, ce);
+        }
+
+        // 20261208: mixed running + paused jobs in a single direction keep task state running (with paused:true).
+        {
+            const std::string pj1 = "TKPM1_" + ts;
+            const std::string pj2 = "TKPM2_" + ts;
+            const std::string pTask2 = "task_pm" + ts;
+            Check(parse(tm.TaskCreate("PM", "", pTask2, "", e, kFallbackParams)).value("ok", false),
+                  "20261208: mixed-pause task created");
+            const std::string twoJobs =
+                "[{\"id\":\"" + pj1 + "\",\"summary\":\"s1\",\"command\":\"ping -n 30 127.0.0.1\",\"timeout_sec\":30,\"max_attempts\":1},"
+                "{\"id\":\"" + pj2 + "\",\"summary\":\"s2\",\"command\":\"ping -n 30 127.0.0.1\",\"timeout_sec\":30,\"max_attempts\":1}]";
+            Check(parse(tm.TaskQueueAdd(tq + "_mix", twoJobs, 2, "", e, "", pTask2)).value("ok", false),
+                  "20261208: two concurrent jobs added to task PM");
+            Check(WaitForState(tm, pj1, "running", 8000) && WaitForState(tm, pj2, "running", 8000),
+                  "20261208: both jobs in task PM are running");
+            Check(parse(tm.TaskQueuePauseJob(pj1, true, e)).value("ok", false),
+                  "20261208: pause first job while second keeps running");
+            const nlohmann::json mixedState = tm.TaskState(pTask2);
+            Check(mixedState.value("state", std::string()) == "running" && mixedState.value("paused", false),
+                  "20261208: mixed running+paused direction keeps task running with paused:true: " + mixedState.dump());
+            std::string ce;
+            tm.TaskQueueCancel(pj1, ce);
+            tm.TaskQueueCancel(pj2, ce);
         }
 
         // add --task: a failing job, then a redo that succeeds. The lineage decides the task state.
@@ -4375,7 +4402,7 @@ int main() {
         });
         std::string bErr;
         const std::string taskB = "task_bt" + ts2;
-        Check(JsonGetBool(bm.TaskCreate("bt task", "", taskB, "", bErr), "ok", false),
+        Check(JsonGetBool(bm.TaskCreate("bt task", "", taskB, "", bErr, kFallbackParams), "ok", false),
               "100-2b: task for a BT created: " + bErr);
 
         TaskQueueBtRef btRef;
@@ -4451,7 +4478,7 @@ int main() {
         std::string lErr;
         const std::string taskL = "task_log1003_" + ts3;
         const std::string qL = "lq-1003-" + ts3;
-        Check(parse(lm.TaskCreate("100-3 log test", "", taskL, "", lErr)).value("ok", false),
+        Check(parse(lm.TaskCreate("100-3 log test", "", taskL, "", lErr, kFallbackParams)).value("ok", false),
               "100-3: task created");
 
         const std::string jTake = "L1003-TAKE-" + ts3;
@@ -4518,7 +4545,7 @@ int main() {
         std::string dErr;
         const std::string taskNamed = "task_1004_" + ts4;
         const std::string qD = "dq-1004-" + ts4;
-        Check(parse(dm.TaskCreate("100-4 named task", "test list & deps", taskNamed, "", dErr)).value("ok", false),
+        Check(parse(dm.TaskCreate("100-4 named task", "test list & deps", taskNamed, "", dErr, kFallbackParams)).value("ok", false),
               "100-4: named task created");
 
         const std::string jA = "D1004-A-" + ts4;
@@ -4891,7 +4918,7 @@ int main() {
         TaskQueueManager vTm;
         vTm.SetProcessManager(&vPm);
         std::string vErr;
-        const nlohmann::json cRes = parse(vTm.TaskCreate("v test", "intent", "", "", vErr));
+        const nlohmann::json cRes = parse(vTm.TaskCreate("v test", "intent", "", "", vErr, kFallbackParams));
         Check(cRes.value("ok", false), "100-5: TaskCreate for version check");
         const nlohmann::json l1 = parse(vTm.TaskList("", 0, vErr));
         Check(l1.value("ok", false) && l1.contains("version") && l1["version"].is_number_integer(),
@@ -4922,7 +4949,7 @@ int main() {
         });
 
         std::string sErr;
-        const nlohmann::json tc = parse(supTm.TaskCreate("100-7 supersede task", "test supersede", "", "", sErr));
+        const nlohmann::json tc = parse(supTm.TaskCreate("100-7 supersede task", "test supersede", "", "", sErr, kFallbackParams));
         Check(tc.value("ok", false), "100-7: TaskCreate succeeds");
         const std::string tId = tc.value("id", std::string());
 
@@ -5020,7 +5047,7 @@ int main() {
         std::string rErr;
         auto parse = [](const std::string& s) { return nlohmann::json::parse(s, nullptr, false); };
 
-        const nlohmann::json created = parse(rfTm.TaskCreate("100-8 repeat", "test repeatedFailures", "", "{}", rErr));
+        const nlohmann::json created = parse(rfTm.TaskCreate("100-8 repeat", "test repeatedFailures", "", "{}", rErr, kFallbackParams));
         const std::string taskId = created.value("id", std::string());
         Check(!taskId.empty(), "100-8: task created");
         Check(parse(rfTm.TaskShow(taskId, 0, rErr)).value("repeatedFailures", -1) == 0,
@@ -5129,7 +5156,7 @@ int main() {
                   "103-1: direction removedJobs records purged jobs");
 
             // 5) Add with --task sets taskId on direction and writes direction_started to task log.
-            const nlohmann::json tRes = parse(dirTm.TaskCreate("103-1 task", "intent", "", "{}", dErr));
+            const nlohmann::json tRes = parse(dirTm.TaskCreate("103-1 task", "intent", "", "{}", dErr, kFallbackParams));
             const std::string tId = tRes.value("id", std::string());
             const nlohmann::json add2 = parse(dirTm.TaskQueueAdd(
                 "q103-1",
@@ -5201,7 +5228,7 @@ int main() {
             });
             std::string err;
 
-            const nlohmann::json tc = parse(dTm.TaskCreate("103-2 task", "test directions", "", "{}", err));
+            const nlohmann::json tc = parse(dTm.TaskCreate("103-2 task", "test directions", "", "{}", err, kFallbackParams));
             const std::string taskId = tc.value("id", std::string());
             Check(tc.value("ok", false), "103-2: task created");
 
@@ -5322,7 +5349,7 @@ int main() {
                   "103-2: task succeeds once the newest direction succeeds");
 
             const nlohmann::json recovery = parse(dTm.CardAdd(
-                taskId, "103-2-r", "Recovery card", "body", {}, "", "{}", "{}", err));
+                taskId, "103-2-r", "Recovery card", "body", {}, "", kFallbackParams, "{}", err));
             Check(recovery.value("ok", false), "103-2: planned recovery card added");
             Check(dTm.TaskState(taskId).value("state", std::string()) == "open",
                   "103-2: task is open while the recovery card is planned");
@@ -5388,26 +5415,27 @@ int main() {
             });
             std::string err;
 
-            const nlohmann::json tA = parse(cTm.TaskCreate("104-1 task A", "card store", "", "{}", err));
-            const nlohmann::json tB = parse(cTm.TaskCreate("104-1 task B", "ambiguous num", "", "{}", err));
+            const nlohmann::json tA = parse(cTm.TaskCreate("104-1 task A", "card store", "", "{}", err, kFallbackParams));
+            const nlohmann::json tB = parse(cTm.TaskCreate("104-1 task B", "ambiguous num", "", "{}", err, kFallbackParams));
             taskA = tA.value("id", std::string());
             taskB = tB.value("id", std::string());
             Check(!taskA.empty() && !taskB.empty(), "104-1: tasks created");
 
             // 1) Add cards out of order: 102-10, 102-2, 102-3 (with after 102-2).
             const nlohmann::json c10 = parse(cTm.CardAdd(
-                taskA, "102-10", "Tenth card", "## Body 10\n", {}, "", R"({"build":"cmake --build build"})", "{}", err));
+                taskA, "102-10", "Tenth card", "## Body 10\n", {}, "",
+                R"({"build":"cmake --build build","escalateFallback":{"afterSec":300}})", "{}", err));
             Check(c10.value("ok", false) && c10.value("state", std::string()) == "planned",
                   "104-1: CardAdd 102-10 succeeds as planned");
             dir102_10 = c10.value("directionId", std::string());
 
             const nlohmann::json c2 = parse(cTm.CardAdd(
-                taskA, "102-2", "Second card", "## Body 2\n", {}, "card", "{}", "{}", err));
+                taskA, "102-2", "Second card", "## Body 2\n", {}, "card", kFallbackParams, "{}", err));
             Check(c2.value("ok", false), "104-1: CardAdd 102-2 succeeds");
             dir102_2 = c2.value("directionId", std::string());
 
             const nlohmann::json c3 = parse(cTm.CardAdd(
-                taskA, "102-3", "Third card", "## Body 3\n", {"102-2"}, "", "{}", "{}", err));
+                taskA, "102-3", "Third card", "## Body 3\n", {"102-2"}, "", kFallbackParams, "{}", err));
             Check(c3.value("ok", false), "104-1: CardAdd 102-3 with after 102-2 succeeds");
 
             // 2) CardList: sorted naturally (102-2, 102-3, 102-10), omits body, shows waitingFor.
@@ -5447,7 +5475,7 @@ int main() {
                       showByDir["card"].value("number", std::string()) == "102-2",
                   "104-1: CardShow works by directionId");
 
-            Check(parse(cTm.CardAdd(taskB, "102-3", "Other 102-3", "body", {}, "", "{}", "{}", err)).value("ok", false),
+            Check(parse(cTm.CardAdd(taskB, "102-3", "Other 102-3", "body", {}, "", kFallbackParams, "{}", err)).value("ok", false),
                   "104-1: same number allowed in different task");
 
             // 20261208: card format check sends back cards without an escalate or with a bad escalateFallback.
@@ -5464,10 +5492,38 @@ int main() {
                 const nlohmann::json goodFb = parse(cTm.CardAdd(taskB, "FMT-4", "Good fallback", "body", {}, "",
                                                                 R"({"escalateFallback":{"afterSec":300,"engine":"claude","model":"sonnet"}})", "{}", err));
                 Check(goodFb.value("ok", false), "20261208: valid escalateFallback is accepted: " + goodFb.dump());
+                const nlohmann::json ambiguous = parse(cTm.CardAdd(
+                    taskB, "FMT-5", "No LLM destination", "body", {}, "", "{}", "{}", err));
+                Check(ambiguous.value("ok", false),
+                      "20261208: card without escalateFallback inherits the task's: " + ambiguous.dump());
+                std::string de;
+                Check(!ValidateCardEscalateDestination("", nlohmann::json::object(), de) &&
+                          de.find("no LLM destination") != std::string::npos,
+                      "20261208: destination check reports an ambiguous LLM escalate: " + de);
+                const nlohmann::json humanNode = {
+                    {"type", "escalate"}, {"id", "human"}, {"responder", "user"}};
+                Check(BtFindAmbiguousEscalate(humanNode) == nullptr,
+                      "20261208: responder=user escalate is accepted with no fallback");
                 std::string te;
                 const nlohmann::json badDefaults = parse(cTm.TaskCreate("bad defaults", "", "", "", te,
                                                                         R"({"escalateFallback":{"afterSec":0}})"));
                 Check(!badDefaults.value("ok", true), "20261208: cardDefaults with bad escalateFallback is rejected");
+                const nlohmann::json goodDefaults = parse(cTm.TaskCreate("good defaults", "", "", "", te,
+                                                                         kFallbackParams));
+                Check(goodDefaults.value("ok", false), "20261208: cardDefaults with valid escalateFallback is accepted");
+                const std::string goodTask = goodDefaults.value("id", std::string());
+                const nlohmann::json fromDefaults = parse(cTm.CardAdd(
+                    goodTask, "CD-1", "Defaults card", "body", {}, "", "{}", "{}", err));
+                Check(fromDefaults.value("ok", false),
+                      "20261208: cardDefaults supply the LLM destination for a card with no params: " +
+                          fromDefaults.dump());
+                const nlohmann::json noDefaults = parse(cTm.TaskCreate("no defaults", "", "", "", te));
+                const nlohmann::json noFallbackCard = parse(cTm.CardAdd(
+                    noDefaults.value("id", std::string()), "ND-1", "No fallback", "body", {}, "",
+                    kFallbackParams, "{}", err));
+                Check(!noFallbackCard.value("ok", true),
+                      "20261208: a task without cardDefaults.escalateFallback sends the card back even if the card has one: " +
+                          noDefaults.dump() + " / " + noFallbackCard.dump());
             }
             Check(!parse(cTm.CardShow("102-3", "", err)).value("ok", true),
                   "104-1: CardShow without --task fails when number exists in multiple tasks");
@@ -5475,12 +5531,12 @@ int main() {
                   "104-1: CardShow with --task resolves ambiguity");
 
             // 4) Validations: duplicate number, unknown after, self-dep, cycle, closed task.
-            Check(!parse(cTm.CardAdd(taskA, "102-2", "Dup", "b", {}, "", "{}", "{}", err)).value("ok", true),
-                  "104-1: duplicate card number in same task rejected");
-            Check(!parse(cTm.CardAdd(taskA, "102-4", "Missing dep", "b", {"102-99"}, "", "{}", "{}", err)).value("ok", true),
-                  "104-1: unknown after number rejected");
-            Check(!parse(cTm.CardAdd(taskA, "102-4", "Self dep", "b", {"102-4"}, "", "{}", "{}", err)).value("ok", true),
-                  "104-1: self dependency rejected");
+            Check(!parse(cTm.CardAdd(taskA, "102-2", "Dup", "b", {}, "", kFallbackParams, "{}", err)).value("ok", true),
+                   "104-1: duplicate card number in same task rejected");
+            Check(!parse(cTm.CardAdd(taskA, "102-4", "Missing dep", "b", {"102-99"}, "", kFallbackParams, "{}", err)).value("ok", true),
+                   "104-1: unknown after number rejected");
+            Check(!parse(cTm.CardAdd(taskA, "102-4", "Self dep", "b", {"102-4"}, "", kFallbackParams, "{}", err)).value("ok", true),
+                   "104-1: self dependency rejected");
 
             // Edit 102-2 to depend on 102-3 -> cycle (102-2 -> 102-3 -> 102-2).
             Check(!parse(cTm.CardEdit(taskA, "102-2", false, "", false, "", true, {"102-3"},
@@ -5490,7 +5546,7 @@ int main() {
             // 5) CardEdit while planned succeeds.
             const nlohmann::json ed = parse(cTm.CardEdit(
                 taskA, "102-10", true, "Tenth edited", true, "## Updated 10\n", true, {"102-3"},
-                false, "", true, R"({"test":"ctest"})", "", err));
+                false, "", true, R"({"test":"ctest","escalateFallback":{"afterSec":300}})", "", err));
             Check(ed.value("ok", false), "104-1: CardEdit while planned succeeds");
             const nlohmann::json showEd = parse(cTm.CardShow("102-10", taskA, err));
             Check(showEd["card"].value("title", std::string()) == "Tenth edited" &&
@@ -5529,7 +5585,7 @@ int main() {
             Check(listAfterSuc["cards"][1]["waitingFor"].empty() &&
                       listAfterSuc["cards"][1].value("ready", false),
                   "104-1: closed(succeeded) satisfies after dependency");
-            Check(parse(cTm.CardAdd(taskA, "102-4", "Planned dep card", "b", {"102-2"}, "", "{}", "{}", err, false)).value("ok", false),
+            Check(parse(cTm.CardAdd(taskA, "102-4", "Planned dep card", "b", {"102-2"}, "", kFallbackParams, "{}", err, false)).value("ok", false),
                   "104-1: CardAdd 102-4 with --after-planned succeeds");
             const std::vector<std::string> autoReady = cTm.GetAutoRunReadyCards(taskA);
             Check(autoReady.size() == 1 && autoReady[0] == "102-3",
@@ -5538,7 +5594,7 @@ int main() {
                   "104-1: cleanup 102-4");
 
             // 8) CardRemove on planned card + closed task rejection.
-            Check(parse(cTm.CardAdd(taskA, "102-9", "Temp card", "tmp", {}, "", "{}", "{}", err)).value("ok", false),
+            Check(parse(cTm.CardAdd(taskA, "102-9", "Temp card", "tmp", {}, "", kFallbackParams, "{}", err)).value("ok", false),
                   "104-1: add temp card");
             Check(parse(cTm.CardRemove(taskA, "102-9", "", err)).value("ok", false),
                   "104-1: CardRemove on planned card succeeds");
@@ -5577,7 +5633,7 @@ int main() {
             // Closed task rejects CardAdd.
             Check(parse(cTm.TaskClose(taskB, "succeeded", "done", err)).value("ok", false),
                   "104-1: close taskB");
-            Check(!parse(cTm.CardAdd(taskB, "102-4", "After close", "b", {}, "", "{}", "{}", err)).value("ok", true),
+            Check(!parse(cTm.CardAdd(taskB, "102-4", "After close", "b", {}, "", kFallbackParams, "{}", err)).value("ok", true),
                   "104-1: CardAdd on closed task rejected");
 
             cPm.SetProcessFinishedCallback(nullptr);
@@ -5616,18 +5672,18 @@ int main() {
         {
             TaskQueueManager rTm;
             std::string err;
-            const nlohmann::json t = parse(rTm.TaskCreate("104-3 task", "rescue cards", "", "{}", err));
+            const nlohmann::json t = parse(rTm.TaskCreate("104-3 task", "rescue cards", "", "{}", err, kFallbackParams));
             const std::string taskId = t.value("id", std::string());
             Check(!taskId.empty(), "104-3: task created");
 
             const nlohmann::json c2 = parse(rTm.CardAdd(
                 taskId, "102-2", "Base card", "## Original body\n", {}, "card",
-                R"({"build":"cmake --build build","test":"ctest"})", "{}", err));
+                R"({"build":"cmake --build build","test":"ctest","escalateFallback":{"afterSec":300}})", "{}", err));
             const std::string dir2 = c2.value("directionId", std::string());
             Check(c2.value("ok", false) && !dir2.empty(), "104-3: CardAdd 102-2");
 
             const nlohmann::json c3 = parse(rTm.CardAdd(
-                taskId, "102-3", "Downstream card", "## Downstream\n", {"102-2"}, "", "{}", "{}", err));
+                taskId, "102-3", "Downstream card", "## Downstream\n", {"102-2"}, "", kFallbackParams, "{}", err));
             Check(c3.value("ok", false), "104-3: CardAdd 102-3 after 102-2");
 
             // Redo while planned must fail.
@@ -6121,11 +6177,11 @@ int main() {
             TaskQueueManager revTqm;
             std::string err;
 
-            const std::string taskResp = revTqm.TaskCreate("Rev Test Task", "verify 102-2", "task_rev_1", "", err);
+            const std::string taskResp = revTqm.TaskCreate("Rev Test Task", "verify 102-2", "task_rev_1", "", err, kFallbackParams);
             Check(JsonGetBool(taskResp, "ok", false), "102-2: TaskCreate succeeds");
 
             const std::string cardResp = revTqm.CardAdd("task_rev_1", "102-2-c1", "Card Title",
-                                                        "Secret long card body", {}, "", "", "", err);
+                                                        "Secret long card body", {}, "", kFallbackParams, "", err);
             Check(JsonGetBool(cardResp, "ok", false), "102-2: CardAdd succeeds");
 
             const std::string addResp = revTqm.TaskQueueAdd(
@@ -6227,17 +6283,17 @@ int main() {
             const std::string tid = "task_fin_" + std::to_string(i);
             const std::string title = (i == 2) ? "Alpha Needle Task" : ("Finished Task " + std::to_string(i));
             const std::string intent = (i == 4) ? "Fix BetaIntent issue" : "routine";
-            Check(JsonGetBool(tm.TaskCreate(title, intent, tid, "", err), "ok", false),
+            Check(JsonGetBool(tm.TaskCreate(title, intent, tid, "", err, kFallbackParams), "ok", false),
                   "102-3: TaskCreate finished " + tid);
             Check(JsonGetBool(tm.TaskClose(tid, "succeeded", "done", err), "ok", false),
                   "102-3: TaskClose " + tid);
         }
-        Check(JsonGetBool(tm.TaskCreate("Open Needle Task", "active", "task_unfin_open", "", err), "ok", false),
+        Check(JsonGetBool(tm.TaskCreate("Open Needle Task", "active", "task_unfin_open", "", err, kFallbackParams), "ok", false),
               "102-3: TaskCreate open");
-        Check(JsonGetBool(tm.TaskCreate("Direction Parent Task", "dir test", "task_unfin_dir", "", err), "ok", false),
+        Check(JsonGetBool(tm.TaskCreate("Direction Parent Task", "dir test", "task_unfin_dir", "", err, kFallbackParams), "ok", false),
               "102-3: TaskCreate dir parent");
         Check(JsonGetBool(tm.CardAdd("task_unfin_dir", "102-3-c1", "GammaDirection Title",
-                                     "body", {}, "", "", "", err), "ok", false),
+                                     "body", {}, "", kFallbackParams, "", err), "ok", false),
               "102-3: CardAdd for direction query");
 
         // Default finishedLimit = -1 uses config.json task_list_recent_count (3)
@@ -6535,14 +6591,14 @@ int main() {
         tm.SetProcessManager(&pm);
         auto parse = [](const std::string& s) { return nlohmann::json::parse(s, nullptr, false); };
         std::string e;
-        Check(parse(tm.TaskCreate("Open why task", "", taskId, "", e)).value("ok", false),
+        Check(parse(tm.TaskCreate("Open why task", "", taskId, "", e, kFallbackParams)).value("ok", false),
               "why: task created");
         const nlohmann::json c1 = parse(tm.CardAdd(taskId, "OW-1", "Card 1", "body", {},
-                                                   "", "", "", e));
+                                                   "", kFallbackParams, "", e));
         const nlohmann::json c2 = parse(tm.CardAdd(taskId, "OW-2", "Card 2", "body", {},
-                                                   "", "", "", e));
+                                                   "", kFallbackParams, "", e));
         const nlohmann::json c3 = parse(tm.CardAdd(taskId, "OW-3", "Card 3", "body", {"OW-2"},
-                                                   "", "", "", e));
+                                                   "", kFallbackParams, "", e));
         Check(c1.value("ok", false) && c2.value("ok", false) && c3.value("ok", false),
               "why: three cards added");
         const std::string oldDir = c1.value("directionId", std::string());
@@ -6610,12 +6666,12 @@ int main() {
         moveTm.SetProcessManager(&movePm);
         std::string err;
         const nlohmann::json ta = nlohmann::json::parse(
-            moveTm.TaskCreate("move task A", "", "task_move_a", "", err), nullptr, false);
+            moveTm.TaskCreate("move task A", "", "task_move_a", "", err, kFallbackParams), nullptr, false);
         const nlohmann::json tb = nlohmann::json::parse(
-            moveTm.TaskCreate("move task B", "", "task_move_b", "", err), nullptr, false);
+            moveTm.TaskCreate("move task B", "", "task_move_b", "", err, kFallbackParams), nullptr, false);
         Check(ta.value("ok", false) && tb.value("ok", false), "move: two open tasks created");
         const nlohmann::json card = nlohmann::json::parse(
-            moveTm.CardAdd("task_move_a", "MV-1", "Move me", "body", {}, "", "{}", "{}", err),
+            moveTm.CardAdd("task_move_a", "MV-1", "Move me", "body", {}, "", kFallbackParams, "{}", err),
             nullptr, false);
         const std::string dirId = card.value("directionId", std::string());
         Check(card.value("ok", false) && !dirId.empty(), "move: card direction added to task A");
@@ -6679,7 +6735,7 @@ int main() {
         jobMoveTm.SetProcessManager(&jobMovePm);
         std::string err;
         const nlohmann::json target = nlohmann::json::parse(
-            jobMoveTm.TaskCreate("job move target", "", "task_job_move_target", "", err), nullptr, false);
+            jobMoveTm.TaskCreate("job move target", "", "task_job_move_target", "", err, kFallbackParams), nullptr, false);
         Check(target.value("ok", false), "job move: target task created");
         const std::string jobId = "jm-standalone-1";
         const std::string jobs = R"([{"id":")" + jobId +
@@ -6741,7 +6797,7 @@ int main() {
             jobMoveTm.TaskQueueMoveToTask(jobId, "task_job_move_missing", err), nullptr, false);
         Check(!unknown.value("ok", true), "job move: unknown target task is rejected");
         Check(nlohmann::json::parse(
-                  jobMoveTm.TaskCreate("job move closed", "", "task_job_move_closed", "", err),
+                  jobMoveTm.TaskCreate("job move closed", "", "task_job_move_closed", "", err, kFallbackParams),
                   nullptr, false).value("ok", false), "job move: task to close created");
         Check(JsonGetBool(jobMoveTm.TaskClose("task_job_move_closed", "succeeded", "done", err), "ok", false),
               "job move: task closed");
@@ -7016,7 +7072,7 @@ int main() {
                 // Regression: real CreateProcessW job execution & BuildTaskDisplayRows with emoji prefixes active
                 {
                     const nlohmann::json emojiTaskRes = nlohmann::json::parse(
-                        crudTm.TaskCreate("Emoji Prefix E2E", "verify canonical CreateProcess with emoji UI prefix", "", "", crudErr),
+                        crudTm.TaskCreate("Emoji Prefix E2E", "verify canonical CreateProcess with emoji UI prefix", "", "", crudErr, kFallbackParams),
                         nullptr, false);
                     const std::string emojiTaskId = emojiTaskRes.value("id", std::string());
                     Check(emojiTaskRes.value("ok", false) && emojiTaskId.rfind("task_", 0) == 0,
@@ -7118,7 +7174,7 @@ int main() {
 
                     std::string idErr;
                     const nlohmann::json epicTask = nlohmann::json::parse(
-                        crudTm.TaskCreate("Epic Prefixed Task", "authoritative prefix test", "", "", idErr),
+                        crudTm.TaskCreate("Epic Prefixed Task", "authoritative prefix test", "", "", idErr, kFallbackParams),
                         nullptr, false);
                     const std::string epicTaskId = epicTask.value("id", std::string());
                     Check(epicTask.value("ok", false) && epicTaskId.rfind("epic_", 0) == 0,
@@ -7153,7 +7209,7 @@ int main() {
         }
 
         // 2. DirectionCreate / DirectionUpdate / DirectionDelete + logs
-        Check(JsonGetBool(crudTm.TaskCreate("CRUD Task", "intent", "task_crud", "", crudErr), "ok", false),
+        Check(JsonGetBool(crudTm.TaskCreate("CRUD Task", "intent", "task_crud", "", crudErr, kFallbackParams), "ok", false),
               "dir crud: task created");
 
         const nlohmann::json createdJobs = nlohmann::json::parse(
@@ -7254,12 +7310,12 @@ int main() {
               "dir crud: deleting latest direction still advances NextId monotonically");
 
         const nlohmann::json autoTask1 = nlohmann::json::parse(
-            crudTm.TaskCreate("Auto Task 1", "", "", "", crudErr), nullptr, false);
+            crudTm.TaskCreate("Auto Task 1", "", "", "", crudErr, kFallbackParams), nullptr, false);
         const std::string autoTask1Id = autoTask1.value("id", std::string());
         Check(autoTask1.value("ok", false) && !autoTask1Id.empty(), "dir crud: auto task 1 created");
         Check(JsonGetBool(crudTm.TaskDelete(autoTask1Id, crudErr), "ok", false), "dir crud: auto task 1 deleted");
         const nlohmann::json autoTask2 = nlohmann::json::parse(
-            crudTm.TaskCreate("Auto Task 2", "", "", "", crudErr), nullptr, false);
+            crudTm.TaskCreate("Auto Task 2", "", "", "", crudErr, kFallbackParams), nullptr, false);
         Check(autoTask2.value("ok", false) && autoTask2.value("id", std::string()) != autoTask1Id,
               "dir crud: deleting latest task does not reuse its ID");
 
@@ -7267,7 +7323,7 @@ int main() {
         // and resource-locked jobs record lock_wait_ms / lock_held_ms / caller_id.
         const nlohmann::json addedDepCard = nlohmann::json::parse(
             crudTm.CardAdd("task_crud", "200-2", "Card With After", "body", {"200-1"},
-                           "", "{}", R"({"session":"sess_crud"})", crudErr, true),
+                           "", kFallbackParams, R"({"session":"sess_crud"})", crudErr, true),
             nullptr, false);
         Check(addedDepCard.value("ok", false), "p1 reg: CardAdd with after succeeds");
         const nlohmann::json editedDepCard = nlohmann::json::parse(

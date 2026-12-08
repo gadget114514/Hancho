@@ -435,40 +435,61 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
     wspec.nodeKey = node.nodeKey;
     wspec.run = node.runs;
     wspec.proposedJobId = proposedId;
-    // Proxy answers come from the configured list (default: consult rows), in rank order,
-    // skipping any engine already marked down. An explicit fallback may name a list too.
-    // The authored fallback engine/model remains the compatibility default.
+    // Proxy-answer candidates, in order, skipping engines marked down and duplicates:
+    //   1. the node's own fallback (for a card: the card's escalateFallback, else the task's)
+    //      - its engine/model, then its list;
+    //   2. its alternates (for a card: the task's escalateFallback after the card's);
+    //   3. the system list (config.json escalate_fallback_list), then the consult list.
+    // With no usable candidate the escalate keeps waiting for an LLM (bt_resume) and does not
+    // time out to a default answer.
     if (node.fallbackCandidates.empty()) {
         std::vector<BtEngineChoice> usable;
-        const std::string list = node.fallback.list.empty() ? "consult" : node.fallback.list;
-        if (bt.health_) {
-            for (const auto& c : bt.health_->Candidates(list)) {
-                if (bt.health_->IsDown(c.first, c.second)) continue;
-                usable.push_back({c.first, c.second, list, list + " list"});
-            }
-            if (usable.empty() && list != "consult") {
-                for (const auto& c : bt.health_->Candidates("consult")) {
-                    if (bt.health_->IsDown(c.first, c.second)) continue;
-                    usable.push_back({c.first, c.second, "consult", "consult list"});
-                }
-            }
-        }
-        if (usable.empty()) {
-            const std::string e = !node.fallback.engine.empty()
-                ? node.fallback.engine
+        auto have = [&usable](const std::string& e, const std::string& m) {
+            for (const auto& u : usable) if (u.engine == e && u.model == m) return true;
+            return false;
+        };
+        auto addPair = [&](const std::string& engine, const std::string& model, const std::string& source) {
+            if (engine.empty() && model.empty()) return;
+            const std::string e = !engine.empty()
+                ? engine
                 : (!bt.workerDefaults_.engine.empty() ? bt.workerDefaults_.engine
                                                       : (bt.catalog_ ? bt.catalog_->DefaultEngine() : "agy"));
-            const std::string m = !node.fallback.model.empty()
-                ? node.fallback.model
-                : ((node.fallback.engine.empty() || node.fallback.engine == bt.workerDefaults_.engine)
-                       ? bt.workerDefaults_.model : "");
-            if (bt.health_ && bt.health_->IsDown(e, m)) return;  // all candidates down: keep waiting
-            usable.push_back({e, m, "", "authored fallback"});
+            const std::string m = !model.empty()
+                ? model
+                : ((engine.empty() || engine == bt.workerDefaults_.engine) ? bt.workerDefaults_.model : "");
+            if (bt.health_ && bt.health_->IsDown(e, m)) return;
+            if (!have(e, m)) usable.push_back({e, m, "", source});
+        };
+        auto addList = [&](const std::string& list) {
+            if (list.empty() || !bt.health_) return;
+            for (const auto& c : bt.health_->Candidates(list)) {
+                if (bt.health_->IsDown(c.first, c.second)) continue;
+                if (!have(c.first, c.second)) usable.push_back({c.first, c.second, list, list + " list"});
+            }
+        };
+        addPair(node.fallback.engine, node.fallback.model, "authored fallback");
+        addList(node.fallback.list);
+        for (const auto& a : node.fallback.alternates) {
+            addPair(a.engine, a.model, "alternate fallback");
+            addList(a.list);
+        }
+        addList(LoadAppConfig().escalateFallbackList);
+        addList("consult");
+        if (usable.empty()) {
+            // Nothing can answer: stay waitingForLlm until someone calls bt_resume.
+            node.escalateDeadlineMs = 0;
+            bt.EmitEvent(nowMs, "escalationNoFallback", node.nodeKey, "waitingForLlm",
+                         "no proxy LLM available (card, task, system lists); waiting for an answer", node.runs);
+            return;
         }
         node.fallbackCandidates = std::move(usable);
         node.fallbackCandidateIndex = 0;
     }
-    if (node.fallbackCandidateIndex >= node.fallbackCandidates.size()) return;
+    if (node.fallbackCandidateIndex >= node.fallbackCandidates.size()) {
+        // Every candidate was tried: keep waiting for an answer instead of timing out.
+        node.escalateDeadlineMs = 0;
+        return;
+    }
     const BtEngineChoice& cand = node.fallbackCandidates[node.fallbackCandidateIndex];
     wspec.engine = cand.engine;
     wspec.model = cand.model;

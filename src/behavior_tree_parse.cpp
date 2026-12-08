@@ -1067,6 +1067,27 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
                 if (fb.contains("engine") && fb["engine"].is_string()) node->fallback.engine = fb["engine"].get<std::string>();
                 if (fb.contains("model") && fb["model"].is_string()) node->fallback.model = fb["model"].get<std::string>();
                 if (fb.contains("list") && fb["list"].is_string()) node->fallback.list = fb["list"].get<std::string>();
+                if (fb.contains("alternates")) {
+                    if (!fb["alternates"].is_array()) {
+                        ctx.AddError(path + ".fallback.alternates", "must be an array of {engine, model, list}");
+                    } else {
+                        for (const auto& a : fb["alternates"]) {
+                            if (!a.is_object()) {
+                                ctx.AddError(path + ".fallback.alternates", "each entry must be an object");
+                                continue;
+                            }
+                            BtFallbackAlt alt;
+                            if (a.contains("engine") && a["engine"].is_string()) alt.engine = a["engine"].get<std::string>();
+                            if (a.contains("model") && a["model"].is_string()) alt.model = a["model"].get<std::string>();
+                            if (a.contains("list") && a["list"].is_string()) alt.list = a["list"].get<std::string>();
+                            if (alt.engine.empty() && alt.model.empty() && alt.list.empty()) {
+                                ctx.AddError(path + ".fallback.alternates", "entry needs engine, model or list");
+                                continue;
+                            }
+                            node->fallback.alternates.push_back(std::move(alt));
+                        }
+                    }
+                }
                 if (ctx.catalog) {
                     std::string effEng = !node->fallback.engine.empty() ? node->fallback.engine : ctx.defaults.worker.engine;
                     std::string effMod = !node->fallback.model.empty()
@@ -1379,6 +1400,17 @@ void CheckNodeWarnings(const BtNode& n, ParseContext& ctx, bool guarded,
             : ((n.fallback.engine.empty() || n.fallback.engine == ctx.defaults.worker.engine)
                    ? ctx.defaults.worker.model : "");
         checkPermitted(n.pathKey + ".fallback", "consult", effEngine, effModel);
+    }
+    if (n.type == "escalate" && n.fallback.enabled) {
+        for (size_t i = 0; i < n.fallback.alternates.size(); ++i) {
+            const BtFallbackAlt& a = n.fallback.alternates[i];
+            if (a.engine.empty() && a.model.empty()) continue;  // list-only entry
+            const std::string effEngine = !a.engine.empty() ? a.engine : ctx.defaults.worker.engine;
+            const std::string effModel = !a.model.empty()
+                ? a.model
+                : ((a.engine.empty() || a.engine == ctx.defaults.worker.engine) ? ctx.defaults.worker.model : "");
+            checkPermitted(n.pathKey + ".fallback.alternates[" + std::to_string(i) + "]", "consult", effEngine, effModel);
+        }
     }
 }
 

@@ -44,12 +44,21 @@ struct BtEscalateInclude {
     size_t fileMaxBytes = 16384;
 };
 
+// A further proxy-answer source tried after the primary one (e.g. the task's fallback after
+// the card's): an engine/model pair and/or an LLM list.
+struct BtFallbackAlt {
+    std::string engine;
+    std::string model;
+    std::string list;
+};
+
 struct BtEscalateFallback {
     bool enabled = false;
     int afterSec = 0;
     std::string engine;
     std::string model;
-    std::string list;  // LLM candidate list for proxy answers (default "consult")
+    std::string list;  // LLM candidate list for proxy answers
+    std::vector<BtFallbackAlt> alternates;  // tried in order after engine/model and list
 };
 
 // One pre-approved engine candidate for a worker node (doc/obsoleted/HanchoExpectations.md 8.3).

@@ -5,6 +5,8 @@
 
 namespace bt_int_test {
 
+static const std::string kCardFallbackParams = R"({"escalateFallback":{"afterSec":300}})";
+
 void RunPart2IntegrationTests(const std::wstring& tempDirW, const std::string& tempDirUtf8) {
     {
         TestHarness h;
@@ -667,7 +669,7 @@ void RunPart2IntegrationTests(const std::wstring& tempDirW, const std::string& t
     {
         TestHarness h;
         std::string tErr;
-        std::string taskResp = h.tqm.TaskCreate("Triage Redo Task", "", "", "", tErr);
+        std::string taskResp = h.tqm.TaskCreate("Triage Redo Task", "", "", "", tErr, kCardFallbackParams);
         json taskDoc = json::parse(taskResp, nullptr, false);
         Check(taskDoc.value("ok", false), "created task for triage redo: " + taskResp);
         const std::string taskId = taskDoc.value("id", "");
@@ -675,7 +677,7 @@ void RunPart2IntegrationTests(const std::wstring& tempDirW, const std::string& t
 
         std::string cardErr;
         std::string addCardResp = h.tqm.CardAdd(taskId, "110-1", "Test Card 110-1", "Card body",
-                                                {}, "card", "{}", "", cardErr);
+                                                {}, "card", kCardFallbackParams, "", cardErr);
         json addCardJson = json::parse(addCardResp, nullptr, false);
         Check(addCardJson.value("ok", false), "CardAdd succeeded: " + addCardResp);
 

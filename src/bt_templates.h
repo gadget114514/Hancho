@@ -97,6 +97,7 @@ inline const char* const kResilientAgentTemplate = R"JSON({
     "otherwise": {
       "type": "escalate",
       "id": "gate",
+      "responder": "llm",
       "timeoutSec": 600,
       "question": "Step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
       "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
@@ -170,6 +171,7 @@ inline const char* const kCardSequenceTemplate = R"JSON({
         "otherwise": {
           "type": "escalate",
           "id": "gate_1",
+          "responder": "llm",
           "timeoutSec": 600,
           "question": "Card <card-id-1>: step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
           "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
@@ -234,6 +236,7 @@ inline const char* const kCardSequenceTemplate = R"JSON({
         "otherwise": {
           "type": "escalate",
           "id": "gate_2",
+          "responder": "llm",
           "timeoutSec": 600,
           "question": "Card <card-id-2>: step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
           "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
@@ -363,6 +366,7 @@ inline const char* const kCardTemplate = R"JSON({
     "otherwise": {
       "type": "escalate",
       "id": "gate",
+      "responder": "llm",
       "timeoutSec": 600,
       "question": "Step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
       "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
@@ -428,6 +432,30 @@ inline int BtApplyEscalateFallback(nlohmann::json& node, const nlohmann::json& f
     return changed;
 }
 
+// First escalate node whose destination would be an LLM (responder != "user") and that has no
+// fallback. Walks every object value and array element so children/child/handlers/otherwise and
+// any future child slot are covered. Returns nullptr when all escalations are answerable.
+inline const nlohmann::json* BtFindAmbiguousEscalate(const nlohmann::json& node) {
+    if (node.is_object()) {
+        const bool isEscalate = node.value("type", std::string()) == "escalate";
+        if (isEscalate) {
+            const std::string responder = (node.contains("responder") && node["responder"].is_string())
+                ? node["responder"].get<std::string>() : std::string();
+            if (responder != "user" && !node.contains("fallback")) return &node;
+        }
+        for (auto it = node.begin(); it != node.end(); ++it) {
+            const nlohmann::json* found = BtFindAmbiguousEscalate(it.value());
+            if (found) return found;
+        }
+    } else if (node.is_array()) {
+        for (const auto& c : node) {
+            const nlohmann::json* found = BtFindAmbiguousEscalate(c);
+            if (found) return found;
+        }
+    }
+    return nullptr;
+}
+
 // Card params / cardDefaults key "escalateFallback": {"afterSec": >0, "engine"?: str, "model"?: str}.
 inline bool ValidateCardEscalateFallback(const nlohmann::json& params, std::string& err) {
     if (!params.is_object() || !params.contains("escalateFallback")) return true;
@@ -453,6 +481,47 @@ inline bool ValidateCardEscalateFallback(const nlohmann::json& params, std::stri
     return true;
 }
 
+// The task record must carry cardDefaults.escalateFallback before any card can be added or edited.
+inline bool RequireTaskEscalateFallback(const std::string& taskId, const nlohmann::json& taskRec,
+                                        std::string& err) {
+    if (taskRec.is_object() && taskRec.contains("cardDefaults") && taskRec["cardDefaults"].is_object() &&
+        taskRec["cardDefaults"].contains("escalateFallback")) {
+        return true;
+    }
+    err = "task '" + taskId + "' must set cardDefaults.escalateFallback {afterSec, engine?, model?, list?} "
+          "(hancho-cli task update " + taskId + " --card-defaults ...)";
+    return false;
+}
+
+// Escalate fallback for a card: the task's cardDefaults.escalateFallback is required; the card's
+// own escalateFallback (params) comes first when present and the task's is kept as an alternate,
+// so a card/task LLM that is down still leaves the other one (then the system lists) to answer.
+inline bool ComposeCardEscalateFallback(const std::string& taskId,
+                                        const nlohmann::json& taskCardDefaults,
+                                        const nlohmann::json& cardParams,
+                                        nlohmann::json& outFallback,
+                                        std::string& err) {
+    if (!taskCardDefaults.is_object() || !taskCardDefaults.contains("escalateFallback")) {
+        err = "task '" + taskId + "' must set cardDefaults.escalateFallback {afterSec, engine?, model?, list?} "
+              "(hancho-cli task update " + taskId + " --card-defaults ...)";
+        return false;
+    }
+    if (!ValidateCardEscalateFallback(taskCardDefaults, err)) { err = "task cardDefaults: " + err; return false; }
+    if (!ValidateCardEscalateFallback(cardParams, err)) return false;
+    const nlohmann::json& taskFb = taskCardDefaults["escalateFallback"];
+    if (cardParams.is_object() && cardParams.contains("escalateFallback")) {
+        outFallback = cardParams["escalateFallback"];
+        nlohmann::json alt = nlohmann::json::object();
+        for (const char* k : {"engine", "model", "list"}) {
+            if (taskFb.contains(k)) alt[k] = taskFb[k];
+        }
+        if (!alt.empty()) outFallback["alternates"] = nlohmann::json::array({alt});
+    } else {
+        outFallback = taskFb;
+    }
+    return true;
+}
+
 // Card format check: the card's template must exist and contain an escalate node, so a failure
 // always reaches a decision point instead of ending silently.
 inline bool ValidateCardTemplateFormat(const std::string& tmplName, std::string& err) {
@@ -461,6 +530,31 @@ inline bool ValidateCardTemplateFormat(const std::string& tmplName, std::string&
     if (def.is_null() || !def.is_object()) { err = "unknown bt template: " + name; return false; }
     if (!BtTreeHasEscalate(def.value("root", nlohmann::json()))) {
         err = "card template '" + name + "' has no escalate node; a card must reach an escalate when it fails";
+        return false;
+    }
+    return true;
+}
+
+// A card whose escalate node has no LLM destination is ambiguous: it would wait for a human
+// resume or time out. Reject it unless the node is a human escalation (responder: "user") or an
+// effective escalateFallback supplies the LLM to ask.
+inline bool ValidateCardEscalateDestination(const std::string& tmplName,
+                                            const nlohmann::json& effectiveParams,
+                                            std::string& err) {
+    const std::string name = tmplName.empty() ? std::string("card") : tmplName;
+    nlohmann::json def = BtTemplateDefinition(name);
+    if (def.is_null() || !def.is_object()) { err = "unknown bt template: " + name; return false; }
+    nlohmann::json root = def.value("root", nlohmann::json());
+    if (effectiveParams.is_object() && effectiveParams.contains("escalateFallback")) {
+        BtApplyEscalateFallback(root, effectiveParams["escalateFallback"]);
+    }
+    const nlohmann::json* ambiguous = BtFindAmbiguousEscalate(root);
+    if (ambiguous) {
+        std::string nodeId = (ambiguous->contains("id") && ambiguous->at("id").is_string())
+            ? ambiguous->at("id").get<std::string>() : std::string("escalate");
+        err = "card template '" + name + "' escalate node '" + nodeId +
+              "' has no LLM destination: set responder: \"user\" on the node or add "
+              "escalateFallback {afterSec, engine?, model?, list?}";
         return false;
     }
     return true;

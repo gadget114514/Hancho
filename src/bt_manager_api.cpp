@@ -1236,12 +1236,18 @@ bool BuildCardBtDefinition(const std::string& taskId,
                    "') has no escalate node";
         return false;
     }
-    if (!ValidateCardEscalateFallback(effectiveParams, outError)) {
+    nlohmann::json composedFb;
+    const nlohmann::json cardParams = (card.contains("params") && card["params"].is_object())
+        ? card["params"] : nlohmann::json::object();
+    if (!ComposeCardEscalateFallback(taskId, taskCardDefaults, cardParams, composedFb, outError)) {
         outError = "card '" + number + "' was sent back: " + outError;
         return false;
     }
-    if (effectiveParams.contains("escalateFallback")) {
-        BtApplyEscalateFallback(btDef["root"], effectiveParams["escalateFallback"]);
+    effectiveParams["escalateFallback"] = composedFb;
+    BtApplyEscalateFallback(btDef["root"], composedFb);
+    if (!ValidateCardEscalateDestination(tmplName, effectiveParams, outError)) {
+        outError = "card '" + number + "' was sent back: " + outError;
+        return false;
     }
     outBtDef = std::move(btDef);
     return true;

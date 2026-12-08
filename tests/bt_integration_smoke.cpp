@@ -5,6 +5,8 @@
 
 using namespace bt_int_test;
 
+static const std::string kCardFallbackParams = R"({"escalateFallback":{"afterSec":300}})";
+
 int main() {
     wchar_t tempBase[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tempBase);
@@ -469,7 +471,8 @@ int main() {
             {"build", "cmd.exe /c echo BUILD_OLD"},
             {"test", "cmd.exe /c echo TEST_OLD"},
             {"cwd", tempDirUtf8},
-            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})}
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 300}}}
         };
         const json tcResp = json::parse(
             h.tqm.TaskCreate("Card run task", "Test 104-2", "", "", tErr, initDefaults.dump()),
@@ -481,7 +484,8 @@ int main() {
             {"build", "cmd.exe /c echo BUILD_OK > card_build_ok.flag"},
             {"test", "cmd.exe /c echo TEST_OK > card_test_ok.flag"},
             {"cwd", tempDirUtf8},
-            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})}
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 300}}}
         };
         const json tuResp = json::parse(
             h.tqm.TaskUpdate(taskId, true, "Card run task updated", false, "",
@@ -712,10 +716,10 @@ int main() {
     {
         TestHarness h;
         std::string err;
-        const json tc = json::parse(h.tqm.TaskCreate("lineage task", "", "", "", err, "{}"), nullptr, false);
+        const json tc = json::parse(h.tqm.TaskCreate("lineage task", "", "", "", err, kCardFallbackParams), nullptr, false);
         const std::string taskId = tc.value("id", std::string());
-        const json a = json::parse(h.tqm.CardAdd(taskId, "st-a", "A", "body", {}, "", "", "", err), nullptr, false);
-        const json b = json::parse(h.tqm.CardAdd(taskId, "st-b", "B", "body", {}, "", "", "", err), nullptr, false);
+        const json a = json::parse(h.tqm.CardAdd(taskId, "st-a", "A", "body", {}, "", kCardFallbackParams, "", err), nullptr, false);
+        const json b = json::parse(h.tqm.CardAdd(taskId, "st-b", "B", "body", {}, "", kCardFallbackParams, "", err), nullptr, false);
         const std::string aId = a.value("directionId", std::string());
         const std::string bId = b.value("directionId", std::string());
         Check(!aId.empty() && !bId.empty(), "lineage: two card directions created");

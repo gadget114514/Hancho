@@ -530,6 +530,52 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
               "20261208: unknown escalateFallback field rejected");
     }
 
+    // (1f) an LLM escalate without a fallback is ambiguous; a human (responder:user) escalate is not.
+    {
+        nlohmann::json tree = {
+            {"type", "catch"},
+            {"handlers", nlohmann::json::array({
+                {{"class", "x"}, {"do", {{"type", "escalate"}, {"id", "nested"}, {"question", "q?"}}}}
+            })},
+            {"otherwise", {{"type", "escalate"}, {"id", "gate"}, {"question", "q?"}}}
+        };
+        const nlohmann::json* found = pc::BtFindAmbiguousEscalate(tree);
+        Check(found && found->value("id", std::string()) == "nested",
+              "20261208: BtFindAmbiguousEscalate finds the first LLM escalate in handlers");
+        tree["handlers"][0]["do"]["responder"] = "user";
+        found = pc::BtFindAmbiguousEscalate(tree);
+        Check(found && found->value("id", std::string()) == "gate",
+              "20261208: responder=user escalations are exempt");
+        tree["otherwise"]["fallback"] = {{"afterSec", 300}};
+        Check(pc::BtFindAmbiguousEscalate(tree) == nullptr,
+              "20261208: an escalate with a fallback is unambiguous");
+
+        std::string de;
+        Check(!pc::ValidateCardEscalateDestination("", nlohmann::json::object(), de) &&
+                  de.find("no LLM destination") != std::string::npos &&
+                  de.find("gate") != std::string::npos,
+              "20261208: default card without an LLM destination is rejected: " + de);
+        Check(pc::ValidateCardEscalateDestination("card",
+                  {{"escalateFallback", {{"afterSec", 300}}}}, de),
+              "20261208: card with a valid escalateFallback is accepted: " + de);
+        Check(!pc::ValidateCardEscalateDestination("nope", nlohmann::json::object(), de),
+              "20261208: unknown card template is rejected by destination check");
+
+        nlohmann::json composed;
+        std::string ce;
+        Check(!pc::ComposeCardEscalateFallback("task_x", nlohmann::json::object(), nlohmann::json::object(), composed, ce),
+              "20261208: ComposeCardEscalateFallback requires task cardDefaults.escalateFallback");
+        const nlohmann::json taskDef = {{"escalateFallback", {{"afterSec", 300}, {"engine", "claude"}, {"model", "sonnet"}}}};
+        const nlohmann::json cardPar = {{"escalateFallback", {{"afterSec", 60}, {"engine", "opencode"}, {"model", "m1"}}}};
+        Check(pc::ComposeCardEscalateFallback("task_x", taskDef, cardPar, composed, ce) &&
+                  composed.value("afterSec", 0) == 60 &&
+                  composed.value("engine", std::string()) == "opencode" &&
+                  composed.contains("alternates") && composed["alternates"].is_array() &&
+                  composed["alternates"].size() == 1 &&
+                  composed["alternates"][0].value("engine", std::string()) == "claude",
+              "20261208: ComposeCardEscalateFallback puts task fallback in alternates: " + ce);
+    }
+
     // (2) child success; no match with default otherwise; "*" wildcard; do failure.
     {
         auto makeCatch = [](const std::string& id, const std::string& handlers, const std::string& otherwise) {

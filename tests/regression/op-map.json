@@ -175,6 +175,21 @@
     "cli": {"argv": ["task", "update", "{task_id}", "--card-defaults", "{card_defaults}"]},
     "mcp": {"tool": "task_update", "args": {"id": "{task_id}", "cardDefaults": "{card_defaults}"}}
   },
+  "task.update_card_defaults_good": {
+    "core": {"action": "task_update", "args": {"id": "{task_id}", "cardDefaults": "{good_card_defaults}"}},
+    "cli": {"argv": ["task", "update", "{task_id}", "--card-defaults", "{good_card_defaults}"]},
+    "mcp": {"tool": "task_update", "args": {"id": "{task_id}", "cardDefaults": "{good_card_defaults}"}}
+  },
+  "direction.add_with_defaults": {
+    "core": {"action": "card_add", "args": {"task": "{task_id}", "number": "{card_number}", "title": "{card_title}", "body": "{card_body}"}},
+    "cli": {"argv": ["direction", "add", "--task", "{task_id}", "--number", "{card_number}", "--title", "{card_title}", "--body", "{card_body}"]},
+    "mcp": {"tool": "direction_add", "args": {"task": "{task_id}", "number": "{card_number}", "title": "{card_title}", "body": "{card_body}"}}
+  },
+  "task.create_with_defaults": {
+    "core": {"action": "task_create", "args": {"title": "{task_title}", "id": "{task_id}", "cardDefaults": "{good_card_defaults}"}},
+    "cli": {"argv": ["task", "create", "--title", "{task_title}", "--id", "{task_id}", "--card-defaults", "{good_card_defaults}"]},
+    "mcp": {"tool": "task_create", "args": {"title": "{task_title}", "id": "{task_id}", "cardDefaults": "{good_card_defaults}"}}
+  },
   "direction.list": {
     "core": {"action": "card_list", "args": {"task": "{task_id}"}},
     "cli": {"argv": ["direction", "list", "--task", "{task_id}"]},

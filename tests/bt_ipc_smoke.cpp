@@ -1739,13 +1739,15 @@ int main() {
     // 15. direction_* IPC actions replace the former card_* tool names.
     {
         IpcTestHarness h;
-        json rCreate = h.Call({{"action", "task_create"}, {"title", "Direction IPC cards"}});
+        json rCreate = h.Call({{"action", "task_create"}, {"title", "Direction IPC cards"},
+                               {"cardDefaults", {{"escalateFallback", {{"afterSec", 300}}}}}});
         Check(rCreate.value("ok", false), "direction IPC: task_create ok");
         const std::string taskId = rCreate.value("id", "");
         if (!taskId.empty()) {
             json rAdd = h.Call({{"action", "direction_add"}, {"taskId", taskId},
                                 {"number", "108-1"}, {"title", "First direction card"},
-                                {"body", "## Body\n"}});
+                                {"body", "## Body\n"},
+                                {"params", {{"escalateFallback", {{"afterSec", 300}}}}}});
             Check(rAdd.value("ok", false) && rAdd.value("number", "") == "108-1",
                   "direction_add creates a card: " + rAdd.dump());
             const std::string dirId = rAdd.value("directionId", "");
