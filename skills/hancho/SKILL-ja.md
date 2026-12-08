@@ -263,6 +263,7 @@ hancho-cli.exe direction remove 102-3 --task <taskId>            # planned の�
 ```
 
 - カードは `card` テンプレート（`hancho-cli.exe bt template card --json`）で BT（agent → build → test → 失敗なら fix ループ）に展開される。`build` / `test` / `engines` は `--params` またはタスクの `--card-defaults` から補われる。
+- `--after`（またはトリアージのやり直し）で自動起動されたカードは、コア自身のフォルダではなく登録時の `direction.origin` の作業フォルダを引き継ぐ。また無監督（`bt.unattended`）として動くため、escalate 時に利用可能な supervisor やフォールバック LLM が無い場合は待機せず `escalationUnattended` で即失敗する。
 - `direction move` は指示（id またはカード番号）とそのジョブをすべて指定タスクへ移す。実行中のジョブも一緒に移り、BT の状態ファイルの `taskId` が更新され、両タスクに `direction_moved` ログが残る。暗黙の `job:<id>` 指示は移動できない。
 - `hancho-cli.exe taskqueue move <jobId> --to <taskId>`（MCP は `taskqueue_move`、`id` と `task` を指定）は、`--task` なしで投入したジョブや別タスクに属するジョブを open なタスクへ移す。ジョブの状態・キュー・依存・系譜・試行履歴は変わらず、タスクの所属だけが変わる。BT 管理のジョブは拒否されるので、その場合は `direction move` を使う。移動先タスクには `job_moved` ログが残り、同じタスクへの移動は何もしない。
 - MCP は `direction_add` / `direction_show` / `direction_list` / `direction_edit` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate`（および `direction_close` / `direction_reopen` / `direction_purge`）。`card_*` ツールはない。
@@ -287,6 +288,7 @@ hancho-cli.exe translate clear --lang ja                                    # �
 ### タスクキュー（順番・依存）
 
 ```powershell
+hancho-cli.exe taskqueue add --file jobs.json --dry-run --json   # 登録せずに事前検証だけ行う
 hancho-cli.exe taskqueue add --file jobs.json --taskqueue main --task <taskId>
 hancho-cli.exe taskqueue list main --json
 hancho-cli.exe taskqueue graph main
@@ -307,7 +309,9 @@ hancho-cli.exe taskqueue cancel build
 
 状態: `waiting`（実行可能・空き待ち）、`pending`（依存未達）、`blocked`（依存失敗）、`running`、`planned`（BT の暫定行）、`succeeded`、`failed`、`cancelled`。ジョブの `paused: true` は待機中なら起動しない、実行中ならプロセスツリーを suspend して timeout / idle の時計を凍結する（`taskqueue pause-job` / `resume-job`）。タスクグループは `bt pause --id <id> [--paused true|false]`（実行中の葉は止まらない）、停止は `bt cancel --id <id>`。
 
-`taskqueue list` は既定で `planned` 行（実行中の BT が後で起動する未起動葉）と `group:<id>` のタスクグループ行を含み、`--no-planned` で両方外せます（MCP は `includePlanned: false`）。タスクグループの状態は `running` / `waitingForLlm` / `paused`。どちらも保存されたジョブではないので、`taskqueue get` せず `bt_get` / `bt_resume` を使います。待機中のグループはダッシュボードのタスク一覧で右クリック →「回答して進める」からも再開できます。
+`taskqueue add --dry-run --json`（MCP: `taskqueue_add` の `dryRun: true`）はジョブ登録や direction 作成を行わずに計画を検証し、エラー・警告・`estimateSec` を返します（不正時は終了コード 1）。`taskqueue wait` は `timedOut`・`rev` に加えて `changes`（待機開始後に変化したジョブと削除 ID）も返します。
+
+`taskqueue list` は既定で `planned` 行（実行中の BT が後で起動する未起動葉）と `group:<id>` のタスクグループ行を含み、`--no-planned` で両方外せます（MCP は `includePlanned: false`）。タスクグループの状態は `running` / `waitingForLlm` / `paused`。タスクや指示で残りの作業がすべて一時停止中のときは集約状態が `paused`（`paused: true`）になり、未停止と一時停止中が混在する場合のみ `running`（`paused: true`）になります。どちらも保存されたジョブではないので、`taskqueue get` せず `bt_get` / `bt_resume` を使います。待機中のグループはダッシュボードのタスク一覧で右クリック →「回答して進める」からも再開できます。
 
 `taskqueue add` の応答には `data_dir` が入ります。登録したジョブ ID と `data_dir` をセットで報告してください。ダッシュボードにジョブが見えない場合は、まずダッシュボードのタイトルに表示されたデータディレクトリと照合します（LLM が別のコア／データディレクトリに登録した場合は、そのダッシュボードには出ません）。`hidden: true` は尊重され、既定では一覧に出ません。ただし `hidden` は Hancho 内部のジョブ用なので、外部（CLI / MCP / LLM）から登録するジョブには付けないでください。見えないときは設定の「hidden タスクも表示」を有効にするか、`hidden` を付けずに登録し直します。
 
@@ -331,7 +335,7 @@ hancho-cli.exe power status
 ```powershell
 hancho-cli.exe bt validate --file plan.json
 hancho-cli.exe bt start --file plan.json
-hancho-cli.exe bt wait --id <btid> --timeout-ms 600000
+hancho-cli.exe bt wait --id <btid> [--since-event-seq <n>] --timeout-ms 600000
 hancho-cli.exe bt get --id <btid> --compact
 hancho-cli.exe bt retry --id <btid> --from <node>
 ```
@@ -355,6 +359,8 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
   ]}
 }
 ```
+
+`bt validate` / `bt register` / `bt start` / `bt update` / `routine save` は `exec`（別名 `job`）の葉コマンドにも 1 ジョブ 1 コマンドの `ChainGuard` を適用し、違反時はジョブ起動前にノード ID 付きで拒否します。`bt wait` は `eventSeq` と `changes`（直近のツリーイベント）を返し、`--since-event-seq <n>`（MCP: `sinceEventSeq`）に前回の `eventSeq` を渡すと続きから取得できます。
 
 ノード: `job` / `worker` / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`。複合: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`**（glob のファイルごとに `do` を展開、`exclude` 対応）。装飾: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`。条件: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`。変数: `${name}`、`${<node>.state|exitCode|logFile|jobId|runs}`、`${<worker>.result}`、`${<escalate>.answer}`、失敗診断の `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`。詳細は `doc/obsoleted/behavior-tree.md` / `doc/obsoleted/behavior-tree-ja.md`。
 
@@ -464,6 +470,8 @@ hancho-cli.exe chat handler
 ### 調査・メモリ・使用量・エクスポート
 
 ```powershell
+hancho-cli.exe status --brief --json          # supervisor 向けコンパクト要約（counts, tasks, jobs, trees, triage, last_failure）
+hancho-cli.exe status --json --fields counts,jobs.running,last_failure --limit 10
 hancho-cli.exe taskqueue why <id>          # 失敗の分類・根拠・推奨
 hancho-cli.exe worker status <id>
 hancho-cli.exe agent stream <id> --tail 50 --summary

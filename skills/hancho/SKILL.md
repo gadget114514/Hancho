@@ -265,6 +265,7 @@ hancho-cli.exe direction remove 102-3 --task <taskId>            # only while pl
 - `direction move` reassigns a direction (by id or card number) and every job in it to the target task. Running jobs move with it, the BT state file's `taskId` is updated, and both tasks log `direction_moved`. Implicit `job:<id>` directions cannot be moved.
 - `hancho-cli.exe taskqueue move <jobId> --to <taskId>` (MCP: `taskqueue_move` with `id` and `task`) puts a standalone job — one added without `--task`, or belonging to a different task — into an open task. The job's state, queue, dependencies, lineage and attempts are unchanged; only its task assignment changes. BT-managed jobs are rejected: use `direction move` for those. The target task logs `job_moved`; moving to the same task is a no-op.
 - A card is expanded into a BT (agent → build → test → fix loop on failure) by the `card` template (`hancho-cli.exe bt template card --json`). `build` / `test` / `engines` are filled in from `--params` or the task's `--card-defaults`.
+- Cards auto-started via `--after` (or a triage redo) inherit `direction.origin` as their working folder (instead of running in the core's directory) and run unattended (`bt.unattended`), so they fail immediately with `escalationUnattended` if an escalation has no supervisor or available fallback LLM.
 - MCP: `direction_add` / `direction_show` / `direction_list` / `direction_edit` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate` (plus `direction_close` / `direction_reopen` / `direction_purge`). There are no `card_*` tools.
 - Batch import / export of Markdown card files: `direction import --task <taskId> --file doc/xxx-cards.md [--dry-run]`, `direction export --task <taskId> [--file <md>] [--lang <en|ja|es>]`. `--dry-run` checks the file without writing.
 - `direction translate --task <taskId> [--translate-cards <all|title|off>]` translates the non-English titles and bodies of the task's cards to English. `direction import` takes the same `--translate-cards` option.
@@ -287,6 +288,7 @@ hancho-cli.exe translate clear --lang ja                                    # dr
 ### Task queue (order and dependencies)
 
 ```powershell
+hancho-cli.exe taskqueue add --file jobs.json --dry-run --json   # validate without registering
 hancho-cli.exe taskqueue add --file jobs.json --taskqueue main --task <taskId>
 hancho-cli.exe taskqueue list main --json
 hancho-cli.exe taskqueue graph main
@@ -307,7 +309,9 @@ Useful job fields: `dependsOn`, `maxAttempts`, `retryDelaySec`, `idle`, `resourc
 
 States: `waiting` (can run, waiting for a free slot), `pending` (dependencies not yet met), `blocked` (a dependency failed), `running`, `planned` (a placeholder row for a BT that has not started yet), `succeeded`, `failed`, `cancelled`. A job's `paused: true` means: if waiting, it does not start; if running, its process tree is suspended and the timeout / idle clocks are frozen (`taskqueue pause-job` / `resume-job`). A task group is paused with `bt pause --id <id> [--paused true|false]` (running leaves do not stop), and stopped with `bt cancel --id <id>`.
 
-`taskqueue list` includes `planned` rows by default (unstarted leaves of a running BT that will start later) and `group:<id>` task group rows. `--no-planned` removes both (MCP: `includePlanned: false`). Task group states are `running` / `waitingForLlm` / `paused`. Neither is a saved job, so do not use `taskqueue get` on them; use `bt_get` / `bt_resume`. A waiting group can also be resumed from the dashboard's task list by right-clicking → "Answer and continue".
+`taskqueue add --dry-run --json` (MCP: `taskqueue_add` with `dryRun: true`) validates the plan and returns errors, warnings, and `estimateSec` without registering jobs or creating a direction (exits 1 when invalid). `taskqueue wait` also returns `timedOut`, `rev`, and `changes` (changed jobs and removed ids since the wait started).
+
+`taskqueue list` includes `planned` rows by default (unstarted leaves of a running BT that will start later) and `group:<id>` task group rows. `--no-planned` removes both (MCP: `includePlanned: false`). Task group states are `running` / `waitingForLlm` / `paused`. When all active directions or remaining work of a task are paused, its aggregated state is `paused` (`paused: true`); when unpaused and paused work coexist, it reports `running` with `paused: true`. Neither `planned` nor `group:<id>` is a saved job, so do not use `taskqueue get` on them; use `bt_get` / `bt_resume`. A waiting group can also be resumed from the dashboard's task list by right-clicking → "Answer and continue".
 
 The response of `taskqueue add` includes `data_dir`. Report the registered job ID together with `data_dir`. If a job is not visible on the dashboard, first compare with the data directory shown in the dashboard title (if the LLM registered it with a different core / data directory, it will not appear on that dashboard). `hidden: true` is respected and by default is not listed. However, `hidden` is for Hancho's internal jobs, so do not attach it to jobs registered from outside (CLI / MCP / LLM). If a job is invisible, enable "Show hidden tasks" in settings, or register it again without `hidden`.
 
@@ -331,7 +335,7 @@ hancho-cli.exe power status
 ```powershell
 hancho-cli.exe bt validate --file plan.json
 hancho-cli.exe bt start --file plan.json
-hancho-cli.exe bt wait --id <btid> --timeout-ms 600000
+hancho-cli.exe bt wait --id <btid> [--since-event-seq <n>] --timeout-ms 600000
 hancho-cli.exe bt get --id <btid> --compact
 hancho-cli.exe bt retry --id <btid> --from <node>
 ```
@@ -355,6 +359,8 @@ Example: test → on failure, fix → rebuild → re-test:
   ]}
 }
 ```
+
+`bt validate`, `bt register`, `bt start`, `bt update`, and `routine save` apply the same one-command `ChainGuard` to `exec` (alias `job`) leaf commands and report the offending node id before any job launches. `bt wait` returns `eventSeq` and `changes` (recent tree events); pass `eventSeq` back to `--since-event-seq` (MCP: `sinceEventSeq`) to continue from the previous reply.
 
 Nodes: `exec` / `agent` / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`. Composites: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`** (expands `do` for each file matching a glob, with `exclude` support). Decorators: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`. Conditions: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`. Variables: `${name}`, `${<node>.state|exitCode|logFile|jobId|runs}`, `${<agent>.result}`, `${<escalate>.answer}`, and the failure diagnostics `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`. For details see `doc/obsoleted/behavior-tree.md` / `doc/obsoleted/behavior-tree-ja.md`.
 
@@ -464,6 +470,8 @@ hancho-cli.exe chat handler
 ### Investigation, memory, usage, and export
 
 ```powershell
+hancho-cli.exe status --brief --json          # compact supervisor digest (counts, tasks, jobs, trees, triage, last_failure)
+hancho-cli.exe status --json --fields counts,jobs.running,last_failure --limit 10
 hancho-cli.exe taskqueue why <id>          # failure classification, basis, and recommendation
 hancho-cli.exe worker status <id>
 hancho-cli.exe agent stream <id> --tail 50 --summary
