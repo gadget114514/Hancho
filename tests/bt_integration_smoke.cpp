@@ -563,6 +563,39 @@ int main() {
         }
     }
 
+    // 104-4: an auto-run card without cardDefaults.cwd uses the card origin cwd.
+    {
+        TestHarness h;
+        std::string tErr;
+        const json defaults = {
+            {"build", "cmd.exe /c echo BUILD_AUTO > auto_build_ok.flag"},
+            {"test", "cmd.exe /c echo TEST_AUTO > auto_test_ok.flag"},
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})}
+        };
+        const json tcResp = json::parse(
+            h.tqm.TaskCreate("Auto cwd task", "", "", "", tErr, defaults.dump()), nullptr, false);
+        Check(tcResp.value("ok", false), "104-4: TaskCreate for auto-run cwd succeeds");
+        const std::string taskId = tcResp.value("id", std::string());
+
+        const json origin = {{"cwd", tempDirUtf8}, {"client", "test"}};
+        const json caResp = json::parse(
+            h.tqm.CardAdd(taskId, "AUTO-1", "Auto cwd", "Implement", {}, "card", "",
+                          origin.dump(), tErr),
+            nullptr, false);
+        Check(caResp.value("ok", false), "104-4: auto-run card added");
+
+        const json started = json::parse(
+            h.btm->CardRun(taskId, "AUTO-1", false, 1, false, "", true), nullptr, false);
+        Check(started.value("ok", false), "104-4: auto-run card starts");
+        const std::string btId = started.value("btId", std::string());
+        const json w = json::parse(h.btm->Wait(btId, 0, 20000), nullptr, false);
+        Check(w.value("ok", false) && w.value("state", std::string()) == "succeeded",
+              "104-4: auto-run card succeeds");
+        Check(FileExistsW(tempDirW + L"\\auto_build_ok.flag") &&
+                  FileExistsW(tempDirW + L"\\auto_test_ok.flag"),
+              "104-4: auto-run jobs used the card origin cwd");
+    }
+
     RunPart2IntegrationTests(tempDirW, tempDirUtf8);
 
     // Card 105-4: BT direction cancelled when watched client process exits.

@@ -39,14 +39,15 @@ worker は 1 枚ずつ順に実装する。前のカードの変更は作業ツ�
 
 1. タスクが閉じられていれば `closed`（`result` と `reason` を併記）。
 2. direction が 0 件なら `open`。
-3. どれかの direction が `running` / `paused` / `idle` / `waitingForLlm` → `running`（一時停止中があれば `paused: true` を併記）。進行中があれば、古い失敗に引っ張られない。
-4. 未着手（`planned` / `open`）の direction が残っていれば `open`。古い成功や失敗で「終わり」と表示しない。
-5. それ以外は**一番新しい direction** の状態を採用する。失敗した direction があっても、あとから作られた direction（救済・やり直し）の状態が勝つ。
+3. どれかの direction が `running` / `idle` / `waitingForLlm` → `running`（一時停止中の direction があれば `paused: true` を併記）。進行中があれば、古い失敗に引っ張られない。
+4. `running` がなく、`paused` の direction だけが残っていれば `paused`。
+5. 未着手（`planned` / `open`）の direction が残っていれば `open`。古い成功や失敗で「終わり」と表示しない。
+6. それ以外は**一番新しい direction** の状態を採用する。失敗した direction があっても、あとから作られた direction（救済・やり直し）の状態が勝つ。
    - `failed` / `blocked` / `closed` → `failed`
    - `cancelled` → `cancelled`
    - `succeeded` → `succeeded`
    - `open` / `planned` / `waitingForLlm` など → `open`
-6. 残る direction がなければ `succeeded`。
+7. 残る direction がなければ `succeeded`。
 
 新しさは direction の `createdAt`（なければ `startedAt`、暗黙 direction はジョブの `createdAt`）で決め、同じ時刻なら id の自然順で新しい方を採る。閉じた direction と `supersededBy` で引き継がれた direction は数えず、閉じた数は `closedDirections` に併記する。タスク一覧の direction も同じ新しさで並べ、新しいものを上に出す。
 

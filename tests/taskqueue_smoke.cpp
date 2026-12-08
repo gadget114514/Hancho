@@ -6879,6 +6879,74 @@ int main() {
             depTm.ShutdownTaskQueueManager();
         }
 
+        // 20261208: a task whose direction has both running and paused jobs stays running with paused=true.
+        {
+            ProcessManager pausePm;
+            TaskQueueManager pauseTm;
+            pauseTm.SetProcessManager(&pausePm);
+            pausePm.SetProcessFinishedCallback([&](int pid, int code, const std::string& endKind) {
+                pauseTm.OnProcessFinished(pid, code, endKind);
+            });
+            const std::string tResp = pauseTm.TaskCreate("Mixed paused task", "", "", "", err);
+            const std::string taskId = JsonGetString(tResp, "id", "");
+            Check(!taskId.empty(), "20261208: created task for paused test");
+
+            const nlohmann::json jobs = nlohmann::json::array({
+                {
+                    {"id", "mix-run-1"},
+                    {"summary", "active job"},
+                    {"command", "powershell -NoProfile -Command Start-Sleep -Seconds 3"},
+                    {"cwd", cwdUtf8},
+                    {"timeout_sec", 30},
+                    {"max_attempts", 1}
+                },
+                {
+                    {"id", "mix-pause-2"},
+                    {"summary", "paused job"},
+                    {"command", "cmd /c exit 0"},
+                    {"cwd", cwdUtf8},
+                    {"timeout_sec", 30},
+                    {"max_attempts", 1},
+                    {"depends_on", nlohmann::json::array({{{"id", "mix-run-1"}, {"on", "success"}}})}
+                }
+            });
+            Check(JsonGetBool(pauseTm.TaskQueueAdd("pause20261208", jobs.dump(), 2, "", err, "", taskId),
+                              "ok", false),
+                  "20261208: added mixed running/paused jobs");
+            Check(JsonGetBool(pauseTm.TaskQueuePauseJob("mix-pause-2", true, err), "ok", false),
+                  "20261208: paused second job");
+
+            const nlohmann::json taskObj = pauseTm.TaskState(taskId);
+            Check(taskObj.value("state", std::string()) == "running" &&
+                      taskObj.value("paused", false) == true,
+                  "20261208: task with running+paused direction reports running + paused=true: " +
+                      taskObj.dump());
+
+            // Negative/boundary case: once the active job is also paused, the task must
+            // transition to state="paused" (not "running" or "open").
+            Check(JsonGetBool(pauseTm.TaskQueuePauseJob("mix-run-1", true, err), "ok", false),
+                  "20261208: paused first job too");
+            const nlohmann::json allPausedObj = pauseTm.TaskState(taskId);
+            Check(allPausedObj.value("state", std::string()) == "paused" &&
+                      allPausedObj.value("paused", false) == true,
+                  "20261208: task with all jobs paused reports state=paused: " +
+                      allPausedObj.dump());
+
+            // Adding a second open/planned direction to the same task keeps state="paused"
+            // (not "open" or "running") while no unpaused active job exists.
+            pauseTm.CardAdd(taskId, "D2", "Open dir", "body", {}, "card", "", "", err);
+            const nlohmann::json pausedPlusOpen = pauseTm.TaskState(taskId);
+            Check(pausedPlusOpen.value("state", std::string()) == "paused" &&
+                      pausedPlusOpen.value("paused", false) == true,
+                  "20261208: paused + open directions still report state=paused: " +
+                      pausedPlusOpen.dump());
+
+            pauseTm.TaskQueueCancel("mix-run-1", err, "cleanup");
+            pauseTm.TaskQueueCancel("mix-pause-2", err, "cleanup");
+            pausePm.SetProcessFinishedCallback(nullptr);
+            pauseTm.ShutdownTaskQueueManager();
+        }
+
         SetDataDirectoryOverride(dir);
     }
 

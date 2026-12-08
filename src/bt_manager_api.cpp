@@ -1199,7 +1199,8 @@ std::string BtManager::CardRun(const std::string& taskId,
                                bool ready,
                                int maxConcurrent,
                                bool force,
-                               const std::string& originJson) {
+                               const std::string& originJson,
+                               bool autoRun) {
     std::string err;
     if (!tqm_.ValidateTaskActive(taskId, err)) {
         return MakeErrorJson(err);
@@ -1221,8 +1222,24 @@ std::string BtManager::CardRun(const std::string& taskId,
         if (!BuildCardBtDefinition(taskId, cardDefaults, showDoc, btDef, btId, dirId, outErr)) {
             return false;
         }
-        if (!originJson.empty()) {
-            tqm_.SetBtOrigin(btId, originJson);
+        // Auto-run starts the card after its dependencies succeed, with no supervisor
+        // polling bt_wait. Use the card's own origin so jobs keep the project cwd instead
+        // of the core's directory, and mark the tree so escalations do not wait forever.
+        std::string effectiveOrigin = originJson;
+        if (effectiveOrigin.empty()) {
+            const json dir = showDoc.value("direction", json::object());
+            if (dir.contains("origin") && dir["origin"].is_object()) {
+                effectiveOrigin = dir["origin"].dump();
+            }
+        }
+        if (!effectiveOrigin.empty()) {
+            tqm_.SetBtOrigin(btId, effectiveOrigin);
+        }
+        if (autoRun) {
+            if (!btDef.contains("vars") || !btDef["vars"].is_object()) {
+                btDef["vars"] = json::object();
+            }
+            btDef["vars"]["bt.unattended"] = "1";
         }
         const json startResp = json::parse(Start(btDef.dump(), false), nullptr, false);
         if (!startResp.is_object() || !startResp.value("ok", false)) {

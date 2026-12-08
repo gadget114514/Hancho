@@ -833,7 +833,7 @@ void BtManager::TriggerAutoRun(const std::string& taskId) {
     if (taskId.empty()) return;
     const std::vector<std::string> readyCards = tqm_.GetAutoRunReadyCards(taskId);
     for (const std::string& cardNum : readyCards) {
-        CardRun(taskId, cardNum, false, 0, false, "");
+        CardRun(taskId, cardNum, false, 0, false, "", true);
     }
 }
 

@@ -239,8 +239,14 @@ void WriteAuditLog(const std::string& category, const std::string& message);
 
 // App configuration loaded from <data-dir>/config.json.
 constexpr int64_t kDefaultTaskListRecentCount = 30;
+// When an escalate node has no fallback and this many seconds pass, an LLM from
+// escalate_fallback_list answers instead of leaving the tree waiting for bt_resume.
+// 0 disables the default fallback.
+constexpr int kDefaultEscalateFallbackAfterSec = 60;
 struct AppConfig {
     int64_t taskListRecentCount = kDefaultTaskListRecentCount;
+    int escalateFallbackAfterSec = kDefaultEscalateFallbackAfterSec;
+    std::string escalateFallbackList = "supervisor";
 };
 AppConfig LoadAppConfig();
 int64_t GetTaskListRecentCount();

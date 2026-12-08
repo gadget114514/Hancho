@@ -48,6 +48,7 @@ struct BtEscalateFallback {
     int afterSec = 0;
     std::string engine;
     std::string model;
+    std::string list;  // LLM candidate list for proxy answers (default "consult")
 };
 
 // One pre-approved engine candidate for a worker node (doc/obsoleted/HanchoExpectations.md 8.3).
@@ -295,7 +296,10 @@ struct BehaviorTree::Impl {
                            std::map<std::string, std::string>& vars);
 
     // Escalate helpers (behavior_tree_escalate.cpp)
+    static bool FailIfUnattended(BehaviorTree& bt, BtNode& node, int64_t nowMs,
+                                 const std::string& detail);
     void StartEscalateNode(BehaviorTree& bt, BtNode& node, int64_t nowMs);
+    void ApplyDefaultEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs);
     void LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs);
     bool ApplyEscalateAnswer(BehaviorTree& bt, BtNode& node, const std::string& answer,
                              const std::string& rationale,

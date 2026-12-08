@@ -78,6 +78,18 @@ const BtNode* FindActiveEscalation(const BtNode* cur, const std::string& nodeKey
 
 } // namespace
 
+bool BehaviorTree::Impl::FailIfUnattended(BehaviorTree& bt, BtNode& node, int64_t nowMs,
+                                          const std::string& detail) {
+    auto unattended = bt.vars_.find("bt.unattended");
+    if (unattended == bt.vars_.end() || unattended->second != "1") return false;
+    node.escalateDeadlineMs = 0;
+    node.fallbackDeadlineMs = 0;
+    node.state = "failed";
+    node.detail = detail;
+    bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+    return true;
+}
+
 void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
     std::string expandedQuestion, expandedGuidance, expandedIntent, undefVar;
     if (!ExpandString(bt, node.question, false, expandedQuestion, undefVar) ||
@@ -100,6 +112,10 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
     node.lastStartTimestamp = FormatEpochMsIso(nowMs);
     node.escalateDeadlineMs = nowMs + static_cast<int64_t>(node.escalateTimeoutSec) * 1000;
     node.fallbackLaunched = false;
+    // If the definition did not name a fallback, use the configured supervisor LLM list
+    // (escalate_fallback_list / escalate_fallback_after_sec in config.json) so an LLM can
+    // answer instead of leaving the tree parked until someone calls bt_resume.
+    ApplyDefaultEscalateFallback(bt, node, nowMs);
     if (node.fallback.enabled && node.fallback.afterSec > 0) {
         node.fallbackDeadlineMs = nowMs + static_cast<int64_t>(node.fallback.afterSec) * 1000;
     } else {
@@ -360,12 +376,53 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
     node.currentPacket = std::move(pkt);
     bt.EmitEvent(nowMs, "nodeStarted", node.nodeKey, node.state, "", node.runs);
     bt.EmitEvent(nowMs, "escalated", node.nodeKey, node.responderUser ? "waitingForUser" : "waitingForLlm", expandedQuestion, node.runs);
+
+    // An auto-run card has no supervisor polling bt_wait, so an LLM escalation would only
+    // sit until the timeout. Fail at once (the packet is still written for inspection)
+    // unless a fallback LLM is configured to answer it.
+    if (!node.responderUser && !node.fallback.enabled) {
+        FailIfUnattended(bt, node, nowMs,
+                         "escalationUnattended: auto-run card has no supervisor to answer");
+    }
+}
+
+void BehaviorTree::Impl::ApplyDefaultEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
+    if (node.fallback.enabled || node.responderUser) return;
+    AppConfig cfg = LoadAppConfig();
+    if (cfg.escalateFallbackAfterSec <= 0) return;
+    if (!bt.health_) return;
+    // Only opt in when the configured list has a healthy candidate; otherwise keep the
+    // existing behaviour (wait for bt_resume, then the escalation timeout).
+    bool healthy = false;
+    for (const auto& c : bt.health_->Candidates(cfg.escalateFallbackList)) {
+        if (!bt.health_->IsDown(c.first, c.second)) {
+            healthy = true;
+            break;
+        }
+    }
+    if (!healthy) return;
+
+    node.fallback.enabled = true;
+    node.fallback.afterSec = cfg.escalateFallbackAfterSec;
+    node.fallback.list = cfg.escalateFallbackList;
+    node.fallbackDeadlineMs = nowMs + static_cast<int64_t>(node.fallback.afterSec) * 1000;
+    // Keep the decision in the definition so a core restart restores the same fallback.
+    if (node.rawDef.is_object()) {
+        node.rawDef["fallback"] = {
+            {"afterSec", node.fallback.afterSec},
+            {"list", node.fallback.list}
+        };
+    }
 }
 
 void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
     node.fallbackLaunched = true;
     node.fallbackDeadlineMs = 0;
-    if (!bt.runner_) return;
+    if (!bt.runner_) {
+        FailIfUnattended(bt, node, nowMs,
+                         "escalationUnattended: auto-run card has no runner for fallback LLM");
+        return;
+    }
 
     node.launchSeq++;
     std::string proposedId = bt.id_ + "-" + node.nodeKey + "-" + std::to_string(node.launchSeq);
@@ -375,14 +432,21 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
     wspec.nodeKey = node.nodeKey;
     wspec.run = node.runs;
     wspec.proposedJobId = proposedId;
-    // 091-6: proxy answers come from approved `consult` rows, in rank order, skipping any
-    // engine already marked down. The authored fallback remains the compatibility default.
+    // Proxy answers come from the configured list (default: consult rows), in rank order,
+    // skipping any engine already marked down. An explicit fallback may name a list too.
     if (node.fallbackCandidates.empty()) {
         std::vector<BtEngineChoice> usable;
+        const std::string list = node.fallback.list.empty() ? "consult" : node.fallback.list;
         if (bt.health_) {
-            for (const auto& c : bt.health_->Candidates("consult")) {
+            for (const auto& c : bt.health_->Candidates(list)) {
                 if (bt.health_->IsDown(c.first, c.second)) continue;
-                usable.push_back({c.first, c.second, "consult", "consult list"});
+                usable.push_back({c.first, c.second, list, list + " list"});
+            }
+            if (usable.empty() && list != "consult") {
+                for (const auto& c : bt.health_->Candidates("consult")) {
+                    if (bt.health_->IsDown(c.first, c.second)) continue;
+                    usable.push_back({c.first, c.second, "consult", "consult list"});
+                }
             }
         }
         if (usable.empty()) {
@@ -394,13 +458,22 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
                 ? node.fallback.model
                 : ((node.fallback.engine.empty() || node.fallback.engine == bt.workerDefaults_.engine)
                        ? bt.workerDefaults_.model : "");
-            if (bt.health_ && bt.health_->IsDown(e, m)) return;  // all candidates down: keep waiting
+            if (bt.health_ && bt.health_->IsDown(e, m)) {
+                // all candidates down: keep waiting unless unattended
+                FailIfUnattended(bt, node, nowMs,
+                                 "escalationUnattended: all fallback LLM candidates are down");
+                return;
+            }
             usable.push_back({e, m, "", "authored fallback"});
         }
         node.fallbackCandidates = std::move(usable);
         node.fallbackCandidateIndex = 0;
     }
-    if (node.fallbackCandidateIndex >= node.fallbackCandidates.size()) return;
+    if (node.fallbackCandidateIndex >= node.fallbackCandidates.size()) {
+        FailIfUnattended(bt, node, nowMs,
+                         "escalationUnattended: no fallback LLM candidate available");
+        return;
+    }
     const BtEngineChoice& cand = node.fallbackCandidates[node.fallbackCandidateIndex];
     wspec.engine = cand.engine;
     wspec.model = cand.model;
@@ -443,6 +516,9 @@ bool BehaviorTree::Impl::ApplyEscalateAnswer(BehaviorTree& bt,
     }
     // "takeover" is always a legal answer, even when expect does not list it (task 090-3).
     const bool isTakeover = (answer == "takeover");
+    // "stop" means the tree must stop: the escalate node has to fail so the catch/otherwise
+    // chain does not turn it into a success (which used to advance dependent cards).
+    const bool isStop = (answer == "stop");
     if (!isTakeover && !node.expect.empty()) {
         if (std::find(node.expect.begin(), node.expect.end(), answer) == node.expect.end()) {
             err = "answer '" + answer + "' is not in allowed expect list";
@@ -462,8 +538,8 @@ bool BehaviorTree::Impl::ApplyEscalateAnswer(BehaviorTree& bt,
     node.fallbackDeadlineMs = 0;
     node.answer = answer;
     node.rationale = rationale;
-    node.state = "succeeded";
-    node.detail.clear();
+    node.state = isStop ? "failed" : "succeeded";
+    node.detail = isStop ? "stop" : "";
     if (isTakeover) {
         node.takenOver = true;
         node.takeover = json::object();
@@ -481,7 +557,7 @@ bool BehaviorTree::Impl::ApplyEscalateAnswer(BehaviorTree& bt,
         bt.EmitEvent(nowMs, "varSet", node.nodeKey, node.state, "", node.runs, k, v);
     }
 
-    bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, "", node.runs);
+    bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
     return true;
 }
 

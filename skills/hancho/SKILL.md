@@ -416,6 +416,8 @@ hancho-cli.exe bt resume --id <btid> --node pick-fix --answer "pin-dependency" -
 
 - Leave mechanical decisions to conditions, and use escalate only when a real judgment is needed.
 - `expect` limits the allowed answers. `fallback` lets a worker decide instead if there is no answer. `timeoutSec` is the upper wait limit.
+- If `fallback` is omitted, an approved, healthy model from the `supervisor` list answers after `escalate_fallback_after_sec` (`config.json`, default 60; 0 disables) instead of waiting for `bt resume`. Configure it with `llm add --list supervisor ...` and approve it. `fallback.list` chooses `consult` or `supervisor`.
+- An answer of `stop` fails the tree; it is never turned into a success.
 - `--rationale` is required. If you decide to stop, answer that way; do not force a success.
 
 ### `run_agent` (have an agent LLM do one task)

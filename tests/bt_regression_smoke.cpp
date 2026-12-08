@@ -21,6 +21,7 @@ class FakeHealth : public IBtEngineHealth {
 public:
     std::set<std::string> down;  // "engine/model"
     std::vector<std::pair<std::string, std::string>> consult;
+    std::vector<std::pair<std::string, std::string>> supervisor;
 
     bool IsDown(const std::string& engine, const std::string& model) const override {
         return down.count(engine + "/" + model) > 0;
@@ -30,7 +31,9 @@ public:
         down.insert(engine + "/" + model);
     }
     std::vector<std::pair<std::string, std::string>> Candidates(const std::string& list) const override {
-        return list == "consult" ? consult : std::vector<std::pair<std::string, std::string>>{};
+        if (list == "consult") return consult;
+        if (list == "supervisor") return supervisor;
+        return {};
     }
 };
 
@@ -315,6 +318,185 @@ int main() {
               "R12 replaced step2a runs after step1b");
         bt.OnJobFinished("rg-struct-step2a-1", true, 0, "", "ok2a", 1400);
         Check(bt.State() == "succeeded", "R12 edited sequence finishes as succeeded");
+    }
+
+    // R13. An escalate without a fallback uses the configured supervisor LLM list instead of
+    // waiting for bt_resume, and a "stop" answer fails the tree.
+    {
+        wchar_t tmpBase[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmpBase);
+        const std::wstring dir =
+            std::wstring(tmpBase) + L"hancho-bt-auto-" + std::to_wstring(GetCurrentProcessId());
+        CreateDirectoryW(dir.c_str(), nullptr);
+        WriteFileAtomicWide(PathJoinWide(dir, L"config.json"),
+                            R"({"escalate_fallback_after_sec":1,"escalate_fallback_list":"supervisor"})");
+        const std::wstring prevOverride = GetDataDirectoryOverride();
+        SetDataDirectoryOverride(dir);
+
+        FakeHealth health;
+        health.supervisor = {{"claude", "opus"}};
+
+        auto run = [&](const std::string& id, const std::string& answer, bool expectSucceeded) {
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            const std::string def = R"({"id":")" + id + R"(","root":{"type":"sequence","children":[)"
+                R"({"type":"job","id":"prep","summary":"prep","command":"prep","timeoutSec":30},)"
+                R"({"type":"escalate","id":"ask","question":"Ship?","expect":["continue","stop","takeover"],"timeoutSec":500}]}})";
+            Check(bt.LoadDefinition(def, &catalog, err), "R13 load " + id + ": " + err);
+            bt.SetJobRunner(&runner);
+            bt.SetEngineHealth(&health);
+            bt.Start(1000);
+            bt.OnJobFinished(id + "-prep-1", true, 0, "", "ok", 1100);
+            Check(bt.State() == "waitingForLlm", "R13 " + id + " waits at escalate");
+            bt.OnTimer(2500);
+            Check(runner.startedWorkers.size() == 1 &&
+                      runner.startedWorkers[0].engine == "claude",
+                  "R13 " + id + " launches the configured supervisor fallback");
+            if (!runner.startedWorkers.empty()) {
+                bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, true, 0, "", "",
+                                 2600, R"({"answer":")" + answer + R"(","rationale":"ok"})", "");
+            }
+            Check(bt.State() == (expectSucceeded ? "succeeded" : "failed"),
+                  "R13 " + id + " finishes " + (expectSucceeded ? "succeeded" : "failed"));
+        };
+        run("rg-auto-continue", "continue", true);
+        run("rg-auto-stop", "stop", false);
+
+        SetDataDirectoryOverride(prevOverride);
+        DeleteFileW(PathJoinWide(dir, L"config.json").c_str());
+        RemoveDirectoryW(dir.c_str());
+    }
+
+    // R14. fallback.list is validated at parse time, list-only fallback reloads without
+    // requiring defaults.worker in catalog, and unattended trees fail if all fallback
+    // candidates are down when fallback fires.
+    {
+        BehaviorTree btBadList;
+        std::string err;
+        const std::string badListDef =
+            R"({"id":"rg-bad-list","root":{"type":"escalate","id":"ask","question":"Ship?","fallback":{"afterSec":10,"list":"unknown"}}})";
+        Check(!btBadList.LoadDefinition(badListDef, &catalog, err) &&
+                  err.find("fallback.list") != std::string::npos,
+              "R14 rejects unknown fallback.list: " + err);
+
+        class RejectAllCatalog : public FakeEngineCatalog {
+        public:
+            bool Knows(const std::string&, const std::string&, std::string& err) const override {
+                err = "not approved";
+                return false;
+            }
+        } emptyCatalog;
+        BehaviorTree btReload;
+        const std::string listOnlyDef =
+            R"({"id":"rg-list-only","root":{"type":"escalate","id":"ask","question":"Ship?","fallback":{"afterSec":10,"list":"supervisor"}}})";
+        Check(btReload.LoadDefinition(listOnlyDef, &emptyCatalog, err),
+              "R14 list-only fallback loads without defaults.worker in catalog: " + err);
+
+        FakeJobRunner runner;
+        FakeHealth downHealth;
+        downHealth.supervisor = {{"claude", "opus"}};
+        downHealth.down.insert("claude/opus");
+        downHealth.down.insert(catalog.DefaultEngine() + "/");
+        BehaviorTree btUnattended;
+        const std::string unattendedDef =
+            R"({"id":"rg-unattended-down","vars":{"bt.unattended":"1"},"root":{"type":"escalate","id":"ask","question":"Ship?","fallback":{"afterSec":1,"list":"supervisor"},"timeoutSec":500}})";
+        Check(btUnattended.LoadDefinition(unattendedDef, &catalog, err),
+              "R14 load unattended fallback-down: " + err);
+        btUnattended.SetJobRunner(&runner);
+        btUnattended.SetEngineHealth(&downHealth);
+        btUnattended.Start(1000);
+        Check(btUnattended.State() == "waitingForLlm", "R14 unattended starts waiting for fallback");
+        btUnattended.OnTimer(2500);
+        Check(btUnattended.State() == "failed",
+              "R14 unattended fails when all fallback candidates are down at deadline");
+    }
+
+    // R15. Negative/error-path regressions for escalate & fallback:
+    //  - non-string fallback.list is rejected
+    //  - escalate_fallback_after_sec=0 disables default fallback
+    //  - bt.unattended=1 without fallback fails immediately (escalationUnattended),
+    //    while responder="user" still waits for the user
+    //  - "stop" inside otherwise fails the tree and records detail="stop" on nodeFinished
+    {
+        std::string err;
+        BehaviorTree btNonStr;
+        Check(!btNonStr.LoadDefinition(
+                  R"({"id":"rg-nonstr-list","root":{"type":"escalate","id":"ask","question":"Q?","fallback":{"afterSec":10,"list":123}}})",
+                  &catalog, err) &&
+                  err.find("fallback.list") != std::string::npos,
+              "R15 non-string fallback.list is rejected: " + err);
+
+        wchar_t tmpBase[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmpBase);
+        const std::wstring dir =
+            std::wstring(tmpBase) + L"hancho-bt-neg-" + std::to_wstring(GetCurrentProcessId());
+        CreateDirectoryW(dir.c_str(), nullptr);
+        WriteFileAtomicWide(PathJoinWide(dir, L"config.json"),
+                            R"({"escalate_fallback_after_sec":0,"escalate_fallback_list":"supervisor"})");
+        const std::wstring prevOverride = GetDataDirectoryOverride();
+        SetDataDirectoryOverride(dir);
+
+        FakeJobRunner runner;
+        FakeHealth health;
+        health.supervisor = {{"claude", "opus"}};
+
+        BehaviorTree btDisabled;
+        Check(btDisabled.LoadDefinition(
+                  R"({"id":"rg-fb-disabled","root":{"type":"escalate","id":"ask","question":"Q?","timeoutSec":500}})",
+                  &catalog, err),
+              "R15 load disabled-fallback: " + err);
+        btDisabled.SetJobRunner(&runner);
+        btDisabled.SetEngineHealth(&health);
+        btDisabled.Start(1000);
+        btDisabled.OnTimer(100000);
+        Check(btDisabled.State() == "waitingForLlm" && runner.startedWorkers.empty(),
+              "R15 escalate_fallback_after_sec=0 does not launch default fallback");
+
+        BehaviorTree btUnattendedNoFb;
+        Check(btUnattendedNoFb.LoadDefinition(
+                  R"({"id":"rg-unatt-nofb","vars":{"bt.unattended":"1"},"root":{"type":"escalate","id":"ask","question":"Q?","timeoutSec":500}})",
+                  &catalog, err),
+              "R15 load unattended without fallback: " + err);
+        btUnattendedNoFb.SetJobRunner(&runner);
+        btUnattendedNoFb.SetEngineHealth(&health);
+        btUnattendedNoFb.Start(1000);
+        Check(btUnattendedNoFb.State() == "failed" &&
+                  btUnattendedNoFb.NodeState("ask") == "failed",
+              "R15 unattended without fallback fails immediately instead of waiting");
+
+        BehaviorTree btUnattendedUser;
+        Check(btUnattendedUser.LoadDefinition(
+                  R"({"id":"rg-unatt-user","vars":{"bt.unattended":"1"},"root":{"type":"escalate","id":"ask","question":"Q?","responder":"user","timeoutSec":500}})",
+                  &catalog, err),
+              "R15 load unattended responder=user: " + err);
+        btUnattendedUser.Start(1000);
+        Check(btUnattendedUser.State() == "waitingForUser",
+              "R15 unattended responder=user still waits for user");
+
+        BehaviorTree btStopOtherwise;
+        Check(btStopOtherwise.LoadDefinition(
+                  R"({"id":"rg-stop-other","root":{"type":"catch","child":{"type":"fail","detail":"boom"},"handlers":[{"class":["rate_limited"],"do":{"type":"succeed"}}],"otherwise":{"type":"escalate","id":"ask","question":"Stop?","expect":["continue","stop"]}}})",
+                  &catalog, err),
+              "R15 load stop-inside-otherwise: " + err);
+        btStopOtherwise.Start(1000);
+        Check(btStopOtherwise.State() == "waitingForLlm", "R15 otherwise escalates");
+        Check(btStopOtherwise.Resume("ask", "stop", "abort", {}, 1200, err),
+              "R15 resume stop accepted: " + err);
+        Check(btStopOtherwise.State() == "failed" && btStopOtherwise.NodeState("ask") == "failed",
+              "R15 stop inside otherwise fails the tree");
+        bool sawStopDetail = false;
+        for (const auto& ev : btStopOtherwise.Events()) {
+            if (ev.type == "nodeFinished" && ev.nodeKey.find("ask") != std::string::npos &&
+                ev.state == "failed" && ev.detail == "stop") {
+                sawStopDetail = true;
+            }
+        }
+        Check(sawStopDetail, "R15 nodeFinished event carries detail=stop");
+
+        SetDataDirectoryOverride(prevOverride);
+        DeleteFileW(PathJoinWide(dir, L"config.json").c_str());
+        RemoveDirectoryW(dir.c_str());
     }
 
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);

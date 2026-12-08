@@ -416,6 +416,8 @@ hancho-cli.exe bt resume --id <btid> --node pick-fix --answer "pin-dependency" -
 
 - 機械的に決まることは conditions に任せ、escalate は本当に判断が必要なときだけ使う。
 - `expect` で回答を制限できる。`fallback` は無回答時に worker が代わりに決める。`timeoutSec` は待ち上限。
+- `fallback` を書かなかった場合も、`config.json` の `escalate_fallback_after_sec`（既定 60、0 で無効）と `escalate_fallback_list`（既定 `supervisor`）に従い、承認済みで健全な supervisor LLM が `bt resume` の代わりに自動回答する。`llm add --list supervisor ...` で追加し、承認しておく。`fallback.list` で `consult` / `supervisor` を選べる。
+- `stop` の回答は木を失敗させる（成功扱いにしない）。
 - `--rationale` は必須。「止める」と判断したらそう答え、無理に成功させない。
 
 ### `run_agent`（agent LLM に1件任せる）

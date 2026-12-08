@@ -9766,21 +9766,27 @@ nlohmann::json ComputeTaskState(const std::vector<TaskNode>& nodes,
         return out;
     }
     bool running = latest.empty(); // a lineage with no end must not look finished
+    bool activeUnpaused = false;
     bool failed = false;
     bool cancelled = false;
     bool paused = false;
     for (const TaskNode* n : latest) {
         if (n->paused) paused = true;
         switch (CategoryOfNode(*n)) {
-        case TaskCategory::Running: running = true; break;
+        case TaskCategory::Running:
+            if (!n->paused) activeUnpaused = true;
+            break;
         case TaskCategory::Failed: failed = true; break;
         case TaskCategory::Cancelled: cancelled = true; break;
         case TaskCategory::Succeeded: break;
         }
     }
-    if (running) {
+    if (running || activeUnpaused) {
         out["state"] = "running";
         if (paused) out["paused"] = true;
+    } else if (paused) {
+        out["state"] = "paused";
+        out["paused"] = true;
     } else if (failed) {
         out["state"] = "failed";
     } else if (cancelled) {
@@ -10235,13 +10241,15 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
         if (!childId.empty()) childIds.push_back(childId);
     }
     if (!childIds.empty()) {
-        bool anyRunning = false, anyPaused = false, anyFailed = false, anyCancelled = false;
+        bool anyActive = false, anyPaused = false, anyFailed = false, anyCancelled = false;
         bool allSucceeded = true;
         for (const auto& childId : childIds) {
             const std::string s = DirectionStateLocked(childId, visiting).value("state", "open");
-            if (s == "running" || (s == "waitingForLlm" || s == "waitingForUser") || s == "paused" || s == "open") {
-                anyRunning = true;
-                if (s == "paused") anyPaused = true;
+            if (s == "paused") {
+                anyPaused = true;
+                allSucceeded = false;
+            } else if (s == "running" || (s == "waitingForLlm" || s == "waitingForUser") || s == "open") {
+                anyActive = true;
                 allSucceeded = false;
             } else if (s == "failed" || s == "blocked") {
                 anyFailed = true;
@@ -10254,7 +10262,8 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
             }
         }
         nlohmann::json out;
-        if (anyRunning) out["state"] = "running";
+        if (anyActive) out["state"] = "running";
+        else if (anyPaused) out["state"] = "paused";
         else if (anyFailed) out["state"] = "failed";
         else if (anyCancelled) out["state"] = "cancelled";
         else if (allSucceeded) out["state"] = "succeeded";
@@ -10937,7 +10946,7 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
         bool paused = false;
     };
     std::vector<ActiveDirection> active;
-    bool anyRunning = false;
+    bool anyActive = false;
     bool anyPaused = false;
     bool anyPlanned = false;
     int64_t closedDirections = 0;
@@ -10958,9 +10967,9 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
         const std::string s = ds.value("state", std::string("open"));
         const bool paused = ds.value("paused", false) || s == "paused";
         if (paused) anyPaused = true;
-        if (s == "running" || s == "paused" || s == "idle" || (s == "waitingForLlm" || s == "waitingForUser")) {
-            anyRunning = true;
-        } else if (s == "planned" || s == "open") {
+        if (s == "running" || s == "idle" || (s == "waitingForLlm" || s == "waitingForUser")) {
+            anyActive = true;
+        } else if (!paused && (s == "planned" || s == "open")) {
             anyPlanned = true;
         }
         std::string createdAt;
@@ -10986,9 +10995,12 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
         active.push_back({dirId, s, createdAt, paused});
     }
     nlohmann::json out = nlohmann::json::object();
-    if (anyRunning) {
+    if (anyActive) {
         out["state"] = "running";
         if (anyPaused) out["paused"] = true;
+    } else if (anyPaused) {
+        out["state"] = "paused";
+        out["paused"] = true;
     } else if (anyPlanned) {
         out["state"] = "open";
     } else if (!active.empty()) {
