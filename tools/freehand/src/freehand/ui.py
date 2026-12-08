@@ -2512,7 +2512,8 @@ class Interactive:
                 ("Paste an OpenAI API key", "kept in auth.json, never shown"),
                 ("Paste an Anthropic API key", "for Claude models; kept the same way"),
                 ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
-                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK")]
+                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
+                ("Paste an OpenCode API key", "OpenCode Zen or OpenCode Go; kept in auth.json")]
         pick = self.select("Set up Freehand" if missing else "Sign in", rows, filterable=False,
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
@@ -2536,6 +2537,19 @@ class Interactive:
                      "that serves several model families. `freehand login --key-env NAME` saves its key.\n"
                      f"How to: docs/gateway.md · {GATEWAY_DOC}")
             return not missing
+        if pick == 5:
+            plans = ("opencode", "opencode-go")
+            got = self.select("Which OpenCode plan?",
+                              [(cli.KEY_SERVICES[k][0], str(session.SERVICES.get(k, {}).get("model") or ""))
+                               for k in plans], filterable=False,
+                              subtitle="Both use the same OPENCODE_API_KEY; the key is asked for next.")
+            if got is None:
+                return not missing
+            self.login_key(plans[got], default=True)
+            ready = self.adopt_credentials()
+            if missing and not ready:
+                self.say("Nothing to sign requests with yet: /login brings the choices back.", "warn")
+            return ready
         if pick == 4:
             import argparse
             cli.login_copilot(argparse.Namespace(no_browser=False, default=True))
