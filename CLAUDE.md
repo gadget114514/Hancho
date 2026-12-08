@@ -36,8 +36,8 @@
 1. **事前確認**: `git fetch` して `<branch>` が `origin/<branch>` より遅れていないこと、タグ `vx.y.z` がまだないことを確認する。未コミットの変更はリリースに含める。ただし内容を確認し、無関係なファイルや一時ファイルは含めない（`git add -A` は使わない）。
 2. **バージョンとノート**:
    - `CMakeLists.txt` の `project(... VERSION x.y.z)` を更新する。
-   - `README.md` と `README-ja.md` の「リリースノート」の先頭に `### vx.y.z` を追加する。ダウンロードは Releases ページへのリンクだけにしているので、個別リリースへのリンクは追加しない。
-   - `<branch>` 上の前回のタグ以降の変更から `dist/release-notes-vx.y.z.md` を書く（形式は `dist` にある前回のファイルに合わせ、英語と日本語の両方を入れる）。
+   - `README.md` と `README-ja.md` にはリリースノートを載せない（v0.10.15 以前は `doc/release-notes.md` / `doc/release-notes-ja.md` に分離済み、v0.11.0 以降は `doc/releases/` と GitHub Release に記載する）。
+   - `<branch>` 上の前回のタグ以降の変更から `doc/releases/vx.y.z.md` を書く（英語と日本語の両方を入れる）。
    - これらのファイルは改行コードを保って編集する（`sed -i` は全行の改行を変えることがあるので使わない）。
 3. **ビルド**: `cmake --build build --config Release --target Hancho HanchoChat HanchoTerm wct hancho-cli` を実行し、`build\Release\hancho-cli.exe --version` が `x.y.z` を返すことを確認する。
 4. **コミットと push**: 変更をコミットして `git push origin <branch>` する。
@@ -45,10 +45,10 @@
    - `dist\Hancho-vx.y.z-win64\` を新しく作り、次をコピーする: `build\Release` の `Hancho.exe`、`HanchoChat.exe`、`HanchoTerm.exe`、`hancho-cli.exe`、`wct.exe`、`conpty.dll`、`OpenConsole.exe`、およびルートの `LICENSE`、`README.md`、`README-ja.md`、`doc\`、`tools\`、`skills\`。
    - PowerShell の `Compress-Archive -Path <そのフォルダ> -DestinationPath dist\Hancho-vx.y.z-win64.zip` で zip を作る。
    - `installer\build_installer.cmd` で `dist\Hancho-vx.y.z-win64-setup.exe` を作る。
-6. **GitHub リリース**: `gh release create vx.y.z <setup.exe> <zip> --target <branch> --title "Hancho vx.y.z" --notes-file dist/release-notes-vx.y.z.md` を実行し、タグが push したコミットを指していること、アセットが 2 つあることを確認する。
+6. **GitHub リリース**: `gh release create vx.y.z <setup.exe> <zip> --target <branch> --title "Hancho vx.y.z" --notes-file doc/releases/vx.y.z.md` を実行し、タグが push したコミットを指していること、アセットが 2 つあることを確認する。
    - 公開済みのリリースにもっと新しいバージョンがあるとき（例: 0.10.0 の公開後に 0.9.44 を出すとき）は `--latest=false` を付け、「Latest」を奪わないようにする。
 7. **インストール**: setup.exe を `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /LOG=dist\install-x.y.z.log` で実行する。終了コードが 0 で、`%LOCALAPPDATA%\Programs\Hancho\hancho-cli.exe --version` が `x.y.z` を返すことを確認する。
    - ダッシュボードが起動中だとインストーラーは終了コード 1 で中止する。動作中のジョブを巻き込むおそれがあるので、ダッシュボードは勝手に閉じない。閉じてもらうよう頼み、閉じたら再実行する。
-8. **stable からのリリースの後始末**: `main` のリリースノート（`README.md`、`README-ja.md`）にも `### vx.y.z` を追加してコミットする。同じ不具合が `main` にもあれば、`main` 側は別に直す（cherry-pick はしない）。終わったら元のブランチに戻る。
+8. **stable からのリリースの後始末**: 同じ不具合が `main` にもあれば、`main` 側は別に直す（cherry-pick はしない）。`doc/releases/vx.y.z.md` を `main` にも残す必要がある場合はコピーしてコミットする（`README.md` / `README-ja.md` は更新しない）。終わったら元のブランチに戻る。
 
 最後に、各手順の結果とリリースの URL を報告する。画面で確認していない変更があれば、そのことも伝える。

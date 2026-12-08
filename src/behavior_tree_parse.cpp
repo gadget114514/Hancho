@@ -1066,7 +1066,16 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
                 }
                 if (fb.contains("engine") && fb["engine"].is_string()) node->fallback.engine = fb["engine"].get<std::string>();
                 if (fb.contains("model") && fb["model"].is_string()) node->fallback.model = fb["model"].get<std::string>();
-                if (fb.contains("list") && fb["list"].is_string()) node->fallback.list = fb["list"].get<std::string>();
+                if (fb.contains("list")) {
+                    if (!fb["list"].is_string()) {
+                        ctx.AddError(path + ".fallback.list", "must be \"consult\" or \"supervisor\"");
+                    } else {
+                        node->fallback.list = fb["list"].get<std::string>();
+                        if (node->fallback.list != "consult" && node->fallback.list != "supervisor") {
+                            ctx.AddError(path + ".fallback.list", "must be \"consult\" or \"supervisor\"");
+                        }
+                    }
+                }
                 if (fb.contains("alternates")) {
                     if (!fb["alternates"].is_array()) {
                         ctx.AddError(path + ".fallback.alternates", "must be an array of {engine, model, list}");
@@ -1088,7 +1097,9 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
                         }
                     }
                 }
-                if (ctx.catalog) {
+                const bool usesListOnly = !node->fallback.list.empty() &&
+                    node->fallback.engine.empty() && node->fallback.model.empty();
+                if (ctx.catalog && !usesListOnly) {
                     std::string effEng = !node->fallback.engine.empty() ? node->fallback.engine : ctx.defaults.worker.engine;
                     std::string effMod = !node->fallback.model.empty()
                         ? node->fallback.model

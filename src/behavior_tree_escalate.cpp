@@ -79,6 +79,18 @@ const BtNode* FindActiveEscalation(const BtNode* cur, const std::string& nodeKey
 
 } // namespace
 
+bool BehaviorTree::Impl::FailIfUnattended(BehaviorTree& bt, BtNode& node, int64_t nowMs,
+                                          const std::string& detail) {
+    auto unattended = bt.vars_.find("bt.unattended");
+    if (unattended == bt.vars_.end() || unattended->second != "1") return false;
+    node.escalateDeadlineMs = 0;
+    node.fallbackDeadlineMs = 0;
+    node.state = "failed";
+    node.detail = detail;
+    bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+    return true;
+}
+
 void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
     std::string expandedQuestion, expandedGuidance, expandedIntent, undefVar;
     if (!ExpandString(bt, node.question, false, expandedQuestion, undefVar) ||
@@ -382,13 +394,8 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
     // unless a fallback LLM is configured to answer it. A human (responder "user") escalate
     // is left waiting: a person answers it from the dashboard.
     if (!node.responderUser && !node.fallback.enabled) {
-        auto unattended = bt.vars_.find("bt.unattended");
-        if (unattended != bt.vars_.end() && unattended->second == "1") {
-            node.escalateDeadlineMs = 0;
-            node.state = "failed";
-            node.detail = "escalationUnattended: auto-run card has no supervisor to answer";
-            bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
-        }
+        FailIfUnattended(bt, node, nowMs,
+                         "escalationUnattended: auto-run card has no supervisor to answer");
     }
 }
 
@@ -425,7 +432,11 @@ void BehaviorTree::Impl::ApplyDefaultEscalateFallback(BehaviorTree& bt, BtNode& 
 void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
     node.fallbackLaunched = true;
     node.fallbackDeadlineMs = 0;
-    if (!bt.runner_) return;
+    if (!bt.runner_) {
+        FailIfUnattended(bt, node, nowMs,
+                         "escalationUnattended: auto-run card has no runner for fallback LLM");
+        return;
+    }
 
     node.launchSeq++;
     std::string proposedId = bt.id_ + "-" + node.nodeKey + "-" + std::to_string(node.launchSeq);
@@ -476,7 +487,11 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
         addList(LoadAppConfig().escalateFallbackList);
         addList("consult");
         if (usable.empty()) {
-            // Nothing can answer: stay waitingForLlm until someone calls bt_resume.
+            // Nothing can answer: fail immediately if unattended, else stay waitingForLlm.
+            if (FailIfUnattended(bt, node, nowMs,
+                                 "escalationUnattended: all fallback LLM candidates are down")) {
+                return;
+            }
             node.escalateDeadlineMs = 0;
             bt.EmitEvent(nowMs, "escalationNoFallback", node.nodeKey, "waitingForLlm",
                          "no proxy LLM available (card, task, system lists); waiting for an answer", node.runs);
@@ -486,7 +501,11 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
         node.fallbackCandidateIndex = 0;
     }
     if (node.fallbackCandidateIndex >= node.fallbackCandidates.size()) {
-        // Every candidate was tried: keep waiting for an answer instead of timing out.
+        // Every candidate was tried: fail immediately if unattended, else keep waiting.
+        if (FailIfUnattended(bt, node, nowMs,
+                             "escalationUnattended: no fallback LLM candidate available")) {
+            return;
+        }
         node.escalateDeadlineMs = 0;
         return;
     }
@@ -573,7 +592,7 @@ bool BehaviorTree::Impl::ApplyEscalateAnswer(BehaviorTree& bt,
         bt.EmitEvent(nowMs, "varSet", node.nodeKey, node.state, "", node.runs, k, v);
     }
 
-    bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, "", node.runs);
+    bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
     return true;
 }
 

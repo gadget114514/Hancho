@@ -187,8 +187,8 @@ int main() {
               "R7 last candidate failing fails the escalation");
     }
 
-    // R8. When every consult candidate is down, the authored/default engine answers instead of
-    // the gate launching a down proxy.
+    // R8. When every consult candidate is down and no fallback engine is authored, the gate
+    // launches no down proxy and stays waitingForLlm.
     {
         FakeHealth health;
         health.consult = {{"claude", "opus"}};
@@ -202,9 +202,8 @@ int main() {
         bt.Start(1000);
         bt.OnJobFinished("rg-alldown-prep-1", true, 0, "", "ok", 1100);
         bt.OnTimer(11100);
-        Check(runner.startedWorkers.size() == 1 && runner.startedWorkers[0].engine == "agy" &&
-              bt.State() == "waitingForLlm",
-              "R8 all consult candidates down: default engine answers, no down proxy launched");
+        Check(runner.startedWorkers.empty() && bt.State() == "waitingForLlm",
+              "R8 all consult candidates down: no down proxy launched, stays waitingForLlm");
     }
 
     // R9. Retrying an exhausted escalation must start its proxy chain from the first candidate.
