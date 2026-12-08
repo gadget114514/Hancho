@@ -159,10 +159,6 @@ ProcessManager::ManagedProcess::~ManagedProcess() {
         CloseHandle(hStdinWrite);
         hStdinWrite = nullptr;
     }
-    if (hStdoutRead) {
-        CloseHandle(hStdoutRead);
-        hStdoutRead = nullptr;
-    }
     eventPipeStop = true;
     if (eventPipeThread.joinable()) {
         CancelSynchronousIo(eventPipeThread.native_handle());
@@ -174,7 +170,15 @@ ProcessManager::ManagedProcess::~ManagedProcess() {
         hEventPipe = nullptr;
     }
     if (readerThread.joinable()) {
+        // A read blocked on a pipe whose write end escaped the Job (breakaway or a
+        // concurrent process) never sees EOF. Cancel it before joining so removal and
+        // shutdown do not hang on that unrelated process.
+        CancelSynchronousIo(readerThread.native_handle());
         readerThread.join();
+    }
+    if (hStdoutRead) {
+        CloseHandle(hStdoutRead);
+        hStdoutRead = nullptr;
     }
     if (terminalView) {
         if (destroyTerminalCb) {
@@ -419,13 +423,52 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
             SetHandleInformation(proc->hStdinWrite, HANDLE_FLAG_INHERIT, 0);
             SetHandleInformation(proc->hStdoutRead, HANDLE_FLAG_INHERIT, 0);
 
-            STARTUPINFOW si = {};
-            si.cb = sizeof(STARTUPINFOW);
-            si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            si.hStdInput = hChildStdinRead;
-            si.hStdOutput = hChildStdoutWrite;
-            si.hStdError = hChildStdoutWrite;
+            // Restrict inheritance to the two pipe ends the child needs. CreateProcessW
+            // without a handle list hands every inheritable handle in this process to the
+            // child; a concurrent StartProcess call can then inherit another process's
+            // stdout write end, which blocks that process's reader until the unrelated
+            // child exits.
+            HANDLE inheritHandles[2] = { hChildStdinRead, hChildStdoutWrite };
+            SIZE_T attributeBytes = 0;
+            InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
+            PPROC_THREAD_ATTRIBUTE_LIST attributes = nullptr;
+            if (attributeBytes > 0) {
+                attributes = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(
+                    HeapAlloc(GetProcessHeap(), 0, attributeBytes));
+            }
+            bool attributesInitialized = false;
+            DWORD attributeError = 0;
+            if (!attributes) {
+                attributeError = GetLastError();
+                if (attributeError == 0) attributeError = ERROR_NOT_ENOUGH_MEMORY;
+            } else if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attributeBytes)) {
+                attributeError = GetLastError();
+            } else {
+                attributesInitialized = true;
+                if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                               inheritHandles, sizeof(inheritHandles),
+                                               nullptr, nullptr)) {
+                    attributeError = GetLastError();
+                }
+            }
+            if (attributeError != 0) {
+                if (attributesInitialized) DeleteProcThreadAttributeList(attributes);
+                if (attributes) HeapFree(GetProcessHeap(), 0, attributes);
+                CloseHandle(hChildStdinRead);
+                CloseHandle(hChildStdoutWrite);
+                outError = "Failed to restrict inherited handles (Win32 error " +
+                           std::to_string(attributeError) + ")";
+                return -1;
+            }
+
+            STARTUPINFOEXW siEx = {};
+            siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+            siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+            siEx.StartupInfo.wShowWindow = SW_HIDE;
+            siEx.StartupInfo.hStdInput = hChildStdinRead;
+            siEx.StartupInfo.hStdOutput = hChildStdoutWrite;
+            siEx.StartupInfo.hStdError = hChildStdoutWrite;
+            siEx.lpAttributeList = attributes;
 
             created = CreateProcessW(
                 nullptr,
@@ -433,14 +476,17 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
                 nullptr,
                 nullptr,
                 TRUE,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
+                    EXTENDED_STARTUPINFO_PRESENT,
                 childEnv.data(),
                 cwdPtr,
-                &si,
+                &siEx.StartupInfo,
                 &pi
             );
             lastErr = GetLastError();
 
+            DeleteProcThreadAttributeList(attributes);
+            HeapFree(GetProcessHeap(), 0, attributes);
             CloseHandle(hChildStdinRead);
             CloseHandle(hChildStdoutWrite);
 
@@ -630,6 +676,7 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
                 } catch (...) {
                     WriteAuditLog("CRASH_GUARD", "Reader thread exception (#" + std::to_string(proc->id) + "): unknown");
                 }
+                proc->readerFinished.store(true);
             });
         }
 
@@ -894,6 +941,16 @@ void ProcessManager::MonitorThreadFunc() {
                     // Kill whatever is still in the job so nothing is orphaned.
                     if (proc->tree) {
                         proc->tree->Kill(0);
+                    }
+                    // Let the reader drain the final bytes before announcing completion.
+                    // A process that writes a large result just before exiting would otherwise
+                    // be reported complete while success checks and summaries miss the tail.
+                    if (proc->mode == ExecMode::Pipe && proc->readerThread.joinable()) {
+                        constexpr uint64_t kFinalDrainMs = 250;
+                        const uint64_t drainDeadline = GetNowTickMs() + kFinalDrainMs;
+                        while (!proc->readerFinished.load() && GetNowTickMs() < drainDeadline) {
+                            Sleep(5);
+                        }
                     }
                     proc->exitCode = code;
                     proc->endTickMs = now;

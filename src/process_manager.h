@@ -305,6 +305,7 @@ private:
         uint64_t outputVersion = 0;
 
         std::thread readerThread;
+        std::atomic<bool> readerFinished{false};
         std::thread eventPipeThread;
 
         // LLM JSON output streaming tracker
