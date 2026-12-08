@@ -8,7 +8,7 @@ Built around that one idea: a ConPTY multi-terminal dashboard, a task queue with
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.10.15).
+Check the version with `hancho-cli.exe --version` (current: 0.10.16).
 
 ### Who is this for?
 
@@ -198,7 +198,7 @@ The application icons are modeled on the character "Telephone Cat" (電話猫, D
 
 ## Release Notes
 
-### v0.10.16 (unreleased)
+### v0.10.16
 - **Pipe handle inheritance leak & final output drain (`src/process_manager.cpp`)**: `StartProcess` now uses `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` to restrict inherited handles to `{hChildStdinRead, hChildStdoutWrite}`, preventing concurrent launches from holding another process's stdout pipe open; `~ManagedProcess` cancels and joins the reader thread before closing `hStdoutRead`; `MonitorThreadFunc` waits up to 250 ms for the pipe reader to drain trailing output before reporting completion. Added `pipe_handle_inheritance_smoke`.
 - **Escalate default supervisor fallback, `stop` failure, & auto-run origin (`src/behavior_tree_escalate.cpp`, `src/bt_manager_api.cpp`)**: when `escalate` omits `fallback`, an approved healthy model from `escalate_fallback_list` (`config.json`, default `supervisor`) answers after `escalate_fallback_after_sec` (default 60s; 0 disables); `fallback.list` supports `"consult"` or `"supervisor"` and `list`-only fallbacks do not require `defaults.worker` in the catalog. Answering `"stop"` now fails the `escalate` node and tree (instead of succeeding in `catch`/`otherwise`). Auto-run (`--after`) cards inherit `direction.origin` cwd and fail immediately with `escalationUnattended` if no supervisor/fallback is available.
 - **Paused task/direction state aggregation (`src/taskqueue.cpp`)**: `ComputeTaskState`, `DirectionStateLocked`, and `TaskStateLocked` now report `"paused"` (with `paused: true`) when all remaining work is paused, and `"running"` with `paused: true` when active unpaused and paused work coexist.

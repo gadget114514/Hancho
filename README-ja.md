@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.15）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.10.16）。
 
 ### 対象ユーザー
 
@@ -194,7 +194,7 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 
 ## リリースノート
 
-### v0.10.16（未リリース）
+### v0.10.16
 - **パイプハンドル継承リーク修正と終了時出力ドレイン (`src/process_manager.cpp`)**: `StartProcess` が `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` で子プロセスに継承させるハンドルを `{hChildStdinRead, hChildStdoutWrite}` に限定し、並行起動した別プロセスが stdout 書き込み端を掴み続ける問題を防ぎました。`~ManagedProcess` では `CancelSynchronousIo` と `readerThread.join()` の後に `hStdoutRead` を閉じ、`MonitorThreadFunc` は Pipe モード終了時に最大 250ms 末尾出力のドレインを待ちます。回帰テスト `pipe_handle_inheritance_smoke` を追加しました。
 - **escalate 既定 supervisor フォールバック・`stop` 失敗扱い・auto-run の `origin` 引き継ぎ (`src/behavior_tree_escalate.cpp`, `src/bt_manager_api.cpp`)**: `escalate` で `fallback` を省略した場合も、`config.json` の `escalate_fallback_after_sec`（既定 60 秒、0 で無効）と `escalate_fallback_list`（既定 `supervisor`）に従い承認済みで健全な LLM が自動回答します（`fallback.list` で `consult` / `supervisor` を選択可、`list` のみ指定時は `defaults.worker` のカタログ登録不要）。`"stop"` 回答は `escalate` ノードおよびツリーを `failed` にし、`catch`/`otherwise` で成功に化けなくなりました。`--after` による auto-run カードは `direction.origin` の `cwd` を引き継ぎ、フォールバック不可時は `escalationUnattended` で即失敗します。
 - **一時停止 (`paused`) 状態集約の修正 (`src/taskqueue.cpp`)**: `ComputeTaskState` / `DirectionStateLocked` / `TaskStateLocked` で、残りの作業がすべて一時停止中なら `state: "paused"`（`paused: true`）を返し、未停止の実行中ジョブと一時停止中ジョブが混在する場合のみ `state: "running", paused: true` を返すようにしました。
