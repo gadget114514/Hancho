@@ -419,6 +419,20 @@ Check ($nextFromOpencode.Engine -eq 'agy' -and $nextFromOpencode.Model -eq 'gemi
 $fallbackDefault = Get-NextWorkerCandidate -CurrentEngine 'agy'
 Check ($fallbackDefault.Engine -eq 'opencode') "Get-NextWorkerCandidate falls back to opencode when agy and no config"
 
+# 0.11 renamed the "worker" list to "agent"; the file may carry either key.
+$agentKeyJson = Join-Path $llmTestDir "llms-agent.json"
+Set-Content -LiteralPath $agentKeyJson -Encoding UTF8 -Value @'
+{
+  "agent": [
+    { "engine": "claude", "provider": "anthropic", "model": "sonnet", "rank": 1, "enabled": true, "status": "approved" }
+  ]
+}
+'@
+$agentCandidates = @(Get-ApprovedWorkerCandidates -ConfigPath $agentKeyJson)
+Check ($agentCandidates.Count -eq 1 -and $agentCandidates[0].Engine -eq 'claude') "candidate rows are read from the 0.11 'agent' key"
+$singleResolved = Resolve-WorkerEngineAndModel -ConfigPath $agentKeyJson
+Check ($singleResolved.Engine -eq 'claude' -and $singleResolved.FromConfig -eq $true) "a single agent candidate still resolves"
+
 $fbDryOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "ww-run-fallback.ps1") 901 -Root $llmTestDir -DryRun
 $fbDryStr = $fbDryOut -join "`n"
 Check ([bool]($fbDryStr -match 'would run: .* -Engine opencode .* -Model opencode-go/hy4-flash-free')) "ww-run-fallback auto-selects rank 0 as primary from llms.json"

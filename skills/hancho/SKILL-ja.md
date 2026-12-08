@@ -1,11 +1,13 @@
 ---
 name: hancho
-description: Hancho（hancho-cli.exe / MCP）は supervisor LLM と worker CLI の間に立つ班長です。長時間・大量出力のコマンドの委譲、worker LLM への1件の依頼、依存・タイムアウト・リトライ付きのジョブ登録、結果による分岐（ビヘイビアツリー）、ジョブ／ログ／triage／メモリ／使用量の確認に使います。作業を投入する前にこのスキルを読むこと。
+description: Hancho（hancho-cli.exe / MCP）は supervisor LLM と worker CLI の間に立つ班長です。タスクの作成と direction／カードへの分割、長時間・大量出力のコマンドの委譲、worker LLM への1件の依頼、依存・リトライ付きのジョブ登録、結果による分岐（ビヘイビアツリー、複数 BT のまとめ待ち）、ジョブ／ログ／triage／メモリ／使用量の確認に使います。作業を投入する前にこのスキルを読むこと。
 ---
 
 # Hancho — supervisor と worker の間に入る「班長」
 
 Hancho (班長) は Windows 上の AI エージェント向けの現場監督。あなた（supervisor LLM）が段取りを宣言し、Hancho が実際のターミナルプロセスとして実行・監視する。タイムアウト、プロセスツリーの kill、ログ、成功判定、リトライ、依存関係、ダッシュボードまで面倒を見る。
+
+まず `hancho-cli.exe help --json` を実行する。インストール済みバージョンのコマンドが出るので、このスキルが古くても実際のコマンドはそちらに従う。
 
 ## 30秒でわかる登場人物
 
@@ -45,7 +47,10 @@ worker                      … 実際に手を動かす子プロセス
 | 大きな依頼をカードに分割して順に進める | `task create` → `direction add`（または `direction import`）→ `direction run --ready` |
 | タスクをはじめて／タスクとして登録して | まず `task create --title "..." --intent "..."` で id を作り、`routine run --task <id>` / `bt start --task <id>` / `taskqueue add --task <id>`（MCP は `task`）で全投入に付ける。task なしの投入は禁止。 |
 | 複数ステップに順番・依存がある | `taskqueue add` + `taskqueue wait` |
-| 前の結果で次が変わる（分岐、修正ループ、if/else） | `bt start` + `bt wait` / `bt resume` |
+| 前の結果で次が変わる（分岐、修正ループ、if/else） | `bt start` + `bt wait` / `bt resume`。複数の木は `bt wait --all`（MCP `bt_wait_many`）でまとめて待ち、木ごとに wait をループしない |
+| サーバーや REPL が ready 行を出すまで待つ | `wait --wait-for <regex>` / `send --input "..." --wait-for <regex>`（MCP `wait_process` / `send_process_input` の `wait_for`） |
+| 小さな独立コマンドをまとめて 1 ジョブで流す | ジョブ／`exec` ノードの `batch`（1 ジョブ・1 試行の中で並列実行） |
+| 巨大ログで文脈を埋めない | `logs --id <n> --digest` / `taskqueue get <id> --digest`（行指定は `--lines A-B`） |
 | 毎回同じ定型作業（ビルド＋全スモークなど） | `routine run <name>`（BT を書き直さない）。実行は `--task <id>` の下に 1 つの direction として載り、省略時はタスクを自動生成する（MCP `routine_run` の `task`）。 |
 | 定型作業を言葉で作らせたい／古くなったルーチンを直させたい | `routine ask "..."` → `routine show` → `routine approve`（提案は承認まで run 不可） |
 | 実行を一時的に止めたい（原因は直さない） | `taskqueue pause-job <id>` / `taskqueue pause <name>` / `bt pause --id <id>`（再開は resume） |
@@ -59,6 +64,12 @@ worker                      … 実際に手を動かす子プロセス
 ## 作業を投入する前に
 
 `reference/02-supervisor-rules-ja.md` を読むこと。1 ジョブ 1 コマンド、必須フィールド、英語での summary とカード、結果ファイルの形式、本物の成功条件、ポーリング禁止という契約が書いてある。
+
+投入前に検証する:
+
+- キューは `taskqueue add --file jobs.json --dry-run --json`、木は `bt validate --strict`。新しい木は `bt template resilient-agent --json` から始め、ハング対策を最初から入れる。
+- 先に `task create` でタスクを作り、`taskqueue add` / `bt start` / `routine run` すべてに `--task <id>` を付ける。
+- 結果は `--digest` / `--summary` で読み、待つのは `wait` / `wait_for`。ポーリングしない。
 
 ## 参照ファイル（必要なものだけ読む）
 

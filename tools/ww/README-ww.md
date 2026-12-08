@@ -24,7 +24,7 @@ eye on them:
 | `claude` | `claude -p <prompt> --output-format stream-json --verbose --dangerously-skip-permissions` | passed as `--model` when given |
 | `codex` | `codex exec --json --dangerously-bypass-approvals-and-sandbox <prompt>` | passed as `--model` when given |
 
-Set the engine with `-Engine` or `WW_ENGINE`, the provider with `-Provider` or `WW_PROVIDER`, and the model with `-Model` or `WW_MODEL`. When `-Model` is omitted, `ww-run` automatically checks Hancho's `<data-dir>/llms.json` and selects the highest-ranked `approved` and `enabled` worker candidate. The agent
+Set the engine with `-Engine` or `WW_ENGINE`, the provider with `-Provider` or `WW_PROVIDER`, and the model with `-Model` or `WW_MODEL`. When `-Model` is omitted, `ww-run` automatically checks Hancho's `<data-dir>/llms.json` and selects the highest-ranked `approved` and `enabled` agent candidate (Hancho 0.11 calls the list `agent`; the legacy `worker` key is still read). The agent
 must be installed and on `PATH`. `-DryRun` prints the exact command.
 
 All `ww` commands (`ww-run`, `ww-watch`, and `-Jobs` generated Hancho tasks) include **automatic engine switch** by default. When an engine hits a usage limit (rate limit, quota, 429), `ww` automatically switches to the next approved candidate from `llms.json` (or the default fallback engine) and retries. Use `-NoEngineSwitch` (or `WW_NO_ENGINE_SWITCH=1`) to disable it.
@@ -173,6 +173,8 @@ hancho-cli.exe taskqueue wait ww
 
 `-Out <file>` writes the file without adding it (default with `-Queue`: `ww-data\jobs\`),
 `-TimeoutSec` sets every job's timeout (7200), `-Worktree` makes worktree jobs without resources.
+With `-Queue`, the jobs are first validated with `hancho-cli taskqueue add --dry-run --json`, so a
+missing success check or a chained command stops the run before anything is queued.
 If the dashboard was started with `--data-dir`, pass the same directory with
 `-HanchoDataDir <dir>` (or set `HANCHO_LOG_DIR`) so `ww-run`/`ww-enqueue` add jobs to the core the
 dashboard is watching. `taskqueue add` prints the `data_dir` it used; compare it with the data
@@ -180,7 +182,7 @@ directory in the dashboard title when a job does not appear.
 
 **Card dependencies.** A card line `Depends on: 012, 013` (also `Requires:`, `依存:`, `前提:`;
 `none` or `-` means no dependency) makes job `ww-<id>` wait for `ww-012` and `ww-013`
-(`dependsOn` with `on: done`). Every card it names must be in the same `-Jobs` list. Without it,
+(`dependsOn` with `on: success`). Every card it names must be in the same `-Jobs` list. Without it,
 cards that touch the same files only run one at a time, in no guaranteed order.
 
 **Hancho task (`-HanchoTask <taskId>`).** Create the task first, then pass its id:
@@ -434,7 +436,7 @@ each run it writes:
 | `ww-data/logs/<Task>-<stamp>.prompt.txt` | the exact prompt passed to opencode |
 | `ww-data/logs/<Task>-<stamp>.log` | start/end summary (unchanged) |
 
-Pass `-JsonStdout` (or set `WW_JSON_STDOUT=1`) to stream raw JSON lines to stdout for Hancho (`hancho-cli worker status|stream`), suppressing formatted progress lines on the console.
+Pass `-JsonStdout` (or set `WW_JSON_STDOUT=1`) to stream raw JSON lines to stdout for Hancho (`hancho-cli agent status|stream`; `worker` is still an alias), suppressing formatted progress lines on the console.
 
 Progress lines look like `HH:mm:ss  <kind>  <short target>`:
 

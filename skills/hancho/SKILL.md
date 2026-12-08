@@ -1,11 +1,13 @@
 ---
 name: hancho
-description: Use Hancho (hancho-cli.exe / MCP) as the foreman between a supervisor LLM and worker CLIs: delegate long or noisy commands, hand one task to a worker LLM, queue multi-step jobs with dependencies, timeouts and retries, branch on results with behavior trees, and read jobs, logs, triage, memory and usage. Read this skill before submitting work.
+description: Use Hancho (hancho-cli.exe / MCP) as the foreman between a supervisor LLM and worker CLIs: create a task, split work into directions/cards, delegate long or noisy commands, hand one job to a worker LLM, queue steps with dependencies and retries, branch on results with behavior trees (wait on many at once), and read jobs, logs, triage, memory and usage. Read this skill before submitting work.
 ---
 
 # Hancho — the "foreman" between supervisor and workers
 
 Hancho (班長, "squad leader") is the on-site foreman for AI agents on Windows. You, the supervisor LLM, declare the plan, and Hancho runs and monitors it as real terminal processes. It takes care of timeouts, killing the process tree, logs, success checks, retries, dependencies, and the dashboard.
+
+Run `hancho-cli.exe help --json` first: it always reflects the installed version, while this skill can lag behind it.
 
 ## The cast in 30 seconds
 
@@ -45,7 +47,10 @@ worker                      … the child process that does the actual work
 | Split a large request into cards and advance them in order | `task create` → `direction add` (or `direction import`) → `direction run --ready` |
 | Start a task / register work as a task | Create the task first with `task create --title "..." --intent "..."`, then attach that id to every submission: `routine run --task <id>`, `bt start --task <id>`, `taskqueue add --task <id>` (MCP: `task`). Never submit without a task. |
 | Multiple steps with order and dependencies | `taskqueue add` + `taskqueue wait` |
-| The next step changes based on the previous result (branching, fix loops, if/else) | `bt start` + `bt wait` / `bt resume` |
+| The next step changes based on the previous result (branching, fix loops, if/else) | `bt start` + `bt wait` / `bt resume`; for several trees, one `bt wait --all` (MCP `bt_wait_many`) instead of one wait per tree |
+| Wait for a server or REPL to print a ready line | `wait --wait-for <regex>` / `send --input "..." --wait-for <regex>` (MCP `wait_process` / `send_process_input` with `wait_for`) |
+| Several small independent commands in one job | `batch` in a job or `exec` node (parallel inside one job/attempt) |
+| Read a huge log without flooding the context | `logs --id <n> --digest` / `taskqueue get <id> --digest` (or `--lines A-B`) |
 | The same routine work every time (build plus full smoke test, etc.) | `routine run <name>` (no need to rewrite the BT). It becomes one direction under `--task <id>`, or under a new task created automatically when omitted (MCP `routine_run`: `task`). |
 | Have an LLM create a routine from words / have an outdated routine fixed | `routine ask "..."` → `routine show` → `routine approve` (a proposal cannot run until approved) |
 | Temporarily stop execution (without fixing the cause) | `taskqueue pause-job <id>` / `taskqueue pause <name>` / `bt pause --id <id>` (resume with resume) |
@@ -59,6 +64,12 @@ worker                      … the child process that does the actual work
 ## Before you submit any work
 
 Read `reference/02-supervisor-rules.md`. It holds the contract: 1 job = 1 command, the required fields, English summaries and cards, the result-file format, real success checks, and no polling.
+
+Validate before you register:
+
+- `taskqueue add --file jobs.json --dry-run --json` for queues, and `bt validate --strict` for trees. Start new trees from `bt template resilient-agent --json` so the hang guards are built in.
+- Create the task first (`task create`), then pass `--task <id>` to every `taskqueue add` / `bt start` / `routine run`.
+- Read results with `--digest` / `--summary`, and wait with `wait` / `wait_for`; never poll.
 
 ## Reference files (read only what you need)
 

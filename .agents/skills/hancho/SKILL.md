@@ -1,6 +1,6 @@
 ---
 name: hancho
-description: Use Hancho (hancho-cli.exe / MCP) as the foreman between a supervisor LLM and worker CLIs: delegate long or noisy commands, hand one task to a worker LLM, queue multi-step jobs with dependencies, timeouts and retries, branch on results with behavior trees, and read jobs, logs, triage, memory and usage. Read this skill before submitting work.
+description: Use Hancho (hancho-cli.exe / MCP) as the foreman between a supervisor LLM and worker CLIs: create a task, split work into directions/cards, delegate long or noisy commands, hand one job to a worker LLM, queue steps with dependencies and retries, branch on results with behavior trees (wait on many at once), and read jobs, logs, triage, memory and usage. Read this skill before submitting work.
 ---
 
 # Hancho skill: where the text lives

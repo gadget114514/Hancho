@@ -73,12 +73,13 @@ MODES (one card per run; the same card never runs twice)
 OPTIONS
   -Engine      agy (default, or WW_ENGINE), opencode, claude, codex
   -Provider    model provider (or WW_PROVIDER), e.g. opencode-go, anthropic
-  -Model       engine model (or WW_MODEL). If omitted, resolved from <data-dir>\llms.json
--Agent       Claude Code agent (.claude/agents/<name>.md) for -Engine claude only (or WW_AGENT)
+-Model       engine model (or WW_MODEL). If omitted, resolved from the "agent" list in
+             <data-dir>\llms.json (the legacy "worker" key is still read)
+  -Agent       Claude Code agent (.claude/agents/<name>.md) for -Engine claude only (or WW_AGENT)
   -Extra       text appended to the prompt
   -Root        checkout root (or WW_ROOT); default: git top level of the current directory
   -JsonStdout  print the raw engine events on stdout (or WW_JSON_STDOUT=1)
-  -NoEngineSwitch disable automatic switch to the next approved worker engine/model on limit (or WW_NO_ENGINE_SWITCH=1)
+  -NoEngineSwitch disable automatic switch to the next approved agent engine/model on limit (or WW_NO_ENGINE_SWITCH=1)
   -DryRun      print the plan and the conflict check; change nothing
 
 HANCHO-CLI JOBS (-Jobs)
@@ -90,7 +91,9 @@ HANCHO-CLI JOBS (-Jobs)
   Cards without Authorised edits and cards that overlap each other are reported on stderr
   (they will run one after another).
   -Queue       also add the jobs to this hancho-cli task queue (hancho-cli.exe from HANCHO_CLI or PATH);
-               the file goes to ww-data\jobs\ unless -Out is given
+               the jobs are checked first with 'taskqueue add --dry-run', so a bad plan
+               (missing success check, chained command, ...) is reported before anything is queued.
+               The file goes to ww-data\jobs\ unless -Out is given
   -Concurrency queue concurrency for -Queue (default 3)
   -Out         file to write (UTF-8 JSON array); default: print to stdout
   -Verify      add job ww-verify running this command after all cards are done, locking
@@ -240,6 +243,15 @@ if ($Jobs) {
     # (or set HANCHO_LOG_DIR) when the dashboard uses a project-local --data-dir.
     $hanchoDataArgs = @()
     if ($HanchoDataDir) { $hanchoDataArgs = @('--data-dir', $HanchoDataDir) }
+    # 0.11 preflight: validate the generated jobs without registering anything.
+    $dryArgs = @('taskqueue', 'add', '--file', $outPath, '--taskqueue', $Queue, '--concurrency', [string]$Concurrency, '--dry-run', '--json')
+    if ($HanchoTask) { $dryArgs += $taskArgs }
+    $preflight = & $hanchoCli @hanchoDataArgs @dryArgs 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        [Console]::Error.WriteLine("[ww-run] taskqueue add --dry-run rejected the jobs; nothing was queued:")
+        foreach ($line in @($preflight)) { [Console]::Error.WriteLine([string]$line) }
+        exit 1
+    }
     & $hanchoCli @hanchoDataArgs taskqueue add --file $outPath --taskqueue $Queue --concurrency $Concurrency @taskArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host "[ww-run] queued in '$Queue'. Wait: hancho-cli.exe taskqueue wait $Queue   Graph: hancho-cli.exe taskqueue graph $Queue"

@@ -108,7 +108,8 @@ function Find-HanchoLlmConfigPath {
     return $null
 }
 
-# Read approved and enabled worker candidate rows from <data-dir>/llms.json, sorted by rank ascending.
+# Read approved and enabled agent candidate rows from <data-dir>/llms.json, sorted by rank ascending.
+# Hancho 0.11 calls this list "agent"; the file still writes the legacy "worker" key, so read both.
 function Get-ApprovedWorkerCandidates {
     param(
         [string]$DataDir = "",
@@ -127,9 +128,11 @@ function Get-ApprovedWorkerCandidates {
     } catch {
         return @()
     }
-    if (-not $json -or -not $json.worker) { return @() }
-
-    $rows = @($json.worker)
+    if (-not $json) { return @() }
+    $rows = $null
+    if ($json.PSObject.Properties['agent']) { $rows = @($json.agent) }
+    elseif ($json.PSObject.Properties['worker']) { $rows = @($json.worker) }
+    if (-not $rows) { return @() }
     $results = @()
     foreach ($r in $rows) {
         if (-not $r) { continue }
@@ -176,8 +179,8 @@ function Resolve-WorkerEngineAndModel {
         [string]$Provider = "",
         [string]$Model = ""
     )
-    $candidates = Get-ApprovedWorkerCandidates -DataDir $DataDir -Root $Root -ConfigPath $ConfigPath `
-                                                -Engine $Engine -Provider $Provider -Model $Model
+    $candidates = @(Get-ApprovedWorkerCandidates -DataDir $DataDir -Root $Root -ConfigPath $ConfigPath `
+                                                -Engine $Engine -Provider $Provider -Model $Model)
 
     if ($candidates.Count -gt 0) {
         $best = $candidates[0]
