@@ -32,7 +32,7 @@ A hang before the first normalized event is stopped early by the worker job's fi
 
 - Decide the success condition first ("`build/Release/app.exe` is updated", not "the build passes").
 - Be specific in instructions to a worker. Put long instructions in `instructionsFile` and pass only the file path in the job.
-- Read results with `taskqueue get` / the end of the log / `agent stream --summary`. Do not paste the full text into the supervisor.
+- Read results with `taskqueue get --digest` / `logs --id <n> --digest` (and `logs --id <n> --lines A-B` for exact ranges) / `agent stream --summary`. Do not paste the full text into the supervisor.
 - When something fails, fix the cause before `taskqueue retry`. Fixing a dependency automatically re-queues the blocked downstream jobs.
 - Leave the mechanical judgments in a BT (exit code, file existence, regex) to conditions. Only `escalate` wakes the supervisor.
 - Keep the `include` of `escalate` to a minimum (`logs`, `vars`, `files`, `lines`, `maxBytes`). Pass only what is needed for the decision.

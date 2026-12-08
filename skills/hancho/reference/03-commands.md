@@ -7,11 +7,15 @@ hancho-cli.exe start --name build --cwd D:\work\proj --close-stdin --timeout 360
   --wait --wait-ms 0 --json --cmd "cmake --build build --config Release"
 hancho-cli.exe list --json
 hancho-cli.exe logs --id 3 --tail 80
+hancho-cli.exe logs --id 3 --digest --budget 8192
+hancho-cli.exe logs --id 3 --lines 120-160
 hancho-cli.exe wait --id 3 --wait-ms 30000
+hancho-cli.exe wait --id 3 --wait-for "ready|listening" --wait-ms 30000
+hancho-cli.exe send --id 3 --input "status" --wait-for "^OK$" --wait-ms 10000
 hancho-cli.exe kill --id 3
 ```
 
-`start` is **not a task**: there are no success checks, retries, or usage aggregation. Put serious work in the queue. Use `--pty` only for an interactive TUI.
+`start` is **not a task**: there are no success checks, retries, or usage aggregation. Put serious work in the queue. Use `--pty` only for an interactive TUI. With `--wait-for <regex>` (MCP `wait_process` `wait_for` / `send_process_input` `waitFor`), only output written after the call starts counts unless `--from-start` is passed; the response reports `reason` (`matched` | `exited` | `timeout`), `matched_line`, and `line_number`.
 
 ### Quick fix (one character / simple replacement)
 
@@ -65,6 +69,7 @@ hancho-cli.exe term set --task epic --direction workflow --card ticket --job ste
 - `direction move` reassigns a direction (by id or card number) and every job in it to the target task. Running jobs move with it, the BT state file's `taskId` is updated, and both tasks log `direction_moved`. Implicit `job:<id>` directions cannot be moved.
 - `hancho-cli.exe taskqueue move <jobId> --to <taskId>` (MCP: `taskqueue_move` with `id` and `task`) puts a standalone job — one added without `--task`, or belonging to a different task — into an open task. The job's state, queue, dependencies, lineage and attempts are unchanged; only its task assignment changes. BT-managed jobs are rejected: use `direction move` for those. The target task logs `job_moved`; moving to the same task is a no-op.
 - A card is expanded into a BT (agent → build → test → fix loop on failure) by the `card` template (`hancho-cli.exe bt template card --json`). `build` / `test` / `engines` are filled in from `--params` or the task's `--card-defaults`.
+- Add `"escalateFallback": {"afterSec": 300, "engine": "<e>", "model": "<m>"}` (engine/model from `llm list --list consult`) to `--card-defaults` or `--params` so an escalate that nobody answers is decided by that LLM instead of timing out to `stop`. Cards are sent back at add/edit/run when their template has no escalate node or `escalateFallback` is malformed.
 - MCP: `direction_create` / `direction_add` / `direction_show` / `direction_list` / `direction_update` / `direction_edit` / `direction_delete` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate` (plus `direction_close` / `direction_reopen` / `direction_purge`), and standalone `term` for UI technical terms. There are no `card_*`, `ticket_*`, or `issue_*` tools.
 - **Terminology normalization & ID mapping (Supervisor LLM role)**: All Hancho APIs, CLI commands, and MCP tools strictly require canonical **`task` / `direction` / `card` / `job`** and canonical stored IDs (`task_<N>`, `dir_<N>`, `card-<taskId>-<num>`, `<jobId>`). Passing `ticket` or `issue` as an API kind or a display-only prefix as a raw ID is an error. When the human refers to items using customized UI labels or prefixes (including emojis, e.g. `"delete task 15"`, `"delete 📋_15"`, `"close epic 15"`, `"rerun 🎫-📋_15-001"`), call **`term`** (no arguments) and/or **`task_list` / `direction_list`** to resolve the active display-to-canonical mapping, and **always confirm the target canonical ID and title via `task_show` / `direction_show` before destructive operations (`delete` / `remove` / `close`)**. You may optionally notify Hancho's UI display labels and ID prefixes (`task_prefix`, `direction_prefix`, `card_prefix`, `job_prefix`) via the **`term`** tool. Reserved words (`task`, `direction`, `card`, `job`, `process`, `routine`, `triage`, `agent`, etc.) cannot override a different slot, and duplicate terms are rejected. LLM notifications are preserved in `llm_ui_terms` and applied according to Settings → Terms `priority`.
 - Batch import / export of Markdown card files: `direction import --task <taskId> --file doc/xxx-cards.md [--dry-run]`, `direction export --task <taskId> [--file <md>] [--lang <en|ja|es>]`. `--dry-run` checks the file without writing.
@@ -94,6 +99,7 @@ hancho-cli.exe taskqueue list main --json
 hancho-cli.exe taskqueue graph main
 hancho-cli.exe taskqueue wait main --since 0 --timeout-ms 300000
 hancho-cli.exe taskqueue get build --json
+hancho-cli.exe taskqueue get build --digest --json
 hancho-cli.exe taskqueue why build
 hancho-cli.exe taskqueue retry build
 hancho-cli.exe taskqueue retry --failed --since 6h
@@ -105,7 +111,7 @@ hancho-cli.exe taskqueue resume-job build
 hancho-cli.exe taskqueue cancel build
 ```
 
-Useful job fields: `dependsOn`, `maxAttempts`, `retryDelaySec`, `idle`, `resources` (write/read locks), `defer` (exit 75 = "nothing could run; retry later"), `priority`, `instructionsFile`, `memory`.
+Useful job fields: `dependsOn`, `batch` (`[{"id":"a","command":"..."}, ...]` with optional `maxConcurrency` default 4 and `failFast` default `false` — runs several small independent commands in parallel inside one job/attempt with separate labelled log sections and per-command `batch_results`), `maxAttempts`, `retryDelaySec`, `idle`, `resources` (write/read locks), `defer` (exit 75 = "nothing could run; retry later"), `priority`, `instructionsFile`, `memory`.
 
 States: `waiting` (can run, waiting for a free slot), `pending` (dependencies not yet met), `blocked` (a dependency failed), `running`, `planned` (a placeholder row for a BT that has not started yet), `succeeded`, `failed`, `cancelled`. A job's `paused: true` means: if waiting, it does not start; if running, its process tree is suspended and the timeout / idle clocks are frozen (`taskqueue pause-job` / `resume-job`). A task group is paused with `bt pause --id <id> [--paused true|false]` (running leaves do not stop), and stopped with `bt cancel --id <id>`.
 

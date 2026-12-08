@@ -2528,11 +2528,13 @@ COMMANDS:
         --wait-ms <ms>           Max wait when --wait is set; initial output wait otherwise
                                  (default: 500; 0 = unlimited with --wait)
 
-  send --id <id> --input "<text>" [--no-newline] [--wait-ms <ms>]
+  send --id <id> --input "<text>" [--no-newline] [--wait-for <regex>] [--from-start] [--wait-ms <ms>]
       Send input text to a running process's stdin or ConPTY session.
+      With --wait-for, waits for new output matching <regex> after sending.
 
-  wait --id <id> [--wait-ms <ms>]
-      Wait until the specified process exits (or wait-ms elapses).
+  wait --id <id> [--wait-for <regex>] [--from-start] [--wait-ms <ms>]
+      Wait until the specified process exits, or (with --wait-for) until new
+      output matching <regex> appears, the process exits, or wait-ms elapses.
 
   kill --id <id>
       Forcefully kill the entire process tree (Job Object) for <id>.
@@ -2804,7 +2806,12 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
       Each job records its origin: the caller's session id (CLAUDE_CODE_SESSION_ID
       or PC_ORIGIN_SESSION), working folder and pid, plus --origin-label (or
       PC_ORIGIN_LABEL). The dashboard shows it in the Origin column.
-      Each job needs id, command, summary, timeoutSec; dependsOn replaces '&&'.
+      Each job needs id, command (or batch: [{"id":"a","command":"..."}, ...]
+      with optional maxConcurrency (default 4) and failFast (default false)),
+      summary, timeoutSec; dependsOn replaces '&&'. Batch jobs run all commands
+      inside one job/attempt in parallel (each obeys ChainGuard), write separate
+      labelled log sections, and record per-command id/exitCode/elapsedMs/tail
+      in batch_results.
       Do not set hidden on jobs you register: hidden is reserved for Hancho's
       own internal jobs. A hidden job appears in the task list only when
       "Show hidden tasks" is enabled.
@@ -2943,6 +2950,9 @@ UI TECHNICAL TERMS (UI-only display labels; APIs always stay canonical task/dire
 
 BEHAVIOR TREES (for LLM agents; next step depends on results):
   bt validate|start --file <bt.json> [--task <id>]    Check / register and run a behavior tree
+      exec nodes accept either command or batch: [{"id":"a","command":"..."}, ...]
+      (optional maxConcurrency default 4, failFast default false). bt validate
+      rejects empty batches, duplicate batch ids, and ChainGuard violations.
   bt register --file <bt.json> --task <id>            Register a standalone BT as a planned direction (no jobs)
   bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]
       Long-poll until the tree finishes or waits for your decision (escalate).
@@ -3216,11 +3226,14 @@ void PrintCliUsageJson() {
     {
       "name": "logs",
       "aliases": ["output"],
-      "description": "Fetch process output logs. ANSI/VT100 escape codes are stripped by default.",
-      "usage": "hancho-cli logs --id <id> [--tail <lines>] [--wait-ms <ms>] [--raw]",
+      "description": "Fetch process output logs. ANSI/VT100 escape codes are stripped by default. Default output is always the full log; pass --digest for a compact rule-based digest (for supervisor LLMs) or --lines A-B for an exact 1-based line range.",
+      "usage": "hancho-cli logs --id <id> [--tail <lines>] [--lines <A-B>] [--digest [--budget <bytes>]] [--wait-ms <ms>] [--raw]",
       "options": [
         {"name": "--id", "value": "<id>", "description": "Process ID."},
         {"name": "--tail", "value": "<lines>", "description": "Return only the last N lines (0 = all)."},
+        {"name": "--lines", "value": "<A-B>", "description": "Return an exact 1-based inclusive line range (e.g. 120-160), prefixed with line numbers."},
+        {"name": "--digest", "description": "Opt-in rule-based digest within byte budget (errors with context, test summaries, collapsed warnings, tail)."},
+        {"name": "--budget", "value": "<bytes>", "description": "Byte budget for --digest (default 8192)."},
         {"name": "--wait-ms", "value": "<ms>", "description": "Wait up to N ms before reading output."},
         {"name": "--raw", "description": "Keep ANSI/VT100 escape codes."}
       ]
@@ -3253,22 +3266,26 @@ void PrintCliUsageJson() {
     std::cout << R"(    {
       "name": "send",
       "aliases": ["write"],
-      "description": "Send text input to a running process's stdin or ConPTY session.",
-      "usage": "hancho-cli send --id <id> --input \"<text>\" [--no-newline] [--wait-ms <ms>]",
+      "description": "Send text input to a running process's stdin or ConPTY session. With --wait-for, wait for matching output after sending.",
+      "usage": "hancho-cli send --id <id> --input \"<text>\" [--no-newline] [--wait-for <regex>] [--from-start] [--wait-ms <ms>]",
       "options": [
         {"name": "--id", "value": "<id>", "description": "Process ID."},
         {"name": "--input", "value": "<text>", "description": "Text to send."},
         {"name": "--no-newline", "description": "Do not append a newline (default: append)."},
-        {"name": "--wait-ms", "value": "<ms>", "description": "Wait up to N ms for output after sending. Default: 400."}
+        {"name": "--wait-for", "value": "<regex>", "description": "Wait for a line of output matching this regex after sending (alias: --waitFor). Returns reason (matched|exited|timeout), matched_line, and line_number."},
+        {"name": "--from-start", "description": "With --wait-for, also search output written before sending (default: new output only)."},
+        {"name": "--wait-ms", "value": "<ms>", "description": "Wait up to N ms for output after sending. Default: 400 (30000 with --wait-for; 0 = unlimited with --wait-for)."}
       ]
     },
     {
       "name": "wait",
-      "description": "Wait until the specified process exits or the timeout elapses.",
-      "usage": "hancho-cli wait --id <id> [--wait-ms <ms>]",
+      "description": "Wait until the specified process exits, or (with --wait-for) until new output matching a regex appears, the process exits, or wait-ms elapses.",
+      "usage": "hancho-cli wait --id <id> [--wait-for <regex>] [--from-start] [--wait-ms <ms>]",
       "options": [
         {"name": "--id", "value": "<id>", "description": "Process ID."},
-        {"name": "--wait-ms", "value": "<ms>", "description": "Maximum wait time. Default: 30000."}
+        {"name": "--wait-for", "value": "<regex>", "description": "Return as soon as new output matches this regex (alias: --waitFor). Result includes reason (matched|exited|timeout), matched_line, and line_number."},
+        {"name": "--from-start", "description": "With --wait-for, also search output written before this call started (default: new output only)."},
+        {"name": "--wait-ms", "value": "<ms>", "description": "Maximum wait time (0 = unlimited). Default: 30000."}
       ]
     },
     {
@@ -3357,10 +3374,10 @@ void PrintCliUsageJson() {
       "description": "Manage the persistent task queue: ordered jobs, dependencies, per-job timeouts, success checks and automatic retries.",
       "usage": "hancho-cli taskqueue <add|list|get|why|retry|supersede|move|cancel|takeover|complete|pause|resume|pause-job|resume-job|link|unlink|graph|wait|purge|update> ...",
       "subcommands": [
-        {"name": "add", "usage": "hancho-cli taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>] [--origin-label <text>] [--task <id>] [--dry-run]", "description": "Register jobs. Each job needs id, command, summary and timeoutSec; dependsOn replaces shell chaining. --dry-run validates the jobs and returns the normalized jobs, errors (code/job/detail/fix), warnings and estimateSec without registering anything, creating a direction or writing events. The caller's session id, working folder and --origin-label are recorded as the job's origin. --task attaches the jobs to an open task record. suspendWhenDone/suspendDelaySec/suspendHibernate arm the PC to suspend, and shutdownWhenDone/shutdownDelaySec arm it to shut down, after that job and all other work is idle. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on."},
+        {"name": "add", "usage": "hancho-cli taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>] [--origin-label <text>] [--task <id>] [--dry-run]", "description": "Register jobs. Each job needs id, command (or batch: [{\"id\":\"a\",\"command\":\"...\"}, ...] with optional maxConcurrency (default 4) and failFast (default false)), summary and timeoutSec; dependsOn replaces shell chaining. Batch jobs run all commands inside one job/attempt in parallel (each command still obeys ChainGuard), write separate labelled log sections, and record per-command id/exitCode/elapsedMs/tail in batch_results. --dry-run validates the jobs and returns the normalized jobs, errors (code/job/detail/fix), warnings and estimateSec without registering anything, creating a direction or writing events. The caller's session id, working folder and --origin-label are recorded as the job's origin. --task attaches the jobs to an open task record. suspendWhenDone/suspendDelaySec/suspendHibernate arm the PC to suspend, and shutdownWhenDone/shutdownDelaySec arm it to shut down, after that job and all other work is idle. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on."},
         {"name": "list", "usage": "hancho-cli taskqueue list [<name>] [--state <state>] [--since <period>] [--origin <self|label|session>] [--bt <id>] [--task <id>] [--no-planned] [--limit <n>] [--all] [--before <cursor>] [--query <text>]", "description": "List jobs with state, queue, summary and blockedBy. --since keeps only jobs updated within the period (e.g. 30m, 6h, 2d). --origin self keeps only the jobs this session added. --bt <id> lists every job of a behavior tree across its parallel branch queues. --task <id> keeps only jobs belonging to that task. --limit <n> caps finished jobs (default from config.json task_list_recent_count, 30); --all shows all; --before <cursor> paginates older finished jobs; --query <text> searches case-insensitively. Provisional 'planned' rows for idle BT leaves are included by default; --no-planned hides them and the direction row. The active BT direction is a virtual row with id 'direction:<id>' (legacy 'group:<btId>' accepted as an alias) and state running, waitingForLlm or paused. Neither row is a stored job. Each job also carries resource_wait and, once succeeded with estimateSec, timing_feedback (see audit)."},
         {"name": "record-plain", "usage": "hancho-cli taskqueue record-plain --cmd <cmd> [--name <name>] [--exit-code <n>] [--log <path>] [--summary <text>]", "description": "Record a plain execution outside a queue into logs/taskqueues/plain.json."},
-        {"name": "get", "usage": "hancho-cli taskqueue get <id> [--rev <n>] [--no-instructions]", "description": "Show one job with attempts and instructions."},
+        {"name": "get", "usage": "hancho-cli taskqueue get <id> [--rev <n>] [--no-instructions] [--digest [--budget <bytes>]]", "description": "Show one job with attempts and instructions. With --digest, attach a mechanical output_digest of the latest attempt log."},
         {"name": "why", "usage": "hancho-cli taskqueue why <id>", "description": "Explain why the last attempt failed: failure class, confidence, summary, suggested action, last activity and evidence (event seq / log line), plus the class of every attempt. Reads the job without instructions."},
         {"name": "retry", "usage": "hancho-cli taskqueue retry <id> | hancho-cli taskqueue retry --failed [<name>] [--since <period>]", "description": "Requeue a failed/blocked/cancelled job; blocked dependents resume automatically. --failed retries every failed job instead, optionally limited to one queue and to jobs that failed within --since (e.g. --since 6h = last 6 hours)."},
         {"name": "supersede", "usage": "hancho-cli taskqueue supersede <id> --reason \"...\" [--id <newId>] [--command ...] [--summary ...] [--timeout-sec N] [--instructions-file ...] [--patch <json>]", "description": "Clone a finished, unsuccessful non-BT job into a new job with changes, linking it via supersedes and reason on the same queue and task."},
@@ -3473,7 +3490,7 @@ void PrintCliUsageJson() {
       "description": "Behavior trees: submit a whole multi-step workflow (branches, fix loops, checks, worker LLM steps, escalations) as one JSON document; Hancho runs it and each leaf becomes an ordinary task-queue job. See agent.behavior_tree and doc/obsoleted/behavior-tree.md.",
       "usage": "hancho-cli bt <validate|template|start|get|tasks|list|wait|resume|retry|update|append|insert|replace|prune|cancel|remove|pause> ...",
       "subcommands": [
-        {"name": "validate", "usage": "hancho-cli bt validate --file <bt.json> | --bt <json>", "description": "Check a tree without running it. exec leaf commands go through the same one-command ChainGuard as taskqueue add, and an error names the node id."},
+        {"name": "validate", "usage": "hancho-cli bt validate --file <bt.json> | --bt <json>", "description": "Check a tree without running it. exec leaf commands (including each item in exec batch: [{\"id\",\"command\"}, ...] with optional maxConcurrency and failFast) go through the same one-command ChainGuard as taskqueue add; empty batches and duplicate batch ids are rejected, and an error names the node id."},
         {"name": "template", "usage": "hancho-cli bt template [<name>] [--json]", "description": "Show a hang-safe BT template; omit the name to list them."},
         {"name": "start", "usage": "hancho-cli bt start --file <bt.json> | --bt <json> [--paused true|false] [--task <id>]", "description": "Register and start a tree. --paused true registers it paused without creating any jobs. --task attaches the tree and its jobs to an open task."},
         {"name": "register", "usage": "hancho-cli bt register --file <bt.json> | --bt <json> --task <id>", "description": "Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction."},
@@ -4755,6 +4772,15 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
         if (action == "start" && waitForCompletion && !proc.empty()) {
             return CompletionExitCode(proc);
         }
+        if (action == "wait" || action == "send") {
+            const std::string reason = JsonGetString(respJson, "reason", "");
+            if (!reason.empty()) {
+                if (reason == "matched") return 0;
+                if (reason == "timeout") return 124;
+                int ec = !proc.empty() ? CompletionExitCode(proc) : 1;
+                return ec != 0 ? ec : 1;
+            }
+        }
         if (action == "wait") {
             if (!JsonGetBool(respJson, "finished", false)) return 124;
             if (!proc.empty()) return CompletionExitCode(proc);
@@ -5821,17 +5847,60 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
     }
 
     if (action == "send") {
-        std::cout << "Sent input to process #" << JsonGetInt(respJson, "id", 0) << ".\n";
+        int id = static_cast<int>(JsonGetInt(respJson, "id", 0));
+        std::cout << "Sent input to process #" << id << ".\n";
+        const std::string reason = JsonGetString(respJson, "reason", "");
+        if (!reason.empty()) {
+            const std::string pattern = JsonGetString(respJson, "wait_for", "");
+            if (reason == "matched") {
+                std::cout << "Matched /" << pattern << "/ at line "
+                          << JsonGetInt(respJson, "line_number", 0) << ": "
+                          << JsonGetString(respJson, "matched_line", "") << "\n";
+            } else if (reason == "exited") {
+                std::cout << "Process #" << id << " exited before matching /" << pattern << "/.\n";
+            } else {
+                std::cout << "Wait timed out before matching /" << pattern << "/.\n";
+            }
+        }
         if (!proc.empty()) {
             PrintProcessLine(proc);
             std::cout << "\n";
         }
         PrintOutput(JsonGetString(respJson, "recent_output", ""), "Recent output");
+        if (!reason.empty()) {
+            if (reason == "matched") return 0;
+            if (reason == "timeout") return 124;
+            int ec = !proc.empty() ? CompletionExitCode(proc) : 1;
+            return ec != 0 ? ec : 1;
+        }
         return 0;
     }
 
     if (action == "wait") {
         int id = proc.empty() ? 0 : static_cast<int>(JsonGetInt(proc, "id", 0));
+        const std::string reason = JsonGetString(respJson, "reason", "");
+        if (!reason.empty()) {
+            const std::string pattern = JsonGetString(respJson, "wait_for", "");
+            if (reason == "matched") {
+                std::cout << "Process #" << id << " matched /" << pattern << "/ at line "
+                          << JsonGetInt(respJson, "line_number", 0) << ": "
+                          << JsonGetString(respJson, "matched_line", "") << "\n";
+            } else if (reason == "exited") {
+                std::cout << "Process #" << id << " exited before matching /" << pattern << "/.\n";
+            } else {
+                std::cout << "Process #" << id << " wait timed out before matching /" << pattern << "/.\n";
+            }
+            if (!proc.empty()) {
+                PrintProcessLine(proc);
+                PrintProcessDetails(proc);
+                std::cout << "\n";
+            }
+            PrintOutput(JsonGetString(respJson, "output", ""));
+            if (reason == "matched") return 0;
+            if (reason == "timeout") return 124;
+            int ec = !proc.empty() ? CompletionExitCode(proc) : 1;
+            return ec != 0 ? ec : 1;
+        }
         bool finished = JsonGetBool(respJson, "finished", false);
         if (finished) {
             std::cout << "Process #" << id << " finished.\n";
@@ -6044,38 +6113,50 @@ static void PrintListHelp() {
 
 static void PrintLogsHelp() {
     std::cout <<
-"Usage: hancho-cli logs [<id>] [--id <id>] [--tail <lines>] [--wait-ms <ms>] [--raw] [--json]\n"
+"Usage: hancho-cli logs [<id>] [--id <id>] [--tail <lines>] [--lines <A-B>] [--digest [--budget <bytes>]] [--wait-ms <ms>] [--raw] [--json]\n"
 "Aliases: output\n\n"
 "Fetch output logs for a managed process.\n\n"
 "Options:\n"
-"  --id <id>       Process ID\n"
-"  --tail <lines>  Show only the last N lines\n"
-"  --wait-ms <ms>  Wait up to N ms for new output\n"
-"  --raw           Keep ANSI escape codes (stripped by default)\n"
-"  --json, -j      Output JSON\n";
+"  --id <id>         Process ID\n"
+"  --tail <lines>    Show only the last N lines\n"
+"  --lines <A-B>     Show exact 1-based inclusive line range (e.g. 120-160)\n"
+"  --digest          Opt-in mechanical digest for supervisor LLMs (errors, summaries, warnings, tail)\n"
+"  --budget <bytes>  Byte budget for --digest (default: 8192)\n"
+"  --wait-ms <ms>    Wait up to N ms for new output\n"
+"  --raw             Keep ANSI escape codes (stripped by default)\n"
+"  --json, -j        Output JSON\n";
 }
 
 static void PrintSendHelp() {
     std::cout <<
-"Usage: hancho-cli send [<id>] [<text>] [--id <id>] [--input <text>] [--no-newline] [--wait-ms <ms>] [--json]\n"
+"Usage: hancho-cli send [<id>] [<text>] [--id <id>] [--input <text>] [--no-newline] [--wait-for <regex>] [--from-start] [--wait-ms <ms>] [--json]\n"
 "Aliases: write\n\n"
-"Send input text to a running process's stdin or ConPTY session.\n\n"
+"Send input text to a running process's stdin or ConPTY session.\n"
+"When --wait-for is given, waits for a line matching <regex> in output written after sending\n"
+"(or from the start of output with --from-start).\n\n"
 "Options:\n"
-"  --id <id>       Process ID\n"
-"  --input <text>  Input string to write\n"
-"  --no-newline    Do not append a trailing newline\n"
-"  --wait-ms <ms>  Wait up to N ms for response output (default: 400)\n"
-"  --json, -j      Output JSON\n";
+"  --id <id>           Process ID\n"
+"  --input <text>      Input string to write\n"
+"  --no-newline        Do not append a trailing newline\n"
+"  --wait-for <regex>  Wait for new output matching this regex after sending (alias: --waitFor)\n"
+"  --from-start        With --wait-for, also search output written before sending\n"
+"  --wait-ms <ms>      Wait up to N ms (default: 400; 30000 with --wait-for; 0 = unlimited with --wait-for)\n"
+"  --json, -j          Output JSON\n";
 }
 
 static void PrintWaitHelp() {
     std::cout <<
-"Usage: hancho-cli wait [<id>] [--id <id>] [--wait-ms <ms>] [--json]\n\n"
-"Wait until the specified managed process exits or wait-ms elapses.\n\n"
+"Usage: hancho-cli wait [<id>] [--id <id>] [--wait-for <regex>] [--from-start] [--wait-ms <ms>] [--json]\n\n"
+"Wait until the specified managed process exits or wait-ms elapses.\n"
+"When --wait-for is given, returns as soon as new output matching <regex> appears, the process\n"
+"exits, or wait-ms elapses. Only output written after the call starts counts unless --from-start\n"
+"is given. Exit codes with --wait-for: 0 = matched, 124 = timeout, non-zero = exited without match.\n\n"
 "Options:\n"
-"  --id <id>       Process ID\n"
-"  --wait-ms <ms>  Max wait in ms (default: 30000; 0 = unlimited)\n"
-"  --json, -j      Output JSON\n";
+"  --id <id>           Process ID\n"
+"  --wait-for <regex>  Regex to match against new output lines (alias: --waitFor)\n"
+"  --from-start        With --wait-for, also search output written before this call started\n"
+"  --wait-ms <ms>      Max wait in ms (default: 30000; 0 = unlimited)\n"
+"  --json, -j          Output JSON\n";
 }
 
 static void PrintKillHelp() {
@@ -6095,7 +6176,7 @@ static void PrintTaskQueueHelp() {
 "Subcommands:\n"
 "  add          Register jobs from a JSON file (--file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--task <id>])\n"
 "  list         List jobs ([<name>] [--state <s>] [--since <period>] [--origin <o>] [--bt <id>] [--task <id>] [--limit <n>] [--all])\n"
-"  get          Show full details of one job (<id> [--rev <n>] [--no-instructions])\n"
+"  get          Show full details of one job (<id> [--rev <n>] [--no-instructions] [--digest [--budget <bytes>]])\n"
 "  why          Explain why a job's last attempt failed (<id>)\n"
 "  retry        Retry a failed job (<id>) or all failed jobs (--failed [<name>] [--since <period>])\n"
 "  supersede    Clone a finished unsuccessful job with edits (<id> --reason \"...\" [--patch <json>])\n"
@@ -9430,17 +9511,27 @@ if (subcmd == "start" || subcmd == "run") {
         int tail = 0;
         int waitMs = 0;
         bool raw = false;
+        bool digest = false;
+        int budget = 0;
+        std::string linesSpec;
         for (size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "--id" && i + 1 < args.size()) id = std::stoi(args[++i]);
             else if (args[i] == "--tail" && i + 1 < args.size()) tail = std::stoi(args[++i]);
             else if (args[i] == "--wait-ms" && i + 1 < args.size()) waitMs = std::stoi(args[++i]);
             else if (args[i] == "--raw") raw = true;
+            else if (args[i] == "--digest") digest = true;
+            else if (args[i] == "--budget" && i + 1 < args.size()) budget = std::stoi(args[++i]);
+            else if (args[i] == "--lines" && i + 1 < args.size()) linesSpec = args[++i];
             else if (id == 0 && args[i][0] != '-') { try { id = std::stoi(args[i]); } catch (...) {} }
         }
         reqJson << "{\"action\":\"logs\",\"id\":" << id
                 << ",\"tail\":" << tail
                 << ",\"wait_ms\":" << waitMs
-                << ",\"raw\":" << (raw ? "true" : "false") << "}";
+                << ",\"raw\":" << (raw ? "true" : "false")
+                << ",\"digest\":" << (digest ? "true" : "false");
+        if (budget > 0) reqJson << ",\"budget\":" << budget;
+        if (!linesSpec.empty()) reqJson << ",\"lines\":\"" << JsonEscape(linesSpec) << "\"";
+        reqJson << "}";
         requestedId = id;
         subcmd = "logs";
     }
@@ -9453,18 +9544,38 @@ if (subcmd == "start" || subcmd == "run") {
         std::string input;
         bool newline = true;
         int waitMs = 400;
+        bool waitMsExplicit = false;
+        std::string waitFor;
+        bool fromStart = false;
         for (size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "--id" && i + 1 < args.size()) id = std::stoi(args[++i]);
             else if (args[i] == "--input" && i + 1 < args.size()) input = args[++i];
             else if (args[i] == "--no-newline") newline = false;
-            else if (args[i] == "--wait-ms" && i + 1 < args.size()) waitMs = std::stoi(args[++i]);
+            else if (args[i] == "--wait-ms" && i + 1 < args.size()) {
+                waitMs = std::stoi(args[++i]);
+                waitMsExplicit = true;
+            }
+            else if ((args[i] == "--wait-for" || args[i] == "--waitFor") && i + 1 < args.size()) {
+                waitFor = args[++i];
+            }
+            else if (args[i] == "--from-start" || args[i] == "--fromStart") {
+                fromStart = true;
+            }
             else if (id == 0 && args[i][0] != '-') { try { id = std::stoi(args[i]); } catch (...) {} }
             else if (input.empty() && args[i][0] != '-') input = args[i];
+        }
+        if (!waitFor.empty() && !waitMsExplicit) {
+            waitMs = 30000;
         }
         reqJson << "{\"action\":\"send\",\"id\":" << id
                 << ",\"input\":\"" << JsonEscape(input) << "\""
                 << ",\"newline\":" << (newline ? "true" : "false")
-                << ",\"wait_ms\":" << waitMs << "}";
+                << ",\"wait_ms\":" << waitMs;
+        if (!waitFor.empty()) {
+            reqJson << ",\"wait_for\":\"" << JsonEscape(waitFor) << "\"";
+            if (fromStart) reqJson << ",\"from_start\":true";
+        }
+        reqJson << "}";
         requestedId = id;
         subcmd = "send";
     }
@@ -9475,12 +9586,25 @@ if (subcmd == "start" || subcmd == "run") {
         }
         int id = 0;
         int waitMs = 30000;
+        std::string waitFor;
+        bool fromStart = false;
         for (size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "--id" && i + 1 < args.size()) id = std::stoi(args[++i]);
             else if (args[i] == "--wait-ms" && i + 1 < args.size()) waitMs = std::stoi(args[++i]);
+            else if ((args[i] == "--wait-for" || args[i] == "--waitFor") && i + 1 < args.size()) {
+                waitFor = args[++i];
+            }
+            else if (args[i] == "--from-start" || args[i] == "--fromStart") {
+                fromStart = true;
+            }
             else if (id == 0 && args[i][0] != '-') { try { id = std::stoi(args[i]); } catch (...) {} }
         }
-        reqJson << "{\"action\":\"wait\",\"id\":" << id << ",\"wait_ms\":" << waitMs << "}";
+        reqJson << "{\"action\":\"wait\",\"id\":" << id << ",\"wait_ms\":" << waitMs;
+        if (!waitFor.empty()) {
+            reqJson << ",\"wait_for\":\"" << JsonEscape(waitFor) << "\"";
+            if (fromStart) reqJson << ",\"from_start\":true";
+        }
+        reqJson << "}";
         requestedId = id;
     }
     else if (subcmd == "kill") {
@@ -10704,13 +10828,21 @@ if (subcmd == "start" || subcmd == "run") {
             int rev = 0;
             std::string revStr = argVal("--rev", "");
             if (!revStr.empty()) { try { rev = std::stoi(revStr); } catch (...) {} }
+            int budget = 0;
+            std::string budgetStr = argVal("--budget", "");
+            if (!budgetStr.empty()) { try { budget = std::stoi(budgetStr); } catch (...) {} }
             bool includeInstr = true;
+            bool digest = false;
             for (size_t i = 3; i < args.size(); ++i) {
                 if (args[i] == "--no-instructions") includeInstr = false;
+                else if (args[i] == "--digest") digest = true;
             }
             reqJson << "{\"action\":\"taskqueue_get\",\"id\":\"" << JsonEscape(id)
                     << "\",\"include_instructions\":" << (includeInstr ? "true" : "false")
-                    << ",\"rev\":" << rev << "}";
+                    << ",\"rev\":" << rev
+                    << ",\"digest\":" << (digest ? "true" : "false");
+            if (budget > 0) reqJson << ",\"budget\":" << budget;
+            reqJson << "}";
             subcmd = "taskqueue_get";
         } else if (op == "why") {
             std::string id = firstPositional(3);

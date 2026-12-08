@@ -47,6 +47,11 @@ struct BtJobResources {
     bool empty() const { return write.empty() && read.empty(); }
 };
 
+struct BtBatchItem {
+    std::string id;
+    std::string command;
+};
+
 struct BtJobSpec {
     std::string btId;
     std::string nodeId;
@@ -66,6 +71,9 @@ struct BtJobSpec {
     std::string instructionsText;
     int maxAttempts = 1;
     std::vector<std::string> requiredTools;
+    std::vector<BtBatchItem> batch;
+    int maxConcurrency = 4;
+    bool failFast = false;
 };
 
 struct BtWorkerSpec {

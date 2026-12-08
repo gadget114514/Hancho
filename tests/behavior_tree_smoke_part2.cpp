@@ -452,6 +452,84 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
         Check(foundDo && foundOtherwise, "091-2: debug view shows do and otherwise child slots");
     }
 
+    // (1b) escalate otherwise answered "stop" fails the catch; "continue" lets it succeed.
+    for (const std::string answer : {std::string("stop"), std::string("continue")}) {
+        const std::string def = R"({"id":"catch-stop","root":{"type":"catch","id":"guard","maxRetries":1,)"
+            R"("child":{"type":"job","id":"impl","summary":"impl","command":"c","timeoutSec":60},)"
+            R"("handlers":[{"class":["startup_hang","idle_stall"],)"
+            R"("do":{"type":"set","id":"fix","var":"fixed","value":"yes"},"thenRetry":true}],)"
+            R"("otherwise":{"type":"escalate","id":"gate","question":"q?","timeoutSec":600,)"
+            R"("expect":["continue","stop","takeover"]}}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "20261208: load catch-stop BT: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished("catch-stop-impl-1", false, -1, "", "", 1100, "", "", "hang", diagHang);
+        bt.OnJobFinished("catch-stop-impl-2", false, -1, "", "", 1200, "", "", "hang2", diagHang);
+        Check(bt.NodeState("gate") == "running", "20261208: otherwise escalate is waiting (" + answer + ")");
+        Check(bt.Resume("gate", answer, "smoke " + answer, {}, 1300, err), "20261208: resume gate: " + err);
+        if (answer == "stop") {
+            Check(bt.NodeState("guard") == "failed",
+                  "20261208: escalate stop fails the catch: " + bt.NodeState("guard") + " " + bt.NodeDetail("guard"));
+            Check(bt.NodeDetail("guard").find("stop") != std::string::npos,
+                  "20261208: catch detail mentions stop: " + bt.NodeDetail("guard"));
+        } else {
+            Check(bt.NodeState("guard") == "succeeded", "20261208: escalate continue keeps catch succeeded");
+        }
+    }
+
+    // (1d) auto-run (bt.unattended) fails an LLM escalate at once; a human escalate still waits.
+    for (const std::string responder : {std::string("llm"), std::string("user")}) {
+        const std::string def = R"({"id":"unattended-)" + responder + R"(","vars":{"bt.unattended":"1"},)"
+            R"("root":{"type":"escalate","id":"gate","question":"q?","timeoutSec":600,"responder":")" + responder +
+            R"(","expect":["continue","stop"]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "20261208: load unattended BT (" + responder + "): " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        if (responder == "llm") {
+            Check(bt.NodeState("gate") == "failed" &&
+                      bt.NodeDetail("gate").find("escalationUnattended") != std::string::npos,
+                  "20261208: unattended LLM escalate fails at once: " + bt.NodeState("gate") + " " + bt.NodeDetail("gate"));
+        } else {
+            Check(bt.NodeState("gate") == "running", "20261208: unattended human escalate keeps waiting: " + bt.NodeState("gate"));
+        }
+    }
+
+    // (1e) an attended escalate answered "stop" fails the node itself.
+    {
+        const std::string def = R"({"id":"stop-node","root":{"type":"escalate","id":"gate","question":"q?","timeoutSec":600,)"
+            R"("expect":["continue","stop"]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "20261208: load stop-node BT: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(bt.NodeState("gate") == "running", "20261208: attended LLM escalate waits");
+        Check(bt.Resume("gate", "stop", "smoke stop", {}, 1100, err), "20261208: resume stop: " + err);
+        Check(bt.NodeState("gate") == "failed", "20261208: escalate answered stop fails: " + bt.NodeState("gate"));
+    }
+
+    // (1c) card escalateFallback is applied to the gate escalate inside catch.otherwise.
+    {
+        nlohmann::json card = pc::BtTemplateDefinition("card");
+        Check(pc::BtTreeHasEscalate(card["root"]), "20261208: card template has an escalate");
+        Check(!pc::BtTreeHasEscalate(pc::BtTemplateDefinition("test-suite")["root"]),
+              "20261208: test-suite template has no escalate");
+        const nlohmann::json fb = {{"afterSec", 300}, {"engine", "claude"}, {"model", "sonnet"}};
+        const int n = pc::BtApplyEscalateFallback(card["root"], fb);
+        Check(n >= 1 && card["root"]["otherwise"].value("fallback", nlohmann::json()) == fb,
+              "20261208: escalateFallback lands on the otherwise gate: " + card["root"].dump().substr(0, 200));
+        std::string fe;
+        Check(!pc::ValidateCardEscalateFallback({{"escalateFallback", {{"afterSec", 5}, {"cmd", "x"}}}}, fe),
+              "20261208: unknown escalateFallback field rejected");
+    }
+
     // (2) child success; no match with default otherwise; "*" wildcard; do failure.
     {
         auto makeCatch = [](const std::string& id, const std::string& handlers, const std::string& otherwise) {

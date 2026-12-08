@@ -635,6 +635,10 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
                 return;
             }
         }
+    } else if (!node.batch.empty() && !finalResponse.empty()) {
+        const std::string prefix = !node.id.empty() ? node.id : node.nodeKey;
+        vars_[prefix + ".result"] = finalResponse;
+        EmitEvent(nowMs, "varSet", node.nodeKey, node.state, "", node.runs, prefix + ".result", finalResponse);
     }
 
     if (!info.isWorker && succeeded && !info.expandedOutputJsonFile.empty()) {

@@ -137,7 +137,8 @@ public:
                         bool ready,
                         int maxConcurrent,
                         bool force,
-                        const std::string& originJson = "");
+                        const std::string& originJson = "",
+                        bool autoRun = false);
     void TriggerAutoRun(const std::string& taskId);
 
     static int64_t NowEpochMs();

@@ -3,6 +3,7 @@
 #include "win_command.h"
 #include <sstream>
 #include <algorithm>
+#include <regex>
 
 namespace pc {
 
@@ -196,6 +197,19 @@ ProcessManager::ManagedProcess::~ManagedProcess() {
         hProcess = nullptr;
         hThread = nullptr;
     }
+    if (isBatch) {
+        batchCancelRequested.store(true);
+        {
+            std::lock_guard<std::mutex> lock(batchChildrenMutex);
+            for (auto& t : batchActiveTrees) {
+                if (t) t->Kill(1);
+            }
+            batchActiveTrees.clear();
+        }
+        if (batchThread.joinable()) {
+            batchThread.join();
+        }
+    }
     if (hThread) {
         CloseHandle(hThread);
         hThread = nullptr;
@@ -250,7 +264,8 @@ ProcessManager::~ProcessManager() {
 }
 
 int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& outError) {
-    if (req.commandLine.empty()) {
+    const bool isBatch = !req.batch.empty();
+    if (!isBatch && req.commandLine.empty()) {
         outError = "Command line cannot be empty.";
         return -1;
     }
@@ -258,10 +273,13 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
     std::wstring cwdWide = ResolveAbsolutePathWide(Utf8ToWide(req.workingDir));
     const wchar_t* cwdPtr = cwdWide.c_str();
 
-    std::wstring resolvedCmd = ResolveCommandLineForWin32(req.commandLine, cwdWide);
-    if (resolvedCmd.empty()) {
-        outError = "Failed to resolve command line.";
-        return -1;
+    std::wstring resolvedCmd;
+    if (!isBatch) {
+        resolvedCmd = ResolveCommandLineForWin32(req.commandLine, cwdWide);
+        if (resolvedCmd.empty()) {
+            outError = "Failed to resolve command line.";
+            return -1;
+        }
     }
 
     // HANCHO_EVENT_PIPE: a per-process named pipe that the CLI (or a wrapper) can write
@@ -270,7 +288,7 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
     childEnvVars["HANCHO_ACTIVE"] = "1";
     std::wstring eventPipeName;
     HANDLE hEventPipe = nullptr;
-    if (req.mode == ExecMode::Pipe && (req.jsonStream || !req.agentType.empty()) &&
+    if (!isBatch && req.mode == ExecMode::Pipe && (req.jsonStream || !req.agentType.empty()) &&
         req.env.find("HANCHO_EVENT_PIPE") == req.env.end()) {
         eventPipeName = MakeEventPipeName();
         hEventPipe = CreateEventPipeServer(eventPipeName);
@@ -280,21 +298,35 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
             eventPipeName.clear();
         }
     }
-    std::vector<wchar_t> childEnv = BuildChildEnvironment(cwdWide, childEnvVars);
+    std::vector<wchar_t> childEnv;
+    if (!isBatch) {
+        childEnv = BuildChildEnvironment(cwdWide, childEnvVars);
+    }
 
     auto proc = std::make_shared<ManagedProcess>();
-    proc->tree = platform::CreateProcessTree();
-    if (!proc->tree) {
-        if (hEventPipe) CloseHandle(hEventPipe);
-        outError = "Failed to create the process tree boundary.";
-        return -1;
+    if (!isBatch) {
+        proc->tree = platform::CreateProcessTree();
+        if (!proc->tree) {
+            if (hEventPipe) CloseHandle(hEventPipe);
+            outError = "Failed to create the process tree boundary.";
+            return -1;
+        }
+    }
+    proc->isBatch = isBatch;
+    if (isBatch) {
+        proc->batchItems = req.batch;
+        proc->batchMaxConcurrency = req.batchMaxConcurrency > 0 ? req.batchMaxConcurrency : 4;
+        proc->batchFailFast = req.batchFailFast;
+        proc->batchEnv = childEnvVars;
     }
     proc->hEventPipe = hEventPipe;
     proc->eventPipeName = eventPipeName;
     if (proc->hEventPipe) {
         proc->eventPipeThread = std::thread([proc] { EventPipeThreadFunc(proc); });
     }
-    proc->commandLine = req.commandLine;
+    proc->commandLine = !req.commandLine.empty()
+        ? req.commandLine
+        : ("batch(" + std::to_string(req.batch.size()) + " commands)");
     proc->workingDir = WideToUtf8(cwdWide);
     proc->mode = req.mode;
     proc->timeoutSec = req.timeoutSec;
@@ -314,7 +346,9 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
     proc->lastOutputTickMs = now;
     proc->lastCpuActivityTickMs = now;
 
-    if (req.mode == ExecMode::ConPTY) {
+    if (isBatch) {
+        // Batch children are launched by BatchThreadFunc after proc->id and log paths are assigned.
+    } else if (req.mode == ExecMode::ConPTY) {
         std::weak_ptr<ManagedProcess> weakProc = proc;
         const size_t historyLimit = terminalHistoryBytes_;
         auto outputObserver = [weakProc, historyLimit](const char* data, size_t len) {
@@ -658,7 +692,17 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
                       " Mode=" + ExecModeToString(proc->mode) + " Cmd=\"" + proc->commandLine +
                       "\" Log=\"" + proc->logFilePath + "\" DoneFile=\"" + proc->doneFilePath + "\"");
 
-        if (proc->mode == ExecMode::Console) {
+        if (proc->isBatch) {
+            proc->batchThread = std::thread([this, proc] {
+                try {
+                    BatchThreadFunc(proc);
+                } catch (const std::exception& e) {
+                    WriteAuditLog("CRASH_GUARD", "Batch thread exception (#" + std::to_string(proc->id) + "): " + e.what());
+                } catch (...) {
+                    WriteAuditLog("CRASH_GUARD", "Batch thread exception (#" + std::to_string(proc->id) + "): unknown");
+                }
+            });
+        } else if (proc->mode == ExecMode::Console) {
             std::lock_guard<std::mutex> outLock(proc->outputMutex);
             std::string msg = "[Hancho] Started in separate Console Window (PID " + std::to_string(proc->rootPid) + ")\n"
                               "Command: " + proc->commandLine + "\n";
@@ -788,6 +832,388 @@ void ProcessManager::ReaderThreadFunc(std::shared_ptr<ManagedProcess> proc) {
     }
 }
 
+namespace {
+
+std::string BuildBatchOutputTail(const std::string& text) {
+    std::string trimmed = text;
+    while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r')) {
+        trimmed.pop_back();
+    }
+    if (trimmed.empty()) return "";
+    // Keep at most the last 10 lines and at most 1024 bytes.
+    constexpr int kMaxLines = 10;
+    constexpr size_t kMaxBytes = 1024;
+    int lines = 0;
+    size_t pos = trimmed.size();
+    while (pos > 0) {
+        if (trimmed[pos - 1] == '\n') {
+            lines++;
+            if (lines >= kMaxLines) break;
+        }
+        pos--;
+    }
+    std::string tail = trimmed.substr(pos);
+    if (tail.size() > kMaxBytes) {
+        tail = tail.substr(tail.size() - kMaxBytes);
+    }
+    return tail;
+}
+
+} // namespace
+
+void ProcessManager::BatchThreadFunc(std::shared_ptr<ManagedProcess> proc) {
+    const size_t total = proc->batchItems.size();
+    std::vector<BatchCommandResult> results(total);
+    std::vector<std::string> outputs(total);
+    for (size_t i = 0; i < total; ++i) {
+        results[i].id = proc->batchItems[i].id;
+    }
+
+    const std::wstring cwdWide = ResolveAbsolutePathWide(Utf8ToWide(proc->workingDir));
+    const wchar_t* cwdPtr = cwdWide.c_str();
+    const size_t workerCount = (std::min)(total, static_cast<size_t>((std::max)(1, proc->batchMaxConcurrency)));
+
+    std::atomic<size_t> nextIndex{0};
+    std::atomic<bool> failFastStop{false};
+
+    auto killActiveBatchTrees = [&proc]() {
+        std::lock_guard<std::mutex> lock(proc->batchChildrenMutex);
+        for (auto& t : proc->batchActiveTrees) {
+            if (t) t->Kill(1);
+        }
+    };
+
+    auto runOne = [&](size_t idx) {
+        const BatchCommandSpec& item = proc->batchItems[idx];
+        auto shouldSkip = [&]() {
+            return proc->batchCancelRequested.load() || failFastStop.load();
+        };
+
+        while (proc->suspended.load() && !shouldSkip()) {
+            Sleep(20);
+        }
+        if (shouldSkip()) {
+            results[idx].skipped = true;
+            results[idx].exitCode = -1;
+            results[idx].elapsedMs = 0;
+            return;
+        }
+
+        const uint64_t t0 = GetNowTickMs();
+        std::wstring resolvedCmd = ResolveCommandLineForWin32(item.command, cwdWide);
+        if (resolvedCmd.empty()) {
+            results[idx].exitCode = -1;
+            results[idx].elapsedMs = GetNowTickMs() - t0;
+            outputs[idx] = "[Hancho] Failed to resolve command line: " + item.command + "\n";
+            results[idx].tail = BuildBatchOutputTail(outputs[idx]);
+            if (proc->batchFailFast) {
+                failFastStop.store(true);
+                killActiveBatchTrees();
+            }
+            return;
+        }
+
+        std::map<std::string, std::string> itemEnvVars = proc->batchEnv;
+        itemEnvVars["PC_BATCH_ITEM_ID"] = item.id;
+        std::vector<wchar_t> childEnv = BuildChildEnvironment(cwdWide, itemEnvVars);
+
+        SECURITY_ATTRIBUTES sa = {};
+        sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE hChildStdinRead = nullptr;
+        HANDLE hStdinWrite = nullptr;
+        HANDLE hStdoutRead = nullptr;
+        HANDLE hChildStdoutWrite = nullptr;
+
+        if (!CreatePipe(&hChildStdinRead, &hStdinWrite, &sa, 0) ||
+            !CreatePipe(&hStdoutRead, &hChildStdoutWrite, &sa, 0)) {
+            if (hChildStdinRead) CloseHandle(hChildStdinRead);
+            if (hStdinWrite) CloseHandle(hStdinWrite);
+            if (hStdoutRead) CloseHandle(hStdoutRead);
+            if (hChildStdoutWrite) CloseHandle(hChildStdoutWrite);
+            results[idx].exitCode = -1;
+            results[idx].elapsedMs = GetNowTickMs() - t0;
+            outputs[idx] = "[Hancho] Failed to create anonymous pipes.\n";
+            results[idx].tail = BuildBatchOutputTail(outputs[idx]);
+            if (proc->batchFailFast) {
+                failFastStop.store(true);
+                killActiveBatchTrees();
+            }
+            return;
+        }
+
+        SetHandleInformation(hStdinWrite, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(hStdoutRead, HANDLE_FLAG_INHERIT, 0);
+
+        HANDLE inheritHandles[2] = { hChildStdinRead, hChildStdoutWrite };
+        SIZE_T attributeBytes = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
+        PPROC_THREAD_ATTRIBUTE_LIST attributes = nullptr;
+        if (attributeBytes > 0) {
+            attributes = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(
+                HeapAlloc(GetProcessHeap(), 0, attributeBytes));
+        }
+        bool attributesInitialized = false;
+        DWORD attributeError = 0;
+        if (!attributes) {
+            attributeError = GetLastError();
+            if (attributeError == 0) attributeError = ERROR_NOT_ENOUGH_MEMORY;
+        } else if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attributeBytes)) {
+            attributeError = GetLastError();
+        } else {
+            attributesInitialized = true;
+            if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                           inheritHandles, sizeof(inheritHandles),
+                                           nullptr, nullptr)) {
+                attributeError = GetLastError();
+            }
+        }
+        if (attributeError != 0) {
+            if (attributesInitialized) DeleteProcThreadAttributeList(attributes);
+            if (attributes) HeapFree(GetProcessHeap(), 0, attributes);
+            CloseHandle(hChildStdinRead);
+            CloseHandle(hStdinWrite);
+            CloseHandle(hStdoutRead);
+            CloseHandle(hChildStdoutWrite);
+            results[idx].exitCode = -1;
+            results[idx].elapsedMs = GetNowTickMs() - t0;
+            outputs[idx] = "[Hancho] Failed to restrict inherited handles.\n";
+            results[idx].tail = BuildBatchOutputTail(outputs[idx]);
+            if (proc->batchFailFast) {
+                failFastStop.store(true);
+                killActiveBatchTrees();
+            }
+            return;
+        }
+
+        STARTUPINFOEXW siEx = {};
+        siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+        siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        siEx.StartupInfo.wShowWindow = SW_HIDE;
+        siEx.StartupInfo.hStdInput = hChildStdinRead;
+        siEx.StartupInfo.hStdOutput = hChildStdoutWrite;
+        siEx.StartupInfo.hStdError = hChildStdoutWrite;
+        siEx.lpAttributeList = attributes;
+
+        std::vector<wchar_t> cmdMutable(resolvedCmd.begin(), resolvedCmd.end());
+        cmdMutable.push_back(L'\0');
+
+        PROCESS_INFORMATION pi = {};
+        BOOL created = CreateProcessW(
+            nullptr,
+            cmdMutable.data(),
+            nullptr,
+            nullptr,
+            TRUE,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
+                EXTENDED_STARTUPINFO_PRESENT,
+            childEnv.data(),
+            cwdPtr,
+            &siEx.StartupInfo,
+            &pi
+        );
+        DWORD lastErr = GetLastError();
+
+        DeleteProcThreadAttributeList(attributes);
+        HeapFree(GetProcessHeap(), 0, attributes);
+        CloseHandle(hChildStdinRead);
+        CloseHandle(hChildStdoutWrite);
+        CloseHandle(hStdinWrite);
+
+        if (!created) {
+            CloseHandle(hStdoutRead);
+            results[idx].exitCode = -1;
+            results[idx].elapsedMs = GetNowTickMs() - t0;
+            outputs[idx] = "[Hancho] CreateProcessW failed (Win32 error " + std::to_string(lastErr) +
+                           ") for command: " + item.command + "\n";
+            results[idx].tail = BuildBatchOutputTail(outputs[idx]);
+            if (proc->batchFailFast) {
+                failFastStop.store(true);
+                killActiveBatchTrees();
+            }
+            return;
+        }
+
+        std::shared_ptr<platform::IProcessTree> childTree(platform::CreateProcessTree().release());
+        if (childTree) {
+            std::string attachErr;
+            childTree->Attach(pi.dwProcessId, attachErr);
+            {
+                std::lock_guard<std::mutex> lock(proc->batchChildrenMutex);
+                proc->batchActiveTrees.push_back(childTree);
+            }
+            if (shouldSkip()) {
+                childTree->Kill(1);
+            } else if (proc->suspended.load()) {
+                std::string suspErr;
+                childTree->Suspend(suspErr);
+            }
+        }
+
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+
+        std::atomic<bool> readerDone{false};
+        std::string captured;
+        constexpr size_t kMaxCaptureBytes = 4 * 1024 * 1024;
+        std::thread reader([hStdoutRead, &captured, &readerDone, &proc]() {
+            char buf[4096];
+            DWORD bytesRead = 0;
+            while (ReadFile(hStdoutRead, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
+                proc->lastOutputTickMs = GetNowTickMs();
+                if (captured.size() < kMaxCaptureBytes) {
+                    const size_t avail = kMaxCaptureBytes - captured.size();
+                    const size_t take = (std::min)(avail, static_cast<size_t>(bytesRead));
+                    captured.append(buf, take);
+                }
+            }
+            readerDone.store(true);
+        });
+
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+
+        if (childTree) {
+            childTree->Kill(0);
+            std::lock_guard<std::mutex> lock(proc->batchChildrenMutex);
+            auto& v = proc->batchActiveTrees;
+            v.erase(std::remove(v.begin(), v.end(), childTree), v.end());
+        }
+
+        constexpr uint64_t kFinalDrainMs = 200;
+        const uint64_t drainDeadline = GetNowTickMs() + kFinalDrainMs;
+        while (!readerDone.load() && GetNowTickMs() < drainDeadline) {
+            Sleep(5);
+        }
+        if (!readerDone.load()) {
+            CancelSynchronousIo(reader.native_handle());
+        }
+        if (reader.joinable()) reader.join();
+        CloseHandle(hStdoutRead);
+
+        outputs[idx] = StripAnsiCodes(captured);
+        results[idx].exitCode = static_cast<int>(code);
+        results[idx].elapsedMs = GetNowTickMs() - t0;
+        results[idx].tail = BuildBatchOutputTail(outputs[idx]);
+
+        if (code != 0 && proc->batchFailFast) {
+            failFastStop.store(true);
+            killActiveBatchTrees();
+        }
+    };
+
+    auto workerLoop = [&]() {
+        while (true) {
+            size_t idx = nextIndex.fetch_add(1);
+            if (idx >= total) break;
+            runOne(idx);
+        }
+    };
+
+    if (workerCount <= 1) {
+        workerLoop();
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(workerCount);
+        for (size_t w = 0; w < workerCount; ++w) {
+            threads.emplace_back(workerLoop);
+        }
+        for (auto& th : threads) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    // Assemble labelled, non-interleaved sections in original batch order.
+    std::ostringstream logSections;
+    bool allOk = true;
+    int aggCode = 0;
+    for (size_t i = 0; i < total; ++i) {
+        const auto& r = results[i];
+        if (r.skipped) {
+            allOk = false;
+            if (aggCode == 0) aggCode = 1;
+            logSections << "=== [batch: " << r.id << "] skipped ===\r\n"
+                        << "=== [/batch: " << r.id << "] ===\r\n\r\n";
+        } else {
+            if (r.exitCode != 0) {
+                allOk = false;
+                if (aggCode == 0) aggCode = (r.exitCode > 0 ? r.exitCode : 1);
+            }
+            logSections << "=== [batch: " << r.id << "] exit=" << r.exitCode
+                        << " elapsed=" << r.elapsedMs << "ms ===\r\n";
+            if (!outputs[i].empty()) {
+                logSections << outputs[i];
+                if (outputs[i].back() != '\n') logSections << "\r\n";
+            }
+            logSections << "=== [/batch: " << r.id << "] ===\r\n\r\n";
+        }
+    }
+
+    const std::string assembledLog = logSections.str();
+    {
+        std::lock_guard<std::mutex> outLock(proc->outputMutex);
+        proc->batchResults = results;
+        proc->rawOutput += assembledLog;
+        proc->cleanOutput += assembledLog;
+        proc->totalBytesRead += assembledLog.size();
+        proc->lastLinePreview = allOk
+            ? ("Batch completed (" + std::to_string(total) + " commands ok)")
+            : ("Batch failed (exit " + std::to_string(aggCode) + ")");
+        proc->outputVersion++;
+    }
+    if (!proc->logFilePathWide.empty() && !assembledLog.empty()) {
+        AppendToLogFileWide(proc->logFilePathWide, assembledLog);
+    }
+
+    const ProcState finalSt = allOk ? ProcState::Completed : ProcState::Failed;
+    ProcState expected = ProcState::Running;
+    if (!proc->state.compare_exchange_strong(expected, finalSt)) {
+        // Already terminated by KillProcess / TimedOut / IdleTimedOut.
+        return;
+    }
+
+    const uint64_t now = GetNowTickMs();
+    proc->exitCode = static_cast<DWORD>(aggCode);
+    proc->endTickMs = now;
+    proc->treeProcessCount = 0;
+    proc->treeMemoryBytes = 0;
+
+    uint64_t elapsedMs = (now >= proc->startTickMs) ? (now - proc->startTickMs) : 0;
+    uint64_t pausedMs = proc->suspendedTotalMs.load();
+    if (proc->suspended.load()) {
+        const uint64_t suspendStart = proc->suspendStartTickMs.load();
+        if (suspendStart > 0 && now > suspendStart) pausedMs += now - suspendStart;
+    }
+    if (elapsedMs > pausedMs) elapsedMs -= pausedMs; else elapsedMs = 0;
+    const std::string endTimeStr = GetCurrentTimestampStr();
+    proc->endTimeStr = endTimeStr;
+    proc->endEpochSec = GetNowEpochSec();
+    proc->restoredElapsedMs = elapsedMs;
+
+    if (!proc->logFilePathWide.empty()) {
+        std::ostringstream ftr;
+        ftr << "\r\n================================================================================\r\n"
+            << "[Hancho] Process Exited (" << ProcStateToString(finalSt) << ")\r\n"
+            << "Exit Code   : " << aggCode << "\r\n"
+            << "End Time    : " << endTimeStr << "\r\n"
+            << "Uptime      : " << FormatUptimeHMS(elapsedMs) << " (" << FormatDurationSec(elapsedMs) << ")\r\n"
+            << "Done File   : " << proc->doneFilePath << "\r\n"
+            << "================================================================================\r\n";
+        AppendToLogFileWide(proc->logFilePathWide, ftr.str());
+    }
+
+    WriteDoneFile(*proc, finalSt, static_cast<DWORD>(aggCode), endTimeStr, elapsedMs, "Batch completed");
+    WriteAuditLog("PROCESS_EXIT",
+                  "Process #" + std::to_string(proc->id) + " [" + proc->name + "] batch exited with code " +
+                  std::to_string(aggCode) + " Uptime=" + FormatUptimeHMS(elapsedMs) +
+                  " DoneFile=\"" + proc->doneFilePath + "\"");
+    NotifyProcessFinished(*proc, aggCode, ProcStateToString(finalSt));
+    SaveState();
+}
+
 void ProcessManager::UpdateJobMetrics(ManagedProcess& proc) {
     if (!proc.tree) return;
 
@@ -821,8 +1247,28 @@ void ProcessManager::WriteDoneFile(ManagedProcess& proc, ProcState finalState, D
         << "  \"uptime_str\": \"" << JsonEscape(FormatUptimeHMS(elapsedMs)) << "\",\r\n"
         << "  \"reason\": \"" << JsonEscape(reasonMsg) << "\",\r\n"
         << "  \"log_file\": \"" << JsonEscape(proc.logFilePath) << "\",\r\n"
-        << "  \"done_file\": \"" << JsonEscape(proc.doneFilePath) << "\"\r\n"
-        << "}\r\n";
+        << "  \"done_file\": \"" << JsonEscape(proc.doneFilePath) << "\"";
+    if (proc.isBatch) {
+        std::vector<BatchCommandResult> batchCopy;
+        {
+            std::lock_guard<std::mutex> outLock(proc.outputMutex);
+            batchCopy = proc.batchResults;
+        }
+        oss << ",\r\n  \"batch_results\": [";
+        for (size_t i = 0; i < batchCopy.size(); ++i) {
+            if (i > 0) oss << ",";
+            const auto& r = batchCopy[i];
+            oss << "\r\n    {\"id\": \"" << JsonEscape(r.id)
+                << "\", \"exitCode\": " << r.exitCode
+                << ", \"elapsedMs\": " << r.elapsedMs
+                << ", \"tail\": \"" << JsonEscape(r.tail) << "\"";
+            if (r.skipped) oss << ", \"skipped\": true";
+            oss << "}";
+        }
+        if (!batchCopy.empty()) oss << "\r\n  ";
+        oss << "]";
+    }
+    oss << "\r\n}\r\n";
 
     std::string payload = oss.str();
     if (!proc.defaultDoneFilePathWide.empty()) {
@@ -834,17 +1280,31 @@ void ProcessManager::WriteDoneFile(ManagedProcess& proc, ProcState finalState, D
 }
 
 void ProcessManager::TerminateJobInternal(ManagedProcess& proc, ProcState finalState, const std::string& reasonMsg) {
-    if (finalState == ProcState::TimedOut || finalState == ProcState::IdleTimedOut || finalState == ProcState::StartupTimedOut) {
-        if (proc.tree) {
-            try {
-                proc.processTreeSnapshot = proc.tree->SnapshotProcesses();
-            } catch (...) {}
+    if (proc.isBatch) {
+        proc.batchCancelRequested.store(true);
+        {
+            std::lock_guard<std::mutex> lock(proc.batchChildrenMutex);
+            for (auto& t : proc.batchActiveTrees) {
+                if (t) t->Kill(1);
+            }
         }
-    }
+        ProcState expected = ProcState::Running;
+        if (!proc.state.compare_exchange_strong(expected, finalState)) {
+            return;
+        }
+    } else {
+        if (finalState == ProcState::TimedOut || finalState == ProcState::IdleTimedOut || finalState == ProcState::StartupTimedOut) {
+            if (proc.tree) {
+                try {
+                    proc.processTreeSnapshot = proc.tree->SnapshotProcesses();
+                } catch (...) {}
+            }
+        }
 
-    const bool treeKilled = proc.tree && proc.tree->Kill(1);
-    if (!treeKilled && proc.hProcess) {
-        TerminateProcess(proc.hProcess, 1);
+        const bool treeKilled = proc.tree && proc.tree->Kill(1);
+        if (!treeKilled && proc.hProcess) {
+            TerminateProcess(proc.hProcess, 1);
+        }
     }
 
     if (proc.hStdinWrite) {
@@ -1202,6 +1662,34 @@ bool ProcessManager::SuspendProcess(int id, bool suspend, std::string& outError)
         return false;
     }
     if (proc->suspended.load() == suspend) return true;
+    if (proc->isBatch) {
+        const uint64_t now = GetNowTickMs();
+        std::lock_guard<std::mutex> lock(proc->batchChildrenMutex);
+        for (auto& t : proc->batchActiveTrees) {
+            if (!t) continue;
+            std::string subErr;
+            if (suspend) t->Suspend(subErr);
+            else t->Resume(subErr);
+        }
+        if (suspend) {
+            proc->suspendStartTickMs = now;
+            proc->suspended = true;
+            proc->lastOutputTickMs = now;
+            proc->lastCpuActivityTickMs = now;
+            WriteAuditLog("PROCESS_SUSPENDED", "Process #" + std::to_string(id) + " [" + proc->name + "] suspended");
+        } else {
+            const uint64_t start = proc->suspendStartTickMs.load();
+            if (start > 0 && now > start) {
+                proc->suspendedTotalMs = proc->suspendedTotalMs.load() + (now - start);
+            }
+            proc->suspendStartTickMs = 0;
+            proc->suspended = false;
+            proc->lastOutputTickMs = now;
+            proc->lastCpuActivityTickMs = now;
+            WriteAuditLog("PROCESS_RESUMED", "Process #" + std::to_string(id) + " [" + proc->name + "] resumed");
+        }
+        return true;
+    }
     if (!proc->tree) {
         outError = "Process ID " + std::to_string(id) + " has no process tree.";
         return false;
@@ -1759,6 +2247,195 @@ bool ProcessManager::WaitForExit(int id, uint32_t maxWaitMs) {
         }
         Sleep(100);
     }
+}
+
+static bool FindMatchingLineFromOffset(const std::string& text, size_t startOffset,
+                                       const std::regex& re,
+                                       std::string& outLine, int& outLineNumber) {
+    if (startOffset > text.size()) startOffset = 0;
+    int lineNum = 1;
+    for (size_t i = 0; i < startOffset; ++i) {
+        if (text[i] == '\n') ++lineNum;
+    }
+
+    size_t pos = startOffset;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? text.size() : nl;
+        size_t len = end - pos;
+        if (len > 0 && text[pos + len - 1] == '\r') {
+            --len;
+        }
+        std::string line = text.substr(pos, len);
+        if (std::regex_search(line, re)) {
+            outLine = std::move(line);
+            outLineNumber = lineNum;
+            return true;
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+        ++lineNum;
+    }
+    return false;
+}
+
+bool ProcessManager::GetCleanOutputLength(int id, size_t& outLen) {
+    std::shared_ptr<ManagedProcess> proc;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& p : processes_) {
+            if (p->id == id) {
+                proc = p;
+                break;
+            }
+        }
+    }
+    if (!proc) return false;
+    std::lock_guard<std::mutex> outLock(proc->outputMutex);
+    outLen = proc->cleanOutput.size();
+    return true;
+}
+
+bool ProcessManager::WaitForOutput(int id, const std::string& pattern, uint32_t maxWaitMs,
+                                   bool fromStart, WaitForOutputResult& outResult,
+                                   size_t baselineOffset) {
+    outResult = WaitForOutputResult{};
+    if (pattern.empty()) {
+        outResult.error = "wait_for regex must not be empty.";
+        return false;
+    }
+
+    std::regex re;
+    try {
+        re.assign(pattern, std::regex_constants::ECMAScript);
+    } catch (const std::regex_error& e) {
+        outResult.error = std::string("Invalid wait_for regex: ") + e.what();
+        return false;
+    }
+
+    std::shared_ptr<ManagedProcess> proc;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& p : processes_) {
+            if (p->id == id) {
+                proc = p;
+                break;
+            }
+        }
+    }
+    if (!proc) {
+        outResult.error = "Process ID not found.";
+        return false;
+    }
+
+    auto readCleanText = [&](uint64_t& outVer) -> std::string {
+        std::string text;
+        {
+            std::lock_guard<std::mutex> outLock(proc->outputMutex);
+            outVer = proc->outputVersion;
+            text = proc->cleanOutput;
+        }
+        if (text.empty() && !proc->logFilePathWide.empty()) {
+            text = ReadFileUtf8Wide(proc->logFilePathWide);
+        }
+        return text;
+    };
+
+    size_t effectiveBaseline = 0;
+    if (!fromStart) {
+        if (baselineOffset != static_cast<size_t>(-1)) {
+            effectiveBaseline = baselineOffset;
+        } else {
+            std::lock_guard<std::mutex> outLock(proc->outputMutex);
+            effectiveBaseline = proc->cleanOutput.size();
+        }
+    }
+
+    const uint64_t startTick = GetNowTickMs();
+    uint64_t lastCheckedVersion = static_cast<uint64_t>(-1);
+    std::string latestText;
+
+    auto checkNow = [&](bool force) -> bool {
+        uint64_t ver = 0;
+        {
+            std::lock_guard<std::mutex> outLock(proc->outputMutex);
+            ver = proc->outputVersion;
+        }
+        if (!force && ver == lastCheckedVersion) {
+            return false;
+        }
+        latestText = readCleanText(ver);
+        lastCheckedVersion = ver;
+        size_t off = (effectiveBaseline <= latestText.size()) ? effectiveBaseline : 0;
+        std::string matchedLine;
+        int lineNum = 0;
+        if (FindMatchingLineFromOffset(latestText, off, re, matchedLine, lineNum)) {
+            outResult.reason = WaitForReason::Matched;
+            outResult.matched = true;
+            outResult.finished = (proc->state.load() != ProcState::Running);
+            outResult.matchedLine = std::move(matchedLine);
+            outResult.lineNumber = lineNum;
+            outResult.newOutput = latestText.substr(off);
+            return true;
+        }
+        return false;
+    };
+
+    // Initial check (immediately matches when fromStart=true or output arrived after baseline).
+    if (checkNow(true)) {
+        return true;
+    }
+
+    while (true) {
+        if (proc->state.load() != ProcState::Running) {
+            // Give the reader thread a brief window to flush any final bytes written right before exit.
+            Sleep(50);
+            if (checkNow(true)) {
+                return true;
+            }
+            size_t off = (effectiveBaseline <= latestText.size()) ? effectiveBaseline : 0;
+            outResult.reason = WaitForReason::Exited;
+            outResult.matched = false;
+            outResult.finished = true;
+            outResult.newOutput = latestText.substr(off);
+            return true;
+        }
+
+        if (maxWaitMs > 0 && (GetNowTickMs() - startTick) >= maxWaitMs) {
+            if (checkNow(true)) {
+                return true;
+            }
+            size_t off = (effectiveBaseline <= latestText.size()) ? effectiveBaseline : 0;
+            outResult.reason = WaitForReason::Timeout;
+            outResult.matched = false;
+            outResult.finished = (proc->state.load() != ProcState::Running);
+            outResult.newOutput = latestText.substr(off);
+            return true;
+        }
+
+        Sleep(25);
+        if (checkNow(false)) {
+            return true;
+        }
+    }
+}
+
+bool ProcessManager::GetBatchResults(int id, std::vector<BatchCommandResult>& outResults) {
+    outResults.clear();
+    std::shared_ptr<ManagedProcess> proc;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& p : processes_) {
+            if (p->id == id) {
+                proc = p;
+                break;
+            }
+        }
+    }
+    if (!proc || !proc->isBatch) return false;
+    std::lock_guard<std::mutex> outLock(proc->outputMutex);
+    outResults = proc->batchResults;
+    return true;
 }
 
 void ProcessManager::SaveState() {

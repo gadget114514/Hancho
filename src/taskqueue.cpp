@@ -10,6 +10,7 @@
 #include "permit_config.h"
 #include "worker_engines.h"
 #include "translation_store.h"
+#include "bt_templates.h"
 #include "platform/platform.h"
 #include <sstream>
 #include <algorithm>
@@ -398,7 +399,9 @@ static std::string NormalizeJobJsonKeys(const std::string& in) {
         {"supersededBy", "superseded_by"},
         {"supersedeReason", "supersede_reason"},
         {"requiredTools", "required_tools"},
-        {"callerId", "caller_id"}
+        {"callerId", "caller_id"},
+        {"maxConcurrency", "max_concurrency"},
+        {"failFast", "fail_fast"}
     };
     std::string out = in;
     for (const auto& pair : kPairs) {
@@ -2187,6 +2190,20 @@ static std::string AttemptToJson(const TaskQueueAttempt& a) {
     }
     if (a.lockWaitMs > 0) oss << ",\"lock_wait_ms\":" << a.lockWaitMs;
     if (a.lockHeldMs > 0) oss << ",\"lock_held_ms\":" << a.lockHeldMs;
+    if (!a.batchResults.empty()) {
+        oss << ",\"batch_results\":[";
+        for (size_t i = 0; i < a.batchResults.size(); ++i) {
+            if (i > 0) oss << ",";
+            const auto& r = a.batchResults[i];
+            oss << "{\"id\":\"" << JsonEscape(r.id)
+                << "\",\"exitCode\":" << r.exitCode
+                << ",\"elapsedMs\":" << r.elapsedMs
+                << ",\"tail\":\"" << JsonEscape(r.tail) << "\"";
+            if (r.skipped) oss << ",\"skipped\":true";
+            oss << "}";
+        }
+        oss << "]";
+    }
     if (!a.failure.Empty()) oss << ",\"failure\":" << TaskQueueFailureDiagnosticToJson(a.failure);
     oss << "}";
     return oss.str();
@@ -2457,6 +2474,18 @@ static TaskQueueAttempt ParseAttempt(const std::string& j) {
     }
     a.lockWaitMs = JsonFieldInt(j, "lock_wait_ms", 0);
     a.lockHeldMs = JsonFieldInt(j, "lock_held_ms", 0);
+    for (const auto& brJson : JsonFieldObjArray(j, "batch_results")) {
+        const nlohmann::json br = nlohmann::json::parse(brJson, nullptr, false);
+        if (br.is_object()) {
+            BatchCommandResult r;
+            r.id = br.value("id", std::string());
+            r.exitCode = br.value("exitCode", -1);
+            r.elapsedMs = br.value("elapsedMs", static_cast<uint64_t>(0));
+            r.tail = br.value("tail", std::string());
+            r.skipped = br.value("skipped", false);
+            if (!r.id.empty()) a.batchResults.push_back(std::move(r));
+        }
+    }
     std::string failureObj = JsonFieldObj(j, "failure", "");
     if (!failureObj.empty()) a.failure = ParseFailureDiagnostic(failureObj);
     return a;
@@ -2541,6 +2570,15 @@ static TaskQueueJob ParseJob(const std::string& j) {
     }
     job.instructions = ParseInstructions(JsonFieldObj(j, "instructions"));
     job.command = JsonFieldStr(j, "command", "");
+    for (const auto& bJson : JsonFieldObjArray(j, "batch")) {
+        BatchCommandSpec item;
+        item.id = JsonFieldStr(bJson, "id", "");
+        item.command = JsonFieldStr(bJson, "command", "");
+        if (!item.id.empty() && !item.command.empty()) job.batch.push_back(std::move(item));
+    }
+    job.maxConcurrency = static_cast<int>(JsonFieldInt(j, "max_concurrency", 4));
+    if (job.maxConcurrency < 1) job.maxConcurrency = 4;
+    job.failFast = JsonFieldBool(j, "fail_fast", false);
     job.cwd = JsonFieldStr(j, "cwd", "");
     job.host = JsonFieldStr(j, "host", "");
     job.env = ParseJsonStringMap(JsonFieldObj(j, "env"));
@@ -3742,8 +3780,18 @@ std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeIns
         oss << ",\"instructions\":{\"source\":\"" << JsonEscape(job.instructions.source)
             << "\",\"rev\":" << job.instructions.rev << "}";
     }
-    oss << ",\"command\":\"" << JsonEscape(job.command) << "\""
-        << ",\"cwd\":\"" << JsonEscape(job.cwd) << "\""
+    oss << ",\"command\":\"" << JsonEscape(job.command) << "\"";
+    if (!job.batch.empty()) {
+        oss << ",\"batch\":[";
+        for (size_t i = 0; i < job.batch.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << "{\"id\":\"" << JsonEscape(job.batch[i].id)
+                << "\",\"command\":\"" << JsonEscape(job.batch[i].command) << "\"}";
+        }
+        oss << "],\"max_concurrency\":" << job.maxConcurrency
+            << ",\"fail_fast\":" << (job.failFast ? "true" : "false");
+    }
+    oss << ",\"cwd\":\"" << JsonEscape(job.cwd) << "\""
         << ",\"host\":\"" << JsonEscape(job.host) << "\""
         << ",\"env\":" << EnvToJson(job.env)
         << ",\"needs\":[";
@@ -4738,17 +4786,80 @@ static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue
         CopySummaryNormalization(job, obj);
     }
     job.command = JsonFieldStr(j, "command", "");
-    if (job.command.empty()) {
-        err = "job '" + job.id + "': command is required";
-        return false;
-    }
-    std::string chainErr;
-    if (!CheckChainGuard(job.command, chainErr)) {
-        err = "job '" + job.id + "': " + chainErr;
-        return false;
+    const bool hasBatch = HasJsonKey(j, "batch");
+    if (hasBatch) {
+        if (!job.command.empty()) {
+            err = "job '" + job.id + "': 'command' and 'batch' cannot both be specified";
+            return false;
+        }
+        const nlohmann::json parsed = nlohmann::json::parse(j, nullptr, false);
+        if (!parsed.is_object() || !parsed.contains("batch") || !parsed["batch"].is_array() ||
+            parsed["batch"].empty()) {
+            err = "job '" + job.id + "': batch must be a non-empty array of {id, command} objects";
+            return false;
+        }
+        std::set<std::string> seenIds;
+        for (size_t idx = 0; idx < parsed["batch"].size(); ++idx) {
+            const auto& item = parsed["batch"][idx];
+            if (!item.is_object() || !item.contains("id") || !item["id"].is_string() ||
+                item["id"].get<std::string>().empty()) {
+                err = "job '" + job.id + "': batch[" + std::to_string(idx) + "] requires a non-empty string 'id'";
+                return false;
+            }
+            if (!item.contains("command") || !item["command"].is_string() ||
+                item["command"].get<std::string>().empty()) {
+                err = "job '" + job.id + "': batch[" + std::to_string(idx) + "] requires a non-empty string 'command'";
+                return false;
+            }
+            BatchCommandSpec spec;
+            spec.id = item["id"].get<std::string>();
+            spec.command = item["command"].get<std::string>();
+            if (!seenIds.insert(spec.id).second) {
+                err = "job '" + job.id + "': duplicate batch item id '" + spec.id + "'";
+                return false;
+            }
+            std::string chainErr;
+            if (!CheckChainGuard(spec.command, chainErr)) {
+                err = "job '" + job.id + "' batch item '" + spec.id + "': " + chainErr;
+                return false;
+            }
+            job.batch.push_back(std::move(spec));
+        }
+        if (parsed.contains("max_concurrency")) {
+            if (!parsed["max_concurrency"].is_number_integer() || parsed["max_concurrency"].get<int>() < 1) {
+                err = "job '" + job.id + "': maxConcurrency must be a positive integer";
+                return false;
+            }
+            job.maxConcurrency = parsed["max_concurrency"].get<int>();
+        } else {
+            job.maxConcurrency = 4;
+        }
+        if (parsed.contains("fail_fast")) {
+            if (!parsed["fail_fast"].is_boolean()) {
+                err = "job '" + job.id + "': failFast must be a boolean";
+                return false;
+            }
+            job.failFast = parsed["fail_fast"].get<bool>();
+        } else {
+            job.failFast = false;
+        }
+    } else {
+        if (job.command.empty()) {
+            err = "job '" + job.id + "': command is required";
+            return false;
+        }
+        std::string chainErr;
+        if (!CheckChainGuard(job.command, chainErr)) {
+            err = "job '" + job.id + "': " + chainErr;
+            return false;
+        }
     }
     job.cwd = JsonFieldStr(j, "cwd", "");
     job.host = JsonFieldStr(j, "host", "");
+    if (!job.host.empty() && !job.batch.empty()) {
+        err = "job '" + job.id + "': batch is not supported on remote hosts";
+        return false;
+    }
     if (!job.host.empty()) {
         for (char c : job.host) {
             if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '_' && c != '-') {
@@ -5143,6 +5254,16 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
                 {"summary", job.summary},
                 {"timeoutSec", job.timeoutSec},
                 {"estimateSec", job.estimateSec > 0 ? job.estimateSec : job.timeoutSec}};
+            if (!job.batch.empty()) {
+                row.erase("command");
+                nlohmann::json batchArr = nlohmann::json::array();
+                for (const auto& item : job.batch) {
+                    batchArr.push_back({{"id", item.id}, {"command", item.command}});
+                }
+                row["batch"] = std::move(batchArr);
+                row["maxConcurrency"] = job.maxConcurrency;
+                row["failFast"] = job.failFast;
+            }
             if (!job.dependsOn.empty()) {
                 nlohmann::json deps = nlohmann::json::array();
                 for (const auto& d : job.dependsOn) deps.push_back(d.id);
@@ -7987,8 +8108,13 @@ bool TaskQueueManager::EvaluateSuccess(const TaskQueueJob& job, TaskQueueAttempt
                                        const std::string& endKind, int exitCode,
                                        const std::string& logFile, std::string& detail) {
     if (endKind != "completed") {
-        detail = endKind;
-        return false;
+        // Batch jobs exit with endKind="failed" when any sub-command exits non-zero;
+        // honor an explicit non-zero success.exitCode rule when it matches.
+        if (!(!job.batch.empty() && endKind == "failed" && job.success.exitCode != 0 &&
+              exitCode == job.success.exitCode)) {
+            detail = endKind;
+            return false;
+        }
     }
     if (exitCode != job.success.exitCode) {
         detail = "exit code " + std::to_string(exitCode) + " (expected " + std::to_string(job.success.exitCode) + ")";
@@ -8665,7 +8791,30 @@ bool TaskQueueManager::BuildLaunchRequest(TaskQueue& tq, TaskQueueJob& job, int 
 
     StartProcessRequest req;
     req.name = job.name.empty() ? job.id : job.name;
-    req.commandLine = cmd;
+    if (!job.batch.empty()) {
+        req.batch.reserve(job.batch.size());
+        for (const auto& item : job.batch) {
+            std::string icmd = item.command;
+            if (job.host.empty()) {
+                size_t ipos = 0;
+                while ((ipos = icmd.find("{instructions}", ipos)) != std::string::npos) {
+                    icmd.replace(ipos, 14, instrPathUtf8);
+                    ipos += instrPathUtf8.size();
+                }
+            }
+            size_t spos = 0;
+            while ((spos = icmd.find("{summary}", spos)) != std::string::npos) {
+                icmd.replace(spos, 9, quotedSummary);
+                spos += quotedSummary.size();
+            }
+            req.batch.push_back({item.id, std::move(icmd)});
+        }
+        req.batchMaxConcurrency = job.maxConcurrency > 0 ? job.maxConcurrency : 4;
+        req.batchFailFast = job.failFast;
+        req.commandLine = "batch(" + std::to_string(req.batch.size()) + " commands)";
+    } else {
+        req.commandLine = cmd;
+    }
     req.workingDir = job.cwd;
     req.mode = ExecMode::Pipe;
     req.openStdin = false;
@@ -8680,9 +8829,11 @@ bool TaskQueueManager::BuildLaunchRequest(TaskQueue& tq, TaskQueueJob& job, int 
     }
     req.supervisorGoal = job.summary;
     req.supervisorNotes = "Task ID: " + job.id + (job.summary.empty() ? "" : " - " + job.summary);
-    req.agentType = DetectAgentType(req.commandLine, req.name);
-    if (!req.agentType.empty() || req.commandLine.find("--json-stream") != std::string::npos || job.idle.firstEventSec > 0) {
-        req.jsonStream = true;
+    if (job.batch.empty()) {
+        req.agentType = DetectAgentType(req.commandLine, req.name);
+        if (!req.agentType.empty() || req.commandLine.find("--json-stream") != std::string::npos || job.idle.firstEventSec > 0) {
+            req.jsonStream = true;
+        }
     }
     req.env = job.env;
     // 091-7: hand approved permits to the worker. The user's global engine config is never
@@ -9678,6 +9829,10 @@ void TaskQueueManager::OnProcessFinished(int processId, int exitCode, const std:
                 if (job.state != "running" && job.state != "cancelled") continue;
                 handled = true;
 
+                if (!job.batch.empty() && pm_) {
+                    pm_->GetBatchResults(processId, a.batchResults);
+                }
+
                 std::wstring logPath = GetAttemptLogPathWide(job.id, a.n);
                 std::string logText = ReadFileUtf8Wide(logPath);
                 if (!logText.empty()) {
@@ -9914,17 +10069,21 @@ nlohmann::json ComputeTaskState(const std::vector<TaskNode>& nodes,
     bool failed = false;
     bool cancelled = false;
     bool paused = false;
+    bool unpausedRunning = latest.empty();
     for (const TaskNode* n : latest) {
         if (n->paused) paused = true;
         switch (CategoryOfNode(*n)) {
-        case TaskCategory::Running: running = true; break;
+        case TaskCategory::Running:
+            running = true;
+            if (!n->paused) unpausedRunning = true;
+            break;
         case TaskCategory::Failed: failed = true; break;
         case TaskCategory::Cancelled: cancelled = true; break;
         case TaskCategory::Succeeded: break;
         }
     }
     if (running) {
-        out["state"] = "running";
+        out["state"] = unpausedRunning ? "running" : "paused";
         if (paused) out["paused"] = true;
     } else if (failed) {
         out["state"] = "failed";
@@ -10386,12 +10545,16 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
     }
     if (!childIds.empty()) {
         bool anyRunning = false, anyPaused = false, anyFailed = false, anyCancelled = false;
+        bool anyUnpausedActive = false;
         bool allSucceeded = true;
         for (const auto& childId : childIds) {
-            const std::string s = DirectionStateLocked(childId, visiting).value("state", "open");
+            const nlohmann::json cs = DirectionStateLocked(childId, visiting);
+            const std::string s = cs.value("state", "open");
             if (s == "running" || (s == "waitingForLlm" || s == "waitingForUser") || s == "paused" || s == "open") {
                 anyRunning = true;
-                if (s == "paused") anyPaused = true;
+                const bool childPaused = s == "paused" || cs.value("paused", false);
+                if (childPaused) anyPaused = true;
+                else anyUnpausedActive = true;
                 allSucceeded = false;
             } else if (s == "failed" || s == "blocked") {
                 anyFailed = true;
@@ -10404,7 +10567,7 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
             }
         }
         nlohmann::json out;
-        if (anyRunning) out["state"] = "running";
+        if (anyRunning) out["state"] = anyUnpausedActive ? "running" : "paused";
         else if (anyFailed) out["state"] = "failed";
         else if (anyCancelled) out["state"] = "cancelled";
         else if (allSucceeded) out["state"] = "succeeded";
@@ -11456,6 +11619,7 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
     std::vector<ActiveDirection> active;
     bool anyRunning = false;
     bool anyPaused = false;
+    bool anyUnpausedActive = false;
     bool anyPlanned = false;
     int64_t closedDirections = 0;
     for (const std::string& dirId : dirIds) {
@@ -11477,6 +11641,7 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
         if (paused) anyPaused = true;
         if (s == "running" || s == "paused" || s == "idle" || (s == "waitingForLlm" || s == "waitingForUser")) {
             anyRunning = true;
+            if (!paused) anyUnpausedActive = true;
         } else if (s == "planned" || s == "open") {
             anyPlanned = true;
         }
@@ -11504,7 +11669,8 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
     }
     nlohmann::json out = nlohmann::json::object();
     if (anyRunning) {
-        out["state"] = "running";
+        // Every active direction paused and none running -> the task itself is paused.
+        out["state"] = anyUnpausedActive ? "running" : "paused";
         if (anyPaused) out["paused"] = true;
     } else if (anyPlanned) {
         out["state"] = "open";
@@ -11569,6 +11735,10 @@ std::string TaskQueueManager::TaskCreate(const std::string& title, const std::st
             outError = "cardDefaults must be a JSON object";
             return BuildError(outError);
         }
+        if (!ValidateCardEscalateFallback(cardDefaultsObj, outError)) {
+            outError = "cardDefaults: " + outError;
+            return BuildError(outError);
+        }
     }
     const TaskQueueOrigin origin = ParseOriginJson(originJson);
     nlohmann::json originRecord = nlohmann::json::parse(OriginToJson(origin), nullptr, false);
@@ -11618,6 +11788,10 @@ std::string TaskQueueManager::TaskUpdate(const std::string& id,
             : nlohmann::json::parse(cardDefaultsJson, nullptr, false);
         if (cardDefaultsObj.is_discarded() || !cardDefaultsObj.is_object()) {
             outError = "cardDefaults must be a JSON object";
+            return BuildError(outError);
+        }
+        if (!ValidateCardEscalateFallback(cardDefaultsObj, outError)) {
+            outError = "cardDefaults: " + outError;
             return BuildError(outError);
         }
     }
@@ -12531,6 +12705,11 @@ std::string TaskQueueManager::CardAdd(const std::string& taskId, const std::stri
             return BuildError(outError);
         }
     }
+    // Card format check: send the card back now instead of failing when it runs.
+    if (!ValidateCardTemplateFormat(effTmpl, outError) || !ValidateCardEscalateFallback(paramsObj, outError)) {
+        outError = "card '" + number + "' was sent back: " + outError;
+        return BuildError(outError);
+    }
     const std::vector<std::string> dedupAfter = DedupeAfterList(after);
     const TaskQueueOrigin origin = ParseOriginJson(originJson);
     nlohmann::json originRecord = nlohmann::json::parse(OriginToJson(origin), nullptr, false);
@@ -12813,6 +12992,11 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
             outError = "params must be a JSON object";
             return BuildError(outError);
         }
+    }
+    if ((hasTemplate && !ValidateCardTemplateFormat(tmpl, outError)) ||
+        (hasParams && !ValidateCardEscalateFallback(paramsObj, outError))) {
+        outError = "card '" + number + "' was sent back: " + outError;
+        return BuildError(outError);
     }
 
     std::lock_guard<std::mutex> lock(mutex_);

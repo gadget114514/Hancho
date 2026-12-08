@@ -1022,10 +1022,26 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                 rawInstr = ReadFileUtf8Wide(ResolveBtPathWide(expCwd, relF));
             }
             std::string expCmd, expInstr;
-            if (!ExpandString(bt, node.command, true, expCmd, undefVar) ||
-                !ExpandString(bt, rawInstr, false, expInstr, undefVar)) {
+            if (!ExpandString(bt, rawInstr, false, expInstr, undefVar)) {
                 failNodeUndef(undefVar);
                 return;
+            }
+            std::vector<BtBatchItem> expBatch;
+            if (!node.batch.empty()) {
+                expBatch.reserve(node.batch.size());
+                for (const auto& item : node.batch) {
+                    std::string xcmd;
+                    if (!ExpandString(bt, item.command, true, xcmd, undefVar)) {
+                        failNodeUndef(undefVar);
+                        return;
+                    }
+                    expBatch.push_back({item.id, std::move(xcmd)});
+                }
+            } else {
+                if (!ExpandString(bt, node.command, true, expCmd, undefVar)) {
+                    failNodeUndef(undefVar);
+                    return;
+                }
             }
 
             node.isWorkerJob = false;
@@ -1053,8 +1069,14 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                 jobEngine = choice.engine;
                 jobModel = choice.model;
             }
-            if (!jobEngine.empty()) ReplaceAll(expCmd, "{engine}", jobEngine);
-            if (!jobModel.empty()) ReplaceAll(expCmd, "{model}", jobModel);
+            if (!jobEngine.empty()) {
+                ReplaceAll(expCmd, "{engine}", jobEngine);
+                for (auto& item : expBatch) ReplaceAll(item.command, "{engine}", jobEngine);
+            }
+            if (!jobModel.empty()) {
+                ReplaceAll(expCmd, "{model}", jobModel);
+                for (auto& item : expBatch) ReplaceAll(item.command, "{model}", jobModel);
+            }
             node.lastEngine = jobEngine;
             node.lastModel = jobModel;
             if (HoldForEngine(bt, node, jobEngine, jobModel, nowMs)) return;
@@ -1062,7 +1084,8 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
             BtJobSpec spec{bt.id_, node.id, node.nodeKey, node.runs, proposedId, node.queueName,
                            expCmd, expSummary,
                            expCwd, node.timeoutSec, node.estimateSec, std::move(expEnv), expSuccess, node.idle,
-                           std::move(expRes), expInstr, node.maxAttempts, node.requiredTools};
+                           std::move(expRes), expInstr, node.maxAttempts, node.requiredTools,
+                           std::move(expBatch), node.batchMaxConcurrency, node.batchFailFast};
             if (bt.runner_) jobId = bt.runner_->StartJob(spec);
         } else {
             std::string rawPrompt = node.prompt;

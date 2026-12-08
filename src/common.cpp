@@ -1595,6 +1595,12 @@ AppConfig LoadAppConfig() {
     if (!content.empty()) {
         const int64_t v = JsonGetInt(content, "task_list_recent_count", kDefaultTaskListRecentCount);
         if (v > 0) cfg.taskListRecentCount = v;
+        const int64_t fallbackAfter =
+            JsonGetInt(content, "escalate_fallback_after_sec", kDefaultEscalateFallbackAfterSec);
+        cfg.escalateFallbackAfterSec = static_cast<int>(std::max<int64_t>(0, fallbackAfter));
+        const std::string fallbackList =
+            JsonGetString(content, "escalate_fallback_list", "supervisor");
+        if (!fallbackList.empty()) cfg.escalateFallbackList = fallbackList;
     }
     return cfg;
 }

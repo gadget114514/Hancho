@@ -49,6 +49,7 @@ struct BtEscalateFallback {
     int afterSec = 0;
     std::string engine;
     std::string model;
+    std::string list;  // LLM candidate list for proxy answers (default "consult")
 };
 
 // One pre-approved engine candidate for a worker node (doc/obsoleted/HanchoExpectations.md 8.3).
@@ -96,6 +97,9 @@ struct BtNode {
     // Job / worker parameters
     std::string summary;
     std::string command;
+    std::vector<BtBatchItem> batch;
+    int batchMaxConcurrency = 4;
+    bool batchFailFast = false;
     std::string cwd;
     int timeoutSec = 0;
     int estimateSec = 0;  // optional expected duration for ETA display (0 = use timeoutSec)
@@ -321,6 +325,7 @@ struct BehaviorTree::Impl {
 
     // Escalate helpers (behavior_tree_escalate.cpp)
     void StartEscalateNode(BehaviorTree& bt, BtNode& node, int64_t nowMs);
+    void ApplyDefaultEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs);
     void LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs);
     bool ApplyEscalateAnswer(BehaviorTree& bt, BtNode& node, const std::string& answer,
                              const std::string& rationale,

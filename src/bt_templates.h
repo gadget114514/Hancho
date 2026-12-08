@@ -396,6 +396,76 @@ inline nlohmann::json BtTemplateDefinition(const std::string& name) {
     return nlohmann::json::parse(text, nullptr, false);
 }
 
+// True when the BT subtree contains at least one escalate node (any child slot).
+inline bool BtTreeHasEscalate(const nlohmann::json& node) {
+    if (node.is_object()) {
+        if (node.value("type", std::string()) == "escalate") return true;
+        for (auto it = node.begin(); it != node.end(); ++it) {
+            if (BtTreeHasEscalate(it.value())) return true;
+        }
+    } else if (node.is_array()) {
+        for (const auto& c : node) {
+            if (BtTreeHasEscalate(c)) return true;
+        }
+    }
+    return false;
+}
+
+// Puts fallback on every escalate node that has none. Returns how many nodes were changed.
+inline int BtApplyEscalateFallback(nlohmann::json& node, const nlohmann::json& fallback) {
+    int changed = 0;
+    if (node.is_object()) {
+        if (node.value("type", std::string()) == "escalate" && !node.contains("fallback")) {
+            node["fallback"] = fallback;
+            ++changed;
+        }
+        for (auto it = node.begin(); it != node.end(); ++it) {
+            changed += BtApplyEscalateFallback(it.value(), fallback);
+        }
+    } else if (node.is_array()) {
+        for (auto& c : node) changed += BtApplyEscalateFallback(c, fallback);
+    }
+    return changed;
+}
+
+// Card params / cardDefaults key "escalateFallback": {"afterSec": >0, "engine"?: str, "model"?: str}.
+inline bool ValidateCardEscalateFallback(const nlohmann::json& params, std::string& err) {
+    if (!params.is_object() || !params.contains("escalateFallback")) return true;
+    const nlohmann::json& fb = params["escalateFallback"];
+    if (!fb.is_object()) { err = "escalateFallback must be an object {afterSec, engine, model}"; return false; }
+    if (!fb.contains("afterSec") || !fb["afterSec"].is_number_integer() || fb["afterSec"].get<long long>() <= 0) {
+        err = "escalateFallback.afterSec must be a positive integer";
+        return false;
+    }
+    for (const char* k : {"engine", "model", "list"}) {
+        if (fb.contains(k) && !fb[k].is_string()) {
+            err = std::string("escalateFallback.") + k + " must be a string";
+            return false;
+        }
+    }
+    if (fb.contains("command")) { err = "escalateFallback.command is not supported; use engine/model"; return false; }
+    for (auto it = fb.begin(); it != fb.end(); ++it) {
+        if (it.key() != "afterSec" && it.key() != "engine" && it.key() != "model" && it.key() != "list") {
+            err = "escalateFallback has unknown field '" + it.key() + "'";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Card format check: the card's template must exist and contain an escalate node, so a failure
+// always reaches a decision point instead of ending silently.
+inline bool ValidateCardTemplateFormat(const std::string& tmplName, std::string& err) {
+    const std::string name = tmplName.empty() ? std::string("card") : tmplName;
+    const nlohmann::json def = BtTemplateDefinition(name);
+    if (def.is_null() || !def.is_object()) { err = "unknown bt template: " + name; return false; }
+    if (!BtTreeHasEscalate(def.value("root", nlohmann::json()))) {
+        err = "card template '" + name + "' has no escalate node; a card must reach an escalate when it fails";
+        return false;
+    }
+    return true;
+}
+
 inline nlohmann::json BtTemplateListJson() {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& e : BtTemplateEntries()) {

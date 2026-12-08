@@ -32,7 +32,7 @@
 
 - 成功条件を先に決める（「ビルドが通る」ではなく「`build/Release/app.exe` が更新される」）。
 - worker への指示は具体的に。`instructionsFile` に長い指示を置き、ジョブにはファイルパスを渡す。
-- 結果は `taskqueue get` / ログ末尾 / `worker stream --summary` で読む。全文を supervisor に貼らない。
+- 結果は `taskqueue get --digest` / `logs --id <n> --digest`（必要な行範囲は `logs --id <n> --lines A-B`） / `worker stream --summary` で読む。全文を supervisor に貼らない。
 - 失敗したら原因を直してから `taskqueue retry`。依存先を直すと blocked の後続は自動で再キューされる。
 - BT の機械的判定（exit code、ファイル存在、正規表現）は conditions に任せる。supervisor を起こすのは `escalate` だけ。
 - escalate の `include` は最小限にする（`logs`、`vars`、`files`、`lines`、`maxBytes`）。判断に必要な分だけ渡す。

@@ -1,0 +1,11 @@
+{
+  "content": [
+    {
+      "json": {
+        "error": "cardDefaults: escalateFallback.afterSec must be a positive integer",
+        "ok": false
+      }
+    }
+  ],
+  "isError": true
+}

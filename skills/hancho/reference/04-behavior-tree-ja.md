@@ -28,7 +28,7 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 }
 ```
 
-ノード: `job` / `worker` / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`。複合: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`**（glob のファイルごとに `do` を展開、`exclude` 対応）。装飾: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`。条件: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`。変数: `${name}`、`${<node>.state|exitCode|logFile|jobId|runs}`、`${<worker>.result}`、`${<escalate>.answer}`、失敗診断の `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`。詳細は `doc/obsoleted/behavior-tree.md` / `doc/obsoleted/behavior-tree-ja.md`。
+ノード: `exec`（旧名 `job`。単一 `command` または `batch: [{"id":"a","command":"..."}, ...]`（任意で `maxConcurrency` 既定 4・`failFast` 既定 `false`）で 1 ジョブ・1 試行の並列実行に対応し、各結果を `${<node>.result}` で参照可能） / `agent`（旧名 `worker`） / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`。複合: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`**（glob のファイルごとに `do` を展開、`exclude` 対応）。装飾: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`。条件: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`。変数: `${name}`、`${<node>.state|exitCode|logFile|jobId|runs}`、`${<worker>.result}`、`${<escalate>.answer}`、失敗診断の `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`。詳細は `doc/obsoleted/behavior-tree.md` / `doc/obsoleted/behavior-tree-ja.md`。
 
 #### BT を書くときはハング対策を最初から入れる
 
@@ -43,6 +43,8 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 5. そのうえで `bt start` → `bt wait --id <btid> --timeout-ms 600000` → `bt get --id <btid> --compact` で監視する。
 
 worker ノードの `engines` / `switchEngineOn`、`probe` 葉、`{engine}` / `{model}` プレースホルダ、`needs` による権限宣言の詳細は `doc/obsoleted/behavior-tree.md` の 5.3 / 5.4 と 11 章を参照。
+
+`wait_for` について: BT の `probe` は LLM エンジンの疎通確認、`cond`（`outputMatches`）は完了済みタスクキュージョブのログに対する同期評価であり、BT は常駐の対話プロセス（`start_process` セッション）を持たないため、ブロッキング待機は設けていません。サーバーや REPL の出力待ちには Supervisor または `exec` スクリプトから `hancho-cli wait --wait-for` / `send --wait-for`（MCP `wait_process` / `send_process_input`）を使ってください。
 
 ### ルーチン（名前付き BT）
 

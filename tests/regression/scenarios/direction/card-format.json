@@ -1,0 +1,39 @@
+{
+  "id": "direction.card-format",
+  "description": "Card format check: a card whose template has no escalate, or whose escalateFallback is malformed, is sent back; a valid escalateFallback card and cardDefaults are accepted.",
+  "covers": {
+    "core": ["task_create", "task_update", "task_close", "card_add", "card_list"],
+    "cli": ["task create", "task update", "task close", "direction add", "direction list"],
+    "mcp": ["task_create", "task_update", "task_close", "direction_add", "direction_list"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-12-08 15:00:00"},
+  "vars": {
+    "task_id": "task_regress-card-format-1",
+    "task_title": "regression task for card format check",
+    "card_number": "1",
+    "tmpl_card_number": "2",
+    "params_card_number": "3",
+    "bad_card_number": "4",
+    "card_title": "regression card",
+    "card_body": "Card body for the card format regression test.",
+    "card_template": "test-suite",
+    "card_params": "{\"escalateFallback\":{\"afterSec\":300,\"list\":\"consult\"}}",
+    "bad_card_params": "{\"escalateFallback\":{\"engine\":\"claude\"}}",
+    "card_defaults": "{\"escalateFallback\":{\"afterSec\":0}}",
+    "task_result": "succeeded",
+    "task_close_reason": "regression test complete"
+  },
+  "operations": [
+    {"op": "task.create", "expect": "ok", "keep": false},
+    {"op": "direction.add", "expect": "ok", "keep": false},
+    {"op": "direction.add_template", "expect": "error", "keep": true},
+    {"op": "direction.add_params", "expect": "ok", "keep": false},
+    {"op": "direction.add_bad_params", "expect": "error", "keep": true},
+    {"op": "task.update_card_defaults", "expect": "error", "keep": true},
+    {"op": "direction.list", "expect": "ok", "keep": true},
+    {"op": "task.close", "expect": "ok", "keep": false}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "createdAt", "updatedAt", "closedAt", "id", "directionId"]
+}

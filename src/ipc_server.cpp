@@ -12,6 +12,7 @@
 #include "llm_stream.h"
 #include "memory_record.h"
 #include "memory_search.h"
+#include "output_digest.h"
 #include "power.h"
 #include "remote_hosts.h"
 #include "routine.h"
@@ -27,6 +28,7 @@
 #include <ctime>
 #include <functional>
 #include <fstream>
+#include <regex>
 #include <sstream>
 #include <cctype>
 #include <map>
@@ -1443,17 +1445,34 @@ static json AskDryRun(const json& bt, const std::string& cwd, std::string& outEr
             return;
         }
         if (type == "job" || type == "exec") {
-            std::string command = AskExpandForeachTokens(node.value("command", std::string()), cwd);
-            std::string chainError;
-            if (!CheckChainGuard(command, chainError)) {
-                outError = "ChainGuard: " + chainError;
-                return;
+            if (node.contains("batch") && node["batch"].is_array()) {
+                for (const auto& item : node["batch"]) {
+                    if (!item.is_object()) continue;
+                    std::string command = AskExpandForeachTokens(item.value("command", std::string()), cwd);
+                    std::string chainError;
+                    if (!CheckChainGuard(command, chainError)) {
+                        outError = "ChainGuard: " + chainError;
+                        return;
+                    }
+                    json row;
+                    row["node"] = node.value("id", key) + ":" + item.value("id", std::string());
+                    row["command"] = command;
+                    row["summary"] = node.value("summary", std::string());
+                    jobs.push_back(std::move(row));
+                }
+            } else {
+                std::string command = AskExpandForeachTokens(node.value("command", std::string()), cwd);
+                std::string chainError;
+                if (!CheckChainGuard(command, chainError)) {
+                    outError = "ChainGuard: " + chainError;
+                    return;
+                }
+                json row;
+                row["node"] = node.value("id", key);
+                row["command"] = command;
+                row["summary"] = node.value("summary", std::string());
+                jobs.push_back(std::move(row));
             }
-            json row;
-            row["node"] = node.value("id", key);
-            row["command"] = command;
-            row["summary"] = node.value("summary", std::string());
-            jobs.push_back(std::move(row));
         } else if (type == "foreach") {
             std::vector<std::string> excludes;
             if (node.contains("exclude") && node["exclude"].is_array()) {
@@ -2537,6 +2556,9 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         int tailLines = static_cast<int>(JsonGetInt(reqJson, "tail", 0));
         bool raw = JsonGetBool(reqJson, "raw", false);
         int waitMs = static_cast<int>(JsonGetInt(reqJson, "wait_ms", 0));
+        bool digest = JsonGetBool(reqJson, "digest", false);
+        int budget = static_cast<int>(JsonGetInt(reqJson, "budget", 0));
+        std::string linesSpec = JsonGetString(reqJson, "lines", "");
 
         if (waitMs > 0) {
             pm_.WaitForExit(id, static_cast<uint32_t>(waitMs));
@@ -2547,6 +2569,40 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             return "{\"ok\":false,\"error\":\"Process ID not found.\"}";
         }
         std::string text;
+        if (!linesSpec.empty()) {
+            LineRange range;
+            std::string rangeErr;
+            if (!ParseLineRange(linesSpec, range, rangeErr)) {
+                return "{\"ok\":false,\"error\":\"" + JsonEscape(rangeErr) + "\"}";
+            }
+            std::string fullText;
+            pm_.GetOutput(id, !raw, 0, fullText);
+            size_t totalLines = 0;
+            text = ExtractLineRange(fullText, range, &totalLines);
+            oss << "{\"ok\":true,\"id\":" << id
+                << ",\"process\":" << SnapshotToJson(snap)
+                << ",\"lines_range\":\"" << JsonEscape(linesSpec) << "\""
+                << ",\"total_lines\":" << totalLines
+                << ",\"output\":\"" << JsonEscape(text) << "\"}";
+            return oss.str();
+        }
+        if (digest) {
+            std::string fullText;
+            pm_.GetOutput(id, !raw, tailLines, fullText);
+            OutputDigestOptions opts;
+            opts.budgetBytes = budget > 0 ? static_cast<size_t>(budget) : kDefaultOutputDigestBudget;
+            opts.hintCommand = "hancho-cli logs --id " + std::to_string(id) + " --lines A-B";
+            OutputDigestResult d = BuildOutputDigest(fullText, opts);
+            oss << "{\"ok\":true,\"id\":" << id
+                << ",\"process\":" << SnapshotToJson(snap)
+                << ",\"digest\":true"
+                << ",\"total_lines\":" << d.totalLines
+                << ",\"total_bytes\":" << d.totalBytes
+                << ",\"budget_bytes\":" << d.budgetBytes
+                << ",\"truncated\":" << (d.truncated ? "true" : "false")
+                << ",\"output\":\"" << JsonEscape(d.text) << "\"}";
+            return oss.str();
+        }
         pm_.GetOutput(id, !raw, tailLines, text);
         oss << "{\"ok\":true,\"id\":" << id
             << ",\"process\":" << SnapshotToJson(snap)
@@ -2557,11 +2613,53 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         int id = static_cast<int>(JsonGetInt(reqJson, "id", 0));
         std::string input = JsonGetString(reqJson, "input", "");
         bool newline = JsonGetBool(reqJson, "newline", true);
-        int waitMs = static_cast<int>(JsonGetInt(reqJson, "wait_ms", 300));
+        std::string waitFor = JsonGetString(reqJson, "wait_for", "");
+        if (waitFor.empty()) waitFor = JsonGetString(reqJson, "waitFor", "");
+        bool fromStart = JsonGetBool(reqJson, "from_start", false) ||
+                         JsonGetBool(reqJson, "fromStart", false);
+        int defaultWaitMs = waitFor.empty() ? 300 : 30000;
+        int waitMs = static_cast<int>(JsonGetInt(reqJson, "wait_ms", defaultWaitMs));
+
+        size_t baseline = 0;
+        if (!waitFor.empty()) {
+            try {
+                std::regex re(waitFor, std::regex_constants::ECMAScript);
+                (void)re;
+            } catch (const std::regex_error& e) {
+                oss << "{\"ok\":false,\"error\":\""
+                    << JsonEscape(std::string("Invalid wait_for regex: ") + e.what()) << "\"}";
+                return oss.str();
+            }
+            if (!pm_.GetCleanOutputLength(id, baseline)) {
+                oss << "{\"ok\":false,\"error\":\"Process ID not found.\"}";
+                return oss.str();
+            }
+        }
 
         std::string err;
         if (!pm_.SendInput(id, input, newline, err)) {
             oss << "{\"ok\":false,\"error\":\"" << JsonEscape(err) << "\"}";
+            return oss.str();
+        }
+        if (!waitFor.empty()) {
+            WaitForOutputResult wres;
+            if (!pm_.WaitForOutput(id, waitFor, static_cast<uint32_t>(waitMs > 0 ? waitMs : 0),
+                                   fromStart, wres, baseline)) {
+                oss << "{\"ok\":false,\"error\":\"" << JsonEscape(wres.error) << "\"}";
+                return oss.str();
+            }
+            ProcessSnapshot snap;
+            pm_.GetSnapshot(id, snap);
+            std::string outLog = GetTailLines(wres.newOutput, 200);
+            oss << "{\"ok\":true,\"id\":" << id
+                << ",\"matched\":" << (wres.matched ? "true" : "false")
+                << ",\"reason\":\"" << WaitForReasonToString(wres.reason) << "\""
+                << ",\"finished\":" << (wres.finished ? "true" : "false")
+                << ",\"wait_for\":\"" << JsonEscape(waitFor) << "\""
+                << ",\"matched_line\":\"" << JsonEscape(wres.matchedLine) << "\""
+                << ",\"line_number\":" << wres.lineNumber
+                << ",\"process\":" << SnapshotToJson(snap)
+                << ",\"recent_output\":\"" << JsonEscape(outLog) << "\"}";
             return oss.str();
         }
         if (waitMs > 0) {
@@ -2622,9 +2720,32 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
     else if (action == "wait") {
         int id = static_cast<int>(JsonGetInt(reqJson, "id", 0));
         int waitMs = static_cast<int>(JsonGetInt(reqJson, "wait_ms", 30000));
+        std::string waitFor = JsonGetString(reqJson, "wait_for", "");
+        if (waitFor.empty()) waitFor = JsonGetString(reqJson, "waitFor", "");
+        bool fromStart = JsonGetBool(reqJson, "from_start", false) ||
+                         JsonGetBool(reqJson, "fromStart", false);
         ProcessSnapshot snap;
         if (!pm_.GetSnapshot(id, snap)) {
             return "{\"ok\":false,\"error\":\"Process ID not found.\"}";
+        }
+        if (!waitFor.empty()) {
+            WaitForOutputResult wres;
+            if (!pm_.WaitForOutput(id, waitFor, static_cast<uint32_t>(waitMs > 0 ? waitMs : 0),
+                                   fromStart, wres)) {
+                return "{\"ok\":false,\"error\":\"" + JsonEscape(wres.error) + "\"}";
+            }
+            pm_.GetSnapshot(id, snap);
+            std::string outLog = GetTailLines(wres.newOutput, 200);
+            oss << "{\"ok\":true"
+                << ",\"matched\":" << (wres.matched ? "true" : "false")
+                << ",\"reason\":\"" << WaitForReasonToString(wres.reason) << "\""
+                << ",\"finished\":" << (wres.finished ? "true" : "false")
+                << ",\"wait_for\":\"" << JsonEscape(waitFor) << "\""
+                << ",\"matched_line\":\"" << JsonEscape(wres.matchedLine) << "\""
+                << ",\"line_number\":" << wres.lineNumber
+                << ",\"process\":" << SnapshotToJson(snap)
+                << ",\"output\":\"" << JsonEscape(outLog) << "\"}";
+            return oss.str();
         }
         bool finished = pm_.WaitForExit(id, static_cast<uint32_t>(waitMs > 0 ? waitMs : 0));
         if (JsonGetBool(reqJson, "result_only", false)) {
@@ -3667,6 +3788,8 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             }
         } else if (action == "taskqueue_get") {
             const std::string id = JsonGetString(reqJson, "id", "");
+            const bool wantDigest = JsonGetBool(reqJson, "digest", false);
+            const int digestBudget = static_cast<int>(JsonGetInt(reqJson, "budget", 0));
             resp = tqm_.TaskQueueGet(id,
                                      JsonGetBool(reqJson, "include_instructions", true),
                                      static_cast<int>(JsonGetInt(reqJson, "rev", 0)), err);
@@ -3703,6 +3826,47 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                         resp = btDoc.dump();
                         err.clear();
                     }
+                }
+            }
+            if (wantDigest && err.empty()) {
+                nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
+                if (doc.is_object() && doc.value("ok", false) && doc.contains("job") && doc["job"].is_object()) {
+                    const auto& jobObj = doc["job"];
+                    std::string logText;
+                    int procId = 0;
+                    std::string logFile;
+                    if (jobObj.contains("attempts") && jobObj["attempts"].is_array() && !jobObj["attempts"].empty()) {
+                        const auto& last = jobObj["attempts"].back();
+                        if (last.is_object()) {
+                            procId = last.value("process_id", 0);
+                            logFile = last.value("log_file", std::string());
+                        }
+                    }
+                    if (!logFile.empty()) {
+                        logText = StripAnsiCodes(ReadFileUtf8Wide(Utf8ToWide(logFile)));
+                    }
+                    if (logText.empty() && procId > 0) {
+                        pm_.GetOutput(procId, true, 0, logText);
+                    }
+                    OutputDigestOptions opts;
+                    opts.budgetBytes = digestBudget > 0 ? static_cast<size_t>(digestBudget) : kDefaultOutputDigestBudget;
+                    if (procId > 0) {
+                        opts.hintCommand = "hancho-cli logs --id " + std::to_string(procId) + " --lines A-B";
+                    } else if (!logFile.empty()) {
+                        opts.hintCommand = "read " + logFile;
+                    }
+                    OutputDigestResult d = BuildOutputDigest(logText, opts);
+                    doc["output_digest"] = d.text;
+                    doc["digest_meta"] = {
+                        {"total_lines", d.totalLines},
+                        {"total_bytes", d.totalBytes},
+                        {"budget_bytes", d.budgetBytes},
+                        {"error_matches", d.errorMatchCount},
+                        {"warnings", d.warningCount},
+                        {"unique_warnings", d.uniqueWarningCount},
+                        {"truncated", d.truncated}
+                    };
+                    resp = doc.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                 }
             }
         } else if (action == "taskqueue_retry") {

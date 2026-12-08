@@ -2271,8 +2271,9 @@ int main() {
         bt.Start(1000);
         Check(bt.State() == "waitingForLlm", "no-hang: escalation starts waiting");
         bt.OnTimer(3000);
-        Check(bt.NodeState("gate") == "succeeded" && bt.GetVar("gate.answer") == "stop",
-              "no-hang: escalation timeout defaults to stop instead of hanging/failing");
+        // 20261208: "stop" ends the tree as failed (it used to succeed and advance dependent cards).
+        Check(bt.NodeState("gate") == "failed" && bt.GetVar("gate.answer") == "stop",
+              "no-hang: escalation timeout defaults to stop (node fails) instead of hanging");
         // escalate "responder": "user" waits for a human (waitingForUser); default and "llm" wait for the LLM.
         {
             const std::string userDef = R"({"id":"responder-user","root":{"type":"escalate","id":"gate","question":"Q?","responder":"user"}})";
@@ -2296,7 +2297,7 @@ int main() {
             Check(!btBad.LoadDefinition(badDef, &catalog, badErr) && badErr.find("responder") != std::string::npos,
                   "responder: unknown responder is rejected: " + badErr);
         }
-        Check(bt.State() == "succeeded", "no-hang: tree completes after default stop");
+        Check(bt.State() == "failed", "no-hang: tree ends (failed) after default stop");
         bool sawTimeout = false;
         for (const auto& ev : bt.Events()) if (ev.type == "escalationTimeout") sawTimeout = true;
         Check(sawTimeout, "no-hang: escalationTimeout event emitted");

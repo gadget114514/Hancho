@@ -1,6 +1,7 @@
 #include "triage.h"
 
 #include "common.h"
+#include "output_digest.h"
 #include "worker_engines.h"
 
 #include <algorithm>
@@ -1741,6 +1742,37 @@ std::string TriageAutoChoice(const nlohmann::json& store, const nlohmann::json& 
     return candidateId;
 }
 
+namespace {
+
+// Attach mechanical digests of referenced logs when they exceed the default budget.
+// Used ONLY when building LLM packets; stored triage cards and UI keep full logs.
+json BuildTriageCardLogDigests(const json& card) {
+    json logDigests = json::object();
+    std::unordered_set<std::string> seenLogPaths;
+    const json causeItems = Array(Object(card, "info"), "cause");
+    for (const auto& item : causeItems) {
+        if (!item.is_object() || logDigests.size() >= 3) continue;
+        const std::string type = String(item, "type");
+        std::string path;
+        if (type == "logFile" && item.contains("value") && item["value"].is_string()) {
+            path = item["value"].get<std::string>();
+        } else if ((type == "evidence" || type == "lastOutput") && item.contains("value") && item["value"].is_object()) {
+            path = String(item["value"], "file");
+        }
+        if (path.empty() || !seenLogPaths.insert(path).second) continue;
+        const std::string content = StripAnsiCodes(ReadFileUtf8Wide(Utf8ToWide(path)));
+        if (content.size() > kDefaultOutputDigestBudget) {
+            OutputDigestOptions opts;
+            opts.budgetBytes = kDefaultOutputDigestBudget;
+            opts.hintCommand = "hancho-cli logs --id <id> --lines A-B (file: " + path + ")";
+            logDigests[path] = BuildOutputDigest(content, opts).text;
+        }
+    }
+    return logDigests;
+}
+
+} // namespace
+
 std::string BuildTriageAdvicePacket(const nlohmann::json& card, const std::string& language) {
     json packet = {{"schema", "hancho.triage-advice/1"},
                    {"language", language.empty() ? "en" : language},
@@ -1754,6 +1786,10 @@ std::string BuildTriageAdvicePacket(const nlohmann::json& card, const std::strin
                                         {"label", String(candidate, "label")},
                                         {"effect", String(candidate, "effect")},
                                         {"safe", Bool(candidate, "safe")}});
+    }
+    json logDigests = BuildTriageCardLogDigests(card);
+    if (!logDigests.empty()) {
+        packet["logDigests"] = std::move(logDigests);
     }
     std::ostringstream out;
     out << "# Hancho triage advice\n\n"
@@ -1976,11 +2012,16 @@ std::string BuildTriageHandoffInstructions(const nlohmann::json& cards, const st
             candidates.push_back({{"id", String(candidate, "id")}, {"label", String(candidate, "label")},
                                   {"effect", String(candidate, "effect")}});
         }
-        list.push_back({{"id", String(card, "id")}, {"kind", String(card, "kind")},
-                        {"target", Object(card, "target")}, {"info", Object(card, "info")},
-                        {"candidates", std::move(candidates)},
-                        {"recommendation", Object(card, "recommendation")},
-                        {"llmAdvice", card.contains("advice") ? card["advice"] : json(nullptr)}});
+        json cardEntry = {{"id", String(card, "id")}, {"kind", String(card, "kind")},
+                          {"target", Object(card, "target")}, {"info", Object(card, "info")},
+                          {"candidates", std::move(candidates)},
+                          {"recommendation", Object(card, "recommendation")},
+                          {"llmAdvice", card.contains("advice") ? card["advice"] : json(nullptr)}};
+        json logDigests = BuildTriageCardLogDigests(card);
+        if (!logDigests.empty()) {
+            cardEntry["logDigests"] = std::move(logDigests);
+        }
+        list.push_back(std::move(cardEntry));
     }
     std::ostringstream out;
     out << "# Hancho triage hand-off\n\n";

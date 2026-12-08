@@ -86,6 +86,7 @@ set(HANCHO_SOURCES
     src/event_adapter.cpp
     src/memory_search.cpp
     src/memory_record.cpp
+    src/output_digest.cpp
     src/activity_tree.cpp
     src/bt_debug_view.cpp
     src/behavior_tree.cpp
@@ -843,6 +844,7 @@ add_executable(triage_smoke
     tests/triage_smoke.cpp
     src/triage.cpp
     src/triage_text.cpp
+    src/output_digest.cpp
     src/worker_engines.cpp
     src/permit_config.cpp
     src/platform/platform_windows.cpp
@@ -952,6 +954,7 @@ add_executable(behavior_tree_smoke
     src/behavior_tree_escalate.cpp
     src/behavior_tree_state.cpp
     src/behavior_tree_runtime.cpp
+    src/output_digest.cpp
     src/chain_guard.cpp
     src/worker_engines.cpp
     src/permit_config.cpp
@@ -990,6 +993,7 @@ add_executable(bt_regression_smoke
     src/behavior_tree_escalate.cpp
     src/behavior_tree_state.cpp
     src/behavior_tree_runtime.cpp
+    src/output_digest.cpp
     src/chain_guard.cpp
     src/worker_engines.cpp
     src/permit_config.cpp
@@ -1029,6 +1033,7 @@ add_executable(bt_integration_smoke
     src/behavior_tree_escalate.cpp
     src/behavior_tree_state.cpp
     src/behavior_tree_runtime.cpp
+    src/output_digest.cpp
     src/worker_engines.cpp
     src/llm_config.cpp
     src/permit_config.cpp
@@ -1094,10 +1099,159 @@ target_link_libraries(bt_integration_smoke PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/lib/libsixel.lib"
 )
 
+# Headless smoke test for FS-01 batch exec (ProcessManager + TaskQueueManager + BtManager).
+add_executable(batch_exec_smoke
+    tests/batch_exec_smoke.cpp
+    src/bt_manager.cpp
+    src/bt_manager_api.cpp
+    src/behavior_tree.cpp
+    src/behavior_tree_parse.cpp
+    src/behavior_tree_vars.cpp
+    src/behavior_tree_cond.cpp
+    src/behavior_tree_exec.cpp
+    src/behavior_tree_escalate.cpp
+    src/behavior_tree_state.cpp
+    src/behavior_tree_runtime.cpp
+    src/output_digest.cpp
+    src/worker_engines.cpp
+    src/llm_config.cpp
+    src/permit_config.cpp
+    src/worker_probe.cpp
+    src/engine_health.cpp
+    src/platform/platform_windows.cpp
+    src/taskqueue.cpp
+    src/translation_store.cpp
+    src/task_store.cpp
+    src/direction_store.cpp
+    src/card_markdown.cpp
+    src/triage.cpp
+    src/triage_manager.cpp
+    src/triage_text.cpp
+    src/memory_record.cpp
+    src/memory_search.cpp
+    src/chain_guard.cpp
+    src/process_manager.cpp
+    src/llm_stream.cpp
+    src/llm_stream_claude.cpp
+    src/llm_stream_opencode.cpp
+    src/llm_stream_agy.cpp
+    src/llm_stream_codex.cpp
+    src/event_schema.cpp
+    src/event_adapter.cpp
+    src/common.cpp
+    src/Terminal/src/ConPtySession.cpp
+    src/Terminal/src/ImageManager.cpp
+    src/Terminal/src/TerminalBuffer.cpp
+    src/Terminal/src/TerminalEmulator.cpp
+    src/Terminal/src/TerminalView.cpp
+    ${WCSP_SOURCES}
+)
+
+target_include_directories(batch_exec_smoke PRIVATE
+    src
+    include
+    src/Terminal/include
+    src/Terminal/src
+    src/wcsp
+)
+
+if(MSVC)
+    target_compile_options(batch_exec_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(batch_exec_smoke PRIVATE
+    user32
+    gdi32
+    comctl32
+    shell32
+    advapi32
+    psapi
+    ole32
+    shlwapi
+    imm32
+    winmm
+    d2d1
+    dwrite
+    dwmapi
+    windowscodecs
+    crypt32
+    ws2_32
+    "${CMAKE_CURRENT_SOURCE_DIR}/lib/libsixel.lib"
+)
+
+# Headless smoke test for FS-02 mechanical output digest and --lines range extraction (src/output_digest.cpp).
+add_executable(output_digest_smoke
+    tests/output_digest_smoke.cpp
+    src/output_digest.cpp
+)
+
+target_include_directories(output_digest_smoke PRIVATE
+    src
+    include
+)
+
+if(MSVC)
+    target_compile_options(output_digest_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+# Headless smoke test for FS-03 wait_for output matching on long-running processes.
+add_executable(wait_for_smoke
+    tests/wait_for_smoke.cpp
+    src/process_manager.cpp
+    src/platform/platform_windows.cpp
+    src/llm_stream.cpp
+    src/llm_stream_claude.cpp
+    src/llm_stream_opencode.cpp
+    src/llm_stream_agy.cpp
+    src/llm_stream_codex.cpp
+    src/event_schema.cpp
+    src/event_adapter.cpp
+    src/common.cpp
+    src/Terminal/src/ConPtySession.cpp
+    src/Terminal/src/ImageManager.cpp
+    src/Terminal/src/TerminalBuffer.cpp
+    src/Terminal/src/TerminalEmulator.cpp
+    src/Terminal/src/TerminalView.cpp
+    ${WCSP_SOURCES}
+)
+
+target_include_directories(wait_for_smoke PRIVATE
+    src
+    include
+    src/Terminal/include
+    src/Terminal/src
+    src/wcsp
+)
+
+if(MSVC)
+    target_compile_options(wait_for_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(wait_for_smoke PRIVATE
+    user32
+    gdi32
+    comctl32
+    shell32
+    advapi32
+    psapi
+    ole32
+    shlwapi
+    imm32
+    winmm
+    d2d1
+    dwrite
+    dwmapi
+    windowscodecs
+    crypt32
+    ws2_32
+    "${CMAKE_CURRENT_SOURCE_DIR}/lib/libsixel.lib"
+)
+
 # Headless smoke test for BT IPC actions (src/ipc_server.cpp + BtManager + TaskQueueManager + ProcessManager).
 add_executable(bt_ipc_smoke
     tests/bt_ipc_smoke.cpp
     src/ipc_server.cpp
+    src/output_digest.cpp
     src/permit_draft.cpp
     src/ipc_server_remote.cpp
     src/power.cpp
@@ -1189,6 +1343,7 @@ add_executable(routine_smoke
     tests/routine_smoke.cpp
     src/routine.cpp
     src/ipc_server.cpp
+    src/output_digest.cpp
     src/permit_draft.cpp
     src/ipc_server_remote.cpp
     src/power.cpp
@@ -1491,6 +1646,7 @@ add_executable(webui_config_smoke
     tests/webui_config_smoke.cpp
     src/power.cpp
     src/ipc_server.cpp
+    src/output_digest.cpp
     src/permit_draft.cpp
     src/ipc_server_remote.cpp
     src/webui_server.cpp
@@ -1619,6 +1775,7 @@ add_executable(hancho_test
     src/behavior_tree_escalate.cpp
     src/behavior_tree_state.cpp
     src/behavior_tree_runtime.cpp
+    src/output_digest.cpp
     src/chain_guard.cpp
     src/worker_engines.cpp
     src/permit_config.cpp
@@ -1691,6 +1848,7 @@ else()
         src/event_adapter.cpp
         src/memory_search.cpp
         src/memory_record.cpp
+        src/output_digest.cpp
         src/activity_tree.cpp
         src/bt_debug_view.cpp
         src/behavior_tree.cpp

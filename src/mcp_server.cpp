@@ -697,21 +697,26 @@ int RunMcpServer() {
                 << "},"
                 << "{"
                 << "\"name\":\"get_process_output\","
-                << "\"description\":\"Read stdout/stderr or ConPTY terminal output of a managed process.\","
+                << "\"description\":\"Read stdout/stderr or ConPTY terminal output of a managed process. Set digest=true to return a compact rule-based digest (default 8 KB budget) with line numbers, error contexts, test summaries, collapsed warnings, and tail; use lines (e.g. '120-160') to fetch exact 1-based line ranges named in a digest.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"id\":{\"type\":\"integer\",\"description\":\"Managed process ID\"},"
-                << "\"tail\":{\"type\":\"integer\",\"description\":\"Number of trailing lines to fetch (0 = all)\"},"
-                << "\"wait_ms\":{\"type\":\"integer\",\"description\":\"Optional milliseconds to wait before reading\"}"
+                << "\"tail\":{\"type\":\"integer\",\"description\":\"Number of trailing lines to fetch (0 = all; default 100, or 0 when digest=true)\"},"
+                << "\"wait_ms\":{\"type\":\"integer\",\"description\":\"Optional milliseconds to wait before reading\"},"
+                << "\"digest\":{\"type\":\"boolean\",\"description\":\"Return a mechanical digest within budget bytes instead of raw tail (default false)\"},"
+                << "\"budget\":{\"type\":\"integer\",\"description\":\"Max byte budget for digest mode (default 8192)\"},"
+                << "\"lines\":{\"type\":\"string\",\"description\":\"Fetch an exact 1-based inclusive line range, e.g. '120-160'\"}"
                 << "},\"required\":[\"id\"]}"
                 << "},"
                 << "{"
                 << "\"name\":\"send_process_input\","
-                << "\"description\":\"Send text input to a running process's stdin or ConPTY session.\","
+                << "\"description\":\"Send text input to a running process's stdin or ConPTY session. Optionally pass waitFor (regex) to wait for a matching output line in the same call.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"id\":{\"type\":\"integer\",\"description\":\"Managed process ID\"},"
                 << "\"input\":{\"type\":\"string\",\"description\":\"Text to send\"},"
                 << "\"newline\":{\"type\":\"boolean\",\"description\":\"Append newline (default true)\"},"
-                << "\"wait_ms\":{\"type\":\"integer\",\"description\":\"Milliseconds to wait for response output after sending (default 500)\"}"
+                << "\"wait_ms\":{\"type\":\"integer\",\"description\":\"Milliseconds to wait for response output after sending (default 500, or 30000 when waitFor is set; 0 = unlimited with waitFor)\"},"
+                << "\"waitFor\":{\"type\":\"string\",\"description\":\"Regex to wait for in output written after sending input (alias: wait_for). Returns reason (matched|exited|timeout), matched_line, and line_number.\"},"
+                << "\"fromStart\":{\"type\":\"boolean\",\"description\":\"When waitFor is set, also search output written before sending input (default false; alias: from_start).\"}"
                 << "},\"required\":[\"id\",\"input\"]}"
                 << "},"
                 << "{"
@@ -723,10 +728,12 @@ int RunMcpServer() {
                 << "},"
                 << "{"
                 << "\"name\":\"wait_process\","
-                << "\"description\":\"Wait for a managed process to exit (up to wait_ms) and return its final status and output.\","
+                << "\"description\":\"Wait for a managed process to exit, or (when wait_for is set) until new output matching the regex appears, the process exits, or wait_ms elapses.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"id\":{\"type\":\"integer\",\"description\":\"Managed process ID\"},"
-                << "\"wait_ms\":{\"type\":\"integer\",\"description\":\"Max milliseconds to wait (default 30000)\"}"
+                << "\"wait_ms\":{\"type\":\"integer\",\"description\":\"Max milliseconds to wait (default 30000; 0 = unlimited)\"},"
+                << "\"wait_for\":{\"type\":\"string\",\"description\":\"Optional regex to wait for in new output written after this call starts. Result includes reason (matched|exited|timeout), matched_line, and line_number.\"},"
+                << "\"from_start\":{\"type\":\"boolean\",\"description\":\"When wait_for is set, also search output written before this call started (default false).\"}"
                 << "},\"required\":[\"id\"]}"
                 << "},"
                 << "{"
@@ -734,7 +741,7 @@ int RunMcpServer() {
                 << "\"description\":\"Register one or more jobs in a task queue. Hancho decides execution order, timeouts, success checks and automatic retries. Each job must have a one-line English summary (Hancho translates it for display) and its own timeoutSec. Use dependsOn to chain jobs instead of shell '&&'. Optional suspendWhenDone/suspendDelaySec/suspendHibernate arm the PC to suspend after that job finishes and all other jobs and managed processes are idle.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"taskqueue\":{\"type\":\"string\",\"description\":\"Task queue name, e.g. 'main'\"},"
-                << "\"jobs\":{\"type\":\"array\",\"description\":\"Job objects: id, command, summary, timeoutSec (required); cwd, env, dependsOn (['id'] or [{id,on}]), idle {outputSec,cpuSec}, maxAttempts, retryDelaySec, success {exitCode,filesNewer,outputRegex,testReport (JUnit/NUnit XML path: newer than the attempt, >=1 test, none failed),contentFile+contentRegex (one file such as a report must be newer and match the regex; its first line must be `Status: DONE`, `Status: BLOCKED` or `Status: FAILED`, and the last line `<!-- hancho:report-complete -->`; a headings-only file is not success; contentRegex is required with contentFile unless contentFileOnly:true, which also takes minBytes for the file alone),engineResult (the engine's final result must not report an error even if the exit code is 0)}, killExclude, resources {write:[...],read:[...]} (paths/globs relative to cwd or @name locks; @name:{root} is one lock per git checkout/worktree of cwd, @name:{cwd} one per cwd; a bare file name such as Foo.cs means **/Foo.cs; jobs with overlapping write/write or write/read never run together, read/read may), defer {exitCodes,delaySec,limit} (default [75],60,60: an attempt exiting with one of exitCodes means nothing ran; the job is re-run after delaySec without using up maxAttempts; {exitCodes:[]} turns it off), priority, suspendWhenDone, suspendDelaySec, suspendHibernate, instructionsFile or instructionsText. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on.\",\"items\":{\"type\":\"object\"}},"
+                << "\"jobs\":{\"type\":\"array\",\"description\":\"Job objects: id, command (or batch: [{id,command}, ...] with optional maxConcurrency (default 4) and failFast (default false) to run several independent commands in parallel inside one job/attempt with separate labelled log sections and per-command batch_results), summary, timeoutSec (required); cwd, env, dependsOn (['id'] or [{id,on}]), idle {outputSec,cpuSec}, maxAttempts, retryDelaySec, success {exitCode,filesNewer,outputRegex,testReport (JUnit/NUnit XML path: newer than the attempt, >=1 test, none failed),contentFile+contentRegex (one file such as a report must be newer and match the regex; its first line must be `Status: DONE`, `Status: BLOCKED` or `Status: FAILED`, and the last line `<!-- hancho:report-complete -->`; a headings-only file is not success; contentRegex is required with contentFile unless contentFileOnly:true, which also takes minBytes for the file alone),engineResult (the engine's final result must not report an error even if the exit code is 0)}, killExclude, resources {write:[...],read:[...]} (paths/globs relative to cwd or @name locks; @name:{root} is one lock per git checkout/worktree of cwd, @name:{cwd} one per cwd; a bare file name such as Foo.cs means **/Foo.cs; jobs with overlapping write/write or write/read never run together, read/read may), defer {exitCodes,delaySec,limit} (default [75],60,60: an attempt exiting with one of exitCodes means nothing ran; the job is re-run after delaySec without using up maxAttempts; {exitCodes:[]} turns it off), priority, suspendWhenDone, suspendDelaySec, suspendHibernate, instructionsFile or instructionsText. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on.\",\"items\":{\"type\":\"object\"}},"
                 << "\"concurrency\":{\"type\":\"integer\",\"description\":\"Max jobs running at the same time for this queue (default 1)\"},"
                 << "\"notifyFile\":{\"type\":\"string\",\"description\":\"Optional file updated on jobFailed / taskqueueStalled / taskqueueDrained\"},"
                 << "\"originLabel\":{\"type\":\"string\",\"description\":\"Optional short name for the work these jobs belong to (e.g. 'release v2.9.2'), shown in the dashboard's Origin column. Your session id and working folder are recorded automatically.\"},"
@@ -778,11 +785,13 @@ int RunMcpServer() {
                 << "},"
                 << "{"
                  << "\"name\":\"taskqueue_get\","
-                 << "\"description\":\"Get a job with attempt history, instructions text, and sourceChanged/sourceMissing flags. A failed job also carries a top-level failure record (class, confidence, summary, lastActivity, evidence, suggestedAction, retryAt, likelyCauses, nextSteps, supervisorNote) plus failure.history for earlier attempts.\","
+                 << "\"description\":\"Get a job with attempt history, instructions text, and sourceChanged/sourceMissing flags. A failed job also carries a top-level failure record (class, confidence, summary, lastActivity, evidence, suggestedAction, retryAt, likelyCauses, nextSteps, supervisorNote) plus failure.history for earlier attempts. Set digest=true to attach output_digest for the latest attempt log.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"id\":{\"type\":\"string\",\"description\":\"Job id\"},"
                 << "\"includeInstructions\":{\"type\":\"boolean\",\"description\":\"Include instructions text (default true)\"},"
-                << "\"rev\":{\"type\":\"integer\",\"description\":\"Optional instructions revision to return\"}"
+                << "\"rev\":{\"type\":\"integer\",\"description\":\"Optional instructions revision to return\"},"
+                << "\"digest\":{\"type\":\"boolean\",\"description\":\"Attach a mechanical output_digest of the latest attempt log (default false)\"},"
+                << "\"budget\":{\"type\":\"integer\",\"description\":\"Max byte budget for digest mode (default 8192)\"}"
                 << "},\"required\":[\"id\"]}"
                 << "},"
                 << "{"
@@ -2244,19 +2253,39 @@ int RunMcpServer() {
             }
             else if (toolName == "get_process_output") {
                 int64_t id = JsonGetInt(argsJson, "id", 0);
-                int64_t tail = JsonGetInt(argsJson, "tail", 100);
+                bool digest = JsonGetBool(argsJson, "digest", false);
+                int64_t budget = JsonGetInt(argsJson, "budget", 0);
+                std::string linesSpec = JsonGetString(argsJson, "lines", "");
+                int64_t defaultTail = (digest || !linesSpec.empty()) ? 0 : 100;
+                int64_t tail = JsonGetInt(argsJson, "tail", defaultTail);
                 int64_t waitMs = JsonGetInt(argsJson, "wait_ms", 0);
-                ipcReq << "{\"action\":\"logs\",\"id\":" << id << ",\"tail\":" << tail << ",\"wait_ms\":" << waitMs << "}";
+                ipcReq << "{\"action\":\"logs\",\"id\":" << id
+                       << ",\"tail\":" << tail
+                       << ",\"wait_ms\":" << waitMs
+                       << ",\"digest\":" << (digest ? "true" : "false");
+                if (budget > 0) ipcReq << ",\"budget\":" << budget;
+                if (!linesSpec.empty()) ipcReq << ",\"lines\":\"" << JsonEscape(linesSpec) << "\"";
+                ipcReq << "}";
             }
             else if (toolName == "send_process_input") {
                 int64_t id = JsonGetInt(argsJson, "id", 0);
                 std::string input = JsonGetString(argsJson, "input", "");
                 bool newline = JsonGetBool(argsJson, "newline", true);
-                int64_t waitMs = JsonGetInt(argsJson, "wait_ms", 500);
+                std::string waitFor = JsonGetString(argsJson, "waitFor", "");
+                if (waitFor.empty()) waitFor = JsonGetString(argsJson, "wait_for", "");
+                bool fromStart = JsonGetBool(argsJson, "fromStart", false) ||
+                                 JsonGetBool(argsJson, "from_start", false);
+                int64_t defaultWaitMs = waitFor.empty() ? 500 : 30000;
+                int64_t waitMs = JsonGetInt(argsJson, "wait_ms", defaultWaitMs);
                 ipcReq << "{\"action\":\"send\",\"id\":" << id
                        << ",\"input\":\"" << JsonEscape(input) << "\""
                        << ",\"newline\":" << (newline ? "true" : "false")
-                       << ",\"wait_ms\":" << waitMs << "}";
+                       << ",\"wait_ms\":" << waitMs;
+                if (!waitFor.empty()) {
+                    ipcReq << ",\"wait_for\":\"" << JsonEscape(waitFor) << "\"";
+                    if (fromStart) ipcReq << ",\"from_start\":true";
+                }
+                ipcReq << "}";
             }
             else if (toolName == "kill_process") {
                 int64_t id = JsonGetInt(argsJson, "id", 0);
@@ -2269,7 +2298,16 @@ int RunMcpServer() {
             else if (toolName == "wait_process") {
                 int64_t id = JsonGetInt(argsJson, "id", 0);
                 int64_t waitMs = JsonGetInt(argsJson, "wait_ms", 30000);
-                ipcReq << "{\"action\":\"wait\",\"id\":" << id << ",\"wait_ms\":" << waitMs << "}";
+                std::string waitFor = JsonGetString(argsJson, "wait_for", "");
+                if (waitFor.empty()) waitFor = JsonGetString(argsJson, "waitFor", "");
+                bool fromStart = JsonGetBool(argsJson, "from_start", false) ||
+                                 JsonGetBool(argsJson, "fromStart", false);
+                ipcReq << "{\"action\":\"wait\",\"id\":" << id << ",\"wait_ms\":" << waitMs;
+                if (!waitFor.empty()) {
+                    ipcReq << ",\"wait_for\":\"" << JsonEscape(waitFor) << "\"";
+                    if (fromStart) ipcReq << ",\"from_start\":true";
+                }
+                ipcReq << "}";
             }
             else if (toolName == "quickfix") {
                 nlohmann::json qa = nlohmann::json::parse(argsJson, nullptr, false);
@@ -2363,10 +2401,15 @@ int RunMcpServer() {
             else if (toolName == "taskqueue_get") {
                 bool includeInstr = JsonGetBool(argsJson, "includeInstructions",
                                                 JsonGetBool(argsJson, "include_instructions", true));
+                bool digest = JsonGetBool(argsJson, "digest", false);
+                int64_t budget = JsonGetInt(argsJson, "budget", 0);
                 ipcReq << "{\"action\":\"taskqueue_get\""
                        << ",\"id\":\"" << JsonEscape(JsonGetString(argsJson, "id", "")) << "\""
                        << ",\"include_instructions\":" << (includeInstr ? "true" : "false")
-                       << ",\"rev\":" << JsonGetInt(argsJson, "rev", 0) << "}";
+                       << ",\"rev\":" << JsonGetInt(argsJson, "rev", 0)
+                       << ",\"digest\":" << (digest ? "true" : "false");
+                if (budget > 0) ipcReq << ",\"budget\":" << budget;
+                ipcReq << "}";
             }
             else if (toolName == "taskqueue_retry") {
                 bool resetAttempts = JsonGetBool(argsJson, "resetAttempts",

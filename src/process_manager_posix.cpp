@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
+#include <regex>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -897,6 +898,171 @@ bool ProcessManager::WaitForExit(int id, uint32_t maxWaitMs) {
         if (maxWaitMs > 0 && (GetNowTickMs() - start) >= maxWaitMs) return false;
         SleepMs(100);
     }
+}
+
+static bool FindMatchingLineFromOffset(const std::string& text, size_t startOffset,
+                                       const std::regex& re,
+                                       std::string& outLine, int& outLineNumber) {
+    if (startOffset > text.size()) startOffset = 0;
+    int lineNum = 1;
+    for (size_t i = 0; i < startOffset; ++i) {
+        if (text[i] == '\n') ++lineNum;
+    }
+
+    size_t pos = startOffset;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? text.size() : nl;
+        size_t len = end - pos;
+        if (len > 0 && text[pos + len - 1] == '\r') {
+            --len;
+        }
+        std::string line = text.substr(pos, len);
+        if (std::regex_search(line, re)) {
+            outLine = std::move(line);
+            outLineNumber = lineNum;
+            return true;
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+        ++lineNum;
+    }
+    return false;
+}
+
+bool ProcessManager::GetCleanOutputLength(int id, size_t& outLen) {
+    std::shared_ptr<ManagedProcess> proc;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& p : processes_) if (p->id == id) { proc = p; break; }
+    }
+    if (!proc) return false;
+    std::lock_guard<std::mutex> outLock(proc->outputMutex);
+    outLen = proc->cleanOutput.size();
+    return true;
+}
+
+bool ProcessManager::WaitForOutput(int id, const std::string& pattern, uint32_t maxWaitMs,
+                                   bool fromStart, WaitForOutputResult& outResult,
+                                   size_t baselineOffset) {
+    outResult = WaitForOutputResult{};
+    if (pattern.empty()) {
+        outResult.error = "wait_for regex must not be empty.";
+        return false;
+    }
+
+    std::regex re;
+    try {
+        re.assign(pattern, std::regex_constants::ECMAScript);
+    } catch (const std::regex_error& e) {
+        outResult.error = std::string("Invalid wait_for regex: ") + e.what();
+        return false;
+    }
+
+    std::shared_ptr<ManagedProcess> proc;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& p : processes_) if (p->id == id) { proc = p; break; }
+    }
+    if (!proc) {
+        outResult.error = "Process ID not found.";
+        return false;
+    }
+
+    auto readCleanText = [&](uint64_t& outVer) -> std::string {
+        std::string text;
+        {
+            std::lock_guard<std::mutex> outLock(proc->outputMutex);
+            outVer = proc->outputVersion;
+            text = proc->cleanOutput;
+        }
+        if (text.empty() && !proc->logFilePathWide.empty()) {
+            text = ReadFileUtf8Wide(proc->logFilePathWide);
+        }
+        return text;
+    };
+
+    size_t effectiveBaseline = 0;
+    if (!fromStart) {
+        if (baselineOffset != static_cast<size_t>(-1)) {
+            effectiveBaseline = baselineOffset;
+        } else {
+            std::lock_guard<std::mutex> outLock(proc->outputMutex);
+            effectiveBaseline = proc->cleanOutput.size();
+        }
+    }
+
+    const uint64_t startTick = GetNowTickMs();
+    uint64_t lastCheckedVersion = static_cast<uint64_t>(-1);
+    std::string latestText;
+
+    auto checkNow = [&](bool force) -> bool {
+        uint64_t ver = 0;
+        {
+            std::lock_guard<std::mutex> outLock(proc->outputMutex);
+            ver = proc->outputVersion;
+        }
+        if (!force && ver == lastCheckedVersion) {
+            return false;
+        }
+        latestText = readCleanText(ver);
+        lastCheckedVersion = ver;
+        size_t off = (effectiveBaseline <= latestText.size()) ? effectiveBaseline : 0;
+        std::string matchedLine;
+        int lineNum = 0;
+        if (FindMatchingLineFromOffset(latestText, off, re, matchedLine, lineNum)) {
+            outResult.reason = WaitForReason::Matched;
+            outResult.matched = true;
+            outResult.finished = (proc->state.load() != ProcState::Running);
+            outResult.matchedLine = std::move(matchedLine);
+            outResult.lineNumber = lineNum;
+            outResult.newOutput = latestText.substr(off);
+            return true;
+        }
+        return false;
+    };
+
+    if (checkNow(true)) {
+        return true;
+    }
+
+    while (true) {
+        if (proc->state.load() != ProcState::Running) {
+            SleepMs(50);
+            if (checkNow(true)) {
+                return true;
+            }
+            size_t off = (effectiveBaseline <= latestText.size()) ? effectiveBaseline : 0;
+            outResult.reason = WaitForReason::Exited;
+            outResult.matched = false;
+            outResult.finished = true;
+            outResult.newOutput = latestText.substr(off);
+            return true;
+        }
+
+        if (maxWaitMs > 0 && (GetNowTickMs() - startTick) >= maxWaitMs) {
+            if (checkNow(true)) {
+                return true;
+            }
+            size_t off = (effectiveBaseline <= latestText.size()) ? effectiveBaseline : 0;
+            outResult.reason = WaitForReason::Timeout;
+            outResult.matched = false;
+            outResult.finished = (proc->state.load() != ProcState::Running);
+            outResult.newOutput = latestText.substr(off);
+            return true;
+        }
+
+        SleepMs(25);
+        if (checkNow(false)) {
+            return true;
+        }
+    }
+}
+
+bool ProcessManager::GetBatchResults(int id, std::vector<BatchCommandResult>& outResults) {
+    (void)id;
+    outResults.clear();
+    return false;
 }
 
 void ProcessManager::WriteDoneFile(ManagedProcess& proc, ProcState finalState, int exitCode,

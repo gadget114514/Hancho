@@ -734,6 +734,9 @@ void CopyNodeDefinitionRecursive(BtNode& dst, const BtNode& src) {
 
     dst.summary = src.summary;
     dst.command = src.command;
+    dst.batch = src.batch;
+    dst.batchMaxConcurrency = src.batchMaxConcurrency;
+    dst.batchFailFast = src.batchFailFast;
     dst.cwd = src.cwd;
     dst.timeoutSec = src.timeoutSec;
     dst.env = src.env;

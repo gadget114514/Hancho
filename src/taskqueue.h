@@ -378,6 +378,8 @@ struct TaskQueueAttempt {
     std::vector<std::string> memoryRefs;
     // Per-tool call counts parsed from the worker's stream events (populated on completion).
     std::map<std::string, int> toolCounts;
+    // Per-command results for a batch job (empty for non-batch jobs).
+    std::vector<BatchCommandResult> batchResults;
     // Per-attempt diagnosis (doc/obsoleted/design-v3.md 4.3). Empty for a succeeded attempt.
     TaskQueueFailureDiagnostic failure;
     // Resource lock wait/hold durations (doc/20261204-hancho-11-design.md 3.5).
@@ -650,6 +652,9 @@ struct TaskQueueJob {
     std::string summarySource;
     TaskQueueInstructions instructions;
     std::string command;
+    std::vector<BatchCommandSpec> batch;
+    int maxConcurrency = 4;
+    bool failFast = false;
     std::string cwd;
     // Optional remote host name from <data-dir>/hosts.json. Empty runs locally.
     std::string host;

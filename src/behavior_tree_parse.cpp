@@ -790,7 +790,54 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
         ReqPosInt(j, "sec", path, t, node->sec, ctx);
         requireChildObj("child", "child", node->singleChild);
     } else if (t == "exec") {
-        ReqStr(j, "command", path, t, node->command, ctx);
+        if (j.contains("batch")) {
+            if (j.contains("command") && (!j["command"].is_string() || !j["command"].get<std::string>().empty())) {
+                ctx.AddError(path, "'command' and 'batch' cannot both be specified");
+            }
+            if (!j["batch"].is_array() || j["batch"].empty()) {
+                ctx.AddError(path + ".batch", "must be a non-empty array of {id, command} objects");
+            } else {
+                std::set<std::string> seenBatchIds;
+                for (size_t i = 0; i < j["batch"].size(); ++i) {
+                    const json& item = j["batch"][i];
+                    const std::string ipath = path + ".batch[" + std::to_string(i) + "]";
+                    if (!item.is_object()) {
+                        ctx.AddError(ipath, "must be an object with 'id' and 'command'");
+                        continue;
+                    }
+                    std::string itemId;
+                    std::string itemCmd;
+                    if (!item.contains("id") || !item["id"].is_string() || item["id"].get<std::string>().empty()) {
+                        ctx.AddError(ipath + ".id", "must be a non-empty string");
+                    } else {
+                        itemId = item["id"].get<std::string>();
+                        if (!seenBatchIds.insert(itemId).second) {
+                            ctx.AddError(ipath + ".id", "duplicate batch item id '" + itemId + "'");
+                        }
+                    }
+                    if (!item.contains("command") || !item["command"].is_string() || item["command"].get<std::string>().empty()) {
+                        ctx.AddError(ipath + ".command", "must be a non-empty string");
+                    } else {
+                        itemCmd = item["command"].get<std::string>();
+                    }
+                    if (!itemId.empty() && !itemCmd.empty()) {
+                        node->batch.push_back({std::move(itemId), std::move(itemCmd)});
+                    }
+                }
+            }
+            if (j.contains("maxConcurrency")) {
+                ReqPosInt(j, "maxConcurrency", path, t, node->batchMaxConcurrency, ctx);
+            }
+            if (j.contains("failFast")) {
+                if (!j["failFast"].is_boolean()) {
+                    ctx.AddError(path + ".failFast", "must be a boolean");
+                } else {
+                    node->batchFailFast = j["failFast"].get<bool>();
+                }
+            }
+        } else {
+            ReqStr(j, "command", path, t, node->command, ctx);
+        }
         ReqStr(j, "summary", path, t, node->summary, ctx);
         ReqPosInt(j, "timeoutSec", path, t, node->timeoutSec, ctx);
         if (j.contains("estimateSec")) ReqPosInt(j, "estimateSec", path, t, node->estimateSec, ctx);
@@ -1019,6 +1066,7 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
                 }
                 if (fb.contains("engine") && fb["engine"].is_string()) node->fallback.engine = fb["engine"].get<std::string>();
                 if (fb.contains("model") && fb["model"].is_string()) node->fallback.model = fb["model"].get<std::string>();
+                if (fb.contains("list") && fb["list"].is_string()) node->fallback.list = fb["list"].get<std::string>();
                 if (ctx.catalog) {
                     std::string effEng = !node->fallback.engine.empty() ? node->fallback.engine : ctx.defaults.worker.engine;
                     std::string effMod = !node->fallback.model.empty()
@@ -1391,6 +1439,19 @@ void ValidateChainGuards(const BtNode& node, ParseContext& ctx) {
             ctx.AddError(node.pathKey + ".command",
                          "ChainGuard (node '" + nodeLabel + "'): " + chainError +
                              " Split the steps into separate exec nodes.");
+        }
+    }
+    if (node.type == "exec" && !node.batch.empty()) {
+        const std::string nodeLabel = node.id.empty() ? node.pathKey : node.id;
+        for (size_t i = 0; i < node.batch.size(); ++i) {
+            std::string chainError;
+            if (!CheckChainGuard(node.batch[i].command, chainError)) {
+                const size_t nl = chainError.find('\n');
+                if (nl != std::string::npos) chainError.resize(nl);
+                ctx.AddError(node.pathKey + ".batch[" + std::to_string(i) + "].command",
+                             "ChainGuard (node '" + nodeLabel + "', batch item '" + node.batch[i].id + "'): " +
+                                 chainError + " Split the steps into separate batch items or exec nodes.");
+            }
         }
     }
     for (const auto& c : node.children) ValidateChainGuards(*c, ctx);

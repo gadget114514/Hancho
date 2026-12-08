@@ -7,11 +7,15 @@ hancho-cli.exe start --name build --cwd D:\work\proj --close-stdin --timeout 360
   --wait --wait-ms 0 --json --cmd "cmake --build build --config Release"
 hancho-cli.exe list --json
 hancho-cli.exe logs --id 3 --tail 80
+hancho-cli.exe logs --id 3 --digest --budget 8192
+hancho-cli.exe logs --id 3 --lines 120-160
 hancho-cli.exe wait --id 3 --wait-ms 30000
+hancho-cli.exe wait --id 3 --wait-for "ready|listening" --wait-ms 30000
+hancho-cli.exe send --id 3 --input "status" --wait-for "^OK$" --wait-ms 10000
 hancho-cli.exe kill --id 3
 ```
 
-`start` は**タスクではない**: 成功判定・リトライ・使用量集計はない。本気の仕事はキューに登録する。interactive TUI だけ `--pty`。
+`start` は**タスクではない**: 成功判定・リトライ・使用量集計はない。本気の仕事はキューに登録する。interactive TUI だけ `--pty`。`--wait-for <regex>`（MCP `wait_process` の `wait_for` / `send_process_input` の `waitFor`）では、既定で呼び出し開始後の新しい出力のみを対象とし（`--from-start` で既存出力も含める）、`reason`（`matched` | `exited` | `timeout`）・`matched_line`・`line_number` を返す。
 
 ### クイック修正（1文字・単純置換）
 
@@ -63,6 +67,7 @@ hancho-cli.exe term set --task epic --direction workflow --card ticket --job ste
 ```
 
 - カードは `card` テンプレート（`hancho-cli.exe bt template card --json`）で BT（agent → build → test → 失敗なら fix ループ）に展開される。`build` / `test` / `engines` は `--params` またはタスクの `--card-defaults` から補われる。
+- `--card-defaults` または `--params` に `"escalateFallback": {"afterSec": 300, "engine": "<e>", "model": "<m>"}`（engine/model は `llm list --list consult` から）を入れると、誰も答えない escalate を時間切れの `stop` ではなくその LLM が判断する。escalate ノードのないテンプレートや、形式の誤った `escalateFallback` のカードは、add / edit / run の時点で差し戻される。
 - `direction move` は指示（id またはカード番号）とそのジョブをすべて指定タスクへ移す。実行中のジョブも一緒に移り、BT の状態ファイルの `taskId` が更新され、両タスクに `direction_moved` ログが残る。暗黙の `job:<id>` 指示は移動できない。
 - `hancho-cli.exe taskqueue move <jobId> --to <taskId>`（MCP は `taskqueue_move`、`id` と `task` を指定）は、`--task` なしで投入したジョブや別タスクに属するジョブを open なタスクへ移す。ジョブの状態・キュー・依存・系譜・試行履歴は変わらず、タスクの所属だけが変わる。BT 管理のジョブは拒否されるので、その場合は `direction move` を使う。移動先タスクには `job_moved` ログが残り、同じタスクへの移動は何もしない。
 - MCP は `direction_create` / `direction_add` / `direction_show` / `direction_list` / `direction_update` / `direction_edit` / `direction_delete` / `direction_remove` / `direction_run` / `direction_redo` / `direction_move` / `direction_import` / `direction_export` / `direction_translate`（および `direction_close` / `direction_reopen` / `direction_purge`）、UI 用語は独立ツール `term`。`card_*` / `ticket_*` / `issue_*` ツールはない。
@@ -94,6 +99,7 @@ hancho-cli.exe taskqueue list main --json
 hancho-cli.exe taskqueue graph main
 hancho-cli.exe taskqueue wait main --since 0 --timeout-ms 300000
 hancho-cli.exe taskqueue get build --json
+hancho-cli.exe taskqueue get build --digest --json
 hancho-cli.exe taskqueue why build
 hancho-cli.exe taskqueue retry build
 hancho-cli.exe taskqueue retry --failed --since 6h
@@ -105,7 +111,7 @@ hancho-cli.exe taskqueue resume-job build
 hancho-cli.exe taskqueue cancel build
 ```
 
-便利なジョブ項目: `dependsOn`、`maxAttempts`、`retryDelaySec`、`idle`、`resources`（write/read ロック）、`defer`（exit 75 =「何も実行できず後で再試行」）、`priority`、`instructionsFile`、`memory`。
+便利なジョブ項目: `dependsOn`、`batch`（`[{"id":"a","command":"..."}, ...]`、任意で `maxConcurrency` 既定 4・`failFast` 既定 `false` — 細かい独立コマンドを 1 ジョブ・1 試行の中で並列実行し、ログをコマンド別セクションに分け、各結果を `batch_results` に記録）、`maxAttempts`、`retryDelaySec`、`idle`、`resources`（write/read ロック）、`defer`（exit 75 =「何も実行できず後で再試行」）、`priority`、`instructionsFile`、`memory`。
 
 状態: `waiting`（実行可能・空き待ち）、`pending`（依存未達）、`blocked`（依存失敗）、`running`、`planned`（BT の暫定行）、`succeeded`、`failed`、`cancelled`。ジョブの `paused: true` は待機中なら起動しない、実行中ならプロセスツリーを suspend して timeout / idle の時計を凍結する（`taskqueue pause-job` / `resume-job`）。タスクグループは `bt pause --id <id> [--paused true|false]`（実行中の葉は止まらない）、停止は `bt cancel --id <id>`。
 

@@ -1229,6 +1229,20 @@ bool BuildCardBtDefinition(const std::string& taskId,
     if (btDef.contains("root") && btDef["root"].is_object()) {
         ApplyCardParamsToNode(btDef["root"], number, title, body, effectiveParams);
     }
+    // Card format check (run-time guard; add/edit check the same): the card BT must reach an
+    // escalate when it fails, and escalateFallback must be well formed.
+    if (!BtTreeHasEscalate(btDef.value("root", nlohmann::json()))) {
+        outError = "card '" + number + "' was sent back: its BT (template '" + tmplName +
+                   "') has no escalate node";
+        return false;
+    }
+    if (!ValidateCardEscalateFallback(effectiveParams, outError)) {
+        outError = "card '" + number + "' was sent back: " + outError;
+        return false;
+    }
+    if (effectiveParams.contains("escalateFallback")) {
+        BtApplyEscalateFallback(btDef["root"], effectiveParams["escalateFallback"]);
+    }
     outBtDef = std::move(btDef);
     return true;
 }
@@ -1240,7 +1254,8 @@ std::string BtManager::CardRun(const std::string& taskId,
                                bool ready,
                                int maxConcurrent,
                                bool force,
-                               const std::string& originJson) {
+                               const std::string& originJson,
+                               bool autoRun) {
     std::string err;
     if (!tqm_.ValidateTaskActive(taskId, err)) {
         return MakeErrorJson(err);
@@ -1262,8 +1277,27 @@ std::string BtManager::CardRun(const std::string& taskId,
         if (!BuildCardBtDefinition(taskId, cardDefaults, showDoc, btDef, btId, dirId, outErr)) {
             return false;
         }
-        if (!originJson.empty()) {
-            tqm_.SetBtOrigin(btId, originJson);
+        // Auto-run (--after) and triage redo start cards with no caller origin. Fall back to the
+        // origin recorded when the card was added, so the BT gets that cwd instead of the core's
+        // own directory (C:\WINDOWS\system32).
+        std::string effectiveOrigin = originJson;
+        if (effectiveOrigin.empty() && showDoc.contains("direction") && showDoc["direction"].is_object()) {
+            const json& dirDoc = showDoc["direction"];
+            if (dirDoc.contains("origin") && dirDoc["origin"].is_object() && !dirDoc["origin"].empty()) {
+                effectiveOrigin = dirDoc["origin"].dump();
+            }
+        }
+        if (!effectiveOrigin.empty()) {
+            tqm_.SetBtOrigin(btId, effectiveOrigin);
+        }
+        // Auto-run starts the card after its dependencies succeed, with no supervisor polling
+        // bt_wait: mark the tree so an LLM escalation without a fallback fails at once
+        // instead of waiting for the timeout. Human (responder "user") escalates still wait.
+        if (autoRun) {
+            if (!btDef.contains("vars") || !btDef["vars"].is_object()) {
+                btDef["vars"] = json::object();
+            }
+            btDef["vars"]["bt.unattended"] = "1";
         }
         const json startResp = json::parse(Start(btDef.dump(), false), nullptr, false);
         if (!startResp.is_object() || !startResp.value("ok", false)) {

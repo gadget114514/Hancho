@@ -4230,6 +4230,25 @@ int main() {
               "100-2a: intent over 16 KB is rejected");
         Check(tm.TaskState(tA).value("state", std::string()) == "open", "100-2a: a task with no jobs is open");
 
+        // 20261208: a task whose only active job is paused is paused, not running.
+        {
+            const std::string pj = "TKP_" + ts;
+            const std::string pTask = "task_p" + ts;
+            Check(parse(tm.TaskCreate("P", "", pTask, "", e)).value("ok", false), "20261208: paused-state task created");
+            Check(parse(addTask(jobJson(pj, "ping -n 30 127.0.0.1", ""), pTask)).value("ok", false),
+                  "20261208: long job added to task P");
+            Check(WaitForState(tm, pj, "running", 8000), "20261208: job in task P is running");
+            Check(tm.TaskState(pTask).value("state", std::string()) == "running", "20261208: task with a running job is running");
+            Check(parse(tm.TaskQueuePauseJob(pj, true, e)).value("ok", false), "20261208: pause the only job: " + e);
+            const nlohmann::json ps = tm.TaskState(pTask);
+            Check(ps.value("state", std::string()) == "paused" && ps.value("paused", false),
+                  "20261208: all active work paused -> task paused: " + ps.dump());
+            Check(parse(tm.TaskQueuePauseJob(pj, false, e)).value("ok", false), "20261208: resume the job: " + e);
+            Check(tm.TaskState(pTask).value("state", std::string()) == "running", "20261208: resumed task is running again");
+            std::string ce;
+            tm.TaskQueueCancel(pj, ce);
+        }
+
         // add --task: a failing job, then a redo that succeeds. The lineage decides the task state.
         const std::string j1 = "TK1_" + ts;
         const std::string j2 = "TK2_" + ts;
@@ -5430,6 +5449,26 @@ int main() {
 
             Check(parse(cTm.CardAdd(taskB, "102-3", "Other 102-3", "body", {}, "", "{}", "{}", err)).value("ok", false),
                   "104-1: same number allowed in different task");
+
+            // 20261208: card format check sends back cards without an escalate or with a bad escalateFallback.
+            {
+                const nlohmann::json noEsc = parse(cTm.CardAdd(taskB, "FMT-1", "No escalate", "body", {}, "test-suite", "{}", "{}", err));
+                Check(!noEsc.value("ok", true) && noEsc.value("error", std::string()).find("escalate") != std::string::npos,
+                      "20261208: card whose template has no escalate is sent back: " + noEsc.dump());
+                const nlohmann::json unknownTmpl = parse(cTm.CardAdd(taskB, "FMT-2", "Bad template", "body", {}, "nope", "{}", "{}", err));
+                Check(!unknownTmpl.value("ok", true), "20261208: unknown card template is sent back");
+                const nlohmann::json badFb = parse(cTm.CardAdd(taskB, "FMT-3", "Bad fallback", "body", {}, "",
+                                                               R"({"escalateFallback":{"engine":"claude"}})", "{}", err));
+                Check(!badFb.value("ok", true) && badFb.value("error", std::string()).find("afterSec") != std::string::npos,
+                      "20261208: escalateFallback without afterSec is sent back: " + badFb.dump());
+                const nlohmann::json goodFb = parse(cTm.CardAdd(taskB, "FMT-4", "Good fallback", "body", {}, "",
+                                                                R"({"escalateFallback":{"afterSec":300,"engine":"claude","model":"sonnet"}})", "{}", err));
+                Check(goodFb.value("ok", false), "20261208: valid escalateFallback is accepted: " + goodFb.dump());
+                std::string te;
+                const nlohmann::json badDefaults = parse(cTm.TaskCreate("bad defaults", "", "", "", te,
+                                                                        R"({"escalateFallback":{"afterSec":0}})"));
+                Check(!badDefaults.value("ok", true), "20261208: cardDefaults with bad escalateFallback is rejected");
+            }
             Check(!parse(cTm.CardShow("102-3", "", err)).value("ok", true),
                   "104-1: CardShow without --task fails when number exists in multiple tasks");
             Check(parse(cTm.CardShow("102-3", taskA, err)).value("ok", false),

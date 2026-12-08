@@ -450,15 +450,27 @@
       "name": "list_processes"
     },
     {
-      "description": "Read stdout/stderr or ConPTY terminal output of a managed process.",
+      "description": "Read stdout/stderr or ConPTY terminal output of a managed process. Set digest=true to return a compact rule-based digest (default 8 KB budget) with line numbers, error contexts, test summaries, collapsed warnings, and tail; use lines (e.g. '120-160') to fetch exact 1-based line ranges named in a digest.",
       "inputSchema": {
         "properties": {
+          "budget": {
+            "description": "Max byte budget for digest mode (default 8192)",
+            "type": "integer"
+          },
+          "digest": {
+            "description": "Return a mechanical digest within budget bytes instead of raw tail (default false)",
+            "type": "boolean"
+          },
           "id": {
             "description": "Managed process ID",
             "type": "integer"
           },
+          "lines": {
+            "description": "Fetch an exact 1-based inclusive line range, e.g. '120-160'",
+            "type": "string"
+          },
           "tail": {
-            "description": "Number of trailing lines to fetch (0 = all)",
+            "description": "Number of trailing lines to fetch (0 = all; default 100, or 0 when digest=true)",
             "type": "integer"
           },
           "wait_ms": {
@@ -474,9 +486,13 @@
       "name": "get_process_output"
     },
     {
-      "description": "Send text input to a running process's stdin or ConPTY session.",
+      "description": "Send text input to a running process's stdin or ConPTY session. Optionally pass waitFor (regex) to wait for a matching output line in the same call.",
       "inputSchema": {
         "properties": {
+          "fromStart": {
+            "description": "When waitFor is set, also search output written before sending input (default false; alias: from_start).",
+            "type": "boolean"
+          },
           "id": {
             "description": "Managed process ID",
             "type": "integer"
@@ -489,8 +505,12 @@
             "description": "Append newline (default true)",
             "type": "boolean"
           },
+          "waitFor": {
+            "description": "Regex to wait for in output written after sending input (alias: wait_for). Returns reason (matched|exited|timeout), matched_line, and line_number.",
+            "type": "string"
+          },
           "wait_ms": {
-            "description": "Milliseconds to wait for response output after sending (default 500)",
+            "description": "Milliseconds to wait for response output after sending (default 500, or 30000 when waitFor is set; 0 = unlimited with waitFor)",
             "type": "integer"
           }
         },
@@ -519,15 +539,23 @@
       "name": "kill_process"
     },
     {
-      "description": "Wait for a managed process to exit (up to wait_ms) and return its final status and output.",
+      "description": "Wait for a managed process to exit, or (when wait_for is set) until new output matching the regex appears, the process exits, or wait_ms elapses.",
       "inputSchema": {
         "properties": {
+          "from_start": {
+            "description": "When wait_for is set, also search output written before this call started (default false).",
+            "type": "boolean"
+          },
           "id": {
             "description": "Managed process ID",
             "type": "integer"
           },
+          "wait_for": {
+            "description": "Optional regex to wait for in new output written after this call starts. Result includes reason (matched|exited|timeout), matched_line, and line_number.",
+            "type": "string"
+          },
           "wait_ms": {
-            "description": "Max milliseconds to wait (default 30000)",
+            "description": "Max milliseconds to wait (default 30000; 0 = unlimited)",
             "type": "integer"
           }
         },
@@ -551,7 +579,7 @@
             "type": "boolean"
           },
           "jobs": {
-            "description": "Job objects: id, command, summary, timeoutSec (required); cwd, env, dependsOn (['id'] or [{id,on}]), idle {outputSec,cpuSec}, maxAttempts, retryDelaySec, success {exitCode,filesNewer,outputRegex,testReport (JUnit/NUnit XML path: newer than the attempt, >=1 test, none failed),contentFile+contentRegex (one file such as a report must be newer and match the regex; its first line must be `Status: DONE`, `Status: BLOCKED` or `Status: FAILED`, and the last line `<!-- hancho:report-complete -->`; a headings-only file is not success; contentRegex is required with contentFile unless contentFileOnly:true, which also takes minBytes for the file alone),engineResult (the engine's final result must not report an error even if the exit code is 0)}, killExclude, resources {write:[...],read:[...]} (paths/globs relative to cwd or @name locks; @name:{root} is one lock per git checkout/worktree of cwd, @name:{cwd} one per cwd; a bare file name such as Foo.cs means **/Foo.cs; jobs with overlapping write/write or write/read never run together, read/read may), defer {exitCodes,delaySec,limit} (default [75],60,60: an attempt exiting with one of exitCodes means nothing ran; the job is re-run after delaySec without using up maxAttempts; {exitCodes:[]} turns it off), priority, suspendWhenDone, suspendDelaySec, suspendHibernate, instructionsFile or instructionsText. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on.",
+            "description": "Job objects: id, command (or batch: [{id,command}, ...] with optional maxConcurrency (default 4) and failFast (default false) to run several independent commands in parallel inside one job/attempt with separate labelled log sections and per-command batch_results), summary, timeoutSec (required); cwd, env, dependsOn (['id'] or [{id,on}]), idle {outputSec,cpuSec}, maxAttempts, retryDelaySec, success {exitCode,filesNewer,outputRegex,testReport (JUnit/NUnit XML path: newer than the attempt, >=1 test, none failed),contentFile+contentRegex (one file such as a report must be newer and match the regex; its first line must be `Status: DONE`, `Status: BLOCKED` or `Status: FAILED`, and the last line `<!-- hancho:report-complete -->`; a headings-only file is not success; contentRegex is required with contentFile unless contentFileOnly:true, which also takes minBytes for the file alone),engineResult (the engine's final result must not report an error even if the exit code is 0)}, killExclude, resources {write:[...],read:[...]} (paths/globs relative to cwd or @name locks; @name:{root} is one lock per git checkout/worktree of cwd, @name:{cwd} one per cwd; a bare file name such as Foo.cs means **/Foo.cs; jobs with overlapping write/write or write/read never run together, read/read may), defer {exitCodes,delaySec,limit} (default [75],60,60: an attempt exiting with one of exitCodes means nothing ran; the job is re-run after delaySec without using up maxAttempts; {exitCodes:[]} turns it off), priority, suspendWhenDone, suspendDelaySec, suspendHibernate, instructionsFile or instructionsText. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on.",
             "items": {
               "type": "object"
             },
@@ -690,9 +718,17 @@
       "name": "taskqueue_list"
     },
     {
-      "description": "Get a job with attempt history, instructions text, and sourceChanged/sourceMissing flags. A failed job also carries a top-level failure record (class, confidence, summary, lastActivity, evidence, suggestedAction, retryAt, likelyCauses, nextSteps, supervisorNote) plus failure.history for earlier attempts.",
+      "description": "Get a job with attempt history, instructions text, and sourceChanged/sourceMissing flags. A failed job also carries a top-level failure record (class, confidence, summary, lastActivity, evidence, suggestedAction, retryAt, likelyCauses, nextSteps, supervisorNote) plus failure.history for earlier attempts. Set digest=true to attach output_digest for the latest attempt log.",
       "inputSchema": {
         "properties": {
+          "budget": {
+            "description": "Max byte budget for digest mode (default 8192)",
+            "type": "integer"
+          },
+          "digest": {
+            "description": "Attach a mechanical output_digest of the latest attempt log (default false)",
+            "type": "boolean"
+          },
           "id": {
             "description": "Job id",
             "type": "string"

@@ -18,9 +18,25 @@ class TerminalView;
 
 namespace pc {
 
+struct BatchCommandSpec {
+    std::string id;
+    std::string command;
+};
+
+struct BatchCommandResult {
+    std::string id;
+    int exitCode = -1;
+    uint64_t elapsedMs = 0;
+    std::string tail;
+    bool skipped = false;
+};
+
 struct StartProcessRequest {
     std::string name;
     std::string commandLine;
+    std::vector<BatchCommandSpec> batch;
+    int batchMaxConcurrency = 4;
+    bool batchFailFast = false;
     std::string workingDir;
     std::string logFile;     // optional custom log file path
     std::string doneFile;    // optional custom completion marker file path
@@ -115,6 +131,31 @@ struct AgentExtractedResult {
 // Shared helper to extract a worker's final response from its LLM stream (or fallback output),
 // used by IPC run_agent/wait_agent (aliases run_worker/wait_worker) and by Behavior Tree agent nodes (${<id>.result}).
 AgentExtractedResult ExtractAgentResult(ProcessManager& pm, int id, bool finished, int settleWaitMs = 100);
+
+enum class WaitForReason {
+    Matched,
+    Exited,
+    Timeout,
+};
+
+inline const char* WaitForReasonToString(WaitForReason r) {
+    switch (r) {
+        case WaitForReason::Matched: return "matched";
+        case WaitForReason::Exited:  return "exited";
+        case WaitForReason::Timeout: return "timeout";
+    }
+    return "timeout";
+}
+
+struct WaitForOutputResult {
+    WaitForReason reason = WaitForReason::Timeout;
+    bool matched = false;
+    bool finished = false;
+    std::string matchedLine;
+    int lineNumber = 0;       // 1-based line number in clean output
+    std::string newOutput;    // output written since baseline (or from start if fromStart=true)
+    std::string error;        // non-empty on invalid regex or unknown process
+};
 
 class ProcessManager {
 public:
@@ -215,6 +256,19 @@ public:
     // Wait until a process finishes or maxWaitMs elapses (returns true if finished)
     bool WaitForExit(int id, uint32_t maxWaitMs);
 
+    // Current byte length of clean output (used as baseline before SendInput + WaitForOutput).
+    bool GetCleanOutputLength(int id, size_t& outLen);
+
+    // Wait until new output matches `pattern` (ECMAScript regex), the process exits, or
+    // `maxWaitMs` elapses (0 = unlimited). Only output written after the call starts counts
+    // unless `fromStart` is true (or an explicit `baselineOffset` captured earlier is given).
+    // Returns false if the process is not found or `pattern` is not a valid regex.
+    bool WaitForOutput(int id, const std::string& pattern, uint32_t maxWaitMs, bool fromStart,
+                       WaitForOutputResult& outResult, size_t baselineOffset = static_cast<size_t>(-1));
+
+    // Get per-command results for a batch process (returns false if not found or not a batch)
+    bool GetBatchResults(int id, std::vector<BatchCommandResult>& outResults);
+
 private:
     struct ManagedProcess {
         int id = 0;
@@ -308,6 +362,18 @@ private:
         std::atomic<bool> readerFinished{false};
         std::thread eventPipeThread;
 
+        // Batch execution state (when !req.batch.empty())
+        bool isBatch = false;
+        std::vector<BatchCommandSpec> batchItems;
+        int batchMaxConcurrency = 4;
+        bool batchFailFast = false;
+        std::map<std::string, std::string> batchEnv;
+        std::vector<BatchCommandResult> batchResults;
+        std::atomic<bool> batchCancelRequested{false};
+        std::mutex batchChildrenMutex;
+        std::vector<std::shared_ptr<platform::IProcessTree>> batchActiveTrees;
+        std::thread batchThread;
+
         // LLM JSON output streaming tracker
         std::unique_ptr<LlmStreamTracker> streamTracker;
         std::string agentType;
@@ -319,6 +385,7 @@ private:
     };
 
     void ReaderThreadFunc(std::shared_ptr<ManagedProcess> proc);
+    void BatchThreadFunc(std::shared_ptr<ManagedProcess> proc);
     static void EventPipeThreadFunc(std::shared_ptr<ManagedProcess> proc);
     void MonitorThreadFunc();
     void UpdateJobMetrics(ManagedProcess& proc);

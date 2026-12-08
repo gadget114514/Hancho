@@ -32,10 +32,14 @@
           },
           {
             "absorbed": [
+              "tests/batch_exec_smoke.cpp",
               "tests/data_dir_smoke.cpp",
               "tests/demo_smoke.cpp",
               "tests/ephemeral_smoke.cpp",
+              "tests/output_digest_smoke.cpp",
+              "tests/pipe_handle_inheritance_smoke.cpp",
               "tests/translation_smoke.cpp",
+              "tests/wait_for_smoke.cpp",
               "tests/win_command_smoke.cpp"
             ],
             "added": [],

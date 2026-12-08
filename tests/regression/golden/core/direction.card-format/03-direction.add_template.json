@@ -1,0 +1,4 @@
+{
+  "error": "card '2' was sent back: card template 'test-suite' has no escalate node; a card must reach an escalate when it fails",
+  "ok": false
+}

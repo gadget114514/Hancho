@@ -28,7 +28,7 @@ Example: test → on failure, fix → rebuild → re-test:
 }
 ```
 
-Nodes: `exec` / `agent` / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`. Composites: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`** (expands `do` for each file matching a glob, with `exclude` support). Decorators: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`. Conditions: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`. Variables: `${name}`, `${<node>.state|exitCode|logFile|jobId|runs}`, `${<agent>.result}`, `${<escalate>.answer}`, and the failure diagnostics `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`. For details see `doc/obsoleted/behavior-tree.md` / `doc/obsoleted/behavior-tree-ja.md`.
+Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."}, ...]` with optional `maxConcurrency` default 4 and `failFast` default `false`, running all commands in one job/attempt and exposing per-command results in `${<node>.result}`) / `agent` / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`. Composites: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`** (expands `do` for each file matching a glob, with `exclude` support). Decorators: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`. Conditions: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`. Variables: `${name}`, `${<node>.state|exitCode|logFile|jobId|runs}`, `${<agent>.result}`, `${<escalate>.answer}`, and the failure diagnostics `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`. For details see `doc/obsoleted/behavior-tree.md` / `doc/obsoleted/behavior-tree-ja.md`.
 
 #### Build in hang guards from the start when writing a BT
 
@@ -43,6 +43,8 @@ Do not notice a hang only after it happens; build monitoring, fallback, and esca
 5. Then monitor with `bt start` → `bt wait --id <btid> --timeout-ms 600000` → `bt get --id <btid> --compact`.
 
 For details on the `engines` / `switchEngineOn` of agent nodes, the `probe` leaf, the `{engine}` / `{model}` placeholders, and permission declarations with `needs`, see sections 5.3 / 5.4 and chapter 11 of `doc/obsoleted/behavior-tree.md`.
+
+Note on `wait_for`: BT `probe` checks LLM engine health and `cond` (`outputMatches`) evaluates synchronously against completed TaskQueue job logs; BT does not manage persistent interactive `start_process` sessions. To wait for a server or REPL to print a ready pattern, use `hancho-cli wait --wait-for` / `send --wait-for` (or MCP `wait_process` / `send_process_input`) from the supervisor or inside an `exec` script.
 
 ### Routines (named BTs)
 

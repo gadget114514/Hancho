@@ -407,6 +407,16 @@ std::string BtManager::StartJob(const BtJobSpec& spec) {
     const std::string directionId = LookupDirectionIdForBtLocked(spec.btId);
     if (!directionId.empty()) jobJson["direction_id"] = directionId;
     if (!spec.requiredTools.empty()) jobJson["required_tools"] = spec.requiredTools;
+    if (!spec.batch.empty()) {
+        jobJson.erase("command");
+        nlohmann::json batchArr = nlohmann::json::array();
+        for (const auto& item : spec.batch) {
+            batchArr.push_back({{"id", item.id}, {"command", item.command}});
+        }
+        jobJson["batch"] = std::move(batchArr);
+        jobJson["max_concurrency"] = spec.maxConcurrency > 0 ? spec.maxConcurrency : 4;
+        jobJson["fail_fast"] = spec.failFast;
+    }
 
     TaskQueueBtRef ref;
     ref.id = spec.btId;
@@ -678,7 +688,20 @@ void BtManager::DeliverJobOutcomeLocked(TreeEntry& entry,
     }
 
     std::string resultText;
-    if (preExtracted && preExtracted->found && !preExtracted->result.empty()) {
+    if (!job.batch.empty() && !job.attempts.empty() && !job.attempts.back().batchResults.empty()) {
+        nlohmann::json batchArr = nlohmann::json::array();
+        for (const auto& r : job.attempts.back().batchResults) {
+            nlohmann::json item = {
+                {"id", r.id},
+                {"exitCode", r.exitCode},
+                {"elapsedMs", r.elapsedMs},
+                {"tail", r.tail}
+            };
+            if (r.skipped) item["skipped"] = true;
+            batchArr.push_back(std::move(item));
+        }
+        resultText = nlohmann::json({{"batch", std::move(batchArr)}}).dump();
+    } else if (preExtracted && preExtracted->found && !preExtracted->result.empty()) {
         resultText = TrimTrailingCrLf(preExtracted->result);
     } else if (!lastLines.empty()) {
         resultText = TrimTrailingCrLf(lastLines);
@@ -868,7 +891,7 @@ void BtManager::TriggerAutoRun(const std::string& taskId) {
     if (taskId.empty()) return;
     const std::vector<std::string> readyCards = tqm_.GetAutoRunReadyCards(taskId);
     for (const std::string& cardNum : readyCards) {
-        CardRun(taskId, cardNum, false, 0, false, "");
+        CardRun(taskId, cardNum, false, 0, false, "", true);
     }
 }
 
