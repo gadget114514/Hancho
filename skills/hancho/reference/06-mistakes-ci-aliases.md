@@ -15,6 +15,7 @@
 - Forgetting hang guards when writing a BT → start from `bt template resilient-agent`, make `bt validate --strict` report zero warnings, then `bt start` (choose agent / consult candidates from `llm list --list agent`; get approval if not yet approved).
 - Giving up on delegation after a worker hangs and writing the code yourself → record it first with `taskqueue takeover --id <id> --reason "..."` (for a BT, `bt resume --answer takeover --rationale "..."`), then implement.
 - Doing a planned card yourself instead of running it → record it first with `direction takeover <number|dir_id> --reason "..."`, then `direction close <number|dir_id> --result succeeded|failed --reason "..."` when done.
+- A card that is really done still shows failed because an old job or leftover BT row wins → `direction force-state <number|dir_id> --state succeeded --reason "..."` (use `--clear` to return to the computed state).
 - The only exception to "the supervisor does not write code itself" is this recorded takeover (`takenOver` / `direction takeover`). Doing it quietly is forbidden.
 
 ## Running in CI (all opt-in)

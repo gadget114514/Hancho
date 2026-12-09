@@ -126,6 +126,75 @@ inline std::string DirectionCompactState(const std::string& state, const nlohman
     return state;
 }
 
+// Orders the rows under a direction for display. Dependencies read top-down: a step that runs
+// later is above the step it depends on / replaces, and provisional planned steps (which run
+// after the jobs already shown) sit at the top, last step first.
+inline std::vector<nlohmann::json> DirectionChildrenForDisplay(const std::vector<nlohmann::json>& jobs) {
+    std::vector<nlohmann::json> planned;
+    std::vector<nlohmann::json> real;
+    planned.reserve(jobs.size());
+    real.reserve(jobs.size());
+    for (const auto& j : jobs) {
+        const std::string id = j.value("id", std::string());
+        const std::string state = j.value("state", std::string());
+        if (id.rfind("btplan:", 0) == 0 || (j.value("virtual", false) && state == "planned")) {
+            planned.push_back(j);
+        } else {
+            real.push_back(j);
+        }
+    }
+    std::unordered_map<std::string, size_t> index;
+    for (size_t i = 0; i < real.size(); ++i) index[real[i].value("id", std::string())] = i;
+    std::vector<std::vector<size_t>> edges(real.size());
+    auto addEdge = [&](size_t from, const std::string& depId) {
+        auto it = index.find(depId);
+        if (it != index.end() && it->second != from) edges[from].push_back(it->second);
+    };
+    for (size_t i = 0; i < real.size(); ++i) {
+        const auto& job = real[i];
+        if (job.contains("depends_on") && job["depends_on"].is_array()) {
+            for (const auto& dep : job["depends_on"]) {
+                if (dep.is_object()) addEdge(i, dep.value("id", std::string()));
+                else if (dep.is_string()) addEdge(i, dep.get<std::string>());
+            }
+        }
+        // A superseding job runs after the job it replaces.
+        const std::string supersedes = job.value("supersedes", std::string());
+        if (!supersedes.empty()) addEdge(i, supersedes);
+    }
+    // Kahn on the "runs after" edges: output jobs nobody waits on first (the latest step),
+    // then their dependencies. Later created_at breaks ties between parallel branches.
+    std::vector<int> indegree(real.size(), 0);
+    for (const auto& out : edges)
+        for (size_t dep : out) ++indegree[dep];
+    std::vector<bool> done(real.size(), false);
+    std::vector<size_t> order;
+    order.reserve(real.size());
+    for (size_t remaining = real.size(); remaining > 0; --remaining) {
+        size_t pick = static_cast<size_t>(-1);
+        for (size_t i = 0; i < real.size(); ++i) {
+            if (done[i] || indegree[i] != 0) continue;
+            if (pick == static_cast<size_t>(-1)) { pick = i; continue; }
+            const std::string a = real[i].value("created_at", std::string());
+            const std::string b = real[pick].value("created_at", std::string());
+            if (a > b || (a == b && i > pick)) pick = i;
+        }
+        if (pick == static_cast<size_t>(-1)) {
+            for (size_t i = 0; i < real.size(); ++i) if (!done[i]) { pick = i; break; }
+        }
+        done[pick] = true;
+        order.push_back(pick);
+        for (size_t dep : edges[pick]) {
+            if (!done[dep] && indegree[dep] > 0) --indegree[dep];
+        }
+    }
+    std::vector<nlohmann::json> out;
+    out.reserve(planned.size() + real.size());
+    for (auto it = planned.rbegin(); it != planned.rend(); ++it) out.push_back(*it);
+    for (size_t i : order) out.push_back(real[i]);
+    return out;
+}
+
 // Formats chronological job states as a compact result string:
 // e.g. "✗✗✓" when <= maxRawLen, or "✗×6 ✓" when longer.
 inline std::string FormatTaskResultsCompact(const std::vector<std::string>& jobStates, size_t maxRawLen = 8) {
@@ -1095,13 +1164,13 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         for (const auto& did : dirOrder) {
             const DirMeta& d = dirMap[did];
             if (!d.hasHeading) {
-                for (auto it = d.realJobs.rbegin(); it != d.realJobs.rend(); ++it) {
+                const std::vector<nlohmann::json> displayJobs = DirectionChildrenForDisplay(d.realJobs);
+                for (const auto& j : displayJobs) {
                     if (!showAllTask && emittedSingleDirJobs >= maxVisibleJobsPerTask) {
                         ++hiddenSingleDirJobs;
                         continue;
                     }
                     ++emittedSingleDirJobs;
-                    const auto& j = *it;
                     TaskDisplayRow child;
                     child.kind = TaskDisplayRowKind::Job;
                     child.taskId = id;
@@ -1206,7 +1275,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
 
             if (!dirExpanded || d.realJobs.empty()) continue;
 
-            std::vector<nlohmann::json> descJobs(d.realJobs.rbegin(), d.realJobs.rend());
+            std::vector<nlohmann::json> descJobs = DirectionChildrenForDisplay(d.realJobs);
             const bool showAll = (maxVisibleJobsPerTask == 0) ||
                                  (descJobs.size() <= maxVisibleJobsPerTask) ||
                                  (showAllJobsTasks.count(id) > 0) ||

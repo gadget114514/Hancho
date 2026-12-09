@@ -5883,6 +5883,48 @@ int main() {
         SetDataDirectoryOverride(dir);
     }
 
+    // Children under a direction follow dependency order: the later step is above, and
+    // provisional planned leaves sit above jobs that already ran.
+    {
+        const std::vector<nlohmann::json> oTasks = {
+            {{"id", "t_order"}, {"title", "Order"}, {"state", "running"},
+             {"createdAt", "2026-12-09T11:50:00Z"}}
+        };
+        const std::vector<nlohmann::json> oDirs = {
+            {{"id", "dir_order"}, {"taskId", "t_order"}, {"kind", "bt"}, {"state", "running"},
+             {"btId", "bt_order"}}
+        };
+        const std::vector<nlohmann::json> oJobs = {
+            {{"id", "j2"}, {"task_id", "t_order"}, {"direction_id", "dir_order"},
+             {"state", "succeeded"}, {"summary", "second"},
+             {"created_at", "2026-12-09T11:54:00Z"},
+             {"depends_on", nlohmann::json::array({{{"id", "j1"}, {"on", "success"}}})}},
+            {{"id", "j1"}, {"task_id", "t_order"}, {"direction_id", "dir_order"},
+             {"state", "succeeded"}, {"summary", "first"},
+             {"created_at", "2026-12-09T11:56:00Z"}},
+            {{"id", "btplan:p1"}, {"task_id", "t_order"}, {"direction_id", "dir_order"},
+             {"state", "planned"}, {"virtual", true}, {"summary", "planned one"},
+             {"created_at", ""}},
+            {{"id", "btplan:p2"}, {"task_id", "t_order"}, {"direction_id", "dir_order"},
+             {"state", "planned"}, {"virtual", true}, {"summary", "planned two"},
+             {"created_at", ""}}
+        };
+        std::unordered_map<std::string, bool> oOv;
+        std::unordered_set<std::string> oAll;
+        TaskViewCounts oCounts;
+        auto oRows = BuildTaskDisplayRows(oJobs, oTasks, true, oOv, oAll, oCounts, 0, oDirs);
+        std::vector<std::string> oIds;
+        for (const auto& r : oRows)
+            if (r.kind == TaskDisplayRowKind::Job) oIds.push_back(r.jobId);
+        Check(oIds.size() == 4, "direction child order: all four rows");
+        if (oIds.size() == 4) {
+            Check(oIds[0] == "btplan:p2" && oIds[1] == "btplan:p1",
+                  "direction child order: last planned step is highest");
+            Check(oIds[2] == "j2" && oIds[3] == "j1",
+                  "direction child order: a dependent is above the job it depends on");
+        }
+    }
+
     // Card 104-5: BuildTaskDisplayRows for card directions (planned, waitingFor, redo indentation, resultsCompact).
     {
         const std::vector<nlohmann::json> cTasks = {

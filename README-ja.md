@@ -32,7 +32,7 @@ Hancho には、1 コマンドだけ、順番のあるジョブのキュー、�
 
 Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 1. **`task`**: 複数の direction、ジョブ、進捗ログを束ねる上位の依頼・目標（`task create/update/show/list/note/close/reopen/delete/purge/wait`、MCP `task_*`）。
-2. **`direction`（`指示`）**: タスク内の作業パッケージ、ビヘイビアツリー計画、またはタスクカード（`direction create/add/list/show/update/edit/delete/remove/move/run/redo/import/export/translate/takeover/close/reopen/purge`、MCP `direction_*`）。全 CRUD 操作はタスクログ・監査ログの両方に記録され、自動採番 ID（`task_<N>` / `dir_<N>`）は永続カウンタで単調増加するため削除済み ID は再利用されません。UI 表示名や ID 接頭語は `term` で設定できます。
+2. **`direction`（`指示`）**: タスク内の作業パッケージ、ビヘイビアツリー計画、またはタスクカード（`direction create/add/list/show/update/edit/delete/remove/move/run/redo/import/export/translate/takeover/force-state/close/reopen/purge`、MCP `direction_*`）。全 CRUD 操作はタスクログ・監査ログの両方に記録され、自動採番 ID（`task_<N>` / `dir_<N>`）は永続カウンタで単調増加するため削除済み ID は再利用されません。UI 表示名や ID 接頭語は `term` で設定できます。
 3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。登録せずに検証するときは `taskqueue add --dry-run` を使います。
 4. **`attempt`**: 独立したログ、イベント、失敗診断を持つジョブの 1 回の実行試行。
 
@@ -64,6 +64,7 @@ Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 - **依存を満たしたカードの一括実行**: `hancho-cli direction run --ready --task <id> [--max <n>]` で依存が満たされたカードを順に実行（`direction run <num>` で単体実行も可能）。
 - **救済とやり直し**: 失敗・キャンセル・クローズされたカードは `hancho-cli direction redo <num> --task <id> [--run] [--force]` で救済カード（`<number>-r<n>`）を作成して再試行。
 - **Supervisor の引き取り**: supervisor がカードの BT を流さず自分で作業するときは `hancho-cli direction takeover <num|dir_id> [--task <id>] --reason "..."` で引き取ると、ダッシュボードでは「予定」ではなく実行中として表示されます。終わったら `direction close <num|dir_id> --result succeeded|failed --reason "..."` で結果を記録し、依存するカードが先へ進めるようにします。MCP は `direction_takeover`。
+- **状態の強制 / 誤表示の修正**: `hancho-cli direction force-state <num|dir_id> [--task <id>] --state <state> [--result succeeded|failed|ignored] [--reason "..."] [--clear]` で、古いジョブや残骸の失敗 BT 行が実際の結果を隠しているときの計算状態を上書きできます。閉じた direction は最終結果で表示され、閉じた／強制した direction では残骸の BT 行を出しません。`--clear` で計算状態に戻ります。
 - **エクスポートと翻訳**: `direction export --task <id> [--lang <en|ja|es>]` で Markdown に書き出し、`direction translate --task <id>` で非英語カードを英語に翻訳。
 - **UI テクニカルターム（`term`）＆ 正の ID 接頭語**: `task` / `direction` / `card` / `job` の UI 表示名と UI 表示用 ID 接頭語（絵文字含む UTF-8 可）は、設定ダイアログ（用語タブ）、`hancho-cli term [show|set|reset]`、または MCP `term` で UI 上だけ差し替え可能（各詳細画面には表示名と本名の両方を表示）。これとは別に、設定ダイアログ（ID接頭語タブ / `config.json` の `id_prefixes`）では新規作成される「正の ID」の ASCII 接頭語（`task_` / `dir_` / `card-` / `job_`）自体を変更できます（既存 ID は維持）。API は常に正規語固定で、Hancho 予約語のクロス上書きや重複は拒否され、Supervisor LLM からの通知（`llm_ui_terms`）と手動設定（`ui_terms`）は独立して保存されます。
 
