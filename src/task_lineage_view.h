@@ -31,6 +31,7 @@ struct TaskDisplayRow {
     std::string directionKind;
     std::string directionTitle;
     std::string directionState;
+    std::string directionResult;   // final result when the direction is closed
     std::string jobId;
     int indent = 0;
     bool expanded = false;
@@ -101,6 +102,28 @@ inline std::string JobStateSymbol(const std::string& state) {
     if (state == "running" || (state == "waitingForLlm" || state == "waitingForUser") || state == "paused") return "\xE2\x96\xB6"; // ▶
     if (state == "cancelled" || state == "closed" || state == "takenOver") return "\xE2\x88\x92"; // −
     return "\xC2\xB7"; // · (pending, waiting, planned, etc.)
+}
+
+// A closed or explicitly forced direction's final state decides how it reads in the compact
+// result column. A card the supervisor did itself has no job states, so without this it would
+// look blank/closed even though the card is done.
+inline std::string DirectionCompactState(const std::string& state, const nlohmann::json& record) {
+    if (record.is_object() && record.contains("forcedState") && record["forcedState"].is_object()) {
+        const auto& forced = record["forcedState"];
+        const std::string forcedState = forced.value("state", state);
+        if (forcedState != "closed") return forcedState;
+        const std::string result = record.value("result", forced.value("result", std::string()));
+        if (result == "succeeded") return "succeeded";
+        if (result == "failed") return "failed";
+        return "cancelled";
+    }
+    if (state == "closed" && record.is_object()) {
+        const std::string result = record.value("result", std::string());
+        if (result == "succeeded") return "succeeded";
+        if (result == "failed") return "failed";
+        return "cancelled";
+    }
+    return state;
 }
 
 // Formats chronological job states as a compact result string:
@@ -664,7 +687,13 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                 d.virtualJob = j;
                 d.kind = "bt";
                 if (d.title.empty()) d.title = j.value("summary", std::string());
-                d.state = j.value("state", std::string());
+                // A closed or explicitly forced direction keeps its final state; the leftover
+                // BT row may still say "failed" from before a person/supervisor finished it.
+                const bool directionClosed = d.dirRecord.is_object() &&
+                    d.dirRecord.value("state", std::string()) == "closed";
+                const bool directionForced = d.dirRecord.is_object() &&
+                    d.dirRecord.contains("forcedState") && d.dirRecord["forcedState"].is_object();
+                if (!directionClosed && !directionForced) d.state = j.value("state", std::string());
                 std::string vBtId;
                 if (j.contains("group") && j["group"].is_object()) vBtId = j["group"].value("id", "");
                 else if (jid.rfind("group:", 0) == 0) vBtId = jid.substr(6);
@@ -682,10 +711,13 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
 
         // The live BT row is the authoritative state for a direction whose direction record
         // still holds an older job-derived state (for example a planned/open direction before
-        // its first job starts).
+        // its first job starts). A closed direction is the exception: its final result wins, so
+        // a BT that failed and was then closed as succeeded still shows as done.
         for (auto& [did, d] : dirMap) {
             (void)did;
             if (!d.dirRecord.is_object()) continue;
+            if (d.state == "closed") continue;
+            if (d.dirRecord.contains("forcedState") && d.dirRecord["forcedState"].is_object()) continue;
             const std::string btId = d.dirRecord.value("btId", std::string());
             if (btId.empty()) continue;
             auto vit = virtualStateByBt.find(btId);
@@ -716,7 +748,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                            hasExplicitRecord ||
                            (d.kind == "jobs" && d.realJobs.size() >= 2) ||
                            (d.kind == "bt" && d.realJobs.size() >= 2);
-            dirStatesChrono.push_back(d.state);
+            dirStatesChrono.push_back(DirectionCompactState(d.state, d.dirRecord));
 
             // Compute startTime for DirectionHeading:
             std::string dirEarliestStart;
@@ -878,7 +910,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         });
         dirStatesChrono.clear();
         for (const auto& did : dirOrder) {
-            dirStatesChrono.push_back(dirMap[did].state);
+            dirStatesChrono.push_back(DirectionCompactState(dirMap[did].state, dirMap[did].dirRecord));
         }
 
         // Implicit single job (or legacy single group:<btId> with 0 jobs) and no task record: render flat.
@@ -1113,6 +1145,8 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             dhdr.directionKind = d.kind;
             dhdr.directionTitle = d.title;
             dhdr.directionState = d.state;
+            dhdr.directionResult = d.dirRecord.is_object()
+                ? d.dirRecord.value("result", std::string()) : std::string();
             dhdr.indent = dirIndent;
             dhdr.expanded = dirExpanded;
             dhdr.isSuperseded = !d.supersededBy.empty();
@@ -1120,6 +1154,12 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             dhdr.taskTitle = m.title;
             dhdr.taskState = m.state;
             dhdr.resultsCompact = FormatTaskResultsCompact(d.realStates);
+            if (d.state == "closed" ||
+                (d.dirRecord.is_object() && d.dirRecord.contains("forcedState") &&
+                 d.dirRecord["forcedState"].is_object())) {
+                const std::string finalSymbol = JobStateSymbol(DirectionCompactState(d.state, d.dirRecord));
+                if (!finalSymbol.empty()) dhdr.resultsCompact += finalSymbol;
+            }
             dhdr.jobCount = static_cast<int>(d.realStates.size());
             dhdr.supersedes = d.supersedes;
             dhdr.supersededBy = d.supersededBy;
@@ -1238,6 +1278,13 @@ inline std::string TaskDisplayRowState(const TaskDisplayRow& row) {
 // or "waiting" when blocked on card dependencies).
 inline std::string DirectionDisplayState(const TaskDisplayRow& row) {
     if (row.isSuperseded || !row.supersededBy.empty()) return "continued";
+    // A closed direction shows its final result instead of the generic "closed" state, so a BT
+    // that failed and was later closed as succeeded reads as succeeded.
+    if (row.directionState == "closed" && !row.directionResult.empty()) {
+        if (row.directionResult == "succeeded") return "succeeded";
+        if (row.directionResult == "failed") return "failed";
+        return "cancelled";
+    }
     if (!row.isCard && row.directionKind == "bt" && row.directionState == "planned") {
         return "standby";
     }

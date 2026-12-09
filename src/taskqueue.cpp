@@ -10495,6 +10495,16 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
     };
     nlohmann::json record;
     directionStore_.Get(id, record);
+    // An explicit forced state wins over everything derived from jobs / the BT / closed.
+    if (record.is_object() && record.contains("forcedState") && record["forcedState"].is_object()) {
+        const auto& forced = record["forcedState"];
+        nlohmann::json out = {{"state", forced.value("state", std::string("open"))}, {"forced", true}};
+        if (forced.contains("result") && forced["result"].is_string())
+            out["result"] = forced["result"];
+        if (forced.contains("reason") && forced["reason"].is_string())
+            out["reason"] = forced["reason"];
+        return out;
+    }
     if (record.is_object() && record.contains("closed") && record["closed"].is_object()) {
         nlohmann::json closed = {
             {"state", "closed"},
@@ -10835,6 +10845,9 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
             {"updatedAt", record.value("updatedAt", std::string())}
         };
         if (status.contains("result")) item["result"] = status["result"];
+        if (record.contains("forcedState") && record["forcedState"].is_object()) {
+            item["forcedState"] = record["forcedState"];
+        }
         if (record.contains("takeover") && record["takeover"].is_object()) {
             item["takeover"] = record["takeover"];
         }
@@ -11118,6 +11131,90 @@ std::string TaskQueueManager::DirectionTakeover(const std::string& id, const std
                   " reason=\"" + JsonEscape(reason) + "\"");
     return nlohmann::json{{"ok", true}, {"id", targetId}, {"state", "running"},
                           {"takeover", takeover}}.dump();
+}
+
+std::string TaskQueueManager::DirectionForceState(const std::string& id, const std::string& state,
+                                                  const std::string& result, const std::string& reason,
+                                                  bool clear, std::string& outError,
+                                                  const std::string& taskId, const std::string& by) {
+    outError.clear();
+    static const std::vector<std::string> kStates = {
+        "planned", "open", "running", "paused", "failed", "cancelled", "succeeded", "closed"
+    };
+    if (!clear && std::find(kStates.begin(), kStates.end(), state) == kStates.end()) {
+        outError = "state must be one of planned, open, running, paused, failed, cancelled, succeeded, closed";
+        return BuildError(outError);
+    }
+    if (!result.empty() && result != "succeeded" && result != "failed" && result != "ignored") {
+        outError = "result must be succeeded, failed, or ignored";
+        return BuildError(outError);
+    }
+    if (!reason.empty() &&
+        !DirectionStore::ValidateSize("reason", reason, DirectionStore::kReasonMaxBytes, outError)) {
+        return BuildError(outError);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string targetId = id;
+    nlohmann::json record;
+    bool found = directionStore_.Get(targetId, record);
+    if (!found) {
+        std::string resolved;
+        if (ResolveDirectionIdForWrite(directionStore_, id, taskId, resolved) &&
+            directionStore_.Get(resolved, record)) {
+            targetId = resolved;
+            found = true;
+        }
+    }
+    if (!found) {
+        outError = "direction not found: " + id;
+        return BuildError(outError);
+    }
+    const std::string now = GetCurrentTimestampStr();
+    const std::string actor = by.empty() ? std::string("cli") : by;
+    const std::string recTaskId = record.value("taskId", std::string());
+    if (clear) {
+        if (!record.contains("forcedState")) {
+            outError = "direction '" + targetId + "' has no forced state";
+            return BuildError(outError);
+        }
+        record.erase("forcedState");
+        // Drop the cached BT state written by the force so the tree/file decides again.
+        if (record.value("kind", std::string()) == "bt") record["btState"] = "";
+        record["updatedAt"] = now;
+        record["rev"] = BumpRevLocked();
+        if (!directionStore_.Save(record, outError)) return BuildError(outError);
+        if (!recTaskId.empty()) {
+            nlohmann::json extra = {{"directionId", targetId}, {"by", actor}};
+            TaskLog(recTaskId, "direction_state_forced", "", record.value("btId", std::string()),
+                    "cleared" + (reason.empty() ? std::string() : ": " + reason), "", &extra);
+        }
+        WriteAuditLog("DIRECTION_FORCE_STATE",
+                      "id=" + targetId + " clear=true by=" + actor);
+        const nlohmann::json status = DirectionStateLocked(targetId);
+        return nlohmann::json{{"ok", true}, {"id", targetId}, {"cleared", true},
+                              {"state", status.value("state", std::string())}}.dump();
+    }
+    nlohmann::json forced = {{"state", state}, {"at", now}, {"by", actor}};
+    if (!result.empty()) forced["result"] = result;
+    if (!reason.empty()) forced["reason"] = reason;
+    record["forcedState"] = forced;
+    if (record.value("kind", std::string()) == "bt") record["btState"] = state;
+    record["updatedAt"] = now;
+    record["rev"] = BumpRevLocked();
+    if (!directionStore_.Save(record, outError)) return BuildError(outError);
+    if (!recTaskId.empty()) {
+        nlohmann::json extra = {{"directionId", targetId}, {"state", state}, {"by", actor}};
+        if (!result.empty()) extra["result"] = result;
+        if (!reason.empty()) extra["reason"] = reason;
+        TaskLog(recTaskId, "direction_state_forced", "", record.value("btId", std::string()),
+                state + (reason.empty() ? std::string() : ": " + reason), "", &extra);
+    }
+    WriteAuditLog("DIRECTION_FORCE_STATE",
+                  "id=" + targetId + " state=" + state + " by=" + actor +
+                  (result.empty() ? std::string() : " result=" + result) +
+                  (reason.empty() ? std::string() : " reason=\"" + JsonEscape(reason) + "\""));
+    return nlohmann::json{{"ok", true}, {"id", targetId}, {"state", state},
+                          {"forced", true}}.dump();
 }
 
 std::string TaskQueueManager::DirectionCloseMany(const std::string& state, const std::string& before,
@@ -12992,6 +13089,9 @@ std::string TaskQueueManager::CardList(const std::string& taskId, std::string& o
             {"updatedAt", rec.value("updatedAt", std::string())}
         };
         if (status.contains("result")) item["result"] = status["result"];
+        if (rec.contains("forcedState") && rec["forcedState"].is_object()) {
+            item["forcedState"] = rec["forcedState"];
+        }
         if (rec.contains("takeover") && rec["takeover"].is_object()) {
             item["takeover"] = rec["takeover"];
         }
