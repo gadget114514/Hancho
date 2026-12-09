@@ -1,0 +1,36 @@
+{
+  "id": "direction.takeover",
+  "description": "A supervisor takes a planned card over (it reports running, not planned), lists it, closes it by card number, lists it again, and shows the task.",
+  "covers": {
+    "core": ["task_create", "task_show", "task_close", "card_add", "card_list", "direction_takeover", "direction_close"],
+    "cli": ["task create", "task show", "task close", "direction add", "direction list", "direction takeover", "direction close"],
+    "mcp": ["task_create", "task_show", "task_close", "direction_add", "direction_list", "direction_takeover", "direction_close"]
+  },
+  "layers": ["core", "cli", "mcp-claude", "mcp-opencode"],
+  "setup": {"demo": true, "now": "2026-12-09 15:00:00"},
+  "vars": {
+    "task_id": "task_regress-direction-takeover-1",
+    "task_title": "regression task for direction takeover",
+    "card_number": "1",
+    "card_title": "regression takeover card",
+    "card_body": "Card body for the direction takeover regression test.",
+    "good_card_defaults": "{\"escalateFallback\":{\"afterSec\":300,\"engine\":\"opencode\",\"model\":\"opencode/hy4-flash-free\"}}",
+    "takeover_reason": "supervisor does this card itself",
+    "close_result": "succeeded",
+    "close_reason": "finished by hand",
+    "task_result": "succeeded",
+    "task_close_reason": "regression test complete"
+  },
+  "operations": [
+    {"op": "task.create_with_defaults", "expect": "ok", "keep": false},
+    {"op": "direction.add", "expect": "ok", "keep": false, "capture": {"card_id": "id"}},
+    {"op": "direction.takeover", "expect": "ok", "keep": true, "contains": ["running"]},
+    {"op": "direction.list", "expect": "ok", "keep": true, "contains": ["working"]},
+    {"op": "direction.close_by_number", "expect": "ok", "keep": true, "contains": ["succeeded"]},
+    {"op": "direction.list", "expect": "ok", "keep": true, "contains": ["done"]},
+    {"op": "task.show", "expect": "ok", "keep": true},
+    {"op": "task.close", "expect": "ok", "keep": false}
+  ],
+  "normalize": ["paths"],
+  "drop_keys": ["rev", "process_id", "pid", "host_session", "session", "createdAt", "updatedAt", "closedAt", "at", "completedAt"]
+}

@@ -1,0 +1,29 @@
+{
+  "directions": [
+    {
+      "after": [],
+      "btId": "",
+      "card": {
+        "number": "1",
+        "template": "card",
+        "title": "regression takeover card"
+      },
+      "id": "dir_1",
+      "kind": "card",
+      "result": "succeeded",
+      "state": "closed",
+      "takeover": {
+        "by": "supervisor",
+        "completionReason": "finished by hand",
+        "reason": "supervisor does this card itself",
+        "result": "succeeded",
+        "state": "done"
+      },
+      "taskId": "task_regress-direction-takeover-1",
+      "title": "regression takeover card",
+      "waitingFor": []
+    }
+  ],
+  "ok": true,
+  "version": 3
+}

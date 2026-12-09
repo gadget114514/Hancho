@@ -1,0 +1,10 @@
+{
+  "id": "dir_1",
+  "ok": true,
+  "state": "running",
+  "takeover": {
+    "by": "supervisor",
+    "reason": "supervisor does this card itself",
+    "state": "working"
+  }
+}
