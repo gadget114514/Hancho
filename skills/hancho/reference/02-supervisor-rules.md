@@ -50,5 +50,5 @@ Hancho auto-detects `claude` / `opencode` / `codex` / `agy` and parses their JSO
 - The launch command of a built-in engine can be overridden or added in `<data-dir>/engines.json` (example: `claude -p {prompt} --output-format stream-json --verbose --model {model} {permissionArgs}`).
 - Permission flags (such as `--dangerously-skip-permissions`) go in **`permissionArgs` in `engines.json`**. Do not put them in the node's `prompt`.
 - If you add `outputSchema`, Hancho validates the JSON the worker writes to `PC_BT_RESULT_FILE`, and fails the node if it is invalid. You can extract values with `${<agent>.output.<path>}`.
-- When running a worker CLI directly with `start`, do not forget `--close-stdin` (`opencode run` and similar wait for EOF and stop otherwise). For a TUI, use `--pty`.
+- When running a worker CLI directly with `start`, do not forget `--close-stdin` (`opencode run` and similar wait for EOF and stop otherwise). Interactive TUIs are hosted via `WinConsoleServer.exe` + `HanchoTerm.exe` / `wct.exe` (`--pty` was removed).
 - For the stream, use `hancho-cli agent stream <id> --tail 50 --summary`; for probes, `agent probe`; for health, `agent health`; for state, `worker status <id>`.

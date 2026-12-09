@@ -40,10 +40,10 @@
    - `README.md` と `README-ja.md` にはリリースノートを載せない（v0.10.15 以前は `doc/release-notes.md` / `doc/release-notes-ja.md` に分離済み、v0.11.0 以降は `doc/releases/` と GitHub Release に記載する）。
    - `<branch>` 上の前回のタグ以降の変更から `doc/releases/vx.y.z.md` を書く（英語と日本語の両方を入れる）。
    - これらのファイルは改行コードを保って編集する（`sed -i` は全行の改行を変えることがあるので使わない）。
-3. **ビルド**: `cmake --build build --config Release --target Hancho HanchoChat HanchoTerm wct hancho-cli` を実行し、`build\Release\hancho-cli.exe --version` が `x.y.z` を返すことを確認する。
+3. **ビルド**: `cmake --build build --config Release --target Hancho HanchoCore HanchoChat HanchoTerm WinConsoleServer wct hancho-cli` を実行し、`build\Release\hancho-cli.exe --version` が `x.y.z` を返すことを確認する。
 4. **コミットと push**: 変更をコミットして `git push origin <branch>` する。
 5. **パッケージ**:
-   - `dist\Hancho-vx.y.z-win64\` を新しく作り、次をコピーする: `build\Release` の `Hancho.exe`、`HanchoChat.exe`、`HanchoTerm.exe`、`hancho-cli.exe`、`wct.exe`、`conpty.dll`、`OpenConsole.exe`、およびルートの `LICENSE`、`README.md`、`README-ja.md`、`doc\`、`tools\`、`skills\`。
+   - `dist\Hancho-vx.y.z-win64\` を新しく作り、次をコピーする: `build\Release` の `Hancho.exe`、`HanchoCore.exe`、`HanchoChat.exe`、`HanchoTerm.exe`、`WinConsoleServer.exe`、`hancho-cli.exe`、`wct.exe`、`conpty.dll`、`OpenConsole.exe`、およびルートの `LICENSE`、`README.md`、`README-ja.md`、`doc\`、`tools\`、`skills\`。
    - PowerShell の `Compress-Archive -Path <そのフォルダ> -DestinationPath dist\Hancho-vx.y.z-win64.zip` で zip を作る。
    - `installer\build_installer.cmd` で `dist\Hancho-vx.y.z-win64-setup.exe` を作る。
 6. **GitHub リリース**: `gh release create vx.y.z <setup.exe> <zip> --target <branch> --title "Hancho vx.y.z" --notes-file doc/releases/vx.y.z.md` を実行し、タグが push したコミットを指していること、アセットが 2 つあることを確認する。

@@ -14,9 +14,9 @@
 #include <windowsx.h>
 
 #include "common.h"
-#include "ipc_client.h"
 #include "gui_theme.h"
 #include "TerminalView.h"
+#include "wcsp/endpoint.h"
 #include "wcsp/remote_session.h"
 #include "nlohmann/json.hpp"
 
@@ -935,46 +935,34 @@ bool QuerySessions(const RemoteSettings& settings,
 }
 
 // ---------------------------------------------------------------------------
-// IPC helpers (local core)
+// WCSP endpoint helpers (WinConsoleServer)
 // ---------------------------------------------------------------------------
-
-std::string JsonStringValue(const nlohmann::json& j, const char* key) {
-    if (!j.is_object() || !j.contains(key) || !j[key].is_string()) return {};
-    return j[key].get<std::string>();
-}
-
-bool SendCoreRequest(const std::string& request, nlohmann::json& out, std::wstring& error) {
-    std::string response;
-    std::string err;
-    if (!SendIpcRequest(request, response, err, false)) {
-        error = Utf8ToWide(err.empty() ? "IPC request failed" : err);
-        return false;
-    }
-    out = nlohmann::json::parse(response, nullptr, false);
-    if (out.is_discarded() || !out.is_object()) {
-        error = Utf8ToWide("invalid JSON response");
-        return false;
-    }
-    return true;
-}
 
 bool EnsureLocalEndpoint(ClientState* st, std::wstring& error) {
     if (st->localEndpointKnown && st->localPort > 0) return true;
     const uint64_t now = GetNowTickMs();
     if (st->localRetryAt != 0 && now < st->localRetryAt) {
-        error = T(L"Hancho コアに接続できません。", L"Hancho core is not available.",
-                  L"El núcleo de Hancho no está disponible.");
+        error = T(L"WinConsoleServer が起動していません。WinConsoleServer.exe を起動してください。",
+                  L"WinConsoleServer is not running. Please start WinConsoleServer.exe.",
+                  L"WinConsoleServer no se está ejecutando. Inicie WinConsoleServer.exe.");
         return false;
     }
 
-    nlohmann::json response;
-    std::wstring ipcError;
-    if (!SendCoreRequest("{\"action\":\"term_endpoint\"}", response, ipcError) ||
-        !response.value("ok", false)) {
-        error = ipcError;
-        if (error.empty()) {
-            std::string msg = JsonStringValue(response, "error");
-            error = Utf8ToWide(msg.empty() ? "terminal server is not running" : msg);
+    const std::wstring endpointPath = wcs::GetDefaultEndpointPath();
+    wcs::EndpointInfo info;
+    std::string detail;
+    const wcs::EndpointStatus status = wcs::CheckEndpointStatus(endpointPath, info, &detail);
+    if (status != wcs::EndpointStatus::Live || info.port == 0) {
+        if (status == wcs::EndpointStatus::StalePidDead ||
+            status == wcs::EndpointStatus::StaleUnreachable) {
+            wcs::CleanupStaleEndpointFile(endpointPath, nullptr);
+            error = T(L"WinConsoleServer が起動していません（古いエンドポイント情報を削除しました）。WinConsoleServer.exe を起動してください。",
+                      L"WinConsoleServer is not running (removed stale endpoint). Please start WinConsoleServer.exe.",
+                      L"WinConsoleServer no se está ejecutando (se eliminó un endpoint obsoleto). Inicie WinConsoleServer.exe.");
+        } else {
+            error = T(L"WinConsoleServer が起動していません。WinConsoleServer.exe を起動してください。",
+                      L"WinConsoleServer is not running. Please start WinConsoleServer.exe.",
+                      L"WinConsoleServer no se está ejecutando. Inicie WinConsoleServer.exe.");
         }
         st->localEndpointKnown = false;
         st->localPort = 0;
@@ -982,48 +970,37 @@ bool EnsureLocalEndpoint(ClientState* st, std::wstring& error) {
         return false;
     }
 
-    st->localHost = Utf8ToWide(response.value("host", std::string("127.0.0.1")));
-    int port = response.value("port", 0);
-    st->localPort = (port > 0 && port <= 65535) ? port : 0;
-    st->localToken = Utf8ToWide(response.value("token", std::string()));
-    if (st->localPort <= 0) {
-        error = T(L"ターミナルサーバーが無効です。", L"Terminal server is disabled.",
-                  L"El servidor de terminal está desactivado.");
-        st->localRetryAt = now + 5000;
-        return false;
-    }
+    st->localHost = Utf8ToWide(info.host.empty() ? std::string("127.0.0.1") : info.host);
+    st->localPort = info.port;
+    st->localToken = Utf8ToWide(info.token);
     st->localEndpointKnown = true;
     st->localRetryAt = 0;
     return true;
 }
 
-bool FetchLocalConPtyJobs(std::vector<AttachItem>& out, std::wstring& error) {
-    nlohmann::json response;
-    std::wstring ipcError;
-    if (!SendCoreRequest("{\"action\":\"list\"}", response, ipcError)) {
-        error = ipcError;
-        return false;
-    }
-    if (!response.value("ok", false) || !response.contains("processes") ||
-        !response["processes"].is_array()) {
-        error = T(L"プロセス一覧を取得できません。", L"Cannot read the process list.",
-                  L"No se puede leer la lista de procesos.");
+bool FetchLocalWcsSessions(ClientState* st, std::vector<AttachItem>& out, std::wstring& error) {
+    out.clear();
+    if (!EnsureLocalEndpoint(st, error)) return false;
+
+    RemoteSettings settings;
+    settings.host = st->localHost;
+    settings.port = st->localPort;
+    settings.token = st->localToken;
+
+    std::vector<wcs::SessionInfo> sessions;
+    if (!QuerySessions(settings, sessions, error)) {
+        st->localEndpointKnown = false;
         return false;
     }
 
-    for (const auto& item : response["processes"]) {
-        if (!item.is_object()) continue;
-        const std::string mode = item.value("mode", std::string());
-        const std::string state = item.value("state", std::string());
-        if (mode != "conpty" && mode != "pty" && mode != "interactive") continue;
-        const int id = item.value("id", 0);
-        if (id <= 0) continue;
-        const std::string name = item.value("name", std::string());
-        std::wstring label = L"#" + std::to_wstring(id) + L"  " + Utf8ToWide(name);
-        label += L"  [" + Utf8ToWide(state) + L"]";
+    for (const auto& s : sessions) {
+        if (s.id == 0) continue;
+        const std::string& display = s.name.empty() ? s.command : s.name;
+        std::wstring label = L"#" + std::to_wstring(s.id) + L"  " + Utf8ToWide(display);
+        label += (s.state == 0) ? L"  [running]" : L"  [exited]";
         AttachItem entry;
-        entry.id = id;
-        entry.running = (state == "running");
+        entry.id = static_cast<int>(s.id);
+        entry.running = (s.state == 0);
         entry.label = label;
         out.push_back(std::move(entry));
     }
@@ -1312,16 +1289,16 @@ void ConnectLocalAttach(ClientState* st, int jobId, const std::wstring& label) {
 void ShowAttachPicker(ClientState* st) {
     std::vector<AttachItem> items;
     std::wstring error;
-    if (!FetchLocalConPtyJobs(items, error)) {
+    if (!FetchLocalWcsSessions(st, items, error)) {
         MessageBoxW(st->hwndMain, error.c_str(),
                     T(L"ターミナル", L"Terminal", L"Terminal"), MB_OK | MB_ICONERROR);
         return;
     }
     if (items.empty()) {
         MessageBoxW(st->hwndMain,
-            T(L"接続できる ConPTY ジョブがありません。",
-              L"There are no ConPTY jobs to attach to.",
-              L"No hay trabajos ConPTY a los que conectarse."),
+            T(L"接続できるセッションがありません。",
+              L"There are no sessions to attach to.",
+              L"No hay sesiones a las que conectarse."),
             T(L"ターミナル", L"Terminal", L"Terminal"), MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -1678,7 +1655,7 @@ void AutoAttachLocalJobs(ClientState* st) {
     if (!EnsureLocalEndpoint(st, error)) return;
 
     std::vector<AttachItem> items;
-    if (!FetchLocalConPtyJobs(items, error)) return;
+    if (!FetchLocalWcsSessions(st, items, error)) return;
 
     // Sessions that already existed when the client started are offered in the
     // reconnect picker instead of being attached automatically.

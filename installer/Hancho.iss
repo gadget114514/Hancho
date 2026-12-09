@@ -3,7 +3,7 @@
 ; Prerequisites:
 ;   1. Build the Release binaries and assemble the payload into
 ;      dist\Hancho-v<version>-win64\ :
-;        Hancho.exe, HanchoChat.exe, HanchoTerm.exe, hancho-cli.exe, wct.exe, conpty.dll, OpenConsole.exe,
+;        Hancho.exe, HanchoCore.exe, HanchoChat.exe, HanchoTerm.exe, WinConsoleServer.exe, hancho-cli.exe, wct.exe, conpty.dll, OpenConsole.exe,
 ;        LICENSE, README.md, README-ja.md, doc\* (topic documents and doc\images)
 ;      tools\ (the ww task-card runner template) and skills\* (agent skills such as
 ;      skills\hancho) are taken from the repository directly. tools\freehand (the
@@ -71,14 +71,16 @@ FinishedLabelNoIcons=Setup has finished installing [name] on your computer. Ask 
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "addtopath"; Description: "Add hancho-cli.exe and wct.exe to the user PATH (recommended for CLI / LLM agents)"; GroupDescription: "Integration:"; Flags: checkedonce
+Name: "addtopath"; Description: "Add hancho-cli.exe, wct.exe, and WinConsoleServer.exe to the user PATH (recommended for CLI / LLM agents)"; GroupDescription: "Integration:"; Flags: checkedonce
 Name: "autostartgui"; Description: "Start the Hancho dashboard at sign-in (tray)"; GroupDescription: "Integration:"; Flags: unchecked
 Name: "freehand"; Description: "Install FreeHand supervisor (tools\freehand; registers the editable freehand command if uv is on PATH)"; GroupDescription: "Optional tools:"
 
 [Files]
 Source: "{#PayloadDir}\Hancho.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PayloadDir}\HanchoCore.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\HanchoChat.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\HanchoTerm.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PayloadDir}\WinConsoleServer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\hancho-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\wct.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -100,6 +102,7 @@ Source: "..\tools\freehand\*"; Excludes: "\tests,.venv,.pytest_cache,.ruff_cache
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
 Name: "{group}\{#MyAppName} Terminal"; Filename: "{app}\HanchoTerm.exe"; WorkingDir: "{app}"
+Name: "{group}\WinConsoleServer"; Filename: "{app}\WinConsoleServer.exe"; WorkingDir: "{app}"
 Name: "{group}\README (English)"; Filename: "{app}\README.md"
 Name: "{group}\README (日本語)"; Filename: "{app}\README-ja.md"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
@@ -110,8 +113,7 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Hancho"; ValueData: """{app}\{#MyAppExeName}"" gui"; Tasks: autostartgui; Flags: uninsdeletevalue
 
 [InstallDelete]
-; Role copies of Hancho.exe (created at launch). Remove stale ones so the next launch recreates them from the new Hancho.exe.
-Type: files; Name: "{app}\HanchoCore.exe"
+; Role copy of Hancho.exe (created at launch). Remove stale one so the next launch recreates it from the new Hancho.exe.
 Type: files; Name: "{app}\HanchoDashboard.exe"
 ; Older installers copied the FreeHand fork's development files; remove them so an upgrade matches [Files].
 ; Only these paths are touched, so a failed install never deletes the rest of tools\freehand.

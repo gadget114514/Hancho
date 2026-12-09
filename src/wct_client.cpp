@@ -8,10 +8,8 @@
 #include "wct_client.h"
 
 #include "common.h"
-#include "ipc_client.h"
 #include "nlohmann/json.hpp"
-#include "remote_client.h"
-#include "remote_hosts.h"
+#include "wcsp/endpoint.h"
 #include "wcsp/remote_session.h"
 
 #include <algorithm>
@@ -200,107 +198,100 @@ BOOL WINAPI CtrlHandler(DWORD type) {
     }
 }
 
-bool ResolveRegistryEndpoint(const std::string& name, Endpoint& endpoint,
-                             std::string& error) {
-    std::string response;
-    std::string callError;
-    if (!remote::CallHost(name, "{\"action\":\"term_remote_endpoint\"}", response,
-                          callError, 15000)) {
-        error = callError.empty() ? "remote host request failed" : callError;
+bool ResolveWcsRemoteConfig(const std::string& name, Endpoint& endpoint,
+                            std::string& error) {
+    const std::wstring cfgPath = wcs::GetDefaultWcsDir() + L"\\remotes.json";
+    HANDLE h = CreateFileW(cfgPath.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        error = "WCSP remote host '" + name + "' not configured (" +
+                WideToUtf8(cfgPath) +
+                " not found; hosts.json/term_remote_endpoint is no longer used — "
+                "use --host <host> --port <port> --token <token> or create remotes.json)";
         return false;
     }
-    nlohmann::json json = nlohmann::json::parse(response, nullptr, false);
-    if (json.is_discarded() || !json.is_object() || !json.value("ok", false)) {
-        if (json.is_object() && json.contains("error") && json["error"].is_string())
-            error = json["error"].get<std::string>();
-        else
-            error = "remote host did not return a terminal endpoint";
-        return false;
+    LARGE_INTEGER sz{};
+    std::string content;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 1024 * 1024) {
+        content.resize(static_cast<size_t>(sz.QuadPart));
+        DWORD readBytes = 0;
+        if (ReadFile(h, content.data(), static_cast<DWORD>(content.size()), &readBytes, nullptr)) {
+            content.resize(readBytes);
+        } else {
+            content.clear();
+        }
     }
-    const int port = json.value("port", 0);
-    const std::string token = json.value("token", std::string());
-    if (port <= 0 || port > 65535 || token.empty()) {
-        error = "remote host returned an invalid terminal endpoint";
-        return false;
-    }
+    CloseHandle(h);
 
-    HostRegistry registry;
-    std::string loadError;
-    if (!registry.Load(loadError)) {
-        error = loadError;
+    nlohmann::json root = nlohmann::json::parse(content, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        error = "invalid WCSP remotes.json: " + WideToUtf8(cfgPath);
         return false;
     }
-    RemoteHost host;
-    if (!registry.Get(name, host)) {
-        error = "host not registered: " + name;
+    const nlohmann::json* table = &root;
+    if (root.contains("remotes") && root["remotes"].is_object()) {
+        table = &root["remotes"];
+    }
+    if (!table->contains(name) || !(*table)[name].is_object()) {
+        error = "WCSP remote host '" + name + "' not found in " + WideToUtf8(cfgPath);
         return false;
     }
-    std::string addressHost;
-    uint16_t ipcPort = 0;
-    std::string parseError;
-    if (!ParseRemoteAddress(host.address, addressHost, ipcPort, parseError)) {
-        error = parseError;
+    const auto& entry = (*table)[name];
+    endpoint.host = entry.value("host", std::string());
+    endpoint.port = entry.value("port", kDefaultRemotePort);
+    endpoint.token = entry.value("token", std::string());
+    if (endpoint.token.empty()) endpoint.token = EnvToken();
+    if (endpoint.host.empty() || endpoint.port <= 0 || endpoint.port > 65535 ||
+        endpoint.token.empty()) {
+        error = "incomplete WCSP remote entry for '" + name + "' in " + WideToUtf8(cfgPath);
         return false;
     }
-    endpoint.host = addressHost;
-    endpoint.port = port;
-    endpoint.token = token;
     return true;
 }
 
 bool ResolveEndpoint(const WctOptions& options, Endpoint& endpoint, std::string& error) {
     if (!options.registryHost.empty())
-        return ResolveRegistryEndpoint(options.registryHost, endpoint, error);
+        return ResolveWcsRemoteConfig(options.registryHost, endpoint, error);
 
     const bool remote = !options.local && !options.host.empty();
     if (remote) {
-        // A registered name is the easiest way to reach another PC: hosts.json holds
-        // the IPC address and token, and the remote core returns the WCSP port and
-        // token through term_remote_endpoint. An explicit --port/--token keeps the
-        // direct WCSP path for clients that do not use hosts.json.
         if (options.port == 0 && options.token.empty()) {
-            HostRegistry registry;
-            std::string loadError;
-            RemoteHost registered;
-            if (registry.Load(loadError) && registry.Get(options.host, registered))
-                return ResolveRegistryEndpoint(options.host, endpoint, error);
+            std::string cfgErr;
+            if (ResolveWcsRemoteConfig(options.host, endpoint, cfgErr)) {
+                return true;
+            }
         }
         endpoint.host = options.host;
         endpoint.port = options.port > 0 ? options.port : kDefaultRemotePort;
         endpoint.token = options.token.empty() ? EnvToken() : options.token;
         if (endpoint.token.empty()) {
             error = "a WCSP token is required for --host (use --token or HANCHO_TERM_TOKEN; "
-                    "or register the host in hosts.json and use --remote <name>)";
+                    "or configure the host in %LOCALAPPDATA%\\Hancho\\wcsp\\remotes.json)";
             return false;
         }
         return true;
     }
 
-    std::string response;
-    std::string ipcError;
-    if (!SendIpcRequest("{\"action\":\"term_endpoint\"}", response, ipcError, false)) {
-        error = ipcError.empty() ? "the Hancho core is not running" : ipcError;
-        error += " (start it with `Hancho.exe --headless` or `Hancho.exe gui`)";
-        return false;
-    }
-
-    nlohmann::json json = nlohmann::json::parse(response, nullptr, false);
-    if (json.is_discarded() || !json.is_object() || !json.value("ok", false)) {
-        if (json.is_object() && json.contains("error") && json["error"].is_string()) {
-            error = json["error"].get<std::string>();
+    const std::wstring endpointPath = wcs::GetDefaultEndpointPath();
+    wcs::EndpointInfo info;
+    std::string detail;
+    const wcs::EndpointStatus status = wcs::CheckEndpointStatus(endpointPath, info, &detail);
+    if (status != wcs::EndpointStatus::Live || info.port == 0) {
+        if (status == wcs::EndpointStatus::StalePidDead ||
+            status == wcs::EndpointStatus::StaleUnreachable) {
+            wcs::CleanupStaleEndpointFile(endpointPath, nullptr);
+            error = "WinConsoleServer is not running (removed stale endpoint.json). "
+                    "Please start WinConsoleServer.exe";
         } else {
-            error = "the terminal server is not running";
+            error = "WinConsoleServer is not running (start WinConsoleServer.exe)";
         }
         return false;
     }
 
-    endpoint.host = json.value("host", std::string("127.0.0.1"));
-    endpoint.port = json.value("port", 0);
-    endpoint.token = json.value("token", std::string());
-    if (endpoint.port <= 0 || endpoint.port > 65535) {
-        error = "the terminal server returned an invalid port";
-        return false;
-    }
+    endpoint.host = info.host.empty() ? std::string("127.0.0.1") : info.host;
+    endpoint.port = info.port;
+    endpoint.token = info.token;
     return true;
 }
 

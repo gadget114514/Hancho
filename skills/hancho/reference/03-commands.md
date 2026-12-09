@@ -15,7 +15,7 @@ hancho-cli.exe send --id 3 --input "status" --wait-for "^OK$" --wait-ms 10000
 hancho-cli.exe kill --id 3
 ```
 
-`start` is **not a task**: there are no success checks, retries, or usage aggregation. Put serious work in the queue. Use `--pty` only for an interactive TUI. With `--wait-for <regex>` (MCP `wait_process` `wait_for` / `send_process_input` `waitFor`), only output written after the call starts counts unless `--from-start` is passed; the response reports `reason` (`matched` | `exited` | `timeout`), `matched_line`, and `line_number`.
+`start` is **not a task**: there are no success checks, retries, or usage aggregation. Put serious work in the queue. (`--pty` was removed; use `WinConsoleServer.exe` + `HanchoTerm.exe` / `wct.exe` for interactive TUIs.) With `--wait-for <regex>` (MCP `wait_process` `wait_for` / `send_process_input` `waitFor`), only output written after the call starts counts unless `--from-start` is passed; the response reports `reason` (`matched` | `exited` | `timeout`), `matched_line`, and `line_number`.
 
 ### Quick fix (one character / simple replacement)
 

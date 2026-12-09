@@ -56,7 +56,7 @@ worker                      … the child process that does the actual work
 | Have an LLM create a routine from words / have an outdated routine fixed | `routine ask "..."` → `routine show` → `routine approve` (a proposal cannot run until approved) |
 | Temporarily stop execution (without fixing the cause) | `taskqueue pause-job <id>` / `taskqueue pause <name>` / `bt pause --id <id>` (resume with resume) |
 | Have a worker LLM do one task and get only the final result | MCP `run_agent` |
-| An interactive TUI (opencode / claude without `run`) | `start --pty` |
+| An interactive TUI (opencode / claude without `run`) | `WinConsoleServer.exe` + `HanchoTerm.exe` / `wct.exe` (`start --pty` was removed) |
 | Sleep / shut down the PC after a night batch | `power suspend` / `power shutdown --after-job <id>` |
 
 **When in doubt**: start with `start` for one command. When order matters, use a queue. If the result decides the branch, use a BT. Do not add jobs one by one by hand to watch how they go; that is what BTs are for.

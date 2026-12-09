@@ -112,32 +112,6 @@ std::unique_ptr<IIpcConnection> ConnectIpc(const std::string& endpoint, int time
                                            std::string& outError);
 
 // ---------------------------------------------------------------------------
-// IPty
-// ---------------------------------------------------------------------------
-
-struct PtySpawnOptions {
-    std::string command;            // passed to the platform shell
-    std::string workingDir;         // empty = inherited
-    std::vector<std::string> env;   // KEY=VALUE additions
-    uint16_t cols = 120;
-    uint16_t rows = 30;
-    bool newSession = true;
-};
-
-class IPty {
-public:
-    virtual ~IPty() = default;
-    virtual int64_t Pid() const = 0;
-    virtual int Read(void* buffer, size_t length) = 0;
-    virtual bool Write(const void* data, size_t length) = 0;
-    virtual bool Resize(uint16_t cols, uint16_t rows) = 0;
-    virtual int WaitExit() = 0;
-    virtual void Close() = 0;
-};
-
-std::unique_ptr<IPty> SpawnPty(const PtySpawnOptions& options, std::string& outError);
-
-// ---------------------------------------------------------------------------
 // Small helpers shared by both implementations
 // ---------------------------------------------------------------------------
 

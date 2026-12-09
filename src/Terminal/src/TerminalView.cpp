@@ -69,7 +69,11 @@ TerminalView::TerminalView()
     emulator_.setResponseCallback([this](const std::wstring& resp) {
         // In remote mode the core's headless emulator already answers DA/CPR/DSR;
         // answering again would duplicate responses in the child's input stream.
+#ifndef PC_WCSP_ONLY
         if (!remoteIo_) session_.WriteFront(resp);
+#else
+        (void)resp;
+#endif
     });
     // Title callback
     emulator_.setTitleCallback([this](const std::wstring& title) {
@@ -128,7 +132,9 @@ TerminalView::TerminalView()
 TerminalView::~TerminalView() {
     StopCursorTimer();
     if (remoteIo_) remoteIo_->Close();
+#ifndef PC_WCSP_ONLY
     session_.Close();
+#endif
     delete imageManager_;
     imageManager_ = nullptr;
     ReleaseRenderTarget();
@@ -207,6 +213,7 @@ bool TerminalView::StartRemote(const std::wstring& target, std::wstring* error) 
     return remoteIo_->Start(opt, error);
 }
 
+#ifndef PC_WCSP_ONLY
 // ---------------------------------------------------------------------------
 // StartSession
 // ---------------------------------------------------------------------------
@@ -248,6 +255,7 @@ bool TerminalView::StartSession(const std::wstring& shell,
 
     return session_.Start(shell, cols, rows, extraEnv);
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // MoveAndResize
@@ -265,7 +273,9 @@ void TerminalView::SendInput(const std::string& utf8) {
 
 void TerminalView::SendInput(const std::wstring& text) {
     if (!remoteIo_) {
+#ifndef PC_WCSP_ONLY
         session_.Write(text);
+#endif
         return;
     }
     if (text.empty()) return;
@@ -283,7 +293,11 @@ void TerminalView::PtyWrite(const void* data, size_t len) {
     if (remoteIo_) {
         remoteIo_->Write(data, len);
     } else {
+#ifndef PC_WCSP_ONLY
         session_.Write(data, len);
+#else
+        (void)data; (void)len;
+#endif
     }
 }
 
@@ -291,7 +305,11 @@ void TerminalView::PtyWriteFront(const void* data, size_t len) {
     if (remoteIo_) {
         remoteIo_->WriteFront(data, len);
     } else {
+#ifndef PC_WCSP_ONLY
         session_.WriteFront(data, len);
+#else
+        (void)data; (void)len;
+#endif
     }
 }
 
@@ -299,12 +317,20 @@ void TerminalView::PtyResize(int cols, int rows) {
     if (remoteIo_) {
         remoteIo_->Resize(cols, rows);
     } else {
+#ifndef PC_WCSP_ONLY
         session_.Resize(cols, rows);
+#else
+        (void)cols; (void)rows;
+#endif
     }
 }
 
 bool TerminalView::PtyIsRunning() const {
+#ifdef PC_WCSP_ONLY
+    return remoteIo_ ? remoteIo_->IsRunning() : false;
+#else
     return remoteIo_ ? remoteIo_->IsRunning() : session_.IsRunning();
+#endif
 }
 
 // ---------------------------------------------------------------------------

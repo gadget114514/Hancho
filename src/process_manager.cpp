@@ -181,22 +181,6 @@ ProcessManager::ManagedProcess::~ManagedProcess() {
         CloseHandle(hStdoutRead);
         hStdoutRead = nullptr;
     }
-    if (terminalView) {
-        if (destroyTerminalCb) {
-            destroyTerminalCb(terminalView);
-        } else {
-            delete terminalView;
-        }
-        terminalView = nullptr;
-        hProcess = nullptr;
-        hThread = nullptr;
-    }
-    if (headlessPty) {
-        headlessPty->Close();
-        headlessPty.reset();
-        hProcess = nullptr;
-        hThread = nullptr;
-    }
     if (isBatch) {
         batchCancelRequested.store(true);
         {
@@ -337,7 +321,6 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
     proc->jobId = req.jobId;
     proc->attemptN = req.attemptN;
     proc->estimatedEndTimeStr = req.estimatedEndTimeStr;
-    proc->destroyTerminalCb = destroyTerminalCb_;
 
     uint64_t now = GetNowTickMs();
      proc->startTimeStr = GetCurrentTimestampStr();
@@ -348,90 +331,6 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
 
     if (isBatch) {
         // Batch children are launched by BatchThreadFunc after proc->id and log paths are assigned.
-    } else if (req.mode == ExecMode::ConPTY) {
-        std::weak_ptr<ManagedProcess> weakProc = proc;
-        const size_t historyLimit = terminalHistoryBytes_;
-        auto outputObserver = [weakProc, historyLimit](const char* data, size_t len) {
-            auto sp = weakProc.lock();
-            if (!sp || len == 0) return;
-            if (!sp->jsonStream) {
-                sp->lastOutputTickMs = GetNowTickMs();
-            }
-            std::string chunk(data, len);
-            std::string cleanChunk = StripAnsiCodes(chunk);
-            std::wstring logPathW;
-            {
-                std::lock_guard<std::mutex> outLock(sp->outputMutex);
-                sp->rawOutput.append(chunk);
-                sp->cleanOutput.append(cleanChunk);
-                sp->totalBytesRead += len;
-                sp->outputVersion++;
-                logPathW = sp->logFilePathWide;
-                if (sp->rawOutput.size() > historyLimit) {
-                    sp->rawOutput.erase(0, sp->rawOutput.size() - historyLimit);
-                }
-                if (sp->cleanOutput.size() > historyLimit) {
-                    sp->cleanOutput.erase(0, sp->cleanOutput.size() - historyLimit);
-                }
-                // WCSP terminal subscribers are invoked while outputMutex is held so
-                // a subscriber's replay snapshot and live stream stay contiguous.
-                for (auto& kv : sp->terminalSubscribers) {
-                    if (kv.second) kv.second(data, len);
-                }
-            }
-            if (!logPathW.empty() && !cleanChunk.empty()) {
-                AppendToLogFileWide(logPathW, cleanChunk);
-            }
-            if (sp->streamTracker && !cleanChunk.empty()) {
-                sp->streamTracker->IngestChunk(cleanChunk.data(), cleanChunk.size());
-            }
-        };
-
-        if (createTerminalCb_) {
-            std::wstring werr;
-            TerminalView* tv = createTerminalCb_(resolvedCmd, cwdWide, outputObserver, werr);
-            if (!tv) {
-                outError = "TerminalView ConPTY start failed: " + WideToUtf8(werr);
-                return -1;
-            }
-            proc->terminalView = tv;
-            proc->hProcess = tv->GetProcessHandle();
-            proc->rootPid = tv->ProcessId();
-        } else {
-            // Headless ConPtySession + TerminalEmulator + TerminalBuffer fallback
-            proc->headlessBuffer = std::make_unique<TerminalBuffer>(120, 40);
-            proc->headlessEmulator = std::make_unique<TerminalEmulator>();
-            proc->headlessEmulator->reset(proc->headlessBuffer.get());
-            proc->headlessPty = std::make_unique<ConPtySession>();
-            proc->headlessPty->SetWorkingDirectory(cwdWide);
-            proc->headlessEmulator->setResponseCallback([weakProc](const std::wstring& resp) {
-                if (auto sp = weakProc.lock()) {
-                    if (sp->headlessPty) sp->headlessPty->WriteFront(resp);
-                }
-            });
-            proc->headlessPty->SetOutputCallback([weakProc, outputObserver](const char* data, size_t len) {
-                outputObserver(data, len);
-                auto sp = weakProc.lock();
-                if (!sp) return;
-                std::wstring ws = Utf8ToWide(std::string(data, len));
-                std::lock_guard<std::mutex> outLock(sp->outputMutex);
-                if (sp->headlessEmulator) {
-                    sp->headlessEmulator->process(ws);
-                }
-            });
-            if (!proc->headlessPty->Start(resolvedCmd, 120, 40)) {
-                outError = "ConPtySession::Start failed: " + WideToUtf8(proc->headlessPty->LastError());
-                return -1;
-            }
-            proc->hProcess = proc->headlessPty->GetProcessHandle();
-            proc->rootPid = proc->headlessPty->ProcessId();
-        }
-
-        if (proc->hProcess && proc->tree) {
-            std::string attachError;
-            proc->tree->Attach(proc->rootPid, attachError);
-        }
-        proc->treeProcessCount = 1;
     } else {
         PROCESS_INFORMATION pi = {};
         BOOL created = FALSE;
@@ -1348,14 +1247,6 @@ void ProcessManager::TerminateJobInternal(ManagedProcess& proc, ProcState finalS
             << "End Time    : " << endTimeStr << "\r\n"
             << "Uptime      : " << FormatUptimeHMS(elapsedMs) << " (" << FormatDurationSec(elapsedMs) << ")\r\n"
             << "Done File   : " << proc.doneFilePath << "\r\n";
-        if (proc.mode == ExecMode::ConPTY && proc.terminalView) {
-            std::string screenSnap = WideToUtf8(proc.terminalView->ExtractScreenText(0));
-            if (!screenSnap.empty()) {
-                ftr << "------------------------ Final Terminal Screen Snapshot ------------------------\r\n"
-                    << screenSnap
-                    << "--------------------------------------------------------------------------------\r\n";
-            }
-        }
         ftr << "================================================================================\r\n";
         AppendToLogFileWide(proc.logFilePathWide, ftr.str());
     }
@@ -1452,14 +1343,6 @@ void ProcessManager::MonitorThreadFunc() {
                             << "End Time    : " << endTimeStr << "\r\n"
                             << "Uptime      : " << FormatUptimeHMS(elapsedMs) << " (" << FormatDurationSec(elapsedMs) << ")\r\n"
                             << "Done File   : " << proc->doneFilePath << "\r\n";
-                        if (proc->mode == ExecMode::ConPTY && proc->terminalView) {
-                            std::string screenSnap = WideToUtf8(proc->terminalView->ExtractScreenText(0));
-                            if (!screenSnap.empty()) {
-                                ftr << "------------------------ Final Terminal Screen Snapshot ------------------------\r\n"
-                                    << screenSnap
-                                    << "--------------------------------------------------------------------------------\r\n";
-                            }
-                        }
                         ftr << "================================================================================\r\n";
                         AppendToLogFileWide(proc->logFilePathWide, ftr.str());
                     }
@@ -1560,30 +1443,6 @@ bool ProcessManager::SendInput(int id, const std::string& text, bool appendNewli
     }
     if (proc->suspended.load()) {
         outError = "Process ID " + std::to_string(id) + " is paused.";
-        return false;
-    }
-
-    if (proc->mode == ExecMode::ConPTY) {
-        std::string payload = text;
-        if (appendNewline) payload += "\r\n";
-        bool sent = false;
-        if (proc->terminalView) {
-            proc->terminalView->SendInput(payload);
-            sent = true;
-        } else if (proc->headlessPty) {
-            proc->headlessPty->Write(payload);
-            sent = true;
-        }
-        if (sent) {
-            proc->lastOutputTickMs = GetNowTickMs();
-            if (!proc->logFilePathWide.empty()) {
-                std::string inputLog = "\r\n[Input @ " + GetCurrentTimestampStr() + "] > " + text + "\r\n";
-                AppendToLogFileWide(proc->logFilePathWide, inputLog);
-            }
-            WriteAuditLog("PROCESS_INPUT", "Sent input to #" + std::to_string(id) + " [" + proc->name + "]: \"" + JsonEscape(text) + "\"");
-            return true;
-        }
-        outError = "ConPTY session is not active.";
         return false;
     }
 
@@ -1829,10 +1688,6 @@ bool ProcessManager::FocusProcessWindow(int id) {
         }
     }
     if (!proc) return false;
-    if (proc->terminalView && proc->terminalView->Hwnd()) {
-        SetFocus(proc->terminalView->Hwnd());
-        return true;
-    }
     if (proc->state != ProcState::Running) return false;
 
     FindWindowByPidData data{proc->rootPid, nullptr};
@@ -1842,135 +1697,6 @@ bool ProcessManager::FocusProcessWindow(int id) {
         SetForegroundWindow(data.foundHwnd);
         return true;
     }
-    return false;
-}
-
-TerminalView* ProcessManager::GetTerminalView(int id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& p : processes_) {
-        if (p->id == id) return p->terminalView;
-    }
-    return nullptr;
-}
-
-int ProcessManager::AddTerminalSubscriber(int id, std::function<void(const char*, size_t)> sink,
-                                          std::string& replay, std::string& err) {
-    std::shared_ptr<ManagedProcess> proc;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& p : processes_) {
-            if (p->id == id) {
-                proc = p;
-                break;
-            }
-        }
-    }
-    if (!proc) {
-        err = "Process ID " + std::to_string(id) + " not found.";
-        return -1;
-    }
-    if (proc->mode != ExecMode::ConPTY) {
-        err = "Process ID " + std::to_string(id) + " is not a ConPTY job.";
-        return -1;
-    }
-    if (!proc->headlessPty) {
-        err = "Process ID " + std::to_string(id) +
-              " has no headless ConPTY session to attach to.";
-        return -1;
-    }
-
-    const size_t kMaxReplayBytes = terminalReplayBytes_;
-    std::lock_guard<std::mutex> outLock(proc->outputMutex);
-    if (proc->rawOutput.size() > kMaxReplayBytes) {
-        replay.assign(proc->rawOutput,
-                      proc->rawOutput.size() - kMaxReplayBytes,
-                      kMaxReplayBytes);
-    } else {
-        replay = proc->rawOutput;
-    }
-    int subId = ++proc->nextTerminalSubId;
-    proc->terminalSubscribers[subId] = std::move(sink);
-    return subId;
-}
-
-void ProcessManager::RemoveTerminalSubscriber(int id, int subId) {
-    std::shared_ptr<ManagedProcess> proc;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& p : processes_) {
-            if (p->id == id) {
-                proc = p;
-                break;
-            }
-        }
-    }
-    if (!proc) return;
-    std::lock_guard<std::mutex> outLock(proc->outputMutex);
-    proc->terminalSubscribers.erase(subId);
-}
-
-bool ProcessManager::WriteTerminalRaw(int id, const void* data, size_t len, bool front,
-                                      std::string& err) {
-    std::shared_ptr<ManagedProcess> proc;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& p : processes_) {
-            if (p->id == id) {
-                proc = p;
-                break;
-            }
-        }
-    }
-    if (!proc) {
-        err = "Process ID " + std::to_string(id) + " not found.";
-        return false;
-    }
-    if (proc->mode != ExecMode::ConPTY) {
-        err = "Process ID " + std::to_string(id) + " is not a ConPTY job.";
-        return false;
-    }
-    bool ok = false;
-    if (proc->terminalView) {
-        proc->terminalView->SendInput(std::string(static_cast<const char*>(data), len));
-        ok = true;
-    } else if (proc->headlessPty) {
-        ok = front ? proc->headlessPty->WriteFront(data, len)
-                   : proc->headlessPty->Write(data, len);
-    }
-    if (!ok) err = "ConPTY session is not active.";
-    return ok;
-}
-
-bool ProcessManager::ResizeTerminal(int id, int cols, int rows, std::string& err) {
-    std::shared_ptr<ManagedProcess> proc;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& p : processes_) {
-            if (p->id == id) {
-                proc = p;
-                break;
-            }
-        }
-    }
-    if (!proc) {
-        err = "Process ID " + std::to_string(id) + " not found.";
-        return false;
-    }
-    if (proc->mode != ExecMode::ConPTY) {
-        err = "Process ID " + std::to_string(id) + " is not a ConPTY job.";
-        return false;
-    }
-    if (cols < 2) cols = 2;
-    if (rows < 1) rows = 1;
-    if (cols > 1000) cols = 1000;
-    if (rows > 1000) rows = 1000;
-    std::lock_guard<std::mutex> outLock(proc->outputMutex);
-    if (proc->headlessPty) {
-        proc->headlessPty->Resize(cols, rows);
-        if (proc->headlessBuffer) proc->headlessBuffer->resize(cols, rows);
-        return true;
-    }
-    err = "No headless ConPTY session to resize.";
     return false;
 }
 
@@ -2029,7 +1755,7 @@ ProcessSnapshot ProcessManager::BuildSnapshot(ProcessManager::ManagedProcess& p,
     snap.processTreeSnapshot = p.processTreeSnapshot;
     snap.treeProcessCount = p.treeProcessCount.load();
     snap.treeMemoryBytes = p.treeMemoryBytes.load();
-    snap.terminalHwnd = p.terminalView ? p.terminalView->Hwnd() : nullptr;
+    snap.terminalHwnd = nullptr;
     snap.jobKey = p.jobKey;
     snap.jobId = p.jobId;
     snap.attemptN = p.attemptN;
@@ -2041,14 +1767,6 @@ ProcessSnapshot ProcessManager::BuildSnapshot(ProcessManager::ManagedProcess& p,
         snap.lastLinePreview = p.lastLinePreview;
         snap.logFilePath = p.logFilePath;
         snap.doneFilePath = p.doneFilePath;
-    }
-
-    if (p.mode == ExecMode::ConPTY && p.terminalView) {
-        std::string termLast = WideToUtf8(p.terminalView->ExtractLastNonEmptyLine());
-        if (!termLast.empty()) {
-            if (termLast.size() > 120) termLast = termLast.substr(0, 117) + "...";
-            snap.lastLinePreview = termLast;
-        }
     }
 
     snap.agentType = p.agentType;
@@ -2135,17 +1853,6 @@ bool ProcessManager::GetOutput(int id, bool stripAnsi, int tailLines, std::strin
             outText = (tailLines > 0) ? GetTailLines(proc->rawOutput, tailLines) : proc->rawOutput;
             return true;
         }
-    }
-
-    if (proc->mode == ExecMode::ConPTY && proc->terminalView) {
-        std::wstring screenWide = proc->terminalView->ExtractScreenText(tailLines);
-        outText = WideToUtf8(screenWide);
-        if (outText.empty()) {
-            std::lock_guard<std::mutex> outLock(proc->outputMutex);
-            std::string cleanFallback = StripAnsiCodes(proc->rawOutput);
-            outText = (tailLines > 0) ? GetTailLines(cleanFallback, tailLines) : cleanFallback;
-        }
-        return true;
     }
 
     {

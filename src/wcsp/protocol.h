@@ -13,7 +13,7 @@
 namespace wcs {
 
 constexpr uint16_t kProtocolMajor = 1;
-constexpr uint16_t kProtocolMinor = 2;
+constexpr uint16_t kProtocolMinor = 3;
 
 constexpr uint32_t kMaxPayloadBytes = 1024u * 1024u;
 constexpr uint16_t kMaxDimension = 1000;
@@ -39,9 +39,13 @@ enum class FrameType : uint8_t {
     Exit         = 0x22,
     Error        = 0x23,
     Title        = 0x24,
-    ListSessions = 0x30,
-    SessionList  = 0x31,
-    Noop         = 0x7F,
+    ListSessions     = 0x30,
+    SessionList      = 0x31,
+    KillSession      = 0x32,
+    KillSessionAck   = 0x33,
+    CreateSession    = 0x34,
+    CreateSessionAck = 0x35,
+    Noop             = 0x7F,
 };
 
 enum FrameFlags : uint8_t {
@@ -60,12 +64,13 @@ enum Feature : uint32_t {
     FeatureExitCode         = 1u << 7,
     FeatureSessionList      = 1u << 8,
     FeatureSizeSync         = 1u << 9,
+    FeatureSessionControl   = 1u << 10,
 };
 
 constexpr uint32_t kDefaultFeatures =
     FeatureResize | FeaturePriorityInput | FeatureImagePassthrough |
     FeatureClipboardOsc52 | FeatureExitCode | FeatureSessionList |
-    FeatureSizeSync;
+    FeatureSizeSync | FeatureSessionControl;
 
 enum class ErrorCode : uint16_t {
     InvalidFrame     = 0x0001,
@@ -76,6 +81,7 @@ enum class ErrorCode : uint16_t {
     AuthFailed       = 0x0103,
     ShellNotAllowed  = 0x0104,
     SessionLimit     = 0x0105,
+    SessionNotFound  = 0x0106,
     ShellStartFailed = 0x0201,
     ConPtyUnavailable= 0x0202,
     Internal         = 0x0301,
@@ -175,6 +181,52 @@ struct SessionInfo {
 std::vector<uint8_t> EncodeSessionList(const std::vector<SessionInfo>& sessions);
 bool DecodeSessionList(const uint8_t* data, size_t len,
                        std::vector<SessionInfo>& out, std::string* error = nullptr);
+
+// WCSP 1.3 session control messages (FeatureSessionControl).
+struct KillSessionRequest {
+    uint32_t session_id = 0;
+};
+
+struct KillSessionResult {
+    uint32_t session_id = 0;
+    bool ok = false;
+    std::string message;
+};
+
+struct CreateSessionRequest {
+    uint16_t cols = 80;
+    uint16_t rows = 24;
+    std::string shell;   // "cmd", "powershell", "bash", "exec:<cmd>", or empty (default)
+    std::string name;    // optional display name
+    std::string cwd;     // optional working directory (UTF-8)
+    std::vector<std::string> env; // optional KEY=VALUE entries
+};
+
+struct CreateSessionResult {
+    bool ok = false;
+    uint32_t session_id = 0;
+    uint16_t cols = 80;
+    uint16_t rows = 24;
+    std::string name;
+    std::string command;
+    std::string error;
+};
+
+std::vector<uint8_t> EncodeKillSession(const KillSessionRequest& req);
+bool DecodeKillSession(const uint8_t* data, size_t len,
+                       KillSessionRequest& out, std::string* error = nullptr);
+
+std::vector<uint8_t> EncodeKillSessionAck(const KillSessionResult& res);
+bool DecodeKillSessionAck(const uint8_t* data, size_t len,
+                          KillSessionResult& out, std::string* error = nullptr);
+
+std::vector<uint8_t> EncodeCreateSession(const CreateSessionRequest& req);
+bool DecodeCreateSession(const uint8_t* data, size_t len,
+                         CreateSessionRequest& out, std::string* error = nullptr);
+
+std::vector<uint8_t> EncodeCreateSessionAck(const CreateSessionResult& res);
+bool DecodeCreateSessionAck(const uint8_t* data, size_t len,
+                            CreateSessionResult& out, std::string* error = nullptr);
 
 // --- little-endian primitives -------------------------------------------------
 

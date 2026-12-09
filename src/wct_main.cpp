@@ -29,49 +29,47 @@ void PrintUsage() {
 "wct " PC_VERSION R"( - Hancho WCSP terminal (CUI)
 
 USAGE:
-  wct [options] [job-id]
+  wct [options] [session-id]
 
-  Connects to a Hancho core over the WinConsoleServer protocol (WCSP) and
+  Connects to WinConsoleServer over the WinConsoleServer protocol (WCSP) and
   relays the remote ConPTY to this console. Keyboard input goes to the remote
-  shell unchanged. By default the local core is found through the named pipe
-  (`term_endpoint`), so Hancho must be running.
+  shell unchanged. By default the local WinConsoleServer is found through
+  %LOCALAPPDATA%\Hancho\wcsp\endpoint.json, so WinConsoleServer.exe must be running.
 
-  Leaving wct with Ctrl+] detaches: the remote ConPTY job keeps running and
-  can be reattached with `wct <job-id>`. Ctrl+\ ends the session (WCSP CLOSE),
-  which terminates the remote job. Some Windows terminals filter Ctrl+\, so
+  Leaving wct with Ctrl+] detaches: the WCSP session keeps running and can be
+  reattached with `wct <session-id>`. Ctrl+\ ends the session (WCSP CLOSE),
+  which terminates the remote shell. Some Windows terminals filter Ctrl+\, so
   pressing Ctrl+] twice quickly also closes the session. The session also
   ends when the remote shell exits.
 
 OPTIONS:
-  --host <host>       Connect to a remote core instead of the local one.
-                      If <host> is a name from <data-dir>/hosts.json, it is
+  --host <host>       Connect to a remote WinConsoleServer instead of local.
+                      If <host> is a name from wcsp\remotes.json, it is
                       resolved like --remote.
-  --remote <name>     Connect through a host registered in
-                      <data-dir>/hosts.json. Its IPC endpoint supplies the WCSP
-                      port and token.
+  --remote <name>     Connect through a host configured in
+                      %LOCALAPPDATA%\Hancho\wcsp\remotes.json.
   --port <port>       Remote WCSP port (default 9139).
   --token <token>     WCSP shared token (or the HANCHO_TERM_TOKEN env var).
-  --local             Force local core discovery even if --host was given.
+  --local             Force local WinConsoleServer discovery even if --host was given.
   --shell <name>      powershell (default), cmd, or bash.
-  --attach <id>       Attach to a running headless ConPTY job instead of
-                      starting a new shell.
-  --data-dir <path>   Data directory of the local core.
+  --attach <id>       Attach to a running WCSP session instead of starting a new shell.
+  --data-dir <path>   Data directory override.
   -h, --help          Show this help.
   -V, --version       Show the version.
 
 A bare numeric argument is short for --attach <id>.
 
 KEYS:
-  Ctrl+]              Detach and exit wct; the remote job keeps running.
-  Ctrl+\              Close the session (terminate the remote job) and exit.
+  Ctrl+]              Detach and exit wct; the remote session keeps running.
+  Ctrl+\              Close the session (terminate the remote shell) and exit.
   Ctrl+] twice        Same as Ctrl+\ (for terminals that filter Ctrl+\).
 
 EXAMPLES:
   wct                          # local PowerShell
-  wct 12                       # attach to local job #12
+  wct 1                        # attach to local WCSP session #1
   wct --shell cmd
-  wct --host 192.168.1.10 --token <token> --attach 12
-  wct --remote buildbox --attach 12
+  wct --host 192.168.1.10 --token <token> --attach 1
+  wct --remote buildbox --attach 1
 )";
 }
 

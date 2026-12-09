@@ -12,7 +12,9 @@
 
 #include "TerminalBuffer.h"
 #include "TerminalEmulator.h"
+#ifndef PC_WCSP_ONLY
 #include "ConPtySession.h"
+#endif
 #include "ImageManager.h"
 #include "wcsp/iterminal_io.h"
 #include "wcsp/protocol.h"
@@ -61,11 +63,13 @@ public:
     // StartRemote(). The default backend is the in-process ConPTY session.
     void SetRemoteIo(std::unique_ptr<ITerminalIo> io);
 
+#ifndef PC_WCSP_ONLY
     // Lazy-start the ConPTY session.  Safe to call multiple times.
     bool StartSession(
         const std::wstring& shell = L"powershell.exe",
         UINT codePage = CP_UTF8,
         const std::vector<std::pair<std::wstring,std::wstring>>& extraEnv = {});
+#endif
 
     // Lazy-start the remote session. `target` is the WCSP shell field, e.g.
     // L"attach:42" or L"powershell".
@@ -79,17 +83,33 @@ public:
     void TerminateRemoteSession();
 
     bool IsStarted() const {
+#ifdef PC_WCSP_ONLY
+        return remoteIo_ ? remoteIo_->IsRunning() : false;
+#else
         return remoteIo_ ? remoteIo_->IsRunning() : session_.IsRunning();
+#endif
     }
     HWND Hwnd()      const { return hwnd_; }
+#ifdef PC_WCSP_ONLY
+    HANDLE GetProcessHandle() const { return nullptr; }
+    DWORD ProcessId() const { return 0; }
+    std::wstring LastError()  const {
+        return remoteIo_ ? remoteIo_->LastError() : L"";
+    }
+#else
     HANDLE GetProcessHandle() const { return remoteIo_ ? nullptr : session_.GetProcessHandle(); }
     DWORD ProcessId() const { return remoteIo_ ? 0 : session_.ProcessId(); }
     std::wstring LastError()  const {
         return remoteIo_ ? remoteIo_->LastError() : session_.LastError();
     }
+#endif
     std::wstring Title()      const { return title_; }
 
+#ifndef PC_WCSP_ONLY
     void SetWorkingDirectory(const std::wstring& cwd) { session_.SetWorkingDirectory(cwd); }
+#else
+    void SetWorkingDirectory(const std::wstring&) {}
+#endif
     void SetOutputObserver(std::function<void(const char*, size_t)> cb) { onOutputObserver_ = std::move(cb); }
 
     // Extract rendered screen + scrollback lines from TerminalBuffer
@@ -215,7 +235,9 @@ private:
 
     TerminalBuffer  buffer_;
     TerminalEmulator emulator_;
+#ifndef PC_WCSP_ONLY
     ConPtySession   session_;
+#endif
     std::unique_ptr<ITerminalIo> remoteIo_;
 
     // D2D / DWrite

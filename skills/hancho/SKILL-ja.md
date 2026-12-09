@@ -56,7 +56,7 @@ worker                      … 実際に手を動かす子プロセス
 | 定型作業を言葉で作らせたい／古くなったルーチンを直させたい | `routine ask "..."` → `routine show` → `routine approve`（提案は承認まで run 不可） |
 | 実行を一時的に止めたい（原因は直さない） | `taskqueue pause-job <id>` / `taskqueue pause <name>` / `bt pause --id <id>`（再開は resume） |
 | worker LLM に1件任せて最終結果だけ欲しい | MCP `run_worker` |
-| 対話 TUI（opencode / claude を `run` なしで） | `start --pty` |
+| 対話 TUI（opencode / claude を `run` なしで） | `WinConsoleServer.exe` + `HanchoTerm.exe` / `wct.exe`（`start --pty` は廃止） |
 | 夜間バッチの後に PC をスリープ / シャットダウン | `power suspend` / `power shutdown --after-job <id>` |
 
 **迷ったら**: まず `start` で1コマンド。順番が必要になったらキュー。結果で分岐するなら BT。手でジョブを1個ずつ足して様子を見るのはやめる（BT に向いている）。

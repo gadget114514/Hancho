@@ -111,18 +111,19 @@ In v0.10.0, terminology was aligned around `task` → `direction` → `job` → 
 | :--- | :--- |
 | `Hancho.exe` | Main entry point. With no arguments (or `gui`) it starts or attaches to the core and opens the dashboard; it also hosts the CLI and MCP commands. |
 | `HanchoDashboard.exe` | Dashboard role process. Created next to `Hancho.exe` on first launch so Task Manager shows it separately; it uses the app icon and keeps the classic tray icon. |
-| `HanchoCore.exe` | Headless core role process (process manager, task queue, behavior trees, IPC, WebUI, WCSP). Created next to `Hancho.exe` on first launch. |
+| `HanchoCore.exe` | Standalone headless core executable (process manager, task queue, behavior trees, IPC, WebUI, IPMsg; no PTY/terminal dependencies). |
 | `HanchoChat.exe` | Chat (IPMsg) dialog, built as its own binary with the chat icon. Open it with `Hancho.exe chat` (or `ipmsg`). |
-| `HanchoTerm.exe` | Standalone tabbed WinConsoleServer (WCSP) terminal client. The dashboard's `[>_]` button launches it; it can also connect to a remote core. |
-| `hancho-cli.exe` | Console CLI for scripts and MCP clients: task queue, behavior trees, triage, memory, worker engines, exports and more. |
-| `wct.exe` | Console WCSP terminal client for the current terminal window. `wct` opens a local shell; `wct <job-id>` reattaches to a retained job; `--remote <name>` connects through a host registered in `hosts.json`. |
-| `OpenConsole.exe` | ConPTY support host shipped with Hancho, used by the terminal backend; it is not launched by hand. |
+| `WinConsoleServer.exe` | Standalone WCSP terminal server (ConPTY sessions, replay, remote terminal listening). Start it manually before opening `HanchoTerm.exe` or `wct.exe`. |
+| `HanchoTerm.exe` | Standalone tabbed WinConsoleServer (WCSP) terminal client. The dashboard's `[>_]` button launches it; connects directly to `WinConsoleServer.exe` via `%LOCALAPPDATA%\Hancho\wcsp\endpoint.json` or `--host/--port/--token`. |
+| `hancho-cli.exe` | Console CLI for scripts and MCP clients: task queue, behavior trees, triage, memory, worker engines, exports and more. (`start --pty` / `--mode pty` were removed; use `WinConsoleServer.exe` + `HanchoTerm.exe` or `wct.exe`.) |
+| `wct.exe` | Console WCSP terminal client for the current terminal window. `wct` opens a local shell on `WinConsoleServer.exe`; `wct <session-id>` reattaches to a retained WCSP session; `--remote <name>` reads `%LOCALAPPDATA%\Hancho\wcsp\remotes.json`. |
+| `OpenConsole.exe` | ConPTY support host shipped next to `WinConsoleServer.exe`; it is not launched by hand. |
 
-`conpty.dll` is the matching ConPTY library; keep it next to the executables.
+`conpty.dll` is the matching ConPTY library for `WinConsoleServer.exe`; keep it next to `WinConsoleServer.exe`.
 
 ### Network ports
 - **WebUI (browser dashboard)**: TCP **9138** by default. It listens on `127.0.0.1` unless the exposure scope is LAN, in which case it binds `0.0.0.0`; token authentication is always required.
-- **WinConsoleServer (WCSP)**: TCP **9139** by default when `terminal.remote` is enabled. The local listener uses an ephemeral loopback port.
+- **WinConsoleServer (WCSP)**: TCP **9139** by default when `WinConsoleServer.exe --remote` is used (standalone server, independent of `HanchoCore.exe`). The local listener uses an ephemeral loopback port published in `%LOCALAPPDATA%\Hancho\wcsp\endpoint.json`.
 - **Chat (IPMsg)**: UDP and TCP **2426**, off by default.
 
 ## Using the Hancho skill

@@ -610,7 +610,7 @@ const char kIndexHtml_2[] = R"HTML_2(            <tbody id="mem-tbody">
               <label for="form-proc-mode">Execution Mode:</label>
               <select id="form-proc-mode" class="form-select">
                 <option value="pipe" selected>Pipe (standard I/O)</option>
-                <option value="pty">PTY (pseudo-terminal)</option>
+
               </select>
             </div>
             <div class="form-group col">

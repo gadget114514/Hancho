@@ -15,7 +15,7 @@ hancho-cli.exe send --id 3 --input "status" --wait-for "^OK$" --wait-ms 10000
 hancho-cli.exe kill --id 3
 ```
 
-`start` は**タスクではない**: 成功判定・リトライ・使用量集計はない。本気の仕事はキューに登録する。interactive TUI だけ `--pty`。`--wait-for <regex>`（MCP `wait_process` の `wait_for` / `send_process_input` の `waitFor`）では、既定で呼び出し開始後の新しい出力のみを対象とし（`--from-start` で既存出力も含める）、`reason`（`matched` | `exited` | `timeout`）・`matched_line`・`line_number` を返す。
+`start` は**タスクではない**: 成功判定・リトライ・使用量集計はない。本気の仕事はキューに登録する（`--pty` は廃止。対話 TUI は `WinConsoleServer.exe` ＋ `HanchoTerm.exe` / `wct.exe` を使う）。`--wait-for <regex>`（MCP `wait_process` の `wait_for` / `send_process_input` の `waitFor`）では、既定で呼び出し開始後の新しい出力のみを対象とし（`--from-start` で既存出力も含める）、`reason`（`matched` | `exited` | `timeout`）・`matched_line`・`line_number` を返す。
 
 ### クイック修正（1文字・単純置換）
 

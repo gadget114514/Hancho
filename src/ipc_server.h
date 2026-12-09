@@ -20,7 +20,6 @@ class RoutineManager;
 class TriageManager;
 class PermitDraftManager;
 class WebUiServer;
-class TermServer;
 class IpmsgNode;
 class IpmsgHandler;
 
@@ -104,13 +103,6 @@ public:
     // first and the caller is never blocked by the restart.
     void ScheduleWebUiRestart();
 
-    // WCSP terminal server (ConPTY jobs exposed to the dashboard and, when
-    // "terminal.remote" is enabled, to WinConsoleTerminal on another PC).
-    void StartTermServer();
-    void StopTermServer();
-    // Stops and restarts the terminal server after a "terminal" config change.
-    void ScheduleTermServerRestart();
-
     // IPMsg node. Always constructed so history and logs stay readable while
     // the feature is disabled.
     IpmsgNode* GetIpmsg() { return ipmsg_.get(); }
@@ -135,7 +127,6 @@ private:
     void InstallRemoteCallbacks();
     // Bodies of the restart workers (see ListenerRestartScheduler).
     void RestartWebUi();
-    void RestartTermServer();
     void RestartIpmsg();
 #ifdef _WIN32
     void HandleClient(HANDLE hPipe);
@@ -167,8 +158,6 @@ private:
     // alive so the core can still wait for those handlers when it shuts down.
     std::vector<std::unique_ptr<WebUiServer>> retiredWebUiServers_;
     ListenerRestartScheduler webuiRestart_;
-    std::unique_ptr<TermServer> termServer_;
-    ListenerRestartScheduler termRestart_;
     std::unique_ptr<IpmsgNode> ipmsg_;
     std::unique_ptr<IpmsgHandler> ipmsgHandler_;
     ListenerRestartScheduler ipmsgRestart_;

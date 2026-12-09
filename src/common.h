@@ -52,9 +52,11 @@ constexpr const wchar_t* kMutexName = L"Hancho_GUI_Mutex_v1";
 
 enum class ExecMode {
     Pipe = 0,     // Anonymous pipes (non-interactive / standard CLI)
-    ConPTY = 1,   // Windows Pseudo Console (interactive TUI: opencode, claude)
     Console = 2   // Separate visible console window (CREATE_NEW_CONSOLE)
 };
+
+inline constexpr const char* kPtyRemovedError =
+    "pty mode was removed; use WinConsoleServer (HanchoTerm or wct)";
 
 enum class ProcState {
     Running = 0,
@@ -107,6 +109,8 @@ bool WriteHanchoEventLine(const std::string& endpoint, const std::string& line,
 
 std::string ExecModeToString(ExecMode mode);
 ExecMode StringToExecMode(const std::string& s);
+bool TryParseExecMode(const std::string& s, ExecMode& outMode, std::string& outError);
+bool IsPtyModeString(const std::string& s);
 std::string ProcStateToString(ProcState state);
 ProcState StringToProcState(const std::string& s);
 std::wstring ProcStateToDisplayWide(ProcState state, bool isIdleWarning);

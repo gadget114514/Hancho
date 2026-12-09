@@ -214,6 +214,7 @@ bool RemoteSession::Handshake(const TerminalStartOptions& opt, std::wstring* err
                 return false;
             }
             job_id_ = ack.job_id;
+            negotiated_features_ = ack.features;
             if (onResized && (ack.cols != hello.cols || ack.rows != hello.rows)) {
                 wcs::ResizedInfo info;
                 info.cols = ack.cols;
@@ -273,6 +274,24 @@ void RemoteSession::RequestSessionList() {
     if (!running_) return;
     wcs::Frame frame;
     frame.type = wcs::FrameType::ListSessions;
+    EnqueueFrame(std::move(frame), true);
+}
+
+void RemoteSession::RequestKillSession(uint32_t sessionId) {
+    if (!running_) return;
+    wcs::KillSessionRequest req;
+    req.session_id = sessionId;
+    wcs::Frame frame;
+    frame.type = wcs::FrameType::KillSession;
+    frame.payload = wcs::EncodeKillSession(req);
+    EnqueueFrame(std::move(frame), true);
+}
+
+void RemoteSession::RequestCreateSession(const wcs::CreateSessionRequest& req) {
+    if (!running_) return;
+    wcs::Frame frame;
+    frame.type = wcs::FrameType::CreateSession;
+    frame.payload = wcs::EncodeCreateSession(req);
     EnqueueFrame(std::move(frame), true);
 }
 
@@ -379,6 +398,28 @@ void RemoteSession::ReceiverLoop() {
                 if (onSessionList) onSessionList(sessions);
             } else {
                 SetError(L"bad SESSION_LIST: " + Utf8ToWide(decodeError));
+            }
+            break;
+        }
+        case wcs::FrameType::KillSessionAck: {
+            wcs::KillSessionResult res;
+            std::string decodeError;
+            if (wcs::DecodeKillSessionAck(frame.payload.data(), frame.payload.size(),
+                                          res, &decodeError)) {
+                if (onKillSessionResult) onKillSessionResult(res);
+            } else {
+                SetError(L"bad KILL_SESSION_ACK: " + Utf8ToWide(decodeError));
+            }
+            break;
+        }
+        case wcs::FrameType::CreateSessionAck: {
+            wcs::CreateSessionResult res;
+            std::string decodeError;
+            if (wcs::DecodeCreateSessionAck(frame.payload.data(), frame.payload.size(),
+                                            res, &decodeError)) {
+                if (onCreateSessionResult) onCreateSessionResult(res);
+            } else {
+                SetError(L"bad CREATE_SESSION_ACK: " + Utf8ToWide(decodeError));
             }
             break;
         }

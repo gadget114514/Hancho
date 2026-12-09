@@ -2435,15 +2435,13 @@ HOW TO USE HANCHO (process vs task):
   Only taskqueue / behavior-tree jobs appear in the task list and count toward
   per-engine/model LLM usage. Workers must emit a JSON stream and receive
   --model (opencode: `opencode run --format json --model <provider/model>`).
-  Use `start --pty` only to host an interactive TUI; treat it as a terminal,
-  not as a tracked task.
+  Use `WinConsoleServer` (`HanchoTerm` or `wct`) to host an interactive terminal.
 
 )";
     std::cout << R"(HANCHO-CLI CONCEPTS:
   Process IDs : Numeric IDs assigned by the dashboard (#1, #2, ...). Use them with
                 list --id, logs --id, send --id, wait --id and kill --id.
   Modes       : pipe    = anonymous pipes (default; non-interactive CLI workers)
-                pty     = Win32 ConPTY (interactive TUI: opencode, claude)
                 console = separate visible console window
   stdin       : pipe mode keeps stdin writable (hancho-cli send) unless --close-stdin;
                 close it for programs that wait for EOF.
@@ -2475,7 +2473,7 @@ ENVIRONMENT:
 EXAMPLES:
   hancho-cli.exe list --json
   hancho-cli.exe start --name build --cmd "cmd /c build.cmd" --timeout 1800 --wait --wait-ms 0 --json
-  hancho-cli.exe start --name tui --pty --cmd "opencode"
+  hancho-cli.exe start --name worker --cmd "python build.py"
   hancho-cli.exe logs --id 1 --tail 80
   hancho-cli.exe send --id 1 --input "status"
   hancho-cli.exe taskqueue add --file jobs.json --taskqueue main
@@ -2504,11 +2502,9 @@ COMMANDS:
       Options:
         --cmd "<command>"        Command line to execute
         --name <label>           Display name on dashboard (e.g. "opencode-worker")
-        --mode <pty|pipe|console>
-                                 pty     = Win32 ConPTY interactive session
-                                 pipe    = Anonymous pipes (default; no ConPTY)
+        --mode <pipe|console>
+                                 pipe    = Anonymous pipes (default)
                                  console = Separate visible console window
-        --pty                    Shortcut for --mode pty (enable ConPTY).
         --open-stdin             Pipe mode only (default): keep stdin writable for hancho-cli send.
         --close-stdin            Pipe mode only: close stdin after launch so non-interactive
                                  programs (e.g. opencode run) receive EOF and can finish.
@@ -2531,7 +2527,7 @@ COMMANDS:
                                  (default: 500; 0 = unlimited with --wait)
 
   send --id <id> --input "<text>" [--no-newline] [--wait-for <regex>] [--from-start] [--wait-ms <ms>]
-      Send input text to a running process's stdin or ConPTY session.
+      Send input text to a running process's stdin.
       With --wait-for, waits for new output matching <regex> after sending.
 
   wait --id <id> [--wait-for <regex>] [--from-start] [--wait-ms <ms>]
@@ -3168,7 +3164,7 @@ void PrintCliUsageJson() {
     ]
   },
   "concepts": {
-    "process_vs_task": "A process started with 'start' is not a task: it has no job id, task history, success checks, retries or per-model usage. Register work with 'taskqueue add', 'run --file' or 'bt start' to make it a task. Only taskqueue/behavior-tree jobs appear in task lists and count toward per-engine/model LLM usage. A worker records usage only when it emits a JSON stream and receives --model (opencode: 'opencode run --format json --model <provider/model>'). Use 'start --pty' only to host an interactive TUI.",
+    "process_vs_task": "A process started with 'start' is not a task: it has no job id, task history, success checks, retries or per-model usage. Register work with 'taskqueue add', 'run --file' or 'bt start' to make it a task. Only taskqueue/behavior-tree jobs appear in task lists and count toward per-engine/model LLM usage. A worker records usage only when it emits a JSON stream and receives --model (opencode: 'opencode run --format json --model <provider/model>').",
     "status_digest": "hancho-cli status --brief --json is one compact supervisor digest: counts, open tasks, running/blocked/failed/waiting jobs, active behavior trees with current_node, pending triage cards and last_failure. --limit caps each list; --brief keeps ids, states and one-line summaries. 'status' is its own command; 'list' is the process list.",
     "output_narrowing": "Pass --brief to shrink known list responses (taskqueue list/wait/changes, task list, bt list, direction list, triage list, list) to ids, states and one-line fields. Pass --fields a,b.c to keep only the JSON fields you need; dot paths work. ok, error and hint are always kept.",
     "wait_changes": "taskqueue wait also returns timedOut, rev and changes (jobs that changed or were removed since the wait started). bt wait also returns eventSeq and changes (recent tree events); pass eventSeq back as --since-event-seq / sinceEventSeq to continue from a previous reply.",
@@ -3176,7 +3172,6 @@ void PrintCliUsageJson() {
     "data_dir": "Logs, state, task queues and config live in one data directory. Pass --data-dir <path> on every hancho-cli invocation (or embed it with hancho-cli mcp install --data-dir) to keep that data inside the current project for git. Each data directory has its own dashboard instance and Named Pipe.",
     "modes": {
       "pipe": "Default. Anonymous pipes for stdout/stdin; best for non-interactive programs and LLM CLIs. Use --close-stdin for programs that wait for EOF.",
-      "pty": "Win32 ConPTY; interactive TUI (opencode/claude). --pty is a shortcut.",
       "console": "Separate visible console window."
     },
     "stdin": "Pipe mode keeps stdin writable by default (hancho-cli send). --close-stdin closes it after launch so readers receive EOF.",
@@ -3200,7 +3195,7 @@ void PrintCliUsageJson() {
   "common_examples": [
     "hancho-cli.exe list --json",
     "hancho-cli.exe start --name build --cmd \"cmd /c build.cmd\" --timeout 1800 --wait --wait-ms 0 --json",
-    "hancho-cli.exe start --name tui --pty --cmd \"opencode\"",
+    "hancho-cli.exe start --name worker --cmd \"python build.py\"",
     "hancho-cli.exe logs --id 1 --tail 80",
     "hancho-cli.exe send --id 1 --input \"status\"",
     "hancho-cli.exe taskqueue add --file jobs.json --taskqueue main",
@@ -3253,8 +3248,7 @@ void PrintCliUsageJson() {
       "options": [
         {"name": "--cmd", "value": "<command>", "description": "Command line to execute."},
         {"name": "--name", "value": "<label>", "description": "Display name on the dashboard."},
-        {"name": "--mode", "value": "<pty|pipe|console>", "values": ["pty", "pipe", "console"], "description": "Execution mode. Default: pipe (no ConPTY)."},
-        {"name": "--pty", "description": "Enable ConPTY. Shortcut for --mode pty. Without this flag or an explicit --mode pty, no ConPTY is used."},
+        {"name": "--mode", "value": "<pipe|console>", "values": ["pipe", "console"], "description": "Execution mode. Default: pipe."},
         {"name": "--open-stdin", "description": "Pipe mode only (default): keep stdin writable for hancho-cli send."},
         {"name": "--close-stdin", "description": "Pipe mode only: close stdin after launch so non-interactive programs (e.g. opencode run) receive EOF and can finish."},
         {"name": "--cwd", "value": "<dir>", "description": "Working directory. Default: the caller's current directory."},
@@ -3273,7 +3267,7 @@ void PrintCliUsageJson() {
     std::cout << R"(    {
       "name": "send",
       "aliases": ["write"],
-      "description": "Send text input to a running process's stdin or ConPTY session. With --wait-for, wait for matching output after sending.",
+      "description": "Send text input to a running process's stdin. With --wait-for, wait for matching output after sending.",
       "usage": "hancho-cli send --id <id> --input \"<text>\" [--no-newline] [--wait-for <regex>] [--from-start] [--wait-ms <ms>]",
       "options": [
         {"name": "--id", "value": "<id>", "description": "Process ID."},
@@ -6058,13 +6052,12 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
 static void PrintStartHelp() {
     std::cout <<
 "Usage: hancho-cli start [options] [--cmd \"<command>\" | -- <command...>]\n\n"
-"Launch a supervised process (pipe, ConPTY, or console mode).\n\n"
+"Launch a supervised process (pipe or console mode).\n\n"
 "Options:\n"
 "  --cmd <command>            Command line to execute\n"
 "  --name <label>             Display name on dashboard\n"
 "  --cwd <dir>                Working directory (default: current directory)\n"
-"  --mode <pipe|pty|console>  Execution mode (default: pipe)\n"
-"  --pty                      Shortcut for --mode pty\n"
+"  --mode <pipe|console>      Execution mode (default: pipe)\n"
 "  --open-stdin               Keep stdin writable in pipe mode (default)\n"
 "  --close-stdin              Close stdin after launch in pipe mode\n"
 "  --log-file, --log <path>   Custom output log path\n"
@@ -6157,7 +6150,7 @@ static void PrintSendHelp() {
     std::cout <<
 "Usage: hancho-cli send [<id>] [<text>] [--id <id>] [--input <text>] [--no-newline] [--wait-for <regex>] [--from-start] [--wait-ms <ms>] [--json]\n"
 "Aliases: write\n\n"
-"Send input text to a running process's stdin or ConPTY session.\n"
+"Send input text to a running process's stdin.\n"
 "When --wait-for is given, waits for a line matching <regex> in output written after sending\n"
 "(or from the start of output with --from-start).\n\n"
 "Options:\n"
@@ -9460,6 +9453,15 @@ if (subcmd == "start" || subcmd == "run") {
             } else if (cmd.empty() && a[0] != '-') {
                 cmd = a;
             }
+        }
+
+        if (IsPtyModeString(mode)) {
+            if (jsonOutput) {
+                std::cout << "{\"ok\":false,\"error\":\"" << kPtyRemovedError << "\"}\n";
+            } else {
+                std::cerr << "Error: " << kPtyRemovedError << "\n";
+            }
+            return 1;
         }
 
         if (cmd.empty()) {

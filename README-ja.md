@@ -96,18 +96,19 @@ CI（Jenkins や GitHub Actions のセルフホストランナー）での利用
 | :--- | :--- |
 | `Hancho.exe` | メインの入口。引数なし（または `gui`）でコアを起動／接続してダッシュボードを開きます。CLI と MCP のコマンドもここから実行できます。 |
 | `HanchoDashboard.exe` | ダッシュボード用のプロセス。初回起動時に `Hancho.exe` の隣に作られ、タスクマネージャで区別できます。アプリアイコンを使用し、トレイアイコンは従来のままです。 |
-| `HanchoCore.exe` | ヘッドレスのコアプロセス（プロセス管理、タスクキュー、ビヘイビアツリー、IPC、WebUI、WCSP）。初回起動時に `Hancho.exe` の隣に作られます。 |
+| `HanchoCore.exe` | 独立したヘッドレスのコアバイナリ（プロセス管理、タスクキュー、ビヘイビアツリー、IPC、WebUI、IPMsg。PTY/端末非依存）。 |
 | `HanchoChat.exe` | チャット（IPMsg）ダイアログ。チャットアイコンを持つ専用バイナリです。`Hancho.exe chat`（または `ipmsg`）で開きます。 |
-| `HanchoTerm.exe` | タブ式の WinConsoleServer（WCSP）ターミナルクライアント。ダッシュボードの `[>_]` から起動でき、リモートのコアにも接続できます。 |
-| `hancho-cli.exe` | スクリプトや MCP 向けのコンソール CLI。タスクキュー、ビヘイビアツリー、トリアージ、メモリ、ワーカーエンジン、エクスポートなどを操作します。 |
-| `wct.exe` | 現在のコンソールで動く WCSP ターミナルクライアント。`wct` でローカルシェル、`wct <ジョブID>` で保持中のジョブに再接続します。`--remote <名前>` で `hosts.json` に登録したホスト経由で接続できます。 |
-| `OpenConsole.exe` | Hancho に同梱される ConPTY サポート用のホスト。直接起動するものではありません。 |
+| `WinConsoleServer.exe` | 独立した WCSP 端末サーバ（ConPTY セッション管理、リプレイ、リモート端末待受）。`HanchoTerm.exe` や `wct.exe` を使う前に明示起動します。 |
+| `HanchoTerm.exe` | タブ式の WinConsoleServer（WCSP）ターミナルクライアント。ダッシュボードの `[>_]` から起動でき、`%LOCALAPPDATA%\Hancho\wcsp\endpoint.json` または `--host/--port/--token` で `WinConsoleServer.exe` に直結します。 |
+| `hancho-cli.exe` | スクリプトや MCP 向けのコンソール CLI。タスクキュー、ビヘイビアツリー、トリアージ、メモリ、ワーカーエンジン、エクスポートなどを操作します。（`start --pty` / `--mode pty` は廃止。対話端末には `WinConsoleServer.exe` ＋ `HanchoTerm.exe` / `wct.exe` を使用してください。） |
+| `wct.exe` | 現在のコンソールで動く WCSP ターミナルクライアント。`wct` で `WinConsoleServer.exe` にローカルシェルを開き、`wct <セッションID>` で保持中のセッションに再接続します。`--remote <名前>` は `%LOCALAPPDATA%\Hancho\wcsp\remotes.json` を参照します。 |
+| `OpenConsole.exe` | `WinConsoleServer.exe` に同梱される ConPTY サポート用のホスト。直接起動するものではありません。 |
 
-`conpty.dll` は ConPTY 用のライブラリです。実行ファイルと同じフォルダに置いてください。
+`conpty.dll` は `WinConsoleServer.exe` 用の ConPTY ライブラリです。`WinConsoleServer.exe` と同じフォルダに置いてください。
 
 ### ネットワークポート
 - **WebUI（ブラウザダッシュボード）**: 既定は TCP **9138**。公開範囲がループバックのときは `127.0.0.1`、LAN のときは `0.0.0.0` で待ち受け、いずれもトークン認証が必要です。
-- **WinConsoleServer (WCSP)**: `terminal.remote` 有効時の既定は TCP **9139**。ローカルリスナーはループバックの一時ポートを使います。
+- **WinConsoleServer (WCSP)**: `WinConsoleServer.exe --remote` 指定時の既定は TCP **9139**（`HanchoCore.exe` から独立したサーバ）。ローカルリスナーはループバックの一時ポートを使い、`%LOCALAPPDATA%\Hancho\wcsp\endpoint.json` に公開します。
 - **Chat（IPMsg）**: UDP / TCP **2426**。既定では無効です。
 
 ## Hancho スキルを使う

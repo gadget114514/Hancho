@@ -21,7 +21,7 @@ set(ZLIB_ALIASES ON CACHE BOOL "" FORCE)
 add_subdirectory(thirdparty/zlib-ng EXCLUDE_FROM_ALL)
 link_libraries(zlibstatic)
 
-add_definitions(-DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DECODE_ENABLE_SIXEL)
+add_definitions(-DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX)
 
 if(MSVC)
     # Recursive JSON + BT parsing up to depth 32 can exceed the default 1 MB stack in Debug (/Od).
@@ -52,7 +52,7 @@ set(WCSP_SOURCES
     src/wcsp/remote_session.cpp
 )
 
-set(HANCHO_SOURCES
+set(HANCHO_CORE_SOURCES
     src/main.cpp
     src/common.cpp
     src/power.cpp
@@ -78,10 +78,10 @@ set(HANCHO_SOURCES
     src/ephemeral_core.cpp
     src/remote_client.cpp
     src/remote_hosts.cpp
-    src/cli.cpp
     src/card_markdown.cpp
     src/memory_cli.cpp
-    src/mcp_server.cpp
+    src/memory_search.cpp
+    src/memory_record.cpp
     src/llm_stream.cpp
     src/llm_stream_claude.cpp
     src/llm_stream_opencode.cpp
@@ -89,8 +89,6 @@ set(HANCHO_SOURCES
     src/llm_stream_codex.cpp
     src/event_schema.cpp
     src/event_adapter.cpp
-    src/memory_search.cpp
-    src/memory_record.cpp
     src/output_digest.cpp
     src/activity_tree.cpp
     src/bt_debug_view.cpp
@@ -109,31 +107,35 @@ set(HANCHO_SOURCES
     src/engine_health.cpp
     src/bt_manager.cpp
     src/bt_manager_api.cpp
+    src/agent_template.rc
+    src/demo.cpp
+)
+
+set(HANCHO_SOURCES
+    ${HANCHO_CORE_SOURCES}
+    src/cli.cpp
+    src/mcp_server.cpp
     src/gui_dashboard.cpp
     src/screenshot.cpp
     src/gui_ipmsg.cpp
     src/gui_theme.cpp
     src/term_launch.cpp
     src/term_window.cpp
-    src/agent_template.rc
-    src/Terminal/src/ConPtySession.cpp
     src/Terminal/src/ImageManager.cpp
     src/Terminal/src/TerminalBuffer.cpp
     src/Terminal/src/TerminalEmulator.cpp
     src/Terminal/src/TerminalView.cpp
     src/Terminal/src/TerminalGridView.cpp
-    src/term_server.cpp
+    src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )
-
-list(APPEND HANCHO_SOURCES src/demo.cpp)
 
 # The program code is compiled once and linked into both the main Hancho binary
 # and the Chat binary. Only the embedded app icon differs (HanchoChat.exe uses
 # the chat icon for its file icon as well).
 add_library(HanchoObjects OBJECT ${HANCHO_SOURCES})
 
-target_compile_definitions(HanchoObjects PUBLIC ${PC_VERSION_DEFINITIONS})
+target_compile_definitions(HanchoObjects PUBLIC ${PC_VERSION_DEFINITIONS} PC_WCSP_ONLY ECODE_ENABLE_SIXEL)
 
 target_include_directories(HanchoObjects PUBLIC
     src
@@ -201,25 +203,31 @@ endfunction()
 add_hancho_executable(Hancho src/app.rc)
 add_hancho_executable(HanchoChat src/app_chat.rc)
 # The chat binary launches the core/gui from the same folder; building it also
-# ensures Hancho.exe and the ConPTY support files are present in the output.
-add_dependencies(HanchoChat Hancho)
+# ensures Hancho.exe and HanchoCore.exe are present in the output.
+add_dependencies(HanchoChat Hancho HanchoCore)
 
-add_custom_command(TARGET Hancho POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/lib/conpty.dll"
-        "$<TARGET_FILE_DIR:Hancho>/conpty.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/lib/OpenConsole.exe"
-        "$<TARGET_FILE_DIR:Hancho>/OpenConsole.exe"
-    COMMENT "Copying lib/conpty.dll and lib/OpenConsole.exe to output directory"
-)
-
-add_custom_target(HanchoCore
-    DEPENDS Hancho
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "$<TARGET_FILE:Hancho>"
-        "$<TARGET_FILE_DIR:Hancho>/HanchoCore.exe"
-    COMMENT "Copying Hancho.exe to HanchoCore.exe"
+# HanchoCore: pure headless core executable with zero PTY / Terminal / WCSP / libsixel dependencies.
+add_executable(HanchoCore src/app.rc ${HANCHO_CORE_SOURCES})
+set_target_properties(HanchoCore PROPERTIES WIN32_EXECUTABLE TRUE)
+target_compile_definitions(HanchoCore PRIVATE ${PC_VERSION_DEFINITIONS} HANCHO_CORE_ONLY)
+target_include_directories(HanchoCore PRIVATE src include)
+if(MSVC)
+    target_compile_options(HanchoCore PRIVATE /W4 /utf-8 /EHsc)
+    target_link_options(HanchoCore PRIVATE /ENTRY:mainCRTStartup
+        "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")
+endif()
+target_link_libraries(HanchoCore PRIVATE
+    user32
+    gdi32
+    shell32
+    advapi32
+    psapi
+    ole32
+    shlwapi
+    crypt32
+    ws2_32
+    iphlpapi
+    powrprof
 )
 
 # Console client (human-friendly by default, --json for machine-readable output)
@@ -342,10 +350,7 @@ add_executable(wct
     src/wct_main.cpp
     src/wct_client.cpp
     src/common.cpp
-    src/ipc_client.cpp
-    src/ephemeral_core.cpp
-    src/remote_client.cpp
-    src/remote_hosts.cpp
+    src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )
 
@@ -379,20 +384,18 @@ add_executable(HanchoTerm
     src/term_window.cpp
     src/gui_theme.cpp
     src/common.cpp
-    src/ipc_client.cpp
-    src/ephemeral_core.cpp
-    src/Terminal/src/ConPtySession.cpp
     src/Terminal/src/ImageManager.cpp
     src/Terminal/src/TerminalBuffer.cpp
     src/Terminal/src/TerminalEmulator.cpp
     src/Terminal/src/TerminalView.cpp
     src/hancho-term.rc
+    src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )
 
 set_target_properties(HanchoTerm PROPERTIES WIN32_EXECUTABLE TRUE)
 
-target_compile_definitions(HanchoTerm PRIVATE ${PC_VERSION_DEFINITIONS} PC_TERM)
+target_compile_definitions(HanchoTerm PRIVATE ${PC_VERSION_DEFINITIONS} PC_TERM PC_WCSP_ONLY ECODE_ENABLE_SIXEL)
 
 target_include_directories(HanchoTerm PRIVATE
     src
@@ -432,14 +435,49 @@ target_link_libraries(HanchoTerm PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/lib/libsixel.lib"
 )
 
-add_custom_command(TARGET HanchoTerm POST_BUILD
+# WinConsoleServer: standalone WCSP terminal server executable (independent of
+# Hancho core and without GUI/drawing/libsixel dependencies).
+add_executable(WinConsoleServer
+    src/win_console_server/main.cpp
+    src/win_console_server/wcs_server.cpp
+    src/win_console_server/pty_session_manager.cpp
+    src/wcsp/protocol.cpp
+    src/wcsp/frame_reader.cpp
+    src/wcsp/endpoint.cpp
+    src/Terminal/src/ConPtySession.cpp
+    src/Terminal/src/TerminalBuffer.cpp
+    src/Terminal/src/TerminalEmulator.cpp
+)
+
+target_compile_definitions(WinConsoleServer PRIVATE ${PC_VERSION_DEFINITIONS})
+
+target_include_directories(WinConsoleServer PRIVATE
+    src
+    include
+    src/Terminal/include
+    src/wcsp
+)
+
+if(MSVC)
+    target_compile_options(WinConsoleServer PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(WinConsoleServer PRIVATE
+    ws2_32
+    bcrypt
+    advapi32
+    shell32
+    ole32
+)
+
+add_custom_command(TARGET WinConsoleServer POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/conpty.dll"
-        "$<TARGET_FILE_DIR:HanchoTerm>/conpty.dll"
+        "$<TARGET_FILE_DIR:WinConsoleServer>/conpty.dll"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/OpenConsole.exe"
-        "$<TARGET_FILE_DIR:HanchoTerm>/OpenConsole.exe"
-    COMMENT "Copying lib/conpty.dll and lib/OpenConsole.exe to output directory"
+        "$<TARGET_FILE_DIR:WinConsoleServer>/OpenConsole.exe"
+    COMMENT "Copying lib/conpty.dll and lib/OpenConsole.exe for WinConsoleServer"
 )
 
 # End-to-end smoke test for wct: runs wct inside a local ConPTY against an
@@ -1307,6 +1345,7 @@ add_executable(bt_ipc_smoke
     src/Terminal/src/TerminalEmulator.cpp
     src/Terminal/src/TerminalView.cpp
     src/term_server.cpp
+    src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )
 
@@ -1398,6 +1437,7 @@ add_executable(routine_smoke
     src/Terminal/src/TerminalEmulator.cpp
     src/Terminal/src/TerminalView.cpp
     src/term_server.cpp
+    src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )
 
@@ -1702,6 +1742,7 @@ add_executable(webui_config_smoke
     src/Terminal/src/TerminalEmulator.cpp
     src/Terminal/src/TerminalView.cpp
     src/term_server.cpp
+    src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )
 
@@ -1739,13 +1780,12 @@ target_link_libraries(webui_config_smoke PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/lib/libsixel.lib"
 )
 
-# Functional test for the WCSP terminal server: attaches to a running ConPTY job
-# through the core's IPC endpoint and verifies replay, input and detach.
+# Functional test for WinConsoleServer (WCSP): attaches to or creates a session
+# through endpoint.json and verifies replay, input, detach, and FeatureSizeSync.
 add_executable(term_server_smoke
     tests/term_server_smoke.cpp
     src/common.cpp
-    src/ipc_client.cpp
-    src/ephemeral_core.cpp
+    src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )
 
@@ -1767,6 +1807,38 @@ target_link_libraries(term_server_smoke PRIVATE
     shell32
     user32
 )
+
+# Standalone test suite for WinConsoleServer.exe (session create/list/kill,
+# attach/detach/reattach replay, tree-kill, single-instance, stale endpoint,
+# remote listen + token auth, FeatureSizeSync).
+add_executable(win_console_server_test
+    tests/win_console_server_test.cpp
+    src/wcsp/protocol.cpp
+    src/wcsp/frame_reader.cpp
+    src/wcsp/remote_session.cpp
+    src/wcsp/endpoint.cpp
+)
+
+target_compile_definitions(win_console_server_test PRIVATE ${PC_VERSION_DEFINITIONS})
+
+target_include_directories(win_console_server_test PRIVATE
+    src
+    include
+    src/wcsp
+)
+
+if(MSVC)
+    target_compile_options(win_console_server_test PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(win_console_server_test PRIVATE
+    ws2_32
+    advapi32
+    shell32
+    ole32
+)
+
+add_dependencies(win_console_server_test WinConsoleServer)
 
 add_executable(hancho_test
     tests/framework/runner_main.cpp

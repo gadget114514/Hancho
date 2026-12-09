@@ -22,7 +22,6 @@
 #include "translation_store.h"
 #include "permit_draft.h"
 #include "webui_server.h"
-#include "term_server.h"
 #include "nlohmann/json.hpp"
 #include <atomic>
 #include <ctime>
@@ -515,7 +514,6 @@ void IpcServer::InstallRoutineValidator() {
 IpcServer::IpcServer(ProcessManager& pm, TaskQueueManager& tqm, HWND notifyHwnd)
     : pm_(pm), tqm_(tqm), btm_(nullptr), notifyHwnd_(notifyHwnd),
       webuiRestart_([this]() { RestartWebUi(); }),
-      termRestart_([this]() { RestartTermServer(); }),
       ipmsgRestart_([this]() { RestartIpmsg(); }) {
     routineManager_ = std::make_unique<RoutineManager>();
     InstallRoutineValidator();
@@ -535,7 +533,6 @@ IpcServer::IpcServer(ProcessManager& pm, TaskQueueManager& tqm, HWND notifyHwnd)
 IpcServer::IpcServer(ProcessManager& pm, TaskQueueManager& tqm, BtManager* btm, HWND notifyHwnd)
     : pm_(pm), tqm_(tqm), btm_(btm), notifyHwnd_(notifyHwnd),
       webuiRestart_([this]() { RestartWebUi(); }),
-      termRestart_([this]() { RestartTermServer(); }),
       ipmsgRestart_([this]() { RestartIpmsg(); }) {
     routineManager_ = std::make_unique<RoutineManager>();
     InstallRoutineValidator();
@@ -565,7 +562,6 @@ bool IpcServer::Start() {
     acceptThread_ = std::thread(&IpcServer::AcceptLoop, this);
     StartRemoteListener();
     StartWebUiServer();
-    StartTermServer();
     StartIpmsg();
     return true;
 }
@@ -576,10 +572,8 @@ void IpcServer::Stop() {
     // Stop the restart workers first: they must not touch the servers while
     // they are being closed.
     webuiRestart_.Stop();
-    termRestart_.Stop();
     ipmsgRestart_.Stop();
     StopWebUiServer(true);
-    StopTermServer();
     StopIpmsg();
     if (ipmsgHandler_) ipmsgHandler_->Stop();
     // Wait for the handlers that were detached by a config change.
@@ -1857,7 +1851,7 @@ static std::string HandleRoutineAsk(RoutineManager& routines, BtManager* btm,
 namespace {
 
 bool IsHighFreqPollingAction(const std::string& action) {
-    return action == "ping" || action == "term_sessions" ||
+    return action == "ping" ||
            action == "list" || action == "get_agent_state" || action == "get_worker_state" ||
            action == "get_process_output" || action == "get_agent_stream" || action == "get_worker_stream" ||
            action == "taskqueue_counts" || action == "taskqueue_changes" ||
@@ -1949,72 +1943,6 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         return "{\"ok\":true,\"status\":\"running\",\"pid\":" +
                std::to_string(GetCurrentProcessId()) + ",\"headless\":" +
                std::string(headless_ ? "true" : "false") + "}";
-    }
-    else if (action == "term_endpoint") {
-        if (!termServer_ || !termServer_->IsRunning() || termServer_->Port() == 0) {
-            return "{\"ok\":false,\"error\":\"terminal server is not running\"}";
-        }
-        nlohmann::json out;
-        out["ok"] = true;
-        out["host"] = "127.0.0.1";
-        out["port"] = termServer_->Port();
-        out["token"] = termServer_->Token();
-        return out.dump();
-    }
-    else if (action == "term_remote_endpoint") {
-        // Used by wct on another PC: the caller already knows the reachable IPC host,
-        // so only the WCSP port and token are returned. The terminal server must have
-        // been started with terminal.remote enabled.
-        if (!termServer_ || !termServer_->IsRunning() || termServer_->Port() == 0) {
-            return "{\"ok\":false,\"error\":\"terminal server is not running\"}";
-        }
-        if (!termServer_->RemoteEnabled()) {
-            return "{\"ok\":false,\"error\":\"remote terminal connections are disabled (set terminal.remote to true)\"}";
-        }
-        nlohmann::json out;
-        out["ok"] = true;
-        out["port"] = termServer_->Port();
-        out["token"] = termServer_->Token();
-        return out.dump();
-    }
-    else if (action == "term_sessions") {
-        if (!termServer_ || !termServer_->IsRunning()) {
-            return "{\"ok\":true,\"sessions\":[]}";
-        }
-        auto sessions = termServer_->ListSessions();
-        nlohmann::json arr = nlohmann::json::array();
-        for (const auto& s : sessions) {
-            nlohmann::json item;
-            item["id"] = s.id;
-            item["job_id"] = s.jobId;
-            item["remote"] = s.remoteAddr;
-            item["target"] = s.target;
-            item["connected_sec"] = s.connectedSec;
-            arr.push_back(std::move(item));
-        }
-        nlohmann::json out;
-        out["ok"] = true;
-        out["sessions"] = arr;
-        return out.dump();
-    }
-    else if (action == "term_kill_session") {
-        if (!termServer_) {
-            return "{\"ok\":false,\"error\":\"terminal server is not running\"}";
-        }
-        uint32_t sid = static_cast<uint32_t>(JsonGetInt(reqJson, "id", 0));
-        bool killed = termServer_->KillSession(sid);
-        nlohmann::json out;
-        out["ok"] = killed;
-        if (!killed) out["error"] = "session not found";
-        return out.dump();
-    }
-    else if (action == "term_set_token") {
-        if (!termServer_) {
-            return "{\"ok\":false,\"error\":\"terminal server is not running\"}";
-        }
-        std::string token = JsonGetString(reqJson, "token", "");
-        termServer_->SetToken(token);
-        return "{\"ok\":true}";
     }
     else if (action == "triage_list") {
         if (!triageManager_) return "{\"ok\":false,\"error\":\"triage manager is unavailable\"}";
@@ -2409,7 +2337,15 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         req.workingDir = JsonGetString(reqJson, "cwd", "");
         req.logFile = JsonGetString(reqJson, "log_file", "");
         req.doneFile = JsonGetString(reqJson, "done_file", "");
-        req.mode = StringToExecMode(JsonGetString(reqJson, "mode", "pipe"));
+        if (JsonGetBool(reqJson, "pty", false)) {
+            return std::string("{\"ok\":false,\"error\":\"") + kPtyRemovedError + "\"}";
+        }
+        {
+            std::string modeErr;
+            if (!TryParseExecMode(JsonGetString(reqJson, "mode", "pipe"), req.mode, modeErr)) {
+                return "{\"ok\":false,\"error\":\"" + JsonEscape(modeErr) + "\"}";
+            }
+        }
         req.openStdin = JsonGetBool(reqJson, "open_stdin", true);
         req.timeoutSec = static_cast<int>(JsonGetInt(reqJson, "timeout_sec", 0));
         req.idleTimeoutSec = static_cast<int>(JsonGetInt(reqJson, "idle_timeout_sec", 0));
@@ -4940,11 +4876,9 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             };
             const bool webuiChanged = blockChanged("webui");
             const bool chatChanged = blockChanged("chat");
-            const bool terminalChanged = blockChanged("terminal");
             WriteFileAtomicWide(configPath, cfg.dump(2));
             if (webuiChanged) ScheduleWebUiRestart();
             if (chatChanged) ScheduleIpmsgRestart();
-            if (terminalChanged) ScheduleTermServerRestart();
             const UiTerms curTerms = ParseUiTermsFromConfigJson(cfg);
             const UiTerms curLlmTerms = ParseLlmUiTermsFromConfigJson(cfg);
             const UiTerms effTerms = EffectiveUiTerms(curTerms, curLlmTerms);

@@ -77,19 +77,11 @@ ProcessManager::ManagedProcess::~ManagedProcess() {
         ::close(stdoutFd);
         stdoutFd = -1;
     }
-    if (ptyFd >= 0) {
-        ::close(ptyFd);
-        ptyFd = -1;
-    }
     eventPipeStop = true;
     if (eventServer) eventServer->Stop();
     if (eventPipeThread.joinable()) eventPipeThread.join();
     eventTracker.store(nullptr);
     if (readerThread.joinable()) readerThread.join();
-    if (pty) {
-        pty->Close();
-        pty.reset();
-    }
     if (tree) {
         tree->Release();
         tree.reset();
@@ -250,21 +242,7 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
     proc->lastOutputTickMs = now;
     proc->lastCpuActivityTickMs = now;
 
-    if (proc->mode == ExecMode::ConPTY) {
-        platform::PtySpawnOptions opts;
-        opts.command = req.commandLine;
-        opts.workingDir = cwdUtf8;
-        opts.env = BuildEnvList(childEnv, cwdUtf8);
-        std::string spawnErr;
-        proc->pty = platform::SpawnPty(opts, spawnErr);
-        if (!proc->pty) {
-            outError = spawnErr.empty() ? "forkpty failed" : spawnErr;
-            return -1;
-        }
-        proc->rootPid = static_cast<DWORD>(proc->pty->Pid());
-        proc->ptyFd = -1;
-        proc->ptyMode = true;
-    } else {
+    {
         int inPipe[2] = {-1, -1};
         int outPipe[2] = {-1, -1};
         if (::pipe(inPipe) != 0 || ::pipe(outPipe) != 0) {
@@ -301,14 +279,11 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
         proc->stdinFd = inPipe[1];
         proc->stdoutFd = outPipe[0];
         proc->rootPid = static_cast<DWORD>(pid);
-        proc->ptyMode = false;
     }
 
     if (req.openStdin == false && proc->stdinFd >= 0) {
         ::close(proc->stdinFd);
         proc->stdinFd = -1;
-    } else if (req.openStdin == false && proc->pty) {
-        // The PTY stays open for output; input is simply not written.
     }
 
     proc->tree = platform::CreateProcessTree();
@@ -381,9 +356,7 @@ void ProcessManager::ReaderThreadFunc(std::shared_ptr<ManagedProcess> proc) {
     char buffer[4096];
     while (true) {
         int n = 0;
-        if (proc->pty) {
-            n = proc->pty->Read(buffer, sizeof(buffer));
-        } else if (proc->stdoutFd >= 0) {
+        if (proc->stdoutFd >= 0) {
             n = static_cast<int>(::read(proc->stdoutFd, buffer, sizeof(buffer)));
             if (n < 0 && errno == EINTR) continue;
         } else {
@@ -567,9 +540,7 @@ bool ProcessManager::SendInput(int id, const std::string& text, bool appendNewli
     if (appendNewline && (payload.empty() || payload.back() != '\n')) payload.push_back('\n');
 
     bool ok = false;
-    if (proc->pty) {
-        ok = proc->pty->Write(payload.data(), payload.size());
-    } else if (proc->stdinFd >= 0) {
+    if (proc->stdinFd >= 0) {
         size_t left = payload.size();
         const char* p = payload.data();
         ok = true;
@@ -725,11 +696,6 @@ int ProcessManager::ResetProcessIds(std::string& outError) {
 bool ProcessManager::FocusProcessWindow(int id) {
     (void)id;
     return false;
-}
-
-TerminalView* ProcessManager::GetTerminalView(int id) {
-    (void)id;
-    return nullptr;
 }
 
 ProcessSnapshot ProcessManager::BuildSnapshot(ManagedProcess& p, uint64_t now) {
@@ -1268,25 +1234,6 @@ AgentExtractedResult ExtractAgentResult(ProcessManager& pm, int id, bool finishe
         out.result.resize(cut);
     }
     return out;
-}
-
-int ProcessManager::AddTerminalSubscriber(int, std::function<void(const char*, size_t)>,
-                                          std::string& replay, std::string& err) {
-    replay.clear();
-    err = "Terminal attachment is only supported on Windows.";
-    return -1;
-}
-
-void ProcessManager::RemoveTerminalSubscriber(int, int) {}
-
-bool ProcessManager::WriteTerminalRaw(int, const void*, size_t, bool, std::string& err) {
-    err = "Terminal attachment is only supported on Windows.";
-    return false;
-}
-
-bool ProcessManager::ResizeTerminal(int, int, int, std::string& err) {
-    err = "Terminal attachment is only supported on Windows.";
-    return false;
 }
 
 } // namespace pc

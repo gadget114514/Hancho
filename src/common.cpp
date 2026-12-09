@@ -68,19 +68,39 @@ std::string ResolveAbsolutePathUtf8(const std::string& path) {
 std::string ExecModeToString(ExecMode mode) {
     switch (mode) {
         case ExecMode::Pipe:    return "pipe";
-        case ExecMode::ConPTY:  return "pty";
         case ExecMode::Console: return "console";
     }
     return "pipe";
 }
 
-ExecMode StringToExecMode(const std::string& s) {
+bool IsPtyModeString(const std::string& s) {
     std::string lower = s;
     std::transform(lower.begin(), lower.end(), lower.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (lower == "pty" || lower == "conpty" || lower == "interactive") return ExecMode::ConPTY;
-    if (lower == "console" || lower == "window") return ExecMode::Console;
-    return ExecMode::Pipe;
+    return lower == "pty" || lower == "conpty" || lower == "interactive";
+}
+
+bool TryParseExecMode(const std::string& s, ExecMode& outMode, std::string& outError) {
+    if (IsPtyModeString(s)) {
+        outError = kPtyRemovedError;
+        return false;
+    }
+    std::string lower = s;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower == "console" || lower == "window") {
+        outMode = ExecMode::Console;
+    } else {
+        outMode = ExecMode::Pipe;
+    }
+    return true;
+}
+
+ExecMode StringToExecMode(const std::string& s) {
+    ExecMode mode = ExecMode::Pipe;
+    std::string err;
+    TryParseExecMode(s, mode, err);
+    return mode;
 }
 
 std::string ProcStateToString(ProcState state) {

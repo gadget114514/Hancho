@@ -50,5 +50,5 @@ Hancho は `claude` / `opencode` / `codex` / `agy` を自動検出し、JSON ス
 - 組み込み engine の起動コマンドは `<data-dir>/engines.json` で上書き・追加できる（例: `claude -p {prompt} --output-format stream-json --verbose --model {model} {permissionArgs}`）。
 - 権限フラグ（`--dangerously-skip-permissions` など）は **`engines.json` の `permissionArgs`** に置く。ノードの `prompt` に入れない。
 - `outputSchema` を付けると、worker が `PC_BT_RESULT_FILE` に書いた JSON を検証し、不正ならノードを失敗させる。`${<worker>.output.<path>}` で取り出せる。
-- `start` で直接 worker CLI を動かす場合は `--close-stdin` を忘れない（`opencode run` などは EOF を待って止まる）。TUI は `--pty`。
+- `start` で直接 worker CLI を動かす場合は `--close-stdin` を忘れない（`opencode run` などは EOF を待って止まる）。対話 TUI は `WinConsoleServer.exe` ＋ `HanchoTerm.exe` / `wct.exe` を使う（`--pty` は廃止）。
 - ストリームは `hancho-cli agent stream <id> --tail 50 --summary`、プローブは `agent probe`、ヘルスは `agent health`、状態は `worker status <id>`。

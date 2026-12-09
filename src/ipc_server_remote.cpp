@@ -6,7 +6,6 @@
 #include "ipmsg.h"
 #include "ipmsg_handler.h"
 #include "remote_hosts.h"
-#include "term_server.h"
 #include "webui_server.h"
 #include "nlohmann/json.hpp"
 
@@ -95,7 +94,6 @@ static std::unordered_map<int, uint64_t> g_remoteStartFiletimes;
 
 std::string ModeText(ExecMode mode) {
     switch (mode) {
-    case ExecMode::ConPTY: return "conpty";
     case ExecMode::Console: return "console";
     case ExecMode::Pipe:
     default: return "pipe";
@@ -566,10 +564,6 @@ void IpcServer::StartRemoteListener() {
         if (action == "subscribe") {
             return HandleRemoteSubscribe(pm_, requestJson);
         }
-        if (action == "term_endpoint") {
-            return std::string("{\"ok\":false,\"error\":\"term_endpoint is only available ")
-                   + "on the local host\"}";
-        }
         if (action.rfind("power_", 0) == 0) {
             return std::string("{\"ok\":false,\"error\":\"power actions are only available ")
                    + "on the local host\"}";
@@ -608,11 +602,6 @@ void IpcServer::StopRemoteListener() {
 
 void IpcServer::StartWebUiServer(const std::string& token) {
     auto webui = std::make_unique<WebUiServer>([this](const std::string& reqJson) {
-        const std::string action = JsonGetString(reqJson, "action", "");
-        if (action == "term_endpoint" || action == "term_remote_endpoint") {
-            return std::string("{\"ok\":false,\"error\":\"terminal endpoints are only available ")
-                   + "on the local host or an authenticated remote IPC connection\"}";
-        }
         return HandleRequestJson(reqJson);
     });
     std::string err;
@@ -673,35 +662,6 @@ void IpcServer::ScheduleWebUiRestart() {
     // Never join or stop anything here: this runs in the IPC handler thread
     // and the caller (dashboard or CLI) waits for the reply.
     webuiRestart_.Schedule();
-}
-
-void IpcServer::StartTermServer() {
-    auto server = std::make_unique<TermServer>(pm_);
-    std::string err;
-    if (!server->Start(err)) {
-        WriteAuditLog("TERM_SERVER_START_FAILED",
-                      err.empty() ? "cannot start WCSP terminal server" : err);
-        return;
-    }
-    termServer_ = std::move(server);
-}
-
-void IpcServer::StopTermServer() {
-    if (termServer_) {
-        termServer_->Stop();
-        termServer_.reset();
-    }
-}
-
-void IpcServer::RestartTermServer() {
-    if (stop_.load()) return;
-    StopTermServer();
-    if (stop_.load()) return;
-    StartTermServer();
-}
-
-void IpcServer::ScheduleTermServerRestart() {
-    termRestart_.Schedule();
 }
 
 void IpcServer::StartIpmsg() {

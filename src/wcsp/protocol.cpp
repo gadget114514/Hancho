@@ -479,4 +479,146 @@ bool DecodeSessionList(const uint8_t* data, size_t len,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// WCSP 1.3 session control messages
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool ReadLenString16(const uint8_t* data, size_t len, size_t& off,
+                     std::string& out, const char* errMsg, std::string* error) {
+    uint16_t strLen = 0;
+    if (!ReadU16(data, len, off, strLen)) return Fail(error, errMsg);
+    if (off + strLen > len) return Fail(error, errMsg);
+    out.assign(reinterpret_cast<const char*>(data + off), strLen);
+    off += strLen;
+    return true;
+}
+
+void AppendLenString16(std::vector<uint8_t>& out, const std::string& s, size_t maxLen) {
+    const uint16_t n = static_cast<uint16_t>((std::min)(s.size(), maxLen));
+    AppendU16(out, n);
+    AppendBytes(out, s.data(), n);
+}
+
+} // namespace
+
+std::vector<uint8_t> EncodeKillSession(const KillSessionRequest& req) {
+    std::vector<uint8_t> out;
+    AppendU32(out, req.session_id);
+    return out;
+}
+
+bool DecodeKillSession(const uint8_t* data, size_t len,
+                       KillSessionRequest& out, std::string* error) {
+    size_t off = 0;
+    if (!ReadU32(data, len, off, out.session_id)) {
+        return Fail(error, "truncated kill session id");
+    }
+    return true;
+}
+
+std::vector<uint8_t> EncodeKillSessionAck(const KillSessionResult& res) {
+    std::vector<uint8_t> out;
+    AppendU32(out, res.session_id);
+    AppendU8(out, res.ok ? 1 : 0);
+    AppendLenString16(out, res.message, 1024);
+    return out;
+}
+
+bool DecodeKillSessionAck(const uint8_t* data, size_t len,
+                          KillSessionResult& out, std::string* error) {
+    size_t off = 0;
+    uint8_t okByte = 0;
+    if (!ReadU32(data, len, off, out.session_id) ||
+        !ReadU8(data, len, off, okByte)) {
+        return Fail(error, "truncated kill session ack");
+    }
+    out.ok = okByte != 0;
+    if (!ReadLenString16(data, len, off, out.message, "truncated kill session message", error)) {
+        return false;
+    }
+    return true;
+}
+
+std::vector<uint8_t> EncodeCreateSession(const CreateSessionRequest& req) {
+    std::vector<uint8_t> out;
+    AppendU16(out, req.cols);
+    AppendU16(out, req.rows);
+    AppendLenString16(out, req.shell, 4096);
+    AppendLenString16(out, req.name, 256);
+    AppendLenString16(out, req.cwd, 4096);
+    const uint16_t envCount = static_cast<uint16_t>(
+        (std::min)(req.env.size(), static_cast<size_t>(256)));
+    AppendU16(out, envCount);
+    for (uint16_t i = 0; i < envCount; ++i) {
+        AppendLenString16(out, req.env[i], 4096);
+    }
+    return out;
+}
+
+bool DecodeCreateSession(const uint8_t* data, size_t len,
+                         CreateSessionRequest& out, std::string* error) {
+    size_t off = 0;
+    if (!ReadU16(data, len, off, out.cols) ||
+        !ReadU16(data, len, off, out.rows)) {
+        return Fail(error, "truncated create session size");
+    }
+    if (!ReadLenString16(data, len, off, out.shell, "truncated create session shell", error) ||
+        !ReadLenString16(data, len, off, out.name, "truncated create session name", error) ||
+        !ReadLenString16(data, len, off, out.cwd, "truncated create session cwd", error)) {
+        return false;
+    }
+    out.env.clear();
+    if (off < len) {
+        uint16_t envCount = 0;
+        if (!ReadU16(data, len, off, envCount)) {
+            return Fail(error, "truncated create session env count");
+        }
+        if (envCount > 1024) {
+            return Fail(error, "too many env entries");
+        }
+        out.env.reserve(envCount);
+        for (uint16_t i = 0; i < envCount; ++i) {
+            std::string entry;
+            if (!ReadLenString16(data, len, off, entry, "truncated create session env", error)) {
+                return false;
+            }
+            out.env.push_back(std::move(entry));
+        }
+    }
+    return true;
+}
+
+std::vector<uint8_t> EncodeCreateSessionAck(const CreateSessionResult& res) {
+    std::vector<uint8_t> out;
+    AppendU8(out, res.ok ? 1 : 0);
+    AppendU32(out, res.session_id);
+    AppendU16(out, res.cols);
+    AppendU16(out, res.rows);
+    AppendLenString16(out, res.name, 256);
+    AppendLenString16(out, res.command, 4096);
+    AppendLenString16(out, res.error, 1024);
+    return out;
+}
+
+bool DecodeCreateSessionAck(const uint8_t* data, size_t len,
+                            CreateSessionResult& out, std::string* error) {
+    size_t off = 0;
+    uint8_t okByte = 0;
+    if (!ReadU8(data, len, off, okByte) ||
+        !ReadU32(data, len, off, out.session_id) ||
+        !ReadU16(data, len, off, out.cols) ||
+        !ReadU16(data, len, off, out.rows)) {
+        return Fail(error, "truncated create session ack");
+    }
+    out.ok = okByte != 0;
+    if (!ReadLenString16(data, len, off, out.name, "truncated create session ack name", error) ||
+        !ReadLenString16(data, len, off, out.command, "truncated create session ack command", error) ||
+        !ReadLenString16(data, len, off, out.error, "truncated create session ack error", error)) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace wcs

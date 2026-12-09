@@ -566,8 +566,7 @@ int RunMcpServer() {
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"cmd\":{\"type\":\"string\",\"description\":\"Command line to execute (e.g. 'claude -p ...' or 'opencode')\"},"
                 << "\"name\":{\"type\":\"string\",\"description\":\"Friendly display label for the dashboard\"},"
-                << "\"mode\":{\"type\":\"string\",\"enum\":[\"pipe\",\"pty\",\"console\"],\"description\":\"Execution mode: 'pipe' (default; non-interactive stdout/stdin, no ConPTY), 'pty' (Win32 ConPTY interactive terminal), or 'console' (separate visible console window)\"},"
-                << "\"pty\":{\"type\":\"boolean\",\"description\":\"Set true to enable ConPTY (same as mode='pty'). Default false.\"},"
+                << "\"mode\":{\"type\":\"string\",\"enum\":[\"pipe\",\"console\"],\"description\":\"Execution mode: 'pipe' (default; non-interactive stdout/stdin) or 'console' (separate visible console window)\"},"
                 << "\"open_stdin\":{\"type\":\"boolean\",\"description\":\"Pipe mode only: keep stdin writable for send_process_input. Default true; set false to close stdin after launch so non-interactive programs see EOF.\"},"
                 << "\"cwd\":{\"type\":\"string\",\"description\":\"Working directory path (default: current directory)\"},"
                 << "\"log_file\":{\"type\":\"string\",\"description\":\"Optional custom path for the real-time output log file (defaults to logs/proc_<id>_<name>_<timestamp>.log)\"},"
@@ -697,7 +696,7 @@ int RunMcpServer() {
                 << "},"
                 << "{"
                 << "\"name\":\"get_process_output\","
-                << "\"description\":\"Read stdout/stderr or ConPTY terminal output of a managed process. Set digest=true to return a compact rule-based digest (default 8 KB budget) with line numbers, error contexts, test summaries, collapsed warnings, and tail; use lines (e.g. '120-160') to fetch exact 1-based line ranges named in a digest.\","
+                << "\"description\":\"Read stdout/stderr output of a managed process. Set digest=true to return a compact rule-based digest (default 8 KB budget) with line numbers, error contexts, test summaries, collapsed warnings, and tail; use lines (e.g. '120-160') to fetch exact 1-based line ranges named in a digest.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"id\":{\"type\":\"integer\",\"description\":\"Managed process ID\"},"
                 << "\"tail\":{\"type\":\"integer\",\"description\":\"Number of trailing lines to fetch (0 = all; default 100, or 0 when digest=true)\"},"
@@ -709,7 +708,7 @@ int RunMcpServer() {
                 << "},"
                 << "{"
                 << "\"name\":\"send_process_input\","
-                << "\"description\":\"Send text input to a running process's stdin or ConPTY session. Optionally pass waitFor (regex) to wait for a matching output line in the same call.\","
+                << "\"description\":\"Send text input to a running process's stdin. Optionally pass waitFor (regex) to wait for a matching output line in the same call.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"id\":{\"type\":\"integer\",\"description\":\"Managed process ID\"},"
                 << "\"input\":{\"type\":\"string\",\"description\":\"Text to send\"},"
@@ -2168,8 +2167,11 @@ int RunMcpServer() {
                 std::string cmd = JsonGetString(argsJson, "cmd", "");
                 std::string name = JsonGetString(argsJson, "name", "");
                 std::string mode = JsonGetString(argsJson, "mode", "pipe");
-                if (JsonGetBool(argsJson, "pty", false)) {
-                    mode = "pty";
+                if (JsonGetBool(argsJson, "pty", false) || IsPtyModeString(mode)) {
+                    const std::string errJson =
+                        std::string("{\"ok\":false,\"error\":\"") + kPtyRemovedError + "\"}";
+                    EmitLine(BuildMcpToolResult(rpcId, errJson, true));
+                    continue;
                 }
                 bool openStdin = JsonGetBool(argsJson, "open_stdin", true);
                 std::string cwd = ResolveAbsolutePathUtf8(JsonGetString(argsJson, "cwd", ""));

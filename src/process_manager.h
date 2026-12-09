@@ -3,18 +3,11 @@
 #include "common.h"
 #include "llm_stream.h"
 #include "platform/platform.h"
-#ifdef _WIN32
-#include "TerminalView.h"
-#endif
 #include <mutex>
 #include <thread>
 #include <memory>
 #include <atomic>
 #include <functional>
-
-#ifndef _WIN32
-class TerminalView;
-#endif
 
 namespace pc {
 
@@ -159,12 +152,6 @@ struct WaitForOutputResult {
 
 class ProcessManager {
 public:
-    using CreateTerminalCallback = std::function<TerminalView*(
-        const std::wstring& resolvedCmd,
-        const std::wstring& cwd,
-        std::function<void(const char*, size_t)> onOutput,
-        std::wstring& outError)>;
-    using DestroyTerminalCallback = std::function<void(TerminalView*)>;
     // Invoked on the monitor thread when a managed process reaches a terminal
     // state. endKind is one of: completed, failed, timed_out, idle_timed_out, killed.
     using ProcessFinishedCallback = std::function<void(int processId, int exitCode, const std::string& endKind)>;
@@ -185,11 +172,6 @@ public:
         metricsIntervalMs_.store(ms);
     }
     int GetMetricsIntervalMs() const { return metricsIntervalMs_.load(); }
-
-    void SetTerminalCallbacks(CreateTerminalCallback createCb, DestroyTerminalCallback destroyCb) {
-        createTerminalCb_ = std::move(createCb);
-        destroyTerminalCb_ = std::move(destroyCb);
-    }
 
     // Start a new managed process. Returns assigned process ID (>0) or -1 on error.
     int StartProcess(const StartProcessRequest& req, std::string& outError);
@@ -217,27 +199,6 @@ public:
 
     // Bring separate console window to foreground
     bool FocusProcessWindow(int id);
-
-    // Get TerminalView* for a process ID (returns nullptr if not a ConPTY process)
-    TerminalView* GetTerminalView(int id);
-
-    // Terminal attachment (WCSP). Subscribers receive raw ConPTY bytes; only the
-    // headless ConPTY path is supported for the server-side sessions.
-    // AddTerminalSubscriber returns a subscription id (>0) or -1; `replay` receives
-    // the tail of the raw output captured up to the moment the subscriber was added.
-    int AddTerminalSubscriber(int id, std::function<void(const char*, size_t)> sink,
-                              std::string& replay, std::string& err);
-    void RemoveTerminalSubscriber(int id, int subId);
-    // Raw ConPTY history kept per job and the maximum replay sent to a new
-    // WCSP subscriber. Byte-based so deep scrollback costs a bounded amount of
-    // memory (config.json "terminal.history_bytes").
-    void SetTerminalHistoryBytes(size_t bytes) {
-        terminalHistoryBytes_ = bytes;
-        terminalReplayBytes_ = bytes;
-    }
-    size_t terminalHistoryBytes() const { return terminalHistoryBytes_; }
-    bool WriteTerminalRaw(int id, const void* data, size_t len, bool front, std::string& err);
-    bool ResizeTerminal(int id, int cols, int rows, std::string& err);
 
     // Get snapshot of a single process
     bool GetSnapshot(int id, ProcessSnapshot& outSnap);
@@ -292,21 +253,9 @@ private:
         std::atomic<bool> eventPipeStop{false};
         bool eventPipeConnected = false;
         std::atomic<LlmStreamTracker*> eventTracker{nullptr};
-
-        // Pseudo-PTY Terminal (src/Terminal + include)
-        TerminalView* terminalView = nullptr;
-        DestroyTerminalCallback destroyTerminalCb;
-
-        // Headless ConPTY fallback when GUI callbacks are not registered
-        std::unique_ptr<ConPtySession> headlessPty;
-        std::unique_ptr<TerminalBuffer> headlessBuffer;
-        std::unique_ptr<TerminalEmulator> headlessEmulator;
 #else
         int stdinFd = -1;
         int stdoutFd = -1;
-        int ptyFd = -1;
-        bool ptyMode = false;
-        std::unique_ptr<platform::IPty> pty;
         std::unique_ptr<platform::IProcessTree> tree;
         std::string eventEndpoint;
         std::shared_ptr<platform::IIpcServer> eventServer;
@@ -406,11 +355,7 @@ private:
     std::atomic<bool> stopMonitor_{false};
     std::thread monitorThread_;
     std::atomic<int> metricsIntervalMs_{5000};
-    CreateTerminalCallback createTerminalCb_;
-    DestroyTerminalCallback destroyTerminalCb_;
     ProcessFinishedCallback finishedCb_;
-    size_t terminalHistoryBytes_ = 2 * 1024 * 1024;
-    size_t terminalReplayBytes_ = 512 * 1024;
     std::mutex cbMutex_;
 };
 

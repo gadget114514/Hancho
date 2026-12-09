@@ -5,7 +5,6 @@
 #include "gui_theme.h"
 #include "gui_ipmsg.h"
 #include "term_client.h"
-#include "term_server.h"
 #include "common.h"
 #include "llm_stream.h"
 #include "llm_config.h"
@@ -20,6 +19,8 @@
 #include "translation_store.h"
 #include "TerminalView.h"
 #include "TerminalGridView.h"
+#include "wcsp/endpoint.h"
+#include "wcsp/remote_session.h"
 #include "SettingsManager.h"
 #include "remote_hosts.h"
 #include "ipc_client.h"
@@ -42,6 +43,7 @@
 #include <sstream>
 #include <thread>
 #include <atomic>
+#include <random>
 #include <mutex>
 #include <condition_variable>
 #include <memory>
@@ -1344,8 +1346,9 @@ static DashboardState* GetState(HWND hwnd) {
 // standalone dashboard has no embedded terminals; its client window lives in
 // a separate process (src/term_client.cpp).
 static TerminalView* GetTerminalViewForProcess(DashboardState* st, int id) {
-    if (!st || id <= 0 || !st->pm) return nullptr;
-    return st->pm->GetTerminalView(id);
+    (void)st;
+    (void)id;
+    return nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -16138,53 +16141,12 @@ static void ApplyLanguageToUi(DashboardState* st) {
     InvalidateRect(st->hwndMain, nullptr, FALSE);
 }
 
-static void LaunchShellByType(DashboardState* st, ShellType type) {
-    if (!st) return;
-    StartProcessRequest req;
-    req.mode = ExecMode::ConPTY;
-    if (type == ShellType::Cmd) {
-        req.name = "cmd";
-        req.commandLine = st->cmdCommand.empty() ? "cmd.exe" : st->cmdCommand;
-    } else if (type == ShellType::Bash) {
-        req.name = "bash";
-        req.commandLine = st->bashCommand.empty() ? GetDefaultBashCommand() : st->bashCommand;
-    } else {
-        req.name = "powershell";
-        req.commandLine = st->powershellCommand.empty() ? "powershell.exe" : st->powershellCommand;
-    }
+static void LaunchTerminalClientWindowOrPrompt(HWND owner);
 
-    std::string err;
-    int id = -1;
-    if (st->pm) {
-        id = st->pm->StartProcess(req, err);
-    } else {
-        nlohmann::json startReq = {
-            {"action", "start"},
-            {"cmd", req.commandLine},
-            {"name", req.name},
-            {"mode", ExecModeToString(req.mode)},
-            {"wait", false}
-        };
-        nlohmann::json startResp;
-        if (GuiIpcCall(st, startReq, startResp, &err) && startResp.value("ok", false)) {
-            id = startResp.value("id", -1);
-        }
-    }
-    if (id < 0) {
-        std::wstring werr = Utf8ToWide(err);
-        gui_platform::GetGuiPlatform()->ShowMessageBox(st->hwndMain, L"Failed to Start Terminal", werr, gui_platform::MessageBoxType::Error);
-    } else {
-        st->selectedProcId = id;
-        RefreshDashboardData(st);
-        if (!st->pm) {
-            // Terminals are shown by the standalone client window.
-            LaunchTerminalClientWindow();
-        }
-        TerminalView* tv = GetTerminalViewForProcess(st, id);
-        if (tv && tv->Hwnd()) {
-            SetFocus(tv->Hwnd());
-        }
-    }
+static void LaunchShellByType(DashboardState* st, ShellType type) {
+    (void)type;
+    if (!st) return;
+    LaunchTerminalClientWindowOrPrompt(st->hwndMain);
 }
 
 struct ShellConfigDlgState {
@@ -18142,29 +18104,154 @@ static void CommitSupervisorSettings(SettingsDlgState* ds, bool persist = true) 
 struct TermSessionRow {
     uint32_t id = 0;
     uint32_t jobId = 0;
+    uint16_t state = 0;
+    uint16_t connectedCount = 0;
     std::string remote;
     std::string target;
     int64_t connectedSec = 0;
 };
 
+static bool ResolveLocalWcsEndpoint(wcs::EndpointInfo& info, std::wstring* error = nullptr) {
+    const std::wstring endpointPath = wcs::GetDefaultEndpointPath();
+    std::string detail;
+    const wcs::EndpointStatus status = wcs::CheckEndpointStatus(endpointPath, info, &detail);
+    if (status == wcs::EndpointStatus::Live && info.port > 0) return true;
+    if (status == wcs::EndpointStatus::StalePidDead ||
+        status == wcs::EndpointStatus::StaleUnreachable) {
+        wcs::CleanupStaleEndpointFile(endpointPath, nullptr);
+    }
+    if (error) {
+        *error = Tr(L"WinConsoleServer が起動していません。WinConsoleServer.exe を起動してください。",
+                    L"WinConsoleServer is not running. Please start WinConsoleServer.exe.",
+                    L"WinConsoleServer no se está ejecutando. Inicie WinConsoleServer.exe.");
+    }
+    return false;
+}
+
 static bool FetchTermSessions(DashboardState* st, std::vector<TermSessionRow>& out) {
     out.clear();
-    if (!st) return false;
-    nlohmann::json req = {{"action", "term_sessions"}};
-    nlohmann::json resp;
-    if (!GuiIpcCall(st, req, resp) || !resp.value("ok", false)) return false;
-    if (!resp.contains("sessions") || !resp["sessions"].is_array()) return false;
-    for (const auto& item : resp["sessions"]) {
-        if (!item.is_object()) continue;
+    (void)st;
+    wcs::EndpointInfo info;
+    if (!ResolveLocalWcsEndpoint(info)) return false;
+
+    RemoteConfig cfg;
+    cfg.host = info.host.empty() ? std::string("127.0.0.1") : info.host;
+    cfg.port = info.port;
+    cfg.token = info.token;
+    cfg.features = wcs::kDefaultFeatures;
+    cfg.connect_timeout_ms = 2000;
+
+    RemoteSession probe(cfg);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    std::vector<wcs::SessionInfo> sessions;
+
+    probe.onSessionList = [&](const std::vector<wcs::SessionInfo>& list) {
+        std::lock_guard<std::mutex> lock(mu);
+        sessions = list;
+        ok = true;
+        done = true;
+        cv.notify_all();
+    };
+    probe.onError = [&](const wcs::ErrorInfo&) {
+        std::lock_guard<std::mutex> lock(mu);
+        done = true;
+        cv.notify_all();
+    };
+    probe.onExit = [&](const wcs::ExitInfo&) {
+        std::lock_guard<std::mutex> lock(mu);
+        done = true;
+        cv.notify_all();
+    };
+
+    TerminalStartOptions opt;
+    opt.cols = 80;
+    opt.rows = 24;
+    opt.shell = L"list";
+    std::wstring err;
+    if (!probe.Start(opt, &err)) return false;
+    probe.RequestSessionList();
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait_for(lock, std::chrono::milliseconds(2000), [&] { return done; });
+    }
+    probe.Close();
+    if (!ok) return false;
+
+    for (const auto& s : sessions) {
+        if (s.id == 0) continue;
         TermSessionRow row;
-        row.id = item.value("id", 0);
-        row.jobId = item.value("job_id", 0U);
-        row.remote = item.value("remote", std::string());
-        row.target = item.value("target", std::string());
-        row.connectedSec = item.value("connected_sec", static_cast<int64_t>(0));
-        if (row.id != 0) out.push_back(std::move(row));
+        row.id = s.id;
+        row.jobId = s.id;
+        row.state = s.state;
+        row.connectedCount = 0;
+        row.remote = cfg.host;
+        row.target = s.name.empty() ? s.command : s.name;
+        row.connectedSec = 0;
+        out.push_back(std::move(row));
     }
     return true;
+}
+
+static bool KillWcsTermSession(uint32_t sessionId) {
+    if (sessionId == 0) return false;
+    wcs::EndpointInfo info;
+    if (!ResolveLocalWcsEndpoint(info)) return false;
+
+    RemoteConfig cfg;
+    cfg.host = info.host.empty() ? std::string("127.0.0.1") : info.host;
+    cfg.port = info.port;
+    cfg.token = info.token;
+    cfg.features = wcs::kDefaultFeatures;
+    cfg.connect_timeout_ms = 2000;
+
+    RemoteSession probe(cfg);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool killed = false;
+
+    probe.onKillSessionResult = [&](const wcs::KillSessionResult& res) {
+        std::lock_guard<std::mutex> lock(mu);
+        killed = res.ok;
+        done = true;
+        cv.notify_all();
+    };
+    probe.onError = [&](const wcs::ErrorInfo&) {
+        std::lock_guard<std::mutex> lock(mu);
+        done = true;
+        cv.notify_all();
+    };
+
+    TerminalStartOptions opt;
+    opt.cols = 80;
+    opt.rows = 24;
+    opt.shell = L"list";
+    std::wstring err;
+    if (!probe.Start(opt, &err)) return false;
+    probe.RequestKillSession(sessionId);
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait_for(lock, std::chrono::milliseconds(2000), [&] { return done; });
+    }
+    probe.Close();
+    return killed;
+}
+
+static void LaunchTerminalClientWindowOrPrompt(HWND owner) {
+    wcs::EndpointInfo info;
+    std::wstring err;
+    if (!ResolveLocalWcsEndpoint(info, &err)) {
+        gui_platform::GetGuiPlatform()->ShowMessageBox(
+            owner,
+            Tr(L"ターミナル", L"Terminal", L"Terminal"),
+            err,
+            gui_platform::MessageBoxType::Warning);
+        return;
+    }
+    LaunchTerminalClientWindow();
 }
 
 static std::wstring FormatTermSessionDuration(int64_t sec) {
@@ -18185,9 +18272,8 @@ static std::wstring TermSessionBalloonTitle(size_t count) {
     return buf;
 }
 
-// Poll the core and show a tray balloon when a WCSP client connects or disconnects.
-// The first poll only records the current sessions so startup does not notify.
-// The poll also runs with notifications off, so the toolbar button keeps its count.
+// Poll WinConsoleServer directly to keep the toolbar session count updated.
+// Under UX B, terminal session connect/disconnect balloons are disabled.
 static void SyncTermSessionNotifications(DashboardState* st) {
     if (!st) return;
     const uint64_t now = GetNowTickMs();
@@ -18201,42 +18287,6 @@ static void SyncTermSessionNotifications(DashboardState* st) {
         st->termSessionCount = count;
         if (st->hwndBtnTermSessions) InvalidateRect(st->hwndBtnTermSessions, nullptr, FALSE);
     }
-    if (!ok || !st->notifyTerminalSessions) return;
-
-    std::map<uint32_t, std::wstring> current;
-    for (const auto& row : sessions) {
-        std::wstring label = Utf8ToWide(row.remote);
-        if (!row.target.empty()) label += L" - " + Utf8ToWide(row.target);
-        current[row.id] = std::move(label);
-    }
-    if (!st->termSessionNotifyInitialized) {
-        st->knownTermSessions = std::move(current);
-        st->termSessionNotifyInitialized = true;
-        return;
-    }
-    if (st->trayAdded) {
-        for (const auto& entry : current) {
-            if (st->knownTermSessions.find(entry.first) != st->knownTermSessions.end()) continue;
-            WriteAuditLog("TERM_SESSION_NOTIFY", std::string("connected: ") + WideToUtf8(entry.second));
-            st->lastBalloonWasChat = false;
-            gui_platform::GetGuiPlatform()->TrayShowBalloon(
-                st->nid, TermSessionBalloonTitle(current.size()),
-                Tr(L"ターミナルが接続しました: ", L"Terminal connected: ", L"Terminal conectada: ") +
-                    entry.second,
-                false);
-        }
-        for (const auto& entry : st->knownTermSessions) {
-            if (current.find(entry.first) != current.end()) continue;
-            WriteAuditLog("TERM_SESSION_NOTIFY", std::string("disconnected: ") + WideToUtf8(entry.second));
-            st->lastBalloonWasChat = false;
-            gui_platform::GetGuiPlatform()->TrayShowBalloon(
-                st->nid, TermSessionBalloonTitle(current.size()),
-                Tr(L"ターミナルが切断しました: ", L"Terminal disconnected: ", L"Terminal desconectada: ") +
-                    entry.second,
-                false);
-        }
-    }
-    st->knownTermSessions = std::move(current);
 }
 
 constexpr wchar_t kTermSessionsWndClass[] = L"HanchoTermSessionsWnd";
@@ -18357,34 +18407,24 @@ static void RefreshTermSessionsDialog(TermSessionsDlgState* ds) {
     InvalidateRect(ds->list, nullptr, TRUE);
 
     if (ds->listRetained && IdleFetchDue(ds->dash, ds->idleFetchMs)) {
-        std::vector<ProcessSnapshot> snaps = FetchProcessSnapshotsIpc(ds->dash);
-        std::map<uint32_t, int> attached;
-        for (const auto& row : sessions) {
-            if (row.jobId != 0) attached[row.jobId]++;
-        }
-
         SendMessageW(ds->listRetained, WM_SETREDRAW, FALSE, 0);
         ListView_DeleteAllItems(ds->listRetained);
         int retainedIndex = 0;
-        for (const auto& snap : snaps) {
-            if (snap.mode != ExecMode::ConPTY || snap.state != ProcState::Running) continue;
-            const std::wstring idStr = std::to_wstring(snap.id);
-            const std::wstring nameStr = Utf8ToWide(snap.name);
-            const std::wstring commandStr = Utf8ToWide(snap.commandLine);
-            const auto attachedIt = attached.find(static_cast<uint32_t>(snap.id));
+        for (const auto& row : sessions) {
+            if (row.state != 0) continue;
+            const std::wstring idStr = std::to_wstring(row.id);
+            const std::wstring nameStr = Utf8ToWide(row.target);
+            const std::wstring commandStr = Utf8ToWide(row.target);
             const std::wstring attachedStr =
-                (attachedIt != attached.end() && attachedIt->second > 0)
-                    ? std::to_wstring(attachedIt->second)
-                    : std::wstring();
-            const std::wstring elapsedStr =
-                FormatTermSessionDuration(static_cast<int64_t>(snap.elapsedMs / 1000));
+                row.connectedCount > 0 ? std::to_wstring(row.connectedCount) : std::wstring();
+            const std::wstring elapsedStr = FormatTermSessionDuration(row.connectedSec);
 
             LVITEMW lvi = {};
             lvi.mask = LVIF_TEXT | LVIF_PARAM;
             lvi.iItem = retainedIndex;
             lvi.iSubItem = 0;
             lvi.pszText = const_cast<LPWSTR>(idStr.c_str());
-            lvi.lParam = static_cast<LPARAM>(snap.id);
+            lvi.lParam = static_cast<LPARAM>(row.id);
             SendMessageW(ds->listRetained, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&lvi));
 
             auto setSub = [&](int sub, const std::wstring& text) {
@@ -18555,8 +18595,7 @@ static LRESULT CALLBACK TermSessionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
                 item.iItem = selected;
                 if (ListView_GetItem(ds->list, &item)) {
                     const uint32_t sessionId = static_cast<uint32_t>(item.lParam);
-                    nlohmann::json resp;
-                    GuiIpcCall(ds->dash, {{"action", "term_kill_session"}, {"id", sessionId}}, resp);
+                    KillWcsTermSession(sessionId);
                     RefreshTermSessionsDialog(ds);
                 }
             }
@@ -19883,6 +19922,22 @@ static void LoadWebUiDialogConfig(SettingsDlgState* ds) {
     UpdateWebUiAccessUrl(ds);
 }
 
+static std::string GenerateGuiToken() {
+    std::random_device rd;
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t v = rd();
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t byte = static_cast<uint8_t>((v >> (b * 8)) & 0xFF);
+            out.push_back(kHex[(byte >> 4) & 0xF]);
+            out.push_back(kHex[byte & 0xF]);
+        }
+    }
+    return out;
+}
+
 static void ApplyWebUiDialogConfig(SettingsDlgState* ds) {
     if (!ds || !ds->dash) return;
     nlohmann::json webui = ds->webuiConfig.is_object() ? ds->webuiConfig : nlohmann::json::object();
@@ -19938,7 +19993,7 @@ static void ApplyWebUiDialogConfig(SettingsDlgState* ds) {
         GetWindowTextW(ds->editWebUiToken, text, 256);
         token = TrimWebUiItem(WideToUtf8(text));
         if (token.empty()) {
-            token = pc::GenerateTermToken();
+            token = GenerateGuiToken();
             SetWindowTextW(ds->editWebUiToken, Utf8ToWide(token).c_str());
         }
     }
@@ -19997,20 +20052,6 @@ static void ApplyTerminalDialogConfig(SettingsDlgState* ds) {
     nlohmann::json req = {{"action", "config_set"}, {"patch", {{"terminal", terminal}}}};
     nlohmann::json resp;
     GuiIpcCall(ds->dash, req, resp);
-
-    if (ds->editTermToken) {
-        wchar_t buf[256] = {};
-        GetWindowTextW(ds->editTermToken, buf, 256);
-        std::wstring ws = buf;
-        size_t first = ws.find_first_not_of(L" \t\r\n");
-        size_t last = ws.find_last_not_of(L" \t\r\n");
-        if (first != std::wstring::npos) {
-            std::string tok = WideToUtf8(ws.substr(first, last - first + 1));
-            nlohmann::json tokReq = {{"action", "term_set_token"}, {"token", tok}};
-            nlohmann::json tokResp;
-            GuiIpcCall(ds->dash, tokReq, tokResp);
-        }
-    }
 }
 
 // Ask the core (the process that would power the PC down) whether it holds the
@@ -22342,7 +22383,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 std::wstring ws = buf;
                 size_t first = ws.find_first_not_of(L" \t\r\n");
                 if (first == std::wstring::npos) {
-                    std::string newToken = pc::GenerateTermToken();
+                    std::string newToken = GenerateGuiToken();
                     SetWindowTextW(ds->editTermToken, Utf8ToWide(newToken).c_str());
                 }
                 ApplyTerminalDialogConfig(ds);
@@ -22354,7 +22395,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 return 0;
             }
             if (id == IDC_SET_TERM_TOKEN_ROLL) {
-                std::string newToken = pc::GenerateTermToken();
+                std::string newToken = GenerateGuiToken();
                 if (ds->editTermToken) {
                     SetWindowTextW(ds->editTermToken, Utf8ToWide(newToken).c_str());
                 }
@@ -22392,7 +22433,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             if (id == IDC_SET_WEBUI_TOKEN_ROLL) {
                 if (ds->editWebUiToken) {
-                    const std::string token = pc::GenerateTermToken();
+                    const std::string token = GenerateGuiToken();
                     SetWindowTextW(ds->editWebUiToken, Utf8ToWide(token).c_str());
                 }
                 ApplyWebUiDialogConfig(ds);
@@ -27252,44 +27293,6 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
 
-        case WM_PC_CREATE_TERMVIEW: {
-            auto* params = reinterpret_cast<CreateTermViewParams*>(lParam);
-            if (!params || !st) return 0;
-
-            auto* tv = new TerminalView();
-            HWND hTv = tv->Create(hwnd);
-            if (!hTv) {
-                params->outError = L"TerminalView::Create failed";
-                delete tv;
-                return 0;
-            }
-            int paneW = (std::max)(200L, st->rcTerminalArea.right - st->rcTerminalArea.left);
-            int paneH = (std::max)(120L, st->rcTerminalArea.bottom - st->rcTerminalArea.top - 28);
-            tv->MoveAndResize(st->rcTerminalArea.left, st->rcTerminalArea.top + 26, paneW, paneH);
-            tv->SetWorkingDirectory(params->cwd);
-            tv->SetOutputObserver(params->onOutput);
-
-            if (!tv->StartSession(params->resolvedCmd, CP_UTF8)) {
-                params->outError = tv->LastError();
-                DestroyWindow(hTv);
-                delete tv;
-                return 0;
-            }
-            params->outView = tv;
-            return 1;
-        }
-
-        case WM_PC_DESTROY_TERMVIEW: {
-            auto* tv = reinterpret_cast<TerminalView*>(wParam);
-            if (tv) {
-                if (tv->Hwnd() && IsWindow(tv->Hwnd())) {
-                    DestroyWindow(tv->Hwnd());
-                }
-                delete tv;
-            }
-            return 0;
-        }
-
         case WM_DEFERRED_FOCUS: {
             int procId = static_cast<int>(lParam);
             if (st && procId > 0) {
@@ -27810,7 +27813,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 if (!st->pm) {
                     // The standalone dashboard's terminal client lives in its
                     // own window/process (src/term_client.cpp).
-                    LaunchTerminalClientWindow();
+                    LaunchTerminalClientWindowOrPrompt(hwnd);
                 } else {
                     st->hideTerminalGrid = !st->hideTerminalGrid;
                     UpdatePanelToggleLabels(st);
@@ -28530,28 +28533,6 @@ int RunGuiDashboard(ProcessManager* pm, IpcServer* ipc, TaskQueueManager* tqm) {
     );
     if (!hwnd) return 1;
 
-    if (pm) {
-        pm->SetTerminalCallbacks(
-            [hwnd](const std::wstring& resolvedCmd,
-                   const std::wstring& cwd,
-                   std::function<void(const char*, size_t)> onOutput,
-                   std::wstring& outError) -> TerminalView* {
-                CreateTermViewParams params;
-                params.resolvedCmd = resolvedCmd;
-                params.cwd = cwd;
-                params.onOutput = std::move(onOutput);
-                SendMessageW(hwnd, WM_PC_CREATE_TERMVIEW, 0, reinterpret_cast<LPARAM>(&params));
-                outError = params.outError;
-                return params.outView;
-            },
-            [hwnd](TerminalView* tv) {
-                if (tv && IsWindow(hwnd)) {
-                    PostMessageW(hwnd, WM_PC_DESTROY_TERMVIEW, reinterpret_cast<WPARAM>(tv), 0);
-                }
-            }
-        );
-    }
-
     if (ipc) {
         ipc->SetNotifyHwnd(hwnd);
     }
@@ -28592,7 +28573,6 @@ int RunGuiDashboard(ProcessManager* pm, IpcServer* ipc, TaskQueueManager* tqm) {
     }
     if (hAccel) DestroyAcceleratorTable(hAccel);
 
-    if (pm) pm->SetTerminalCallbacks(nullptr, nullptr);
     if (ipc) ipc->SetNotifyHwnd(nullptr);
     return static_cast<int>(msg.wParam);
 }

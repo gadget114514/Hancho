@@ -8,11 +8,13 @@
 #include "bt_manager.h"
 #include "translation_store.h"
 #include "engine_health.h"
+#ifndef HANCHO_CORE_ONLY
 #include "mcp_server.h"
 #include "gui_dashboard.h"
 #include "gui_ipmsg.h"
 #include "gui_theme.h"
 #include "cli.h"
+#endif
 #include "ipc_client.h"
 #include "power.h"
 #include "platform/platform.h"
@@ -370,9 +372,9 @@ static std::wstring EnsureRoleExecutable(const wchar_t* roleName) {
     if (slash == std::wstring::npos) return exe;
     const std::wstring alias = exe.substr(0, slash + 1) + roleName;
     if (SameFileVersion(alias, exe)) return alias;
-    // HanchoChat.exe is built as its own binary with the chat icon. Never replace it with
-    // a copy of Hancho.exe just because its embedded icon makes the file differ.
-    if (SameFileName(alias, L"HanchoChat.exe") &&
+    // HanchoChat.exe and HanchoCore.exe are built as their own binaries. Never replace
+    // them with a copy of Hancho.exe.
+    if ((SameFileName(alias, L"HanchoChat.exe") || SameFileName(alias, L"HanchoCore.exe")) &&
         GetFileAttributesW(alias.c_str()) != INVALID_FILE_ATTRIBUTES) {
         return alias;
     }
@@ -1064,6 +1066,7 @@ static CoreStartResult StartCoreHeadlessCore(
 
 namespace {
 
+#ifndef HANCHO_CORE_ONLY
 constexpr UINT kCoreLoadingTimerId = 1;
 constexpr UINT kCoreLoadingTimerMs = 33; // ~30 fps
 constexpr UINT WM_APP_CORE_DONE = WM_APP + 1;
@@ -1347,6 +1350,12 @@ CoreStartResult RunStartCoreWithLoadingDialog() {
     return result;
 }
 
+#else
+CoreStartResult RunStartCoreWithLoadingDialog() {
+    return StartCoreHeadlessCore(nullptr);
+}
+#endif
+
 } // namespace
 
 static std::wstring FormatCoreStartDetails(const CoreStartResult& res) {
@@ -1476,7 +1485,12 @@ int main() {
     if (subcmd == "--help" || subcmd == "-h" || subcmd == "help") {
         for (size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "--json" || args[i] == "-j") {
+#ifdef HANCHO_CORE_ONLY
+                std::cerr << "HanchoCore.exe is headless core only; use hancho-cli.exe or Hancho.exe." << std::endl;
+                return 1;
+#else
                 return RunCli(args);
+#endif
             }
         }
         PrintUsage();
@@ -1538,10 +1552,19 @@ int main() {
     if (roleName && RelaunchAsRole(roleName, args, dataDirArg)) return 0;
 
     if (subcmd == "mcp") {
+#ifdef HANCHO_CORE_ONLY
+        std::cerr << "HanchoCore.exe is headless core only; use Hancho.exe mcp." << std::endl;
+        return 1;
+#else
         return RunMcpServer();
+#endif
     }
 
     if (subcmd == "chat" || subcmd == "ipmsg") {
+#ifdef HANCHO_CORE_ONLY
+        std::cerr << "HanchoCore.exe is headless core only; use HanchoChat.exe or Hancho.exe chat." << std::endl;
+        return 1;
+#else
         // IPC client only: no main dashboard. Start the headless core if it is
         // not running (same behavior as `Hancho.exe gui`).
         std::string pingResp, pingErr;
@@ -1563,6 +1586,7 @@ int main() {
         // Hide the console window of the GUI client process if present.
         HideOwnConsoleWindow();
         return RunIpmsgDialog();
+#endif
     }
 
     if (subcmd == "quit" || subcmd == "--quit") {
@@ -1626,9 +1650,19 @@ int main() {
 
         // 5. Run the Win32 GUI Dashboard as an independent IPC client.
         // Jobs continue running in the core when the dashboard window is closed.
+#ifdef HANCHO_CORE_ONLY
+        std::cerr << "HanchoCore.exe is headless core only; use Hancho.exe gui." << std::endl;
+        return 1;
+#else
         return RunStandaloneGuiDashboard();
+#endif
     }
 
     // Backward-compatible console commands (prefer hancho-cli.exe)
+#ifdef HANCHO_CORE_ONLY
+    std::cerr << "HanchoCore.exe is headless core only; use hancho-cli.exe or Hancho.exe." << std::endl;
+    return 1;
+#else
     return RunCli(args);
+#endif
 }

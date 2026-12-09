@@ -22,13 +22,6 @@ core/gui_status            out-of-scope: GUI window control, not part of CLI/MCP
 # Chat / ipmsg
 core/send                  out-of-scope: chat (ipmsg) system; not part of CLI/MCP surface
 
-# Terminal server
-core/term_endpoint         out-of-scope: terminal server; not part of CLI/MCP surface
-core/term_kill_session     out-of-scope: terminal server; not part of CLI/MCP surface
-core/term_remote_endpoint  out-of-scope: terminal server; not part of CLI/MCP surface
-core/term_sessions         out-of-scope: terminal server; not part of CLI/MCP surface
-core/term_set_token        out-of-scope: terminal server; not part of CLI/MCP surface
-
 # Power management
 core/power_cancel          out-of-scope: power management; dedicated MCP scenarios planned separately
 core/power_shutdown        out-of-scope: power management; dedicated MCP scenarios planned separately

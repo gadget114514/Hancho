@@ -55,11 +55,18 @@ public:
     // onSessionList from the receiver thread.
     void RequestSessionList();
 
+    // WCSP 1.3 session control helpers (FeatureSessionControl).
+    void RequestKillSession(uint32_t sessionId);
+    void RequestCreateSession(const wcs::CreateSessionRequest& req);
+    uint32_t NegotiatedFeatures() const { return negotiated_features_; }
+
     // UI notifications (called from worker threads; post to the UI thread).
     std::function<void(const wcs::ExitInfo&)> onExit;
     std::function<void(const wcs::ErrorInfo&)> onError;
     std::function<void(const wcs::ResizedInfo&)> onResized;
     std::function<void(const std::vector<wcs::SessionInfo>&)> onSessionList;
+    std::function<void(const wcs::KillSessionResult&)> onKillSessionResult;
+    std::function<void(const wcs::CreateSessionResult&)> onCreateSessionResult;
 
 private:
     bool Connect(std::wstring* error);
@@ -99,6 +106,7 @@ private:
 
     std::atomic<bool> running_{false};
     uint32_t job_id_ = 0;
+    uint32_t negotiated_features_ = 0;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> errorNotified_{false};
     std::atomic<uint64_t> last_pong_ms_{0};
