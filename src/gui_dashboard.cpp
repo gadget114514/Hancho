@@ -7753,6 +7753,22 @@ static std::string TaskRowBtId(DashboardState* st, const std::string& jobId) {
 
 static void RefreshTaskQueueData(DashboardState* st, bool force, bool useCachedList);
 
+// Show the clock cursor while a synchronous, user-initiated refresh runs (opening/expanding a
+// task can take a moment), then restore the cursor that was active before. A later WM_SETCURSOR
+// refreshes it again anyway.
+struct WaitCursorScope {
+    HCURSOR previous = GetCursor();
+    WaitCursorScope() { SetCursor(LoadCursorW(nullptr, IDC_WAIT)); }
+    ~WaitCursorScope() {
+        SetCursor(previous ? previous : LoadCursorW(nullptr, IDC_ARROW));
+    }
+};
+
+static void RefreshTaskQueueDataWithWaitCursor(DashboardState* st) {
+    WaitCursorScope waitCursor;
+    RefreshTaskQueueData(st, true, false);
+}
+
 static void RemoveTaskRows(DashboardState* st, const std::vector<std::string>& ids, bool force) {
     if (!st || ids.empty()) return;
     const bool batch = ids.size() > 1;
@@ -7954,7 +7970,7 @@ static void ShowTaskHeadingContextMenu(DashboardState* st, const pc::TaskDisplay
         CopyTextToClipboard(st->hwndMain, cellText);
     } else if (cmd == 3302) {
         st->taskExpandedOverrides[row.taskId] = !row.expanded;
-        RefreshTaskQueueData(st, true, false);
+        RefreshTaskQueueDataWithWaitCursor(st);
     } else if (cmd == 3303) {
         nlohmann::json req = {{"action", "direction_run"}, {"taskId", row.taskId}, {"ready", true}};
         nlohmann::json rdoc;
@@ -27968,17 +27984,17 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         const auto& drow = st->taskDisplayRows[idx];
                         if (drow.kind == pc::TaskDisplayRowKind::TaskHeading && nmia->iSubItem == 0) {
                             st->taskExpandedOverrides[drow.taskId] = !drow.expanded;
-                            RefreshTaskQueueData(st, true);
+                            RefreshTaskQueueDataWithWaitCursor(st);
                         } else if (drow.kind == pc::TaskDisplayRowKind::DirectionHeading && nmia->iSubItem == 0) {
                             st->taskExpandedOverrides["direction:" + drow.directionId] = !drow.expanded;
-                            RefreshTaskQueueData(st, true);
+                            RefreshTaskQueueDataWithWaitCursor(st);
                         } else if (drow.kind == pc::TaskDisplayRowKind::MoreJobs) {
                             st->taskShowAllJobs.insert(drow.taskId);
-                            RefreshTaskQueueData(st, true);
+                            RefreshTaskQueueDataWithWaitCursor(st);
                         } else if (drow.kind == pc::TaskDisplayRowKind::LoadMoreFinished) {
                             st->visibleFinishedCount += kLoadMoreFinishedStep;
                             WakeDashboardDataFetch(st);
-                            RefreshTaskQueueData(st, true);
+                            RefreshTaskQueueDataWithWaitCursor(st);
                         }
                     }
                 } else if (nmhdr->code == NM_RCLICK) {
@@ -28020,21 +28036,21 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::TaskHeading && nmia->iSubItem == 0) {
                         const auto& drow = st->taskDisplayRows[idx];
                         st->taskExpandedOverrides[drow.taskId] = !drow.expanded;
-                        RefreshTaskQueueData(st, true);
+                        RefreshTaskQueueDataWithWaitCursor(st);
                     } else if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size()) &&
                                st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::DirectionHeading && nmia->iSubItem == 0) {
                         const auto& drow = st->taskDisplayRows[idx];
                         st->taskExpandedOverrides["direction:" + drow.directionId] = !drow.expanded;
-                        RefreshTaskQueueData(st, true);
+                        RefreshTaskQueueDataWithWaitCursor(st);
                     } else if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size()) &&
                                st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::MoreJobs) {
                         st->taskShowAllJobs.insert(st->taskDisplayRows[idx].taskId);
-                        RefreshTaskQueueData(st, true);
+                        RefreshTaskQueueDataWithWaitCursor(st);
                     } else if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size()) &&
                                st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::LoadMoreFinished) {
                         st->visibleFinishedCount += kLoadMoreFinishedStep;
                         WakeDashboardDataFetch(st);
-                        RefreshTaskQueueData(st, true);
+                        RefreshTaskQueueDataWithWaitCursor(st);
                     } else if (idx >= 0 && idx < static_cast<int>(st->taskJobIds.size())) {
                         if (nmia->iSubItem == 3) {
                             auto triage = st->triageJobs.find(st->taskJobIds[idx]);
