@@ -5840,6 +5840,49 @@ int main() {
         SetDataDirectoryOverride(dir);
     }
 
+    // Forced direction state: an explicit override wins over the computed state until cleared.
+    {
+        auto parse = [](const std::string& s) {
+            return nlohmann::json::parse(s, nullptr, false);
+        };
+        const std::wstring forceDir = PathJoinWide(dir, L"dir_force_state");
+        std::filesystem::remove_all(forceDir);
+        std::filesystem::create_directories(forceDir);
+        SetDataDirectoryOverride(forceDir);
+        {
+            TaskQueueManager fTm;
+            std::string err;
+            const nlohmann::json t = parse(fTm.TaskCreate(
+                "Force state", "force a direction state", "", "{}", err, kFallbackParams));
+            const std::string taskId = t.value("id", std::string());
+            Check(!taskId.empty(), "force-state: task created");
+            const nlohmann::json add = parse(fTm.CardAdd(
+                taskId, "9-2", "Force me", "## body\n", {}, "", kFallbackParams, "{}", err));
+            const std::string dirId = add.value("directionId", std::string());
+            Check(add.value("ok", false) && !dirId.empty(), "force-state: card added");
+            Check(parse(fTm.DirectionForceState(dirId, "succeeded", "", "done by hand", false, err))
+                      .value("ok", false),
+                  "force-state: forcing succeeded succeeds");
+            Check(fTm.DirectionState(dirId).value("state", std::string()) == "succeeded",
+                  "force-state: direction state is the forced state");
+            const nlohmann::json forcedList = parse(fTm.CardList(taskId, err));
+            Check(forcedList.value("ok", false) &&
+                      forcedList["cards"][0].value("state", std::string()) == "succeeded" &&
+                      forcedList["cards"][0]["forcedState"].value("state", std::string()) == "succeeded",
+                  "force-state: card list shows the forced state");
+            Check(!parse(fTm.DirectionForceState(dirId, "nonsense", "", "", false, err)).value("ok", true),
+                  "force-state: an unknown state is rejected");
+            Check(parse(fTm.DirectionForceState(dirId, "", "", "", true, err)).value("ok", false) &&
+                      fTm.DirectionState(dirId).value("state", std::string()) == "planned",
+                  "force-state: clear returns to the computed state");
+            const nlohmann::json clearedList = parse(fTm.CardList(taskId, err));
+            Check(clearedList.value("ok", false) && !clearedList["cards"][0].contains("forcedState"),
+                  "force-state: clear removes the override");
+            fTm.ShutdownTaskQueueManager();
+        }
+        SetDataDirectoryOverride(dir);
+    }
+
     // Card 104-5: BuildTaskDisplayRows for card directions (planned, waitingFor, redo indentation, resultsCompact).
     {
         const std::vector<nlohmann::json> cTasks = {
@@ -5882,6 +5925,46 @@ int main() {
                   cRows[4].waitingFor == std::vector<std::string>{"104-2-r1"},
                   "104-5: waiting card 104-3 preserves waitingFor");
         }
+    }
+
+    // A closed direction (a person/supervisor finished a failed BT by hand) keeps its final
+    // result even when a leftover virtual BT row still reports the old failure.
+    {
+        const std::vector<nlohmann::json> kTasks = {
+            {{"id", "t_closed"}, {"title", "Closed task"}, {"state", "running"},
+             {"createdAt", "2026-12-09T11:50:58Z"}}
+        };
+        const std::vector<nlohmann::json> kDirs = {
+            {{"id", "dir_closed"}, {"taskId", "t_closed"}, {"kind", "bt"}, {"state", "closed"},
+             {"result", "succeeded"}, {"btId", "bt_closed"},
+             {"card", {{"number", "201-2"}, {"title", "Done by hand"}}}}
+        };
+        const std::vector<nlohmann::json> kJobs = {
+            {{"id", "direction:dir_closed"}, {"direction_id", "dir_closed"}, {"task_id", "t_closed"},
+             {"state", "failed"}, {"summary", "201-2: Done by hand"},
+             {"group", {{"id", "bt_closed"}, {"detail", "failed"}}},
+             {"created_at", "2026-12-09T11:55:00Z"}},
+            {{"id", "j_closed"}, {"task_id", "t_closed"}, {"direction_id", "dir_closed"},
+             {"state", "failed"}, {"summary", "old failed job"},
+             {"created_at", "2026-12-09T11:56:00Z"}}
+        };
+        std::unordered_map<std::string, bool> kOv;
+        std::unordered_set<std::string> kAll;
+        TaskViewCounts kCounts;
+        auto kRows = BuildTaskDisplayRows(kJobs, kTasks, true, kOv, kAll, kCounts, 8, kDirs);
+        const TaskDisplayRow* kDirRow = nullptr;
+        const TaskDisplayRow* kTaskRow = nullptr;
+        for (const auto& r : kRows) {
+            if (r.kind == TaskDisplayRowKind::DirectionHeading && r.directionId == "dir_closed") kDirRow = &r;
+            if (r.kind == TaskDisplayRowKind::TaskHeading && r.taskId == "t_closed") kTaskRow = &r;
+        }
+        Check(kDirRow != nullptr && kDirRow->directionState == "closed" &&
+                  kDirRow->directionResult == "succeeded",
+              "closed direction keeps closed+succeeded over a leftover failed BT row");
+        Check(kDirRow != nullptr && DirectionDisplayState(*kDirRow) == "succeeded",
+              "closed succeeded direction displays as succeeded");
+        Check(kTaskRow != nullptr && kTaskRow->resultsCompact.find("\xE2\x9C\x93") != std::string::npos,
+              "task result compact marks a closed-succeeded direction with a check");
     }
 
     // Card 110-3: TaskHeading & DirectionHeading startTime, endTime, runningDetail, origin.

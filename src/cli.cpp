@@ -3475,6 +3475,7 @@ void PrintCliUsageJson() {
         {"name": "export", "usage": "hancho-cli direction export --task <id> [--file <md>] [--lang <en|ja|es>]", "description": "Export the task's cards as Markdown."},
         {"name": "translate", "usage": "hancho-cli direction translate --task <id> [--translate-cards <all|title|off>]", "description": "Translate stored non-English card titles and bodies to English."},
         {"name": "takeover", "usage": "hancho-cli direction takeover <number|dir_<id>> [--task <id>] --reason \"...\"", "description": "Take a planned card over so the supervisor does the work itself; the card shows running until direction close finishes it."},
+        {"name": "force-state", "usage": "hancho-cli direction force-state <number|dir_<id>> [--task <id>] --state <planned|open|running|paused|failed|cancelled|succeeded|closed> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]", "description": "Force the computed state of a direction (for example when a leftover BT row or an old job hides the real result). --clear returns to the computed state."},
         {"name": "close", "usage": "hancho-cli direction close <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"", "description": "Close a direction with a final result; also supports --state failed --before <timestamp> for bulk migration."},
         {"name": "reopen", "usage": "hancho-cli direction reopen <id> --reason \"...\"", "description": "Reopen a closed direction."},
         {"name": "purge", "usage": "hancho-cli direction purge --older-than <sec>", "description": "Remove old closed directions."}
@@ -5409,6 +5410,16 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
         if (action == "direction_takeover") {
             std::cout << "Took card " << r.value("id", std::string())
                       << " over [" << r.value("state", std::string()) << "].\n";
+            return 0;
+        }
+        if (action == "direction_force_state") {
+            if (r.value("cleared", false)) {
+                std::cout << "Cleared the forced state of " << r.value("id", std::string())
+                          << " [" << r.value("state", std::string()) << "].\n";
+            } else {
+                std::cout << "Forced " << r.value("id", std::string())
+                          << " to [" << r.value("state", std::string()) << "].\n";
+            }
             return 0;
         }
         if (action == "direction_reopen") {
@@ -10223,7 +10234,7 @@ if (subcmd == "start" || subcmd == "run") {
                     {"command", "direction"},
                     {"subcommands", nlohmann::json::array({
                         "add", "list", "show", "edit", "remove", "run", "redo", "move",
-                        "import", "export", "translate", "takeover", "close", "reopen", "purge"
+                        "import", "export", "translate", "takeover", "force-state", "close", "reopen", "purge"
                     })}
                 }.dump() << "\n";
             } else {
@@ -10245,6 +10256,7 @@ if (subcmd == "start" || subcmd == "run") {
                     << "  export    --task <id> [--file <md>] [--lang <en|ja|es>]\n"
                     << "  translate --task <id> [--translate-cards <all|title|off>]\n"
                     << "  takeover  <number|dir_<id>> [--task <id>] --reason \"...\"   (supervisor does the card itself)\n"
+                    << "  force-state <number|dir_<id>> --state <state> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]   (override computed state)\n"
                     << "  close     <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"\n"
                     << "  reopen    <id> --reason \"...\"\n"
                     << "  purge     --older-than <sec>\n";
@@ -10287,6 +10299,28 @@ if (subcmd == "start" || subcmd == "run") {
             const std::string takeTaskId = argVal("--task", "");
             if (!takeTaskId.empty()) req["taskId"] = takeTaskId;
             subcmd = "direction_takeover";
+        } else if (op == "force-state" || op == "set-state") {
+            std::string id = argVal("--id", "");
+            if (id.empty()) id = argVal("--number", "");
+            if (id.empty()) id = positionalSkippingValues(3);
+            if (id.empty()) return failWith("direction force-state requires <number> or <dir_id>.");
+            const bool clear = hasFlag("--clear");
+            const std::string state = argVal("--state", "");
+            if (!clear && state.empty())
+                return failWith("direction force-state requires --state <state> (or --clear).");
+            req["action"] = "direction_force_state";
+            req["id"] = id;
+            if (!state.empty()) req["state"] = state;
+            req["clear"] = clear;
+            const std::string result = argVal("--result", "");
+            if (!result.empty()) req["result"] = result;
+            const std::string reason = argVal("--reason", "");
+            if (!reason.empty()) req["reason"] = reason;
+            const std::string by = argVal("--by", "");
+            if (!by.empty()) req["by"] = by;
+            const std::string forceTaskId = argVal("--task", "");
+            if (!forceTaskId.empty()) req["taskId"] = forceTaskId;
+            subcmd = "direction_force_state";
         } else if (op == "close") {
             std::string id = argVal("--id", "");
             if (id.empty()) id = positionalSkippingValues(3);

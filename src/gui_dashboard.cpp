@@ -9479,7 +9479,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                     row.cells[3] = std::wstring(Tr(L"依存待ち", L"Waiting", L"En espera")) +
                                    L" (" + shortDeps + L")";
                 } else {
-                    row.cells[3] = DirectionStateLabelWide(drow.directionState, drow.supersededBy, true, drow.directionKind);
+                    row.cells[3] = DirectionStateLabelWide(pc::DirectionDisplayState(drow), drow.supersededBy, true, drow.directionKind);
                 }
             } else {
                 row.cells[0] = L" " + std::wstring(drow.expanded ? L"\x25BE " : L"\x25B8 ") + LiveUiIdW(st, "direction:" + drow.directionId);
@@ -9488,7 +9488,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                 row.cells[2] = drow.jobCount > 0
                     ? (dirKindTerm + L" (" + std::to_wstring(drow.jobCount) + L")")
                     : dirKindTerm;
-                row.cells[3] = DirectionStateLabelWide(drow.directionState, drow.supersededBy, false, drow.directionKind);
+                row.cells[3] = DirectionStateLabelWide(pc::DirectionDisplayState(drow), drow.supersededBy, false, drow.directionKind);
             }
             row.cells[4] = TaskResultsSummary(drow.resultsCompact);
 

@@ -288,6 +288,16 @@ static nlohmann::json BuildVirtualRowsJson(BtManager* btm, TaskQueueManager& tqm
     std::unordered_map<std::string, const TaskGroupInfo*> groupByBt;
     for (const auto& g : info.groups) {
         groupByBt[g.id] = &g;
+        // A closed or explicitly forced direction is terminal: a failed BT it belonged to is
+        // only a leftover, so do not publish a live virtual row over the recorded state.
+        if (!g.directionId.empty()) {
+            nlohmann::json dirRecord;
+            if (tqm.DirectionGet(g.directionId, dirRecord) && dirRecord.is_object() &&
+                ((dirRecord.contains("closed") && dirRecord["closed"].is_object()) ||
+                 (dirRecord.contains("forcedState") && dirRecord["forcedState"].is_object()))) {
+                continue;
+            }
+        }
         if (!tqFilter.empty() && g.taskqueue != tqFilter) continue;
         if (!btFilter.empty() && g.id != btFilter) continue;
         if (!TaskGroupStateMatches(stateFilter, g.state)) continue;
@@ -3273,6 +3283,16 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             resp = tqm_.DirectionTakeover(JsonGetString(reqJson, "id", ""),
                                           JsonGetString(reqJson, "reason", ""),
                                           JsonGetString(reqJson, "by", ""), err, takeTaskId);
+        } else if (dirAction == "direction_force_state") {
+            std::string forceTaskId = JsonGetString(reqJson, "taskId", "");
+            if (forceTaskId.empty()) forceTaskId = JsonGetString(reqJson, "task_id", "");
+            const bool clear = req.value("clear", false);
+            resp = tqm_.DirectionForceState(JsonGetString(reqJson, "id", ""),
+                                            JsonGetString(reqJson, "state", ""),
+                                            JsonGetString(reqJson, "result", ""),
+                                            JsonGetString(reqJson, "reason", ""),
+                                            clear, err, forceTaskId,
+                                            JsonGetString(reqJson, "by", ""));
         } else if (dirAction == "direction_reopen") {
             resp = tqm_.DirectionReopen(JsonGetString(reqJson, "id", ""),
                                         JsonGetString(reqJson, "reason", ""), err);

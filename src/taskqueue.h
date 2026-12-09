@@ -1185,6 +1185,12 @@ public:
     std::string DirectionTakeover(const std::string& id, const std::string& reason,
                                   const std::string& by, std::string& outError,
                                   const std::string& taskId = "");
+    // Force the computed state of a direction. Normal state is derived from its jobs / BT, so
+    // this writes an explicit override that wins until `clear` removes it.
+    std::string DirectionForceState(const std::string& id, const std::string& state,
+                                    const std::string& result, const std::string& reason,
+                                    bool clear, std::string& outError,
+                                    const std::string& taskId = "", const std::string& by = "");
     // 102-7: bulk-close legacy failed directions (implicit "job:<id>" directions included).
     // `before` limits the operation to failures at or before that timestamp; empty means all.
     std::string DirectionCloseMany(const std::string& state, const std::string& before,
