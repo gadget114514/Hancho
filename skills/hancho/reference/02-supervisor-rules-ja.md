@@ -25,7 +25,7 @@
 1. **自分のシェルのタイムアウトで kill しない。** Hancho の初回イベント監視・idle 監視に任せる。
 2. `taskqueue why <id>` を読み、`likelyCauses`（`[{id, why}]`。例: `no_model`、`same_engine_nesting`、`waiting_for_input`）と `nextSteps`（`[{action, change?, needsApproval?, question?}]`）を確認する。同じ失敗レコードは `taskqueue get --json` の `failure` にもある。
 3. `nextSteps` の順に試す。1 回目は同じ設定で `taskqueue retry` → 2 回目は `change` を付けて設定を変える（モデル／エンジンの変更は `taskqueue update --approve-model-change --reason "..."` の承認付き）→ 3 回目は escalate。triage カードの候補にも `retry_with_change` が出る。
-4. **自分で実装するなら、先に記録する。** 単発ジョブは `taskqueue takeover --id <id> --reason "..."` で引き取り（`takenOver` + `takeover` レコード）を残し、終わったら `taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]` で結果を戻す。BT なら `bt resume --id <btid> --node <node> --answer takeover --rationale "..."` で escalate ノードに記録する（`expect` に無くても受け付けられる）。
+4. **自分で実装するなら、先に記録する。** 単発ジョブは `taskqueue takeover --id <id> --reason "..."` で引き取り（`takenOver` + `takeover` レコード）を残し、終わったら `taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]` で結果を戻す。BT なら `bt resume --id <btid> --node <node> --answer takeover --rationale "..."` で escalate ノードに記録する（`expect` に無くても受け付けられる）。まだ流していないタスクのカードを自分でやるなら `direction takeover <number|dir_id> [--task <id>] --reason "..."` で引き取り、ダッシュボードでは「予定」ではなく実行中として見える。終わったら `direction close <number|dir_id> --result succeeded|failed --reason "..."` で結果を戻し、依存するカードが先へ進めるようにする。
 5. **黙って委任をやめない。** チャットへの報告は補足。一次記録はジョブに残す。
 
 ## supervisor 側のコツ

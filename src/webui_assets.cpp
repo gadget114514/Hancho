@@ -3595,6 +3595,16 @@ const char kAppJs_6b[] = R"JS_6B(
         sendWsRequest({ action: 'direction_run', taskId: card.taskId, number: card.number });
         setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
       });
+      addItem(`Take over ${termLow} (do it myself)`, () => {
+        sendWsRequest({ action: 'direction_takeover', id: card.id, taskId: card.taskId, reason: 'taken over from web UI' });
+        setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
+      });
+    }
+    if (card.state === 'running' && card.takeover && card.takeover.state === 'working') {
+      addItem(`Complete ${termLow} (succeeded)`, () => {
+        sendWsRequest({ action: 'direction_close', id: card.id, taskId: card.taskId, result: 'succeeded', reason: 'completed from web UI' });
+        setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
+      });
     }
     if (card.state === 'failed' || card.state === 'closed' || card.state === 'cancelled' || card.state === 'succeeded') {
       addItem(`Redo ${termLow} (rescue)`, () => {

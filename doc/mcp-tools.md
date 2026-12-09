@@ -1,6 +1,6 @@
 # Hancho MCP ツール一覧
 
-`Hancho.exe mcp` が提供する MCP ツールの一覧です。`tools/list` の応答から生成しています（全 124 件）。
+`Hancho.exe mcp` が提供する MCP ツールの一覧です。`tools/list` の応答から生成しています（全 125 件）。
 
 ## 公開範囲
 
@@ -51,6 +51,7 @@
 | `direction_reopen` |  | Reopen a closed direction with a reason. | `id*`:string, `reason*`:string |
 | `direction_run` |  | Run a planned task card (or ready cards with ready=true) by instantiating its BT template and promoting its direction. | `taskId*`:string, `number`:string, `ready`:boolean, `max`:integer, `force`:boolean, `originLabel`:string |
 | `direction_show` |  | Show a direction record (or implicit job:<id>), computed state, and its jobs. A task card can also be addressed by its number. | `id*`:string, `taskId`:string |
+| `direction_takeover` |  | Take a planned task card over so the supervisor does the work itself instead of running the card's behavior tree. The card reports running while taken over; finish it with direction_close (result succeeded or failed). This is the card-level counterpart of taskqueue_takeover. | `id*`:string, `reason*`:string, `by`:string, `taskId`:string |
 | `direction_translate` |  | Translate stored non-English card titles and bodies to English; items not ready stay pending. | `taskId*`:string, `translateCards`:string, `lang`:string |
 | `get_agent_state` |  | Get current live state of an LLM agent process, including active tool, current tool action, thinking status, last thoughts, assistant message, token usage, supervisor notes and goal. | `id*`:integer |
 | `get_agent_stream` |  | Read structured JSON streaming events (tools called, arguments, reasoning/thoughts, assistant responses, status) emitted by Claude, agy, or OpenCode worker agents. Events are automatically captured and saved to logs/proc_<id>_<name>.events.jsonl. Returns the stable hancho.event/1 shape. Legacy type strings are not supported (removed in v0.11.0). | `id*`:integer, `tail`:integer, `type`:string, `since_seq`:integer, `format`:string, `schema`:string |

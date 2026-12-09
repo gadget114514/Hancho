@@ -3474,7 +3474,8 @@ void PrintCliUsageJson() {
         {"name": "import", "usage": "hancho-cli direction import --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]", "description": "Import task cards from Markdown."},
         {"name": "export", "usage": "hancho-cli direction export --task <id> [--file <md>] [--lang <en|ja|es>]", "description": "Export the task's cards as Markdown."},
         {"name": "translate", "usage": "hancho-cli direction translate --task <id> [--translate-cards <all|title|off>]", "description": "Translate stored non-English card titles and bodies to English."},
-        {"name": "close", "usage": "hancho-cli direction close <id> --result succeeded|failed|ignored --reason \"...\"", "description": "Close a direction with a final result; also supports --state failed --before <timestamp> for bulk migration."},
+        {"name": "takeover", "usage": "hancho-cli direction takeover <number|dir_<id>> [--task <id>] --reason \"...\"", "description": "Take a planned card over so the supervisor does the work itself; the card shows running until direction close finishes it."},
+        {"name": "close", "usage": "hancho-cli direction close <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"", "description": "Close a direction with a final result; also supports --state failed --before <timestamp> for bulk migration."},
         {"name": "reopen", "usage": "hancho-cli direction reopen <id> --reason \"...\"", "description": "Reopen a closed direction."},
         {"name": "purge", "usage": "hancho-cli direction purge --older-than <sec>", "description": "Remove old closed directions."}
       ],
@@ -3807,7 +3808,7 @@ void PrintCliUsageJson() {
           }
         }
       },
-      "tools": ["dashboard_snapshot", "start_process", "run_agent", "run_worker", "wait_agent", "wait_worker", "get_agent_stream", "get_worker_stream", "get_agent_state", "get_worker_state", "update_agent_info", "update_worker_info", "list_processes", "get_process_output", "send_process_input", "kill_process", "wait_process", "taskqueue_add", "quickfix", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "task_create", "task_update", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_create", "direction_show", "direction_list", "direction_update", "direction_delete", "direction_close", "direction_reopen", "direction_purge", "direction_add", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "term", "bt_validate", "bt_start", "bt_register", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "bt_get", "bt_list", "bt_wait", "bt_wait_many", "bt_resume", "bt_retry", "bt_update", "bt_append", "bt_insert", "bt_replace", "bt_prune", "bt_cancel", "bt_pause", "memory_search", "memory_get", "memory_stats", "memory_brief", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "translate_get", "translate_status", "translate_clear", "triage_list", "triage_get", "triage_decide", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_hosts", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "llm_list", "llm_add", "llm_remove", "llm_set_enabled", "llm_approve", "permit_list", "permit_request", "permit_approve", "permit_revoke", "agent_probe", "worker_probe", "agent_health", "worker_health"]
+      "tools": ["dashboard_snapshot", "start_process", "run_agent", "run_worker", "wait_agent", "wait_worker", "get_agent_stream", "get_worker_stream", "get_agent_state", "get_worker_state", "update_agent_info", "update_worker_info", "list_processes", "get_process_output", "send_process_input", "kill_process", "wait_process", "taskqueue_add", "quickfix", "taskqueue_list", "taskqueue_get", "taskqueue_retry", "taskqueue_supersede", "taskqueue_update", "taskqueue_move", "taskqueue_cancel", "taskqueue_takeover", "taskqueue_complete", "taskqueue_pause", "taskqueue_resume", "taskqueue_pause_job", "taskqueue_resume_job", "taskqueue_wait", "taskqueue_purge", "taskqueue_link", "taskqueue_unlink", "taskqueue_graph", "task_create", "task_update", "task_show", "task_list", "task_note", "task_close", "task_reopen", "task_purge", "task_wait", "direction_create", "direction_show", "direction_list", "direction_update", "direction_delete", "direction_close", "direction_takeover", "direction_reopen", "direction_purge", "direction_add", "direction_edit", "direction_remove", "direction_run", "direction_redo", "direction_move", "direction_import", "direction_export", "direction_translate", "term", "bt_validate", "bt_start", "bt_register", "bt_template", "routine_list", "routine_show", "routine_run", "routine_save", "routine_check", "routine_ask", "routine_approve", "routine_reject", "bt_get", "bt_list", "bt_wait", "bt_wait_many", "bt_resume", "bt_retry", "bt_update", "bt_append", "bt_insert", "bt_replace", "bt_prune", "bt_cancel", "bt_pause", "memory_search", "memory_get", "memory_stats", "memory_brief", "memory_note", "memory_retract", "memory_approve", "usage_stats", "usage_export", "translate_get", "translate_status", "translate_clear", "triage_list", "triage_get", "triage_decide", "power_suspend", "power_shutdown", "power_cancel", "power_status", "chat_status", "chat_hosts", "chat_peers", "chat_refresh", "chat_send", "chat_get", "chat_inbox", "chat_wait", "chat_read", "chat_download", "chat_log", "chat_handler", "llm_list", "llm_add", "llm_remove", "llm_set_enabled", "llm_approve", "permit_list", "permit_request", "permit_approve", "permit_revoke", "agent_probe", "worker_probe", "agent_health", "worker_health"]
     }
   },
   "leaving": {
@@ -5403,6 +5404,11 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
                 std::cout << "Closed direction " << r.value("id", std::string())
                           << " [" << r.value("result", std::string()) << "].\n";
             }
+            return 0;
+        }
+        if (action == "direction_takeover") {
+            std::cout << "Took card " << r.value("id", std::string())
+                      << " over [" << r.value("state", std::string()) << "].\n";
             return 0;
         }
         if (action == "direction_reopen") {
@@ -10217,7 +10223,7 @@ if (subcmd == "start" || subcmd == "run") {
                     {"command", "direction"},
                     {"subcommands", nlohmann::json::array({
                         "add", "list", "show", "edit", "remove", "run", "redo", "move",
-                        "import", "export", "translate", "close", "reopen", "purge"
+                        "import", "export", "translate", "takeover", "close", "reopen", "purge"
                     })}
                 }.dump() << "\n";
             } else {
@@ -10238,7 +10244,8 @@ if (subcmd == "start" || subcmd == "run") {
                     << "  import    --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]\n"
                     << "  export    --task <id> [--file <md>] [--lang <en|ja|es>]\n"
                     << "  translate --task <id> [--translate-cards <all|title|off>]\n"
-                    << "  close     <id> --result succeeded|failed|ignored --reason \"...\"\n"
+                    << "  takeover  <number|dir_<id>> [--task <id>] --reason \"...\"   (supervisor does the card itself)\n"
+                    << "  close     <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"\n"
                     << "  reopen    <id> --reason \"...\"\n"
                     << "  purge     --older-than <sec>\n";
             }
@@ -10265,6 +10272,21 @@ if (subcmd == "start" || subcmd == "run") {
             req["state"] = argVal("--state", "");
             req["limit"] = limit;
             subcmd = "direction_list";
+        } else if (op == "takeover") {
+            std::string id = argVal("--id", "");
+            if (id.empty()) id = argVal("--number", "");
+            if (id.empty()) id = positionalSkippingValues(3);
+            if (id.empty()) return failWith("direction takeover requires <number> or <dir_id>.");
+            const std::string reason = argVal("--reason", "");
+            if (reason.empty()) return failWith("direction takeover requires --reason \"...\".");
+            req["action"] = "direction_takeover";
+            req["id"] = id;
+            req["reason"] = reason;
+            const std::string by = argVal("--by", "");
+            if (!by.empty()) req["by"] = by;
+            const std::string takeTaskId = argVal("--task", "");
+            if (!takeTaskId.empty()) req["taskId"] = takeTaskId;
+            subcmd = "direction_takeover";
         } else if (op == "close") {
             std::string id = argVal("--id", "");
             if (id.empty()) id = positionalSkippingValues(3);
@@ -10287,6 +10309,8 @@ if (subcmd == "start" || subcmd == "run") {
                     return failWith("direction close requires --result succeeded|failed|ignored.");
                 req["id"] = id;
                 req["result"] = result;
+                const std::string closeTaskId = argVal("--task", "");
+                if (!closeTaskId.empty()) req["taskId"] = closeTaskId;
             }
         } else if (op == "reopen") {
             std::string id = argVal("--id", "");
