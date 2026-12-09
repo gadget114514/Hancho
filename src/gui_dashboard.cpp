@@ -8078,6 +8078,24 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
                         ? (L"Ejecutar " + termLow)
                         : (L"Run " + termLow);
                 AppendMenuW(hMenu, MF_STRING, 3230, runLabel.c_str());
+                const std::wstring takeLabel = (g_uiLanguage == UiLanguage::Japanese)
+                    ? L"引き取る（自分で実行）"
+                    : (g_uiLanguage == UiLanguage::Spanish)
+                        ? (L"Tomar " + termLow + L" (hacerlo yo)")
+                        : (L"Take over " + termLow + L" (do it myself)");
+                AppendMenuW(hMenu, MF_STRING, 3233, takeLabel.c_str());
+            }
+            const bool takenOverWorking =
+                cardRow.directionState == "running" && cardRow.jobJson.is_object() &&
+                cardRow.jobJson.contains("takeover") && cardRow.jobJson["takeover"].is_object() &&
+                cardRow.jobJson["takeover"].value("state", std::string()) == "working";
+            if (takenOverWorking) {
+                const std::wstring completeLabel = (g_uiLanguage == UiLanguage::Japanese)
+                    ? L"完了（成功）"
+                    : (g_uiLanguage == UiLanguage::Spanish)
+                        ? L"Completar (éxito)"
+                        : L"Complete (succeeded)";
+                AppendMenuW(hMenu, MF_STRING, 3234, completeLabel.c_str());
             }
             if (cardRow.directionState == "failed" || cardRow.directionState == "closed" ||
                 cardRow.directionState == "cancelled" || cardRow.directionState == "succeeded") {
@@ -8233,7 +8251,7 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
         int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, ptScreen.x, ptScreen.y, 0, st->hwndMain, nullptr);
         if (hAnswerMenu) DestroyMenu(hAnswerMenu);
         DestroyMenu(hMenu);
-        if (cmd == 3230 || cmd == 3231 || cmd == 3232) {
+        if (cmd == 3230 || cmd == 3231 || cmd == 3232 || cmd == 3233 || cmd == 3234) {
             nlohmann::json req;
             if (cmd == 3230) {
                 req["action"] = "direction_run";
@@ -8244,6 +8262,15 @@ static void ShowTaskQueueContextMenu(DashboardState* st, const std::string& jobI
                 req["taskId"] = cardRow.taskId;
                 req["number"] = cardRow.cardNumber;
                 req["run"] = true;
+            } else if (cmd == 3233) {
+                req["action"] = "direction_takeover";
+                req["id"] = cardRow.directionId;
+                req["reason"] = "taken over from dashboard";
+            } else if (cmd == 3234) {
+                req["action"] = "direction_close";
+                req["id"] = cardRow.directionId;
+                req["result"] = "succeeded";
+                req["reason"] = "completed from dashboard";
             } else {
                 req["action"] = "direction_close";
                 req["id"] = cardRow.directionId;

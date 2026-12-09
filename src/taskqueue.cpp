@@ -10518,6 +10518,17 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
             return DirectionStateLocked(headId, visiting);
         }
     }
+    // A card taken over by the supervisor reports running while it works on it by hand. The
+    // direction has no job of its own in that case, so without this it would stay "planned".
+    if (record.is_object() && record.contains("takeover") && record["takeover"].is_object()) {
+        const auto& takeover = record["takeover"];
+        if (takeover.value("state", std::string()) == "working") {
+            nlohmann::json out = {{"state", "running"}, {"takeover", true}};
+            const std::string reason = takeover.value("reason", std::string());
+            if (!reason.empty()) out["detail"] = reason;
+            return out;
+        }
+    }
     // A BT direction is described by the tree, not by the jobs it happens to have linked at
     // this instant. The cached state is written on every BT state save, so it still works
     // after the live group row is gone or the state file has been removed.
@@ -10824,6 +10835,9 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
             {"updatedAt", record.value("updatedAt", std::string())}
         };
         if (status.contains("result")) item["result"] = status["result"];
+        if (record.contains("takeover") && record["takeover"].is_object()) {
+            item["takeover"] = record["takeover"];
+        }
         if (record.contains("card") && record["card"].is_object()) {
             const auto& card = record["card"];
             item["card"] = {
@@ -10910,11 +10924,34 @@ bool AtOrBeforeTimestamp(const std::string& value, const std::string& before) {
     return value <= before;
 }
 
+// Writes that accept a card number should behave like `direction show`: a direction id resolves
+// directly, and a plain card number resolves when it names exactly one card (optionally within
+// taskId). Ambiguous numbers are rejected so a supervisor cannot close the wrong card.
+bool ResolveDirectionIdForWrite(const DirectionStore& store, const std::string& idOrNumber,
+                                const std::string& taskId, std::string& outId) {
+    outId = idOrNumber;
+    if (store.Exists(idOrNumber)) return true;
+    if (idOrNumber.rfind("job:", 0) == 0) return true;
+    std::vector<nlohmann::json> matches;
+    for (const auto& rec : store.All()) {
+        if (!rec.contains("card") || !rec["card"].is_object()) continue;
+        if (!taskId.empty() && rec.value("taskId", std::string()) != taskId) continue;
+        if (rec["card"].value("number", std::string()) != idOrNumber) continue;
+        if (!rec.value("supersededBy", std::string()).empty()) continue;
+        matches.push_back(rec);
+    }
+    if (matches.empty()) return false;
+    if (matches.size() > 1) return false;
+    outId = matches.front().value("id", std::string());
+    return !outId.empty();
+}
+
 } // namespace
 
 std::string TaskQueueManager::DirectionClose(const std::string& id, const std::string& result,
                                              const std::string& reason, std::string& outError,
-                                             const nlohmann::json& decision) {
+                                             const nlohmann::json& decision,
+                                             const std::string& taskId) {
     outError.clear();
     if (result != "succeeded" && result != "failed" && result != "ignored") {
         outError = "result must be succeeded, failed, or ignored";
@@ -10928,50 +10965,61 @@ std::string TaskQueueManager::DirectionClose(const std::string& id, const std::s
         return BuildError(outError);
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    return DirectionCloseUnlocked(id, result, reason, decision, outError);
+    return DirectionCloseUnlocked(id, result, reason, decision, outError, taskId);
 }
 
 std::string TaskQueueManager::DirectionCloseUnlocked(const std::string& id, const std::string& result,
                                                      const std::string& reason,
                                                      const nlohmann::json& decision,
-                                                     std::string& outError) {
+                                                     std::string& outError,
+                                                     const std::string& taskId) {
     outError.clear();
     nlohmann::json record;
-    if (!directionStore_.Get(id, record)) {
+    std::string targetId = id;
+    bool found = directionStore_.Get(targetId, record);
+    if (!found && id.rfind("job:", 0) != 0) {
+        std::string resolved;
+        if (ResolveDirectionIdForWrite(directionStore_, id, taskId, resolved) &&
+            directionStore_.Get(resolved, record)) {
+            targetId = resolved;
+            found = true;
+        }
+    }
+    if (!found) {
         // A pre-0.10 job has no direction record; closing it creates the implicit direction.
-        if (id.rfind("job:", 0) != 0) {
+        if (targetId.rfind("job:", 0) != 0) {
             outError = "direction not found: " + id;
             return BuildError(outError);
         }
-        const TaskQueueJob* job = FindJobConst(id.substr(4));
+        const TaskQueueJob* job = FindJobConst(targetId.substr(4));
         if (!job || !job->directionId.empty()) {
             outError = "direction not found: " + id;
             return BuildError(outError);
         }
-        record = {{"id", id}, {"kind", "jobs"}, {"taskId", job->taskId}, {"btId", ""},
+        record = {{"id", targetId}, {"kind", "jobs"}, {"taskId", job->taskId}, {"btId", ""},
                   {"title", job->summary.empty() ? job->name : job->summary},
                   {"createdAt", GetCurrentTimestampStr()}, {"removedJobs", nlohmann::json::array()}};
         if (!directionStore_.Create(record, outError)) return BuildError(outError);
     }
     if (record.contains("closed") && record["closed"].is_object()) {
-        outError = "direction '" + id + "' is already closed";
+        outError = "direction '" + targetId + "' is already closed";
         return BuildError(outError);
     }
-    const bool implicit = id.rfind("job:", 0) == 0;
+    const bool implicit = targetId.rfind("job:", 0) == 0;
     for (const auto& [name, tq] : queues_) {
         (void)name;
         for (const auto& job : tq.jobs) {
-            const bool belongs = implicit ? (job.directionId.empty() && job.id == id.substr(4))
-                                          : (job.directionId == id);
+            const bool belongs = implicit ? (job.directionId.empty() && job.id == targetId.substr(4))
+                                          : (job.directionId == targetId);
             if (!belongs || !IsJobUnfinishedForDirection(job)) continue;
-            outError = "direction '" + id + "' has active job '" + job.id + "'; cancel it first";
+            outError = "direction '" + targetId + "' has active job '" + job.id + "'; cancel it first";
             return BuildError(outError);
         }
     }
     if (record.value("kind", std::string()) == "bt") {
         const std::string btState = ReadBtStateFromFile(record.value("btId", std::string()));
         if (btState == "running" || btState == "paused") {
-            outError = "direction '" + id + "' behavior tree is still " + btState + "; cancel it first";
+            outError = "direction '" + targetId + "' behavior tree is still " + btState + "; cancel it first";
             return BuildError(outError);
         }
     }
@@ -10979,20 +11027,97 @@ std::string TaskQueueManager::DirectionCloseUnlocked(const std::string& id, cons
     nlohmann::json closed = {{"result", result}, {"reason", reason}, {"at", now}};
     if (decision.is_object()) closed["decision"] = decision;
     record["closed"] = std::move(closed);
+    nlohmann::json takeover = record.value("takeover", nlohmann::json::object());
+    if (takeover.is_object() && takeover.value("state", std::string()) == "working") {
+        takeover["state"] = "done";
+        takeover["completedAt"] = now;
+        takeover["result"] = result;
+        takeover["completionReason"] = reason;
+        record["takeover"] = takeover;
+    }
     record["updatedAt"] = now;
     record["rev"] = BumpRevLocked();
     if (!directionStore_.Save(record, outError)) return BuildError(outError);
-    const std::string taskId = record.value("taskId", std::string());
-    if (!taskId.empty()) {
-        nlohmann::json extra = {{"directionId", id}, {"result", result}, {"reason", reason}};
-        TaskLog(taskId, "direction_closed", "", record.value("btId", std::string()),
+    const std::string recTaskId = record.value("taskId", std::string());
+    if (!recTaskId.empty()) {
+        nlohmann::json extra = {{"directionId", targetId}, {"result", result}, {"reason", reason}};
+        TaskLog(recTaskId, "direction_closed", "", record.value("btId", std::string()),
                 result + ": " + reason, "", &extra);
     }
     WriteAuditLog("DIRECTION_CLOSE",
-                  "id=" + id + " kind=" + record.value("kind", std::string()) +
-                  " task=" + (taskId.empty() ? "-" : taskId) +
+                  "id=" + targetId + " kind=" + record.value("kind", std::string()) +
+                  " task=" + (recTaskId.empty() ? "-" : recTaskId) +
                   " result=" + result + " reason=\"" + JsonEscape(reason) + "\"");
-    return nlohmann::json{{"ok", true}, {"id", id}, {"state", "closed"}, {"result", result}}.dump();
+    return nlohmann::json{{"ok", true}, {"id", targetId}, {"state", "closed"}, {"result", result}}.dump();
+}
+
+std::string TaskQueueManager::DirectionTakeover(const std::string& id, const std::string& reason,
+                                                const std::string& by, std::string& outError,
+                                                const std::string& taskId) {
+    outError.clear();
+    if (reason.empty()) {
+        outError = "reason is required";
+        return BuildError(outError);
+    }
+    if (!DirectionStore::ValidateSize("reason", reason, DirectionStore::kReasonMaxBytes, outError)) {
+        return BuildError(outError);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string targetId = id;
+    nlohmann::json record;
+    bool found = directionStore_.Get(targetId, record);
+    if (!found) {
+        std::string resolved;
+        if (ResolveDirectionIdForWrite(directionStore_, id, taskId, resolved) &&
+            directionStore_.Get(resolved, record)) {
+            targetId = resolved;
+            found = true;
+        }
+    }
+    if (!found) {
+        outError = "direction not found: " + id;
+        return BuildError(outError);
+    }
+    if (record.value("kind", std::string()) != "card") {
+        outError = "only a task card (direction kind 'card') can be taken over; direction '" +
+                   targetId + "' is kind '" + record.value("kind", std::string()) + "'";
+        return BuildError(outError);
+    }
+    if (record.contains("closed") && record["closed"].is_object()) {
+        outError = "direction '" + targetId + "' is already closed";
+        return BuildError(outError);
+    }
+    nlohmann::json takeover = record.value("takeover", nlohmann::json::object());
+    if (takeover.is_object() && takeover.value("state", std::string()) == "working") {
+        outError = "direction '" + targetId + "' is already taken over";
+        return BuildError(outError);
+    }
+    const std::string state = DirectionStateLocked(targetId).value("state", std::string());
+    if (state != "planned") {
+        outError = "only a planned card can be taken over (current state: " + state + ")";
+        return BuildError(outError);
+    }
+    const std::string now = GetCurrentTimestampStr();
+    const std::string taker = by.empty() ? std::string("supervisor") : by;
+    takeover = {{"state", "working"}, {"by", taker}, {"reason", reason}, {"at", now}};
+    record["takeover"] = takeover;
+    record["updatedAt"] = now;
+    record["rev"] = BumpRevLocked();
+    if (!directionStore_.Save(record, outError)) return BuildError(outError);
+    const std::string recTaskId = record.value("taskId", std::string());
+    const nlohmann::json card = record.value("card", nlohmann::json::object());
+    const std::string cardNumber = card.is_object() ? card.value("number", std::string()) : std::string();
+    if (!recTaskId.empty()) {
+        nlohmann::json extra = {{"directionId", targetId}, {"reason", reason}, {"by", taker}};
+        if (!cardNumber.empty()) extra["cardNumber"] = cardNumber;
+        TaskLog(recTaskId, "direction_takenover", "", "", taker + ": " + reason, "", &extra);
+    }
+    WriteAuditLog("DIRECTION_TAKEOVER",
+                  "id=" + targetId + " by=" + taker +
+                  " task=" + (recTaskId.empty() ? "-" : recTaskId) +
+                  " reason=\"" + JsonEscape(reason) + "\"");
+    return nlohmann::json{{"ok", true}, {"id", targetId}, {"state", "running"},
+                          {"takeover", takeover}}.dump();
 }
 
 std::string TaskQueueManager::DirectionCloseMany(const std::string& state, const std::string& before,
@@ -11073,6 +11198,9 @@ std::string TaskQueueManager::DirectionReopen(const std::string& id, const std::
         return BuildError(outError);
     }
     record["closed"] = nullptr;
+    // Reopening ends any supervisor takeover too: the card goes back to planned so it can be
+    // run normally or taken over again.
+    if (record.contains("takeover")) record["takeover"] = nullptr;
     record["updatedAt"] = GetCurrentTimestampStr();
     record["rev"] = BumpRevLocked();
     if (!directionStore_.Save(record, outError)) return BuildError(outError);
@@ -12864,6 +12992,9 @@ std::string TaskQueueManager::CardList(const std::string& taskId, std::string& o
             {"updatedAt", rec.value("updatedAt", std::string())}
         };
         if (status.contains("result")) item["result"] = status["result"];
+        if (rec.contains("takeover") && rec["takeover"].is_object()) {
+            item["takeover"] = rec["takeover"];
+        }
         const std::string btId = rec.value("btId", std::string());
         if (!btId.empty()) item["btId"] = btId;
         const std::string supersedes = rec.value("supersedes", std::string());

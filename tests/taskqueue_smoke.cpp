@@ -5783,6 +5783,63 @@ int main() {
         SetDataDirectoryOverride(dir);
     }
 
+    // Supervisor card takeover: a planned card the supervisor does itself shows running, then
+    // closes by card number so dependents see the real result.
+    {
+        auto parse = [](const std::string& s) {
+            return nlohmann::json::parse(s, nullptr, false);
+        };
+        const std::wstring takeDir = PathJoinWide(dir, L"dir_card_takeover");
+        std::filesystem::remove_all(takeDir);
+        std::filesystem::create_directories(takeDir);
+        SetDataDirectoryOverride(takeDir);
+        {
+            TaskQueueManager tTm;
+            std::string err;
+            const nlohmann::json t = parse(tTm.TaskCreate(
+                "Card takeover", "supervisor does the card itself", "", "{}", err, kFallbackParams));
+            const std::string taskId = t.value("id", std::string());
+            Check(!taskId.empty(), "takeover: task created");
+            Check(parse(tTm.CardAdd(taskId, "9-1", "Do it by hand", "## body\n", {}, "",
+                                    kFallbackParams, "{}", err)).value("ok", false),
+                  "takeover: planned card added");
+            const nlohmann::json take = parse(tTm.DirectionTakeover(
+                "9-1", "supervisor is doing this card itself", "supervisor", err));
+            Check(take.value("ok", false) && take.value("state", std::string()) == "running",
+                  "takeover: planned card taken over by number reports running");
+            const std::string dirId = take.value("id", std::string());
+            Check(!dirId.empty() && tTm.DirectionState(dirId).value("state", std::string()) == "running",
+                  "takeover: direction state is running while taken over");
+            Check(tTm.TaskState(taskId).value("state", std::string()) == "running",
+                  "takeover: task with a taken-over card is running");
+            const nlohmann::json listed = parse(tTm.CardList(taskId, err));
+            Check(listed.value("ok", false) && listed["cards"][0].value("state", std::string()) == "running" &&
+                      listed["cards"][0]["takeover"].value("state", std::string()) == "working",
+                  "takeover: card list shows running and a working takeover");
+            Check(!parse(tTm.DirectionTakeover("9-1", "again", "", err)).value("ok", true),
+                  "takeover: taking over twice is rejected");
+            Check(parse(tTm.DirectionClose("9-1", "succeeded", "finished by hand", err)).value("ok", false),
+                  "takeover: close by card number succeeds");
+            const nlohmann::json closed = parse(tTm.CardList(taskId, err));
+            Check(closed.value("ok", false) &&
+                      closed["cards"][0].value("state", std::string()) == "closed" &&
+                      closed["cards"][0].value("result", std::string()) == "succeeded" &&
+                      closed["cards"][0]["takeover"].value("state", std::string()) == "done",
+                  "takeover: completed card is closed with result succeeded and takeover done");
+            Check(tTm.TaskState(taskId).value("state", std::string()) == "succeeded",
+                  "takeover: task succeeds once the card is closed");
+            Check(parse(tTm.DirectionReopen(dirId, "redo by hand", err)).value("ok", false),
+                  "takeover: reopen succeeds");
+            const nlohmann::json reopened = parse(tTm.CardList(taskId, err));
+            Check(reopened.value("ok", false) &&
+                      reopened["cards"][0].value("state", std::string()) == "planned" &&
+                      !reopened["cards"][0].contains("takeover"),
+                  "takeover: reopening clears the takeover and returns to planned");
+            tTm.ShutdownTaskQueueManager();
+        }
+        SetDataDirectoryOverride(dir);
+    }
+
     // Card 104-5: BuildTaskDisplayRows for card directions (planned, waitingFor, redo indentation, resultsCompact).
     {
         const std::vector<nlohmann::json> cTasks = {

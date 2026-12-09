@@ -1616,6 +1616,35 @@
       "name": "direction_close"
     },
     {
+      "description": "Take a planned task card over so the supervisor does the work itself instead of running the card's behavior tree. The card reports running while taken over; finish it with direction_close (result succeeded or failed). This is the card-level counterpart of taskqueue_takeover.",
+      "inputSchema": {
+        "properties": {
+          "by": {
+            "description": "Who takes it over (default: supervisor)",
+            "type": "string"
+          },
+          "id": {
+            "description": "Direction id (dir_..., direction:<id>) or card number",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the supervisor is doing this card itself (max 2000 bytes)",
+            "type": "string"
+          },
+          "taskId": {
+            "description": "Optional task id (disambiguates card number)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "name": "direction_takeover"
+    },
+    {
       "description": "Reopen a closed direction with a reason.",
       "inputSchema": {
         "properties": {

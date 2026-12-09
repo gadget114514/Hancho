@@ -129,7 +129,7 @@ task                 依頼 1 件。意図・経過ログを持つ
 | escalate | BT の途中で supervisor に判断を求めるノード。回答は `bt resume` |
 | トリアージ（triage） | task の中でトリアージになった（失敗した）カード（direction）を、どう処理するかを決める仕組み。原因・候補（やり直す、内容を変えてやり直す、閉じる、引き取る）・推奨を出す。判断の対象はカードで、task 全体ではない |
 | トリアージのカード | 失敗して判断を待っている direction そのもの（トリアージのカード = direction）。id は direction の id で、direction 1 本につき多くても 1 枚。原因・候補・推奨・判断は direction に付く。単発プロセス（`start`）は direction を持たないので、カードではなくお知らせにする |
-| 引き取り（takeover） | supervisor が job や escalate を自分で片付けると記録すること |
+| 引き取り（takeover） | supervisor が job や escalate、流していないカード（direction）を自分で片付けると記録すること。カードは `direction takeover` で実行中になり、`direction close` で結果を戻す |
 
 ## direction のレコード
 

@@ -1177,7 +1177,14 @@ public:
                                 const std::string& session, std::string& outError);
     std::string DirectionClose(const std::string& id, const std::string& result,
                                const std::string& reason, std::string& outError,
-                               const nlohmann::json& decision = nullptr);
+                               const nlohmann::json& decision = nullptr,
+                               const std::string& taskId = "");
+    // A supervisor takes a planned card over and does the work itself instead of running the
+    // card's BT. The direction reports "running" while the takeover is working; `DirectionClose`
+    // finishes it. This is the card-level counterpart of `taskqueue takeover`.
+    std::string DirectionTakeover(const std::string& id, const std::string& reason,
+                                  const std::string& by, std::string& outError,
+                                  const std::string& taskId = "");
     // 102-7: bulk-close legacy failed directions (implicit "job:<id>" directions included).
     // `before` limits the operation to failures at or before that timestamp; empty means all.
     std::string DirectionCloseMany(const std::string& state, const std::string& before,
@@ -1369,7 +1376,7 @@ private:
     // Caller holds mutex_. Creates a record for an implicit "job:<id>" direction when needed.
     std::string DirectionCloseUnlocked(const std::string& id, const std::string& result,
                                        const std::string& reason, const nlohmann::json& decision,
-                                       std::string& outError);
+                                       std::string& outError, const std::string& taskId = "");
     // Recompute on every job/attempt state change: direction first, then the task only when
     // the direction state actually changed. Caller holds mutex_.
     void RefreshJobStateChainLocked(const std::string& directionId, const std::string& taskId);

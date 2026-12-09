@@ -3261,9 +3261,18 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                                JsonGetString(reqJson, "before", ""),
                                                JsonGetString(reqJson, "reason", ""), err);
             } else {
+                std::string closeTaskId = JsonGetString(reqJson, "taskId", "");
+                if (closeTaskId.empty()) closeTaskId = JsonGetString(reqJson, "task_id", "");
                 resp = tqm_.DirectionClose(id, JsonGetString(reqJson, "result", ""),
-                                           JsonGetString(reqJson, "reason", ""), err);
+                                           JsonGetString(reqJson, "reason", ""), err, nullptr,
+                                           closeTaskId);
             }
+        } else if (dirAction == "direction_takeover") {
+            std::string takeTaskId = JsonGetString(reqJson, "taskId", "");
+            if (takeTaskId.empty()) takeTaskId = JsonGetString(reqJson, "task_id", "");
+            resp = tqm_.DirectionTakeover(JsonGetString(reqJson, "id", ""),
+                                          JsonGetString(reqJson, "reason", ""),
+                                          JsonGetString(reqJson, "by", ""), err, takeTaskId);
         } else if (dirAction == "direction_reopen") {
             resp = tqm_.DirectionReopen(JsonGetString(reqJson, "id", ""),
                                         JsonGetString(reqJson, "reason", ""), err);
