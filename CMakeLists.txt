@@ -439,6 +439,7 @@ target_link_libraries(HanchoTerm PRIVATE
 # Hancho core and without GUI/drawing/libsixel dependencies).
 add_executable(WinConsoleServer
     src/win_console_server/main.cpp
+    src/win_console_server/wcs_gui.cpp
     src/win_console_server/wcs_server.cpp
     src/win_console_server/pty_session_manager.cpp
     src/wcsp/protocol.cpp
@@ -468,6 +469,9 @@ target_link_libraries(WinConsoleServer PRIVATE
     advapi32
     shell32
     ole32
+    comctl32
+    gdi32
+    user32
 )
 
 add_custom_command(TARGET WinConsoleServer POST_BUILD

@@ -1,3 +1,4 @@
+#include "wcs_gui.h"
 #include "wcs_server.h"
 #include "wcsp/endpoint.h"
 
@@ -108,6 +109,8 @@ void PrintUsage() {
         "  --data-dir <dir>       WCSP data directory (default: %%LOCALAPPDATA%%\\Hancho\\wcsp)\n"
         "  --endpoint <path>      Path to endpoint.json\n"
         "  --no-single-instance   Disable single-instance mutex check\n"
+        "  --gui                  Show the WinConsoleServer window on startup\n"
+        "  --headless             Run without system tray icon or GUI window\n"
         "  --version              Print version and exit\n"
         "  --help                 Show this help message\n");
 }
@@ -124,6 +127,8 @@ int main(int argc, char** argv) {
     bool cliHasRemote = false;
     bool cliRemote = false;
     bool cliNoSingleInstance = false;
+    bool cliShowGui = false;
+    bool cliHeadless = false;
     std::wstring cliDataDir;
     std::wstring cliConfigPath;
     std::wstring cliEndpointPath;
@@ -149,6 +154,14 @@ int main(int argc, char** argv) {
         }
         if (arg == "--no-single-instance") {
             cliNoSingleInstance = true;
+            continue;
+        }
+        if (arg == "--gui") {
+            cliShowGui = true;
+            continue;
+        }
+        if (arg == "--headless") {
+            cliHeadless = true;
             continue;
         }
         if (arg == "--port" && i + 1 < argc) {
@@ -287,15 +300,19 @@ int main(int argc, char** argv) {
                 WideToUtf8Local(server.EndpointPath()).c_str());
     std::fflush(stdout);
 
-    // Wait until Ctrl+C / Ctrl+Break / Close / named stop event.
-    while (!g_stopRequested.load()) {
-        if (g_stopEvent) {
-            if (WaitForSingleObject(g_stopEvent, 500) == WAIT_OBJECT_0) {
-                break;
+    // Wait until Ctrl+C / Ctrl+Break / Close / named stop event (or tray Exit).
+    if (cliHeadless) {
+        while (!g_stopRequested.load()) {
+            if (g_stopEvent) {
+                if (WaitForSingleObject(g_stopEvent, 500) == WAIT_OBJECT_0) {
+                    break;
+                }
+            } else {
+                Sleep(500);
             }
-        } else {
-            Sleep(500);
         }
+    } else {
+        wcs_server::RunWcsGui(server, cfg, g_stopRequested, g_stopEvent, cliShowGui);
     }
 
     server.Stop();

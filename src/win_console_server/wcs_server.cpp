@@ -1280,4 +1280,17 @@ std::wstring WcsServer::EndpointPath() const {
     return impl_ ? impl_->endpointPath : std::wstring();
 }
 
+std::vector<wcs::SessionInfo> WcsServer::ListSessions() const {
+    if (!impl_ || !impl_->running.load()) return {};
+    return impl_->sessionManager.ListSessions();
+}
+
+bool WcsServer::KillSession(uint32_t sessionId, std::string& outError) {
+    if (!impl_ || !impl_->running.load()) {
+        outError = "WinConsoleServer is not running";
+        return false;
+    }
+    return impl_->sessionManager.KillSession(sessionId, outError);
+}
+
 } // namespace wcs_server

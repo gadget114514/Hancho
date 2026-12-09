@@ -722,13 +722,13 @@ enum ControlId {
     IDC_EDIT_SEARCH_PROC = 1049,
     IDC_EDIT_SEARCH_TASK = 1050,
     IDC_BTN_IPMSG = 1051,
-    IDC_BTN_TERM_SESSIONS = 1052,  // active WCSP terminal connections
     IDC_BTN_COLLAPSE_ALL_TASKS = 1053,
     IDC_SAVE_SNAPSHOT = 1054,  // Ctrl+Shift+S / tray menu: save a PNG of the dashboard window
     IDC_COMBO_TASK_ORIGIN = 1055,  // origin filter for the task list (shown with the task search bar)
     IDC_BTN_TASK_VIEW_MODE = 1056, // toggle between Task view (2-level) and Job view (flat)
     IDC_BTN_ROUTINES = 1057,
     IDC_BTN_DATA_DIR = 1058,
+    IDC_BTN_LAUNCH_WCS = 1059,
     IDC_SET_LANG_JA = 6001,
     IDC_SET_LANG_EN = 6002,
     IDC_SET_LANG_ES = 6003,
@@ -850,12 +850,6 @@ enum ControlId {
     IDC_SET_SHOW_TASK_KPI = 6127,
     IDC_SET_SHOW_JOB_KPI = 6128,
     IDC_SET_DATA_DIR_CHANGE = 6129,
-    IDC_SET_TERM_LOCAL = 6071,
-    IDC_SET_TERM_REMOTE = 6072,
-    IDC_SET_TERM_TOKEN = 6076,
-    IDC_SET_TERM_TOKEN_UPDATE = 6077,
-    IDC_SET_TERM_TOKEN_ROLL = 6078,
-    IDC_SET_TERM_SESSIONS_OPEN = 6082,
     IDC_SET_USAGE_REFRESH_INTERVAL = 6073,
     IDC_SET_STREAM_REFRESH_INTERVAL = 6074,
     IDC_SET_PROCESS_METRICS_INTERVAL = 6075,
@@ -1008,17 +1002,11 @@ struct DashboardState {
     HWND hwndBtnHideTray = nullptr;
     HWND hwndBtnToggleList = nullptr;
     HWND hwndBtnToggleTerm = nullptr;
-    HWND hwndBtnTermSessions = nullptr;
-    HWND hwndTermSessionsDlg = nullptr;
+    HWND hwndBtnLaunchWcs = nullptr;
     HWND hwndBtnRoutines = nullptr;
     HWND hwndRoutinesDlg = nullptr;
     HWND hwndBtnDataDir = nullptr;
     HWND hwndDataDirDlg = nullptr;
-    bool notifyTerminalSessions = true;
-    bool termSessionNotifyInitialized = false;
-    std::map<uint32_t, std::wstring> knownTermSessions;
-    int termSessionCount = 0;  // active WCSP connections (badge on the toolbar button)
-    uint64_t nextTermSessionPollMs = 0;
     HWND hwndBtnUsage = nullptr;
     HWND hwndBtnHint = nullptr;
     HWND hwndBtnHistory = nullptr;
@@ -4611,9 +4599,9 @@ static void UpdatePanelToggleLabels(DashboardState* st) {
         if (st->hwndBtnToggleTerm) {
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnToggleTerm,
                 !st->pm
-                    ? Tr(L"ターミナルクライアントのウィンドウを開きます。\nタブで複数のコンソールに同時に接続できます。",
-                         L"Opens the terminal client window.\nConnect to several consoles at once with tabs.",
-                         L"Abre la ventana del cliente de terminal.\nConéctate a varias consolas a la vez con pestañas.")
+                    ? Tr(L"ターミナルクライアント (HanchoTerm) を開きます。\nWinConsoleServer が未起動の場合は自動で起動します。",
+                         L"Opens the terminal client (HanchoTerm).\nStarts WinConsoleServer automatically if it is not running.",
+                         L"Abre el cliente de terminal (HanchoTerm).\nInicia WinConsoleServer automáticamente si no está en ejecución.")
                     : (st->hideTerminalGrid
                     ? Tr(L"ターミナルのグリッド表示を再表示します。\n各プロセスの出力を並べて確認できます。",
                          L"Shows the terminal grid again.\nWatch the output of several processes side by side.",
@@ -4621,6 +4609,12 @@ static void UpdatePanelToggleLabels(DashboardState* st) {
                     : Tr(L"ターミナルのグリッド表示を隠します。\n一覧と監視ペインを広く使えます。",
                          L"Hides the terminal grid.\nGives the lists and monitor pane more room.",
                          L"Oculta la cuadrícula de terminales.\nDeja más espacio a las listas y al panel de monitor.")));
+        }
+        if (st->hwndBtnLaunchWcs) {
+            UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnLaunchWcs,
+                Tr(L"WinConsoleServer を起動・表示します。",
+                   L"Launch or open WinConsoleServer.",
+                   L"Inicia o abre WinConsoleServer."));
         }
         if (st->hwndBtnStreamPane) {
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnStreamPane,
@@ -4632,11 +4626,6 @@ static void UpdatePanelToggleLabels(DashboardState* st) {
                          L"Shows LLM events for the selected process (tool calls, token usage) below the lists.",
                          L"Muestra los eventos LLM del proceso seleccionado (llamadas y uso de tokens) bajo las listas."));
         }
-        if (st->hwndBtnTermSessions)
-            UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnTermSessions,
-                Tr(L"WinConsoleServer の接続を表示します。\n上段はアクティブな接続、下段はコアが保持しているセッションです。\n接続元・接続時間の確認と、セッションの切断ができます。",
-                   L"Shows WinConsoleServer connections.\nThe upper list is active connections and the lower list is sessions retained by the core.\nReview clients and durations, and disconnect sessions.",
-                   L"Muestra las conexiones de WinConsoleServer.\nLa lista superior son las conexiones activas y la inferior las sesiones conservadas por el núcleo.\nRevisa clientes y duraciones, y desconecta sesiones."));
         if (st->hwndBtnBtView) {
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnBtView,
                 Tr(L"ビヘイビアツリーのデバッグ表示を開きます。\n各タスクを起動したノードと、ツリーの実行の進み具合を確認できます。\nショートカット: Ctrl+Shift+B",
@@ -4865,7 +4854,6 @@ struct CardViewTarget {
 };
 static void ShowCardViewDialog(DashboardState* st, const std::vector<CardViewTarget>& targets);
 static void ShowRoutinesDialog(DashboardState* st);
-static void SyncTermSessionNotifications(DashboardState* st);
 static void SyncStreamPane(DashboardState* st);
 static void EnsureStreamPane(DashboardState* st);
 static void SaveShellConfig(const DashboardState* st);
@@ -10188,8 +10176,6 @@ static void RefreshDashboardData(DashboardState* st) {
         GetNowTickMs() - st->initialUsageStartTickMs > kInitialUsageTimeoutMs) {
         st->initialTaskUsagePending = false;
     }
-    // Works while the dashboard is hidden in the tray too.
-    SyncTermSessionNotifications(st);
     // Hidden in the tray: no one sees the lists, so only watch for finished processes (completion sound).
     if (!IsWindowVisible(st->hwndMain) || IsIconic(st->hwndMain)) {
         st->allSnapshots = FetchProcessSnapshotsIpc(st);
@@ -10804,7 +10790,7 @@ static void LayoutControls(DashboardState* st, int width, int height) {
         {st->hwndBtnGridView, S(28)},
         {st->hwndBtnToggleList, S(28)},
         {st->hwndBtnToggleTerm, S(30)},
-        {st->hwndBtnTermSessions, S(28)},
+        {st->hwndBtnLaunchWcs, S(42)},
         {st->hwndBtnStreamPane, S(28)},
         {st->hwndBtnBtView, S(34)},
         {st->hwndBtnUsage, S(28)},
@@ -15643,7 +15629,6 @@ static void LoadShellConfig(DashboardState* st) {
     st->showProcessKpiRow = JsonGetBool(content, "show_process_kpi_row", true);
     st->showTaskKpiRow = JsonGetBool(content, "show_task_kpi_row", true);
     st->showJobKpiRow = JsonGetBool(content, "show_job_kpi_row", true);
-    st->notifyTerminalSessions = JsonGetBool(content, "terminal_notify", true);
     // The standalone dashboard no longer embeds the WCSP client. Terminals are
     // shown by the separate terminal client window (Hancho.exe terminal).
     if (!st->pm) st->hideTerminalGrid = true;
@@ -15857,7 +15842,6 @@ static void SaveShellConfig(const DashboardState* st) {
        << "  \"hide_ended\": " << (st->hideEndedProcesses ? "true" : "false") << ",\n"
        << "  \"hide_process_list\": " << (st->hideProcessList ? "true" : "false") << ",\n"
        << "  \"hide_terminal_grid\": " << (st->hideTerminalGrid ? "true" : "false") << ",\n"
-       << "  \"terminal_notify\": " << (st->notifyTerminalSessions ? "true" : "false") << ",\n"
        << "  \"completion_sound_enabled\": " << (st->completionSoundEnabled ? "true" : "false") << ",\n"
        << "  \"completion_sound_path\": \"" << JsonEscape(st->completionSoundPath) << "\",\n"
        << "  \"end_blink_enabled\": " << (st->endBlinkEnabled ? "true" : "false") << ",\n"
@@ -16071,8 +16055,6 @@ static void UpdateToolbarLabels(DashboardState* st) {
         SetWindowTextW(st->hwndBtnToggleList, L"☰");
     if (st->hwndBtnToggleTerm)
         SetWindowTextW(st->hwndBtnToggleTerm, L">_");
-    if (st->hwndBtnTermSessions)
-        SetWindowTextW(st->hwndBtnTermSessions, L"🔌");
     if (st->hwndBtnHideTray)
         SetWindowTextW(st->hwndBtnHideTray, L"⤓");
     if (st->hwndBtnHint)
@@ -17409,7 +17391,7 @@ static int ThemeButtonId(UiTheme theme) {
     }
 }
 
-static constexpr int kSettingsTabCount = 14;
+static constexpr int kSettingsTabCount = 13;
 
 struct SettingsDlgState {
     DashboardState* dash = nullptr;
@@ -17506,16 +17488,6 @@ struct SettingsDlgState {
          HWND lblTriageColor = nullptr;
          HWND chkTriageLlmPermissions[5] = {};
          nlohmann::json triageKinds = nlohmann::json::object();
-      HWND lblTermTitle = nullptr;
-      HWND chkTermLocal = nullptr;
-      HWND chkTermRemote = nullptr;
-      HWND lblTermToken = nullptr;
-      HWND editTermToken = nullptr;
-      HWND btnTermTokenApply = nullptr;
-      HWND btnTermTokenRoll = nullptr;
-      HWND lblTermHint = nullptr;
-      HWND btnTermSessionsOpen = nullptr;
-      nlohmann::json terminalConfig = nlohmann::json::object();
       HWND lblSupervisorCommand = nullptr;
       HWND editSupervisorCommand = nullptr;
       HWND lblWebUiTitle = nullptr;
@@ -18098,18 +18070,8 @@ static void CommitSupervisorSettings(SettingsDlgState* ds, bool persist = true) 
 }
 
 // ---------------------------------------------------------------------------
-// Active WCSP terminal connections (standalone dialog)
+// WinConsoleServer launcher
 // ---------------------------------------------------------------------------
-
-struct TermSessionRow {
-    uint32_t id = 0;
-    uint32_t jobId = 0;
-    uint16_t state = 0;
-    uint16_t connectedCount = 0;
-    std::string remote;
-    std::string target;
-    int64_t connectedSec = 0;
-};
 
 static bool ResolveLocalWcsEndpoint(wcs::EndpointInfo& info, std::wstring* error = nullptr) {
     const std::wstring endpointPath = wcs::GetDefaultEndpointPath();
@@ -18128,556 +18090,97 @@ static bool ResolveLocalWcsEndpoint(wcs::EndpointInfo& info, std::wstring* error
     return false;
 }
 
-static bool FetchTermSessions(DashboardState* st, std::vector<TermSessionRow>& out) {
-    out.clear();
-    (void)st;
-    wcs::EndpointInfo info;
-    if (!ResolveLocalWcsEndpoint(info)) return false;
-
-    RemoteConfig cfg;
-    cfg.host = info.host.empty() ? std::string("127.0.0.1") : info.host;
-    cfg.port = info.port;
-    cfg.token = info.token;
-    cfg.features = wcs::kDefaultFeatures;
-    cfg.connect_timeout_ms = 2000;
-
-    RemoteSession probe(cfg);
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done = false;
-    bool ok = false;
-    std::vector<wcs::SessionInfo> sessions;
-
-    probe.onSessionList = [&](const std::vector<wcs::SessionInfo>& list) {
-        std::lock_guard<std::mutex> lock(mu);
-        sessions = list;
-        ok = true;
-        done = true;
-        cv.notify_all();
-    };
-    probe.onError = [&](const wcs::ErrorInfo&) {
-        std::lock_guard<std::mutex> lock(mu);
-        done = true;
-        cv.notify_all();
-    };
-    probe.onExit = [&](const wcs::ExitInfo&) {
-        std::lock_guard<std::mutex> lock(mu);
-        done = true;
-        cv.notify_all();
-    };
-
-    TerminalStartOptions opt;
-    opt.cols = 80;
-    opt.rows = 24;
-    opt.shell = L"list";
-    std::wstring err;
-    if (!probe.Start(opt, &err)) return false;
-    probe.RequestSessionList();
-    {
-        std::unique_lock<std::mutex> lock(mu);
-        cv.wait_for(lock, std::chrono::milliseconds(2000), [&] { return done; });
+static bool LaunchWinConsoleServerProcess(std::wstring* error = nullptr, bool showGui = false) {
+    wchar_t exePath[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        if (error) *error = L"GetModuleFileNameW failed";
+        return false;
     }
-    probe.Close();
-    if (!ok) return false;
-
-    for (const auto& s : sessions) {
-        if (s.id == 0) continue;
-        TermSessionRow row;
-        row.id = s.id;
-        row.jobId = s.id;
-        row.state = s.state;
-        row.connectedCount = 0;
-        row.remote = cfg.host;
-        row.target = s.name.empty() ? s.command : s.name;
-        row.connectedSec = 0;
-        out.push_back(std::move(row));
+    std::wstring serverPath(exePath, len);
+    const size_t slash = serverPath.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        if (error) *error = L"Invalid executable path";
+        return false;
     }
+    serverPath.resize(slash + 1);
+    serverPath += L"WinConsoleServer.exe";
+
+    std::wstring command = L'"' + serverPath + L'"';
+    if (showGui) command += L" --gui";
+    std::vector<wchar_t> cmdBuf(command.begin(), command.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(serverPath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+        if (error) {
+            *error = Tr(L"WinConsoleServer.exe を起動できませんでした (WinError ",
+                        L"Failed to start WinConsoleServer.exe (WinError ",
+                        L"No se pudo iniciar WinConsoleServer.exe (WinError ") +
+                     std::to_wstring(GetLastError()) + L").";
+        }
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
     return true;
 }
 
-static bool KillWcsTermSession(uint32_t sessionId) {
-    if (sessionId == 0) return false;
-    wcs::EndpointInfo info;
-    if (!ResolveLocalWcsEndpoint(info)) return false;
-
-    RemoteConfig cfg;
-    cfg.host = info.host.empty() ? std::string("127.0.0.1") : info.host;
-    cfg.port = info.port;
-    cfg.token = info.token;
-    cfg.features = wcs::kDefaultFeatures;
-    cfg.connect_timeout_ms = 2000;
-
-    RemoteSession probe(cfg);
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done = false;
-    bool killed = false;
-
-    probe.onKillSessionResult = [&](const wcs::KillSessionResult& res) {
-        std::lock_guard<std::mutex> lock(mu);
-        killed = res.ok;
-        done = true;
-        cv.notify_all();
-    };
-    probe.onError = [&](const wcs::ErrorInfo&) {
-        std::lock_guard<std::mutex> lock(mu);
-        done = true;
-        cv.notify_all();
-    };
-
-    TerminalStartOptions opt;
-    opt.cols = 80;
-    opt.rows = 24;
-    opt.shell = L"list";
-    std::wstring err;
-    if (!probe.Start(opt, &err)) return false;
-    probe.RequestKillSession(sessionId);
-    {
-        std::unique_lock<std::mutex> lock(mu);
-        cv.wait_for(lock, std::chrono::milliseconds(2000), [&] { return done; });
+static void LaunchOrShowWinConsoleServer(HWND owner) {
+    HWND wcsHwnd = FindWindowW(L"HanchoWinConsoleServerGuiClass", nullptr);
+    if (wcsHwnd) {
+        UINT showMsg = RegisterWindowMessageW(L"HanchoShowWinConsoleServerGui");
+        PostMessageW(wcsHwnd, showMsg, 0, 0);
+        return;
     }
-    probe.Close();
-    return killed;
+    std::wstring launchErr;
+    if (!LaunchWinConsoleServerProcess(&launchErr, true)) {
+        gui_platform::GetGuiPlatform()->ShowMessageBox(
+            owner,
+            L"WinConsoleServer",
+            launchErr,
+            gui_platform::MessageBoxType::Warning);
+    }
 }
 
 static void LaunchTerminalClientWindowOrPrompt(HWND owner) {
     wcs::EndpointInfo info;
-    std::wstring err;
-    if (!ResolveLocalWcsEndpoint(info, &err)) {
-        gui_platform::GetGuiPlatform()->ShowMessageBox(
-            owner,
-            Tr(L"ターミナル", L"Terminal", L"Terminal"),
-            err,
-            gui_platform::MessageBoxType::Warning);
-        return;
+    if (!ResolveLocalWcsEndpoint(info)) {
+        std::wstring launchErr;
+        if (!LaunchWinConsoleServerProcess(&launchErr)) {
+            gui_platform::GetGuiPlatform()->ShowMessageBox(
+                owner,
+                Tr(L"ターミナル", L"Terminal", L"Terminal"),
+                launchErr,
+                gui_platform::MessageBoxType::Error);
+            return;
+        }
+        bool ready = false;
+        const ULONGLONG deadline = GetTickCount64() + 3000;
+        while (GetTickCount64() < deadline) {
+            if (ResolveLocalWcsEndpoint(info)) {
+                ready = true;
+                break;
+            }
+            Sleep(100);
+        }
+        if (!ready) {
+            std::wstring err;
+            ResolveLocalWcsEndpoint(info, &err);
+            gui_platform::GetGuiPlatform()->ShowMessageBox(
+                owner,
+                Tr(L"ターミナル", L"Terminal", L"Terminal"),
+                err,
+                gui_platform::MessageBoxType::Warning);
+            return;
+        }
     }
     LaunchTerminalClientWindow();
-}
-
-static std::wstring FormatTermSessionDuration(int64_t sec) {
-    const int64_t minutes = sec / 60;
-    const int64_t remSec = sec % 60;
-    wchar_t buf[64] = {};
-    if (minutes >= 60) {
-        swprintf_s(buf, L"%lldh %lldm %llds", minutes / 60, minutes % 60, remSec);
-    } else {
-        swprintf_s(buf, L"%lldm %llds", minutes, remSec);
-    }
-    return buf;
-}
-
-static std::wstring TermSessionBalloonTitle(size_t count) {
-    wchar_t buf[64] = {};
-    swprintf_s(buf, L"Hancho Terminal (%zu)", count);
-    return buf;
-}
-
-// Poll WinConsoleServer directly to keep the toolbar session count updated.
-// Under UX B, terminal session connect/disconnect balloons are disabled.
-static void SyncTermSessionNotifications(DashboardState* st) {
-    if (!st) return;
-    const uint64_t now = GetNowTickMs();
-    if (st->nextTermSessionPollMs != 0 && now < st->nextTermSessionPollMs) return;
-    st->nextTermSessionPollMs = now + 2000;
-
-    std::vector<TermSessionRow> sessions;
-    const bool ok = FetchTermSessions(st, sessions);
-    const int count = ok ? static_cast<int>(sessions.size()) : 0;
-    if (st->termSessionCount != count) {
-        st->termSessionCount = count;
-        if (st->hwndBtnTermSessions) InvalidateRect(st->hwndBtnTermSessions, nullptr, FALSE);
-    }
-}
-
-constexpr wchar_t kTermSessionsWndClass[] = L"HanchoTermSessionsWnd";
-constexpr int IDC_TERM_DLG_LIST = 7101;
-constexpr int IDC_TERM_DLG_KILL = 7102;
-constexpr int IDC_TERM_DLG_REFRESH = 7103;
-constexpr int IDC_TERM_DLG_NOTIFY = 7104;
-constexpr int IDC_TERM_DLG_RETAINED = 7105;
-constexpr UINT_PTR kTermSessionsDlgTimerId = 101;
-
-struct TermSessionsDlgState {
-    DashboardState* dash = nullptr;
-    uint64_t idleFetchMs = 0;
-    HWND lblTitle = nullptr;
-    HWND lblStatus = nullptr;
-    HWND list = nullptr;
-    HWND lblRetained = nullptr;
-    HWND listRetained = nullptr;
-    HWND chkNotify = nullptr;
-    HWND btnKill = nullptr;
-    HWND btnRefresh = nullptr;
-};
-
-static void LayoutTermSessionsDialog(TermSessionsDlgState* ds, int width, int height) {
-    if (!ds) return;
-    const int margin = 16;
-    const int headerH = 20;
-    const int btnH = 28;
-    const int gap = 8;
-    const int listTop = margin + headerH + gap;
-    const int bottomY = height - margin - btnH;
-    const int areaBottom = bottomY - gap;
-    const int areaH = (std::max)(120, areaBottom - listTop);
-    // Active connections get the upper ~45%, retained sessions the rest.
-    const int activeH = (std::max)(80, (areaH - headerH - gap) * 45 / 100);
-    const int retainedLabelY = listTop + activeH + gap;
-    const int retainedTop = retainedLabelY + headerH;
-    const int retainedH = (std::max)(60, areaBottom - retainedTop);
-    const int columnW = (std::max)(200, width - margin * 2);
-    if (ds->lblTitle) MoveWindow(ds->lblTitle, margin, margin, 320, headerH, TRUE);
-    if (ds->lblStatus)
-        MoveWindow(ds->lblStatus, (std::max)(margin, width - margin - 380), margin, 380, headerH, TRUE);
-    if (ds->list)
-        MoveWindow(ds->list, margin, listTop, columnW, activeH, TRUE);
-    if (ds->lblRetained)
-        MoveWindow(ds->lblRetained, margin, retainedLabelY, 420, headerH, TRUE);
-    if (ds->listRetained)
-        MoveWindow(ds->listRetained, margin, retainedTop, columnW, retainedH, TRUE);
-    if (ds->chkNotify)
-        MoveWindow(ds->chkNotify, margin, bottomY,
-                   (std::max)(180, width - margin * 2 - 230), btnH, TRUE);
-    int right = width - margin;
-    auto place = [&](HWND button, int buttonWidth) {
-        if (!button) return;
-        right -= buttonWidth;
-        MoveWindow(button, right, bottomY, buttonWidth, btnH, TRUE);
-        right -= gap;
-    };
-    place(ds->btnKill, 110);
-    place(ds->btnRefresh, 80);
-}
-
-static void RefreshTermSessionsDialog(TermSessionsDlgState* ds) {
-    if (!ds || !ds->dash || !ds->list) return;
-
-    uint32_t selectedId = 0;
-    const int selectedRow = ListView_GetNextItem(ds->list, -1, LVNI_SELECTED);
-    if (selectedRow >= 0) {
-        LVITEMW item = {};
-        item.mask = LVIF_PARAM;
-        item.iItem = selectedRow;
-        if (ListView_GetItem(ds->list, &item)) selectedId = static_cast<uint32_t>(item.lParam);
-    }
-
-    std::vector<TermSessionRow> sessions;
-    const bool ok = FetchTermSessions(ds->dash, sessions);
-    if (ok && ds->dash->termSessionCount != static_cast<int>(sessions.size())) {
-        ds->dash->termSessionCount = static_cast<int>(sessions.size());
-        if (ds->dash->hwndBtnTermSessions)
-            InvalidateRect(ds->dash->hwndBtnTermSessions, nullptr, FALSE);
-    }
-
-    SendMessageW(ds->list, WM_SETREDRAW, FALSE, 0);
-    ListView_DeleteAllItems(ds->list);
-    int index = 0;
-    for (const auto& row : sessions) {
-        const std::wstring idStr = std::to_wstring(row.id);
-        const std::wstring remoteStr = Utf8ToWide(row.remote);
-        const std::wstring targetStr = Utf8ToWide(row.target);
-        const std::wstring timeStr = FormatTermSessionDuration(row.connectedSec);
-
-        LVITEMW lvi = {};
-        lvi.mask = LVIF_TEXT | LVIF_PARAM;
-        lvi.iItem = index;
-        lvi.iSubItem = 0;
-        lvi.pszText = const_cast<LPWSTR>(idStr.c_str());
-        lvi.lParam = static_cast<LPARAM>(row.id);
-        SendMessageW(ds->list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&lvi));
-
-        auto setSub = [&](int sub, const std::wstring& text) {
-            LVITEMW item = {};
-            item.iItem = index;
-            item.iSubItem = sub;
-            item.pszText = const_cast<LPWSTR>(text.c_str());
-            SendMessageW(ds->list, LVM_SETITEMTEXTW, index, reinterpret_cast<LPARAM>(&item));
-        };
-        setSub(1, remoteStr);
-        setSub(2, targetStr);
-        setSub(3, timeStr);
-
-        if (selectedId != 0 && row.id == selectedId) {
-            ListView_SetItemState(ds->list, index, LVIS_SELECTED | LVIS_FOCUSED,
-                                  LVIS_SELECTED | LVIS_FOCUSED);
-        }
-        ++index;
-    }
-    SendMessageW(ds->list, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(ds->list, nullptr, TRUE);
-
-    if (ds->listRetained && IdleFetchDue(ds->dash, ds->idleFetchMs)) {
-        SendMessageW(ds->listRetained, WM_SETREDRAW, FALSE, 0);
-        ListView_DeleteAllItems(ds->listRetained);
-        int retainedIndex = 0;
-        for (const auto& row : sessions) {
-            if (row.state != 0) continue;
-            const std::wstring idStr = std::to_wstring(row.id);
-            const std::wstring nameStr = Utf8ToWide(row.target);
-            const std::wstring commandStr = Utf8ToWide(row.target);
-            const std::wstring attachedStr =
-                row.connectedCount > 0 ? std::to_wstring(row.connectedCount) : std::wstring();
-            const std::wstring elapsedStr = FormatTermSessionDuration(row.connectedSec);
-
-            LVITEMW lvi = {};
-            lvi.mask = LVIF_TEXT | LVIF_PARAM;
-            lvi.iItem = retainedIndex;
-            lvi.iSubItem = 0;
-            lvi.pszText = const_cast<LPWSTR>(idStr.c_str());
-            lvi.lParam = static_cast<LPARAM>(row.id);
-            SendMessageW(ds->listRetained, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&lvi));
-
-            auto setSub = [&](int sub, const std::wstring& text) {
-                LVITEMW item = {};
-                item.iItem = retainedIndex;
-                item.iSubItem = sub;
-                item.pszText = const_cast<LPWSTR>(text.c_str());
-                SendMessageW(ds->listRetained, LVM_SETITEMTEXTW, retainedIndex,
-                             reinterpret_cast<LPARAM>(&item));
-            };
-            setSub(1, nameStr);
-            setSub(2, commandStr);
-            setSub(3, attachedStr);
-            setSub(4, elapsedStr);
-            ++retainedIndex;
-        }
-        SendMessageW(ds->listRetained, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(ds->listRetained, nullptr, TRUE);
-
-        if (ds->lblRetained) {
-            std::wstring label = Tr(L"保持中のセッション", L"Retained sessions",
-                                    L"Sesiones conservadas");
-            label += L" (" + std::to_wstring(retainedIndex) + L")";
-            SetWindowTextW(ds->lblRetained, label.c_str());
-        }
-    }
-
-    if (ds->lblStatus) {
-        std::wstring status;
-        if (!ok) {
-            status = Tr(L"接続一覧を取得できませんでした。",
-                        L"Could not read the connection list.",
-                        L"No se pudo leer la lista de conexiones.");
-        } else {
-            status = std::to_wstring(sessions.size()) +
-                     Tr(L" 件のアクティブな接続", L" active connections", L" conexiones activas");
-        }
-        SetWindowTextW(ds->lblStatus, status.c_str());
-    }
-}
-
-static LRESULT CALLBACK TermSessionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* ds = reinterpret_cast<TermSessionsDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    switch (msg) {
-    case WM_CREATE: {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        ds = reinterpret_cast<TermSessionsDlgState*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ds));
-        if (!ds || !ds->dash) return -1;
-
-        HINSTANCE hInst = GetModuleHandleW(nullptr);
-        ds->lblTitle = CreateWindowExW(0, L"STATIC",
-            Tr(L"アクティブな接続", L"Active connections", L"Conexiones activas"),
-            WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10, hwnd, nullptr, hInst, nullptr);
-        ds->lblStatus = CreateWindowExW(0, L"STATIC", L"",
-            WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, 0, 10, 10, hwnd, nullptr, hInst, nullptr);
-        ds->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-            0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TERM_DLG_LIST)),
-            hInst, nullptr);
-        // Thin grid drawn in WM_NOTIFY (NM_CUSTOMDRAW) instead of LVS_EX_GRIDLINES, which is heavier.
-        ListView_SetExtendedListViewStyle(ds->list, LVS_EX_FULLROWSELECT);
-        {
-            LVCOLUMNW col = {};
-            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-            col.cx = 60;
-            col.pszText = const_cast<LPWSTR>(L"ID");
-            ListView_InsertColumn(ds->list, 0, &col);
-            col.cx = 190;
-            col.pszText = const_cast<LPWSTR>(L"Remote");
-            ListView_InsertColumn(ds->list, 1, &col);
-            col.cx = 260;
-            col.pszText = const_cast<LPWSTR>(L"Target / Shell");
-            ListView_InsertColumn(ds->list, 2, &col);
-            col.cx = 140;
-            col.pszText = const_cast<LPWSTR>(L"Duration");
-            ListView_InsertColumn(ds->list, 3, &col);
-        }
-
-        ds->lblRetained = CreateWindowExW(0, L"STATIC", L"",
-            WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10, hwnd, nullptr, hInst, nullptr);
-        ds->listRetained = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-            0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TERM_DLG_RETAINED)),
-            hInst, nullptr);
-        ListView_SetExtendedListViewStyle(ds->listRetained, LVS_EX_FULLROWSELECT);
-        {
-            LVCOLUMNW col = {};
-            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-            col.cx = 50;
-            col.pszText = const_cast<LPWSTR>(L"ID");
-            ListView_InsertColumn(ds->listRetained, 0, &col);
-            col.cx = 160;
-            col.pszText = const_cast<LPWSTR>(L"Name");
-            ListView_InsertColumn(ds->listRetained, 1, &col);
-            col.cx = 300;
-            col.pszText = const_cast<LPWSTR>(L"Command / Shell");
-            ListView_InsertColumn(ds->listRetained, 2, &col);
-            col.cx = 90;
-            col.pszText = const_cast<LPWSTR>(L"Connections");
-            ListView_InsertColumn(ds->listRetained, 3, &col);
-            col.cx = 120;
-            col.pszText = const_cast<LPWSTR>(L"Elapsed");
-            ListView_InsertColumn(ds->listRetained, 4, &col);
-        }
-        ds->chkNotify = CreateWindowExW(0, L"BUTTON",
-            Tr(L"接続・切断を通知", L"Notify on connect/disconnect",
-               L"Notificar conexión/desconexión"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TERM_DLG_NOTIFY)),
-            hInst, nullptr);
-        SendMessageW(ds->chkNotify, BM_SETCHECK,
-                     ds->dash->notifyTerminalSessions ? BST_CHECKED : BST_UNCHECKED, 0);
-        ds->btnKill = CreateWindowExW(0, L"BUTTON", Tr(L"切断 (Kill)", L"Disconnect", L"Desconectar"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10, hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TERM_DLG_KILL)), hInst, nullptr);
-        ds->btnRefresh = CreateWindowExW(0, L"BUTTON", Tr(L"更新", L"Refresh", L"Actualizar"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10, hwnd,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TERM_DLG_REFRESH)), hInst, nullptr);
-
-        for (HWND control : {ds->lblTitle, ds->lblStatus, ds->list,
-                             ds->lblRetained, ds->listRetained, ds->chkNotify,
-                             ds->btnKill, ds->btnRefresh}) {
-            if (!control) continue;
-            HFONT font = (control == ds->lblTitle || control == ds->lblRetained)
-                             ? ds->dash->hFontUiBold
-                             : ds->dash->hFontUi;
-            if (font) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        }
-
-        ApplyDashboardNativeTheme(hwnd);
-        for (HWND list : {ds->list, ds->listRetained}) {
-            ApplyNativeControlTheme(list, IsDarkThemeActive());
-            if (HWND header = ListView_GetHeader(list)) {
-                ApplyNativeControlTheme(header, IsDarkThemeActive());
-            }
-            ListView_SetBkColor(list, g_theme.panel);
-            ListView_SetTextBkColor(list, g_theme.panel);
-            ListView_SetTextColor(list, g_theme.listText);
-        }
-
-        RECT rc = {};
-        GetClientRect(hwnd, &rc);
-        LayoutTermSessionsDialog(ds, rc.right, rc.bottom);
-        SetTimer(hwnd, kTermSessionsDlgTimerId, 1000, nullptr);
-        RefreshTermSessionsDialog(ds);
-        return 0;
-    }
-    case WM_SIZE: {
-        if (ds) LayoutTermSessionsDialog(ds, LOWORD(lParam), HIWORD(lParam));
-        return 0;
-    }
-    case WM_TIMER: {
-        if (wParam == kTermSessionsDlgTimerId && ds) {
-            RefreshTermSessionsDialog(ds);
-            return 0;
-        }
-        break;
-    }
-    case WM_COMMAND: {
-        if (!ds) break;
-        const int id = LOWORD(wParam);
-        if (id == IDC_TERM_DLG_KILL) {
-            const int selected = ListView_GetNextItem(ds->list, -1, LVNI_SELECTED);
-            if (selected >= 0) {
-                LVITEMW item = {};
-                item.mask = LVIF_PARAM;
-                item.iItem = selected;
-                if (ListView_GetItem(ds->list, &item)) {
-                    const uint32_t sessionId = static_cast<uint32_t>(item.lParam);
-                    KillWcsTermSession(sessionId);
-                    RefreshTermSessionsDialog(ds);
-                }
-            }
-            return 0;
-        }
-        if (id == IDC_TERM_DLG_REFRESH) {
-            RefreshTermSessionsDialog(ds);
-            return 0;
-        }
-        if (id == IDC_TERM_DLG_NOTIFY) {
-            ds->dash->notifyTerminalSessions =
-                SendMessageW(ds->chkNotify, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            ds->dash->termSessionNotifyInitialized = false;
-            ds->dash->knownTermSessions.clear();
-            SaveShellConfig(ds->dash);
-            return 0;
-        }
-        break;
-    }
-    case WM_NOTIFY: {
-        auto* nm = reinterpret_cast<NMHDR*>(lParam);
-        if (ds && nm->idFrom == IDC_TERM_DLG_LIST && nm->code == NM_DBLCLK) {
-            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_TERM_DLG_KILL, 0), 0);
-            return 0;
-        }
-        if (ds && (nm->idFrom == IDC_TERM_DLG_LIST || nm->idFrom == IDC_TERM_DLG_RETAINED) &&
-            nm->code == NM_CUSTOMDRAW) {
-            auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
-            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYPOSTPAINT;
-            if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
-                DrawTriageGridLines(cd);
-                return CDRF_DODEFAULT;
-            }
-        }
-        break;
-    }
-    case WM_GETMINMAXINFO: {
-        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-        mmi->ptMinTrackSize.x = 560;
-        mmi->ptMinTrackSize.y = 460;
-        return 0;
-    }
-    case WM_ERASEBKGND: {
-        RECT rc = {};
-        GetClientRect(hwnd, &rc);
-        FillRect(reinterpret_cast<HDC>(wParam), &rc,
-                 g_dialogBgBrush ? g_dialogBgBrush : reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1));
-        return 1;
-    }
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN: {
-        HDC hdc = reinterpret_cast<HDC>(wParam);
-        SetTextColor(hdc, g_theme.text);
-        SetBkColor(hdc, g_theme.windowBg);
-        SetBkMode(hdc, TRANSPARENT);
-        return reinterpret_cast<LRESULT>(g_dialogBgBrush ? g_dialogBgBrush
-                                                         : GetStockObject(WHITE_BRUSH));
-    }
-    case WM_CTLCOLORLISTBOX: {
-        HDC hdc = reinterpret_cast<HDC>(wParam);
-        SetTextColor(hdc, g_theme.listText);
-        SetBkColor(hdc, g_theme.panel);
-        return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
-    }
-    case WM_CLOSE:
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
-        KillTimer(hwnd, kTermSessionsDlgTimerId);
-        if (ds) {
-            if (ds->dash && ds->dash->hwndTermSessionsDlg == hwnd) {
-                ds->dash->hwndTermSessionsDlg = nullptr;
-            }
-            delete ds;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        }
-        return 0;
-    default:
-        break;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 // ---------------------------------------------------------------------------
@@ -18912,56 +18415,6 @@ static void ShowIpcLogDialog(DashboardState* st) {
     }
     g_hwndIpcLog = hwnd;
     pc::IpcLogSetRecording(true);  // record only while the dialog is open
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-}
-
-static void ShowTermSessionsDialog(DashboardState* st) {
-    if (!st) return;
-    if (st->hwndTermSessionsDlg && IsWindow(st->hwndTermSessionsDlg)) {
-        if (IsIconic(st->hwndTermSessionsDlg)) ShowWindow(st->hwndTermSessionsDlg, SW_RESTORE);
-        else ShowWindow(st->hwndTermSessionsDlg, SW_SHOW);
-        SetForegroundWindow(st->hwndTermSessionsDlg);
-        return;
-    }
-
-    WNDCLASSEXW wc = {};
-    wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = TermSessionsWndProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-    wc.lpszClassName = kTermSessionsWndClass;
-    RegisterClassExW(&wc);
-
-    auto* ds = new TermSessionsDlgState();
-    ds->dash = st;
-
-    RECT rc = {};
-    if (st->hwndMain && IsWindow(st->hwndMain)) {
-        GetWindowRect(st->hwndMain, &rc);
-    } else {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
-    }
-    const int width = 820;
-    const int height = 620;
-    const int x = rc.left + ((rc.right - rc.left) - width) / 2;
-    const int y = rc.top + ((rc.bottom - rc.top) - height) / 2;
-
-    HWND hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        kTermSessionsWndClass,
-        Tr(L"ターミナル接続", L"Terminal Connections", L"Conexiones de terminal"),
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
-        x, y, width, height,
-        st->hwndMain, nullptr, GetModuleHandleW(nullptr), ds);
-    if (!hwnd) {
-        WriteAuditLog("TERM_SESSIONS_DIALOG", std::string("create failed err=") + std::to_string(GetLastError()));
-        delete ds;
-        return;
-    }
-    st->hwndTermSessionsDlg = hwnd;
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
 }
@@ -20006,54 +19459,6 @@ static void ApplyWebUiDialogConfig(SettingsDlgState* ds) {
     UpdateWebUiAccessUrl(ds);
 }
 
-static void LoadTerminalDialogConfig(SettingsDlgState* ds) {
-    if (!ds) return;
-    ds->terminalConfig = nlohmann::json::object();
-    nlohmann::json cfg = nlohmann::json::parse(ReadFileUtf8Wide(GetConfigFilePathWide()), nullptr, false);
-    if (cfg.is_object() && cfg.contains("terminal") && cfg["terminal"].is_object()) {
-        ds->terminalConfig = cfg["terminal"];
-    }
-    const bool local = ds->terminalConfig.value("local", true);
-    const bool remote = ds->terminalConfig.value("remote", false);
-    const std::string token = ds->terminalConfig.value("token", "");
-    if (ds->chkTermLocal) {
-        SendMessageW(ds->chkTermLocal, BM_SETCHECK, local ? BST_CHECKED : BST_UNCHECKED, 0);
-    }
-    if (ds->chkTermRemote) {
-        SendMessageW(ds->chkTermRemote, BM_SETCHECK, remote ? BST_CHECKED : BST_UNCHECKED, 0);
-    }
-    if (ds->editTermToken) {
-        SetWindowTextW(ds->editTermToken, Utf8ToWide(token).c_str());
-    }
-}
-
-static void ApplyTerminalDialogConfig(SettingsDlgState* ds) {
-    if (!ds || !ds->dash) return;
-    nlohmann::json terminal =
-        ds->terminalConfig.is_object() ? ds->terminalConfig : nlohmann::json::object();
-    const bool local = ds->chkTermLocal &&
-        SendMessageW(ds->chkTermLocal, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    const bool remote = ds->chkTermRemote &&
-        SendMessageW(ds->chkTermRemote, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    terminal["local"] = local;
-    terminal["remote"] = remote;
-    if (ds->editTermToken) {
-        wchar_t buf[256] = {};
-        GetWindowTextW(ds->editTermToken, buf, 256);
-        std::wstring ws = buf;
-        size_t first = ws.find_first_not_of(L" \t\r\n");
-        size_t last = ws.find_last_not_of(L" \t\r\n");
-        std::string tokenUtf8 = (first == std::wstring::npos)
-            ? std::string()
-            : WideToUtf8(ws.substr(first, last - first + 1));
-        terminal["token"] = tokenUtf8;
-    }
-    ds->terminalConfig = terminal;
-    nlohmann::json req = {{"action", "config_set"}, {"patch", {{"terminal", terminal}}}};
-    nlohmann::json resp;
-    GuiIpcCall(ds->dash, req, resp);
-}
-
 // Ask the core (the process that would power the PC down) whether it holds the
 // shutdown privilege, and show the answer on the Maintenance tab.
 static void RefreshPowerPrivilegeText(SettingsDlgState* ds) {
@@ -20262,7 +19667,6 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
         const wchar_t* const tabNames[kSettingsTabCount] = {
             Tr(L"表示", L"Appearance", L"Apariencia"),
             Tr(L"動作・通知", L"Behavior & alerts", L"Comportamiento y avisos"),
-            Tr(L"WinConsole", L"WinConsole", L"WinConsole"),
             Tr(L"トリアージ", L"Triage", L"Triaje"),
             Tr(L"WebUI", L"WebUI", L"WebUI"),
             Tr(L"管理", L"Maintenance", L"Mantenimiento"),
@@ -20342,54 +19746,6 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
             Tr(L"見積もりの乖離", L"Timing divergence", L"Desviación de tiempo"),
             Tr(L"リソース待ち", L"Resource wait", L"Espera de recurso")};
         for (int i = 0; i < 5; ++i) if (ds->chkTriageKinds[i]) SetWindowTextW(ds->chkTriageKinds[i], labels[i]);
-    }
-    if (ds->lblTermTitle) {
-        SetWindowTextW(ds->lblTermTitle, Tr(
-            L"ターミナル接続 (WinConsoleServer / WCSP)",
-            L"Terminal connections (WinConsoleServer / WCSP)",
-            L"Conexiones de terminal (WinConsoleServer / WCSP)"));
-    }
-    if (ds->chkTermLocal) {
-        SetWindowTextW(ds->chkTermLocal, Tr(
-            L"ローカル接続を有効にする（この PC のダッシュボード）",
-            L"Enable local connections (dashboard on this PC)",
-            L"Activar conexiones locales (panel de este PC)"));
-    }
-    if (ds->chkTermRemote) {
-        SetWindowTextW(ds->chkTermRemote, Tr(
-            L"リモート接続を有効にする（LAN の WinConsoleTerminal）",
-            L"Enable remote connections (WinConsoleTerminal on the LAN)",
-            L"Activar conexiones remotas (WinConsoleTerminal en la LAN)"));
-    }
-    if (ds->lblTermToken) {
-        SetWindowTextW(ds->lblTermToken, Tr(
-            L"リモート接続用トークン (Token):",
-            L"Remote connection token (Token):",
-            L"Token de conexión remota (Token):"));
-    }
-    if (ds->btnTermTokenApply) {
-        SetWindowTextW(ds->btnTermTokenApply, Tr(L"更新", L"Update", L"Actualizar"));
-    }
-    if (ds->btnTermTokenRoll) {
-        SetWindowTextW(ds->btnTermTokenRoll, Tr(L"再生成", L"Regenerate", L"Regenerar"));
-    }
-    if (ds->lblTermHint) {
-        SetWindowTextW(ds->lblTermHint, Tr(
-            L"ローカル接続は、この PC のダッシュボードが ConPTY ジョブに接続するために使います。"
-            L"リモート接続は config.json の terminal.host:port にバインドし、別 PC の WinConsoleTerminal から "
-            L"attach:<id> で接続できるようにします。暗号化はないため、信頼できる LAN でのみ有効にしてください。\r\n\r\n"
-            L"※トークンを空欄にして保存すると、コア起動時にランダムなトークンが自動生成されます。",
-            L"Local connections let the dashboard on this PC attach to ConPTY jobs. Remote connections bind "
-            L"terminal.host:port from config.json so WinConsoleTerminal on another PC can attach with "
-            L"attach:<id>. There is no encryption, so enable remote only on a trusted LAN.\r\n\r\n"
-            L"* If the token is left empty and saved, a random token is auto-generated when the core starts.",
-            L"Las conexiones locales permiten que el panel de este PC se conecte a los trabajos ConPTY. Las "
-            L"conexiones remotas usan terminal.host:port de config.json para que WinConsoleTerminal de otro PC "
-            L"se conecte con attach:<id>. No hay cifrado; actívalas solo en una LAN de confianza.\r\n\r\n"
-            L"* Si el token se deja vacío, se generará uno aleatorio al iniciar el núcleo."));
-    }
-    if (ds->btnTermSessionsOpen) {
-        SetWindowTextW(ds->btnTermSessionsOpen, Tr(L"接続一覧を開く", L"Open Connections", L"Abrir conexiones"));
     }
     if (ds->cmbTriageMode && ds->cmbTriageLlmMode) {
         int mode = static_cast<int>(SendMessageW(ds->cmbTriageMode, CB_GETCURSEL, 0, 0));
@@ -21123,34 +20479,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 }
             }
 
-            ds->lblTermTitle = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 48, 640, 20, hwnd, nullptr, hInst, nullptr);
-            ds->chkTermLocal = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                18, 84, 640, 24, hwnd, (HMENU)IDC_SET_TERM_LOCAL, hInst, nullptr);
-            ds->chkTermRemote = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                18, 114, 640, 24, hwnd, (HMENU)IDC_SET_TERM_REMOTE, hInst, nullptr);
-            ds->lblTermToken = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 148, 640, 20, hwnd, nullptr, hInst, nullptr);
-            ds->editTermToken = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                18, 172, 390, 26, hwnd, (HMENU)IDC_SET_TERM_TOKEN, hInst, nullptr);
-            SendMessageW(ds->editTermToken, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
-            ds->btnTermTokenApply = CreateWindowExW(0, L"BUTTON", L"",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                416, 172, 80, 26, hwnd, (HMENU)IDC_SET_TERM_TOKEN_UPDATE, hInst, nullptr);
-            SendMessageW(ds->btnTermTokenApply, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
-            ds->btnTermTokenRoll = CreateWindowExW(0, L"BUTTON", L"",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                504, 172, 90, 26, hwnd, (HMENU)IDC_SET_TERM_TOKEN_ROLL, hInst, nullptr);
-            SendMessageW(ds->btnTermTokenRoll, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
-            ds->lblTermHint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 206, 700, 54, hwnd, nullptr, hInst, nullptr);
-
-            ds->btnTermSessionsOpen = CreateWindowExW(0, L"BUTTON", L"",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                18, 266, 200, 28, hwnd, (HMENU)IDC_SET_TERM_SESSIONS_OPEN, hInst, nullptr);
-
-
             ds->lblWebUiTitle = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
                 18, 100, 640, 20, hwnd, nullptr, hInst, nullptr);
             ds->chkWebUi = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
@@ -21579,26 +20907,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 Tr(L"Supervisor LLM のガイダンスをポップアップ表示します。\n状態に応じた助言や見積もり乖離を知らせます。",
                    L"Shows Supervisor LLM guidance popups.\nIt reports state-dependent advice and timing divergence.",
                    L"Muestra avisos del Supervisor LLM.\nInforma de consejos según el estado y desviaciones de tiempo."));
-            helpId(IDC_SET_TERM_LOCAL,
-                Tr(L"この PC のダッシュボードから ConPTY ジョブへローカル接続できるようにします。",
-                   L"Lets the dashboard on this PC attach to ConPTY jobs locally.",
-                   L"Permite que el panel de este PC se conecte localmente a trabajos ConPTY."));
-            helpId(IDC_SET_TERM_REMOTE,
-                Tr(L"LAN 上の WinConsoleTerminal からのリモート接続を許可します。\n暗号化はないため、信頼できる LAN でのみ有効にしてください。",
-                   L"Allows remote connections from WinConsoleTerminal on the LAN.\nThere is no encryption, so enable it only on a trusted LAN.",
-                   L"Permite conexiones remotas desde WinConsoleTerminal en la LAN.\nNo hay cifrado; actívalo solo en una LAN de confianza."));
-            helpId(IDC_SET_TERM_TOKEN,
-                Tr(L"リモート端末クライアント（WinConsoleTerminal）が接続時に送信する認証トークンです。\n空欄にするとコア起動時に自動生成されます。",
-                   L"Authentication token that remote terminal clients must provide when connecting.\nLeave empty to auto-generate on core startup.",
-                   L"Token de autenticación para clientes de terminal remotos.\nDéjelo vacío para generarlo automáticamente."));
-            helpId(IDC_SET_TERM_TOKEN_UPDATE,
-                Tr(L"入力されたトークンを保存し、実行中の WinConsoleServer に即座に反映します。",
-                   L"Saves the entered token and applies it to the running WinConsoleServer immediately.",
-                   L"Guarda el token ingresado y lo aplica inmediatamente a WinConsoleServer."));
-            helpId(IDC_SET_TERM_TOKEN_ROLL,
-                Tr(L"新しいランダムなトークンを生成し、実行中の WinConsoleServer に即座に反映します。",
-                   L"Generates a new random token and applies it to the running WinConsoleServer immediately.",
-                   L"Genera un nuevo token aleatorio y lo aplica inmediatamente a WinConsoleServer."));
             helpId(IDC_SET_WEBUI_ENABLED,
                 Tr(L"ブラウザから操作できる Web UI を有効にします。\nアクセス URL は下の欄に表示されます。",
                    L"Enables the browser UI.\nThe access URL is shown in the box below.",
@@ -21807,8 +21115,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                                ds->lblSupervisorCommand, ds->editSupervisorCommand,
                                ds->lblTriageMode, ds->cmbTriageMode, ds->lblTriageLlmMode, ds->cmbTriageLlmMode,
                                ds->lblTriageKinds, ds->lblTriageLlmPermissions,
-                               ds->lblTermTitle, ds->chkTermLocal, ds->chkTermRemote, ds->lblTermHint,
-                               ds->btnTermSessionsOpen,
                              ds->lblWebUiTitle, ds->chkWebUi, ds->lblWebUiScope, ds->cmbWebUiScope,
                              ds->lblWebUiAllowedHosts, ds->editWebUiAllowedHosts,
                              ds->lblWebUiPort, ds->editWebUiPort, ds->lblWebUiUrl, ds->editWebUiUrl,
@@ -21829,7 +21135,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
              for (HWND h : ds->chkTriageLlmPermissions) if (h) SendMessageW(h, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
             for (HWND h : ds->btnListBg) SendMessageW(h, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
             SendMessageW(ds->lblListBg, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
-            SendMessageW(ds->lblTermTitle, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             SendMessageW(ds->hwndAboutTitle, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             SendMessageW(ds->hwndAboutVersion, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
             SendMessageW(ds->hwndAboutDesc, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
@@ -22007,11 +21312,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             {
                 auto& appearance = ds->tabPages[0];
                 auto& behavior = ds->tabPages[1];
-                auto& terminal = ds->tabPages[2];
-                auto& triage = ds->tabPages[3];
-                auto& webui = ds->tabPages[4];
-                auto& maintenance = ds->tabPages[5];
-                auto& performance = ds->tabPages[6];
+                auto& triage = ds->tabPages[2];
+                auto& webui = ds->tabPages[3];
+                auto& maintenance = ds->tabPages[4];
+                auto& performance = ds->tabPages[5];
                 appearance.insert(appearance.end(), {
                     ds->hwndLangLabel, ds->btnJa, ds->btnEn, ds->btnEs,
                     ds->hwndThemeLabel, ds->btnSystem, ds->btnDark, ds->btnLight, ds->btnPastel, ds->btnHc,
@@ -22024,7 +21328,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->lblUsageBucket[3], ds->cmbUsageBucket[3],
                     ds->lblDisplayMode, ds->cmbDisplayMode,
                     ds->lblProcFont, ds->cmbProcFont, ds->lblTaskFont, ds->cmbTaskFont, ds->lblTranslateCards, ds->cmbTranslateCards, ds->chkTranslateMode });
-                auto& colors = ds->tabPages[7];
+                auto& colors = ds->tabPages[6];
                 colors.insert(colors.end(), { ds->lblListBg, ds->lblJobBg, ds->lblSat, ds->btnListBgReset });
                 colors.insert(colors.end(), ds->btnListBg, ds->btnListBg + kTriageKeyFirst);
                 colors.insert(colors.end(), ds->btnSat, ds->btnSat + kRowSatKindCount);
@@ -22048,11 +21352,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->lblTaskListDisplayDays, ds->editTaskListDisplayDays,
                     ds->lblIdleRefreshInterval, ds->editIdleRefreshInterval,
                     ds->lblPerformanceHint });
-                terminal.insert(terminal.end(), {
-                    ds->lblTermTitle, ds->chkTermLocal, ds->chkTermRemote,
-                    ds->lblTermToken, ds->editTermToken,
-                    ds->btnTermTokenApply, ds->btnTermTokenRoll, ds->lblTermHint,
-                    ds->btnTermSessionsOpen });
                 triage.insert(triage.end(), {
                     ds->lblTriageMode, ds->cmbTriageMode, ds->lblTriageLlmMode, ds->cmbTriageLlmMode,
                     ds->lblTriageKinds, ds->lblTriageLlmPermissions });
@@ -22068,10 +21367,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->lblWebUiAllowedHosts, ds->editWebUiAllowedHosts,
                     ds->lblWebUiPort, ds->editWebUiPort, ds->lblWebUiUrl, ds->editWebUiUrl,
                     ds->lblWebUiToken, ds->editWebUiToken, ds->btnWebUiTokenRoll });
-                auto& about = ds->tabPages[8];
+                auto& about = ds->tabPages[7];
                 about.insert(about.end(), { ds->hwndAboutTitle, ds->hwndAboutVersion, ds->hwndAboutDesc,
                                             ds->hwndAboutCopyright });
-                auto& llmPage = ds->tabPages[9];
+                auto& llmPage = ds->tabPages[8];
                 llmPage.insert(llmPage.end(), {
                     ds->lblLlmTitle, ds->cmbLlmList, ds->lstLlmRows,
                     ds->lblLlmEngine, ds->lblLlmModel, ds->lblLlmProvider,
@@ -22080,7 +21379,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->editLlmRank, ds->editLlmNote,
                     ds->btnLlmAdd, ds->btnLlmRemove, ds->btnLlmToggle,
                     ds->btnLlmApprove, ds->btnLlmRefresh, ds->btnLlmAuto });
-                auto& permitPage = ds->tabPages[10];
+                auto& permitPage = ds->tabPages[9];
                 permitPage.insert(permitPage.end(), {
                     ds->lstPermitRows, ds->editPermitKind, ds->editPermitTarget,
                     ds->editPermitEngine, ds->editPermitScope, ds->editPermitNote,
@@ -22090,10 +21389,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                      ds->lblPermitRows,
                      ds->btnPermitRequest, ds->btnPermitApprove, ds->btnPermitReject,
                      ds->btnPermitRevoke, ds->btnPermitRefresh });
-                auto& kpiPage = ds->tabPages[11];
+                auto& kpiPage = ds->tabPages[10];
                 kpiPage.insert(kpiPage.end(), {
                     ds->chkShowProcessKpi, ds->chkShowTaskKpi, ds->chkShowJobKpi });
-                auto& termsPage = ds->tabPages[12];
+                auto& termsPage = ds->tabPages[11];
                 termsPage.insert(termsPage.end(), {
                     ds->lblUiTermsHead, ds->lblUiTermPriority, ds->cmbUiTermPriority,
                     ds->lblUiTermColLabel, ds->lblUiTermColPrefix,
@@ -22102,7 +21401,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->lblUiTermCard, ds->cmbUiTermCard, ds->cmbUiTermCardPrefix,
                     ds->lblUiTermJob, ds->cmbUiTermJob, ds->cmbUiTermJobPrefix,
                     ds->btnUiTermsApply, ds->btnUiTermsReset, ds->lblUiTermsHint });
-                auto& idPrefsPage = ds->tabPages[13];
+                auto& idPrefsPage = ds->tabPages[12];
                 idPrefsPage.insert(idPrefsPage.end(), {
                     ds->lblIdPrefsHead,
                     ds->lblIdPrefTask, ds->cmbIdPrefTask,
@@ -22114,7 +21413,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             SelectSettingsTab(ds, 0);
             UpdateSettingsDialogTexts(hwnd);
             LoadWebUiDialogConfig(ds);
-            LoadTerminalDialogConfig(ds);
             ApplyNativeThemeToWindow(hwnd);
             // The tab pages are fully owner-painted with the dialog colours; theming the tab
             // control would repaint its body with the system (white) background.
@@ -22125,11 +21423,11 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             auto* nm = reinterpret_cast<NMHDR*>(lParam);
             if (ds && nm->idFrom == IDC_SET_TAB && nm->code == TCN_SELCHANGE) {
                 SelectSettingsTab(ds, TabCtrl_GetCurSel(ds->tabCtrl));
-                if (TabCtrl_GetCurSel(ds->tabCtrl) == 5) RefreshPowerPrivilegeText(ds);
-                if (TabCtrl_GetCurSel(ds->tabCtrl) == 9) RefreshLlmRows(ds);
-                if (TabCtrl_GetCurSel(ds->tabCtrl) == 10) RefreshPermitRows(ds);
-                if (TabCtrl_GetCurSel(ds->tabCtrl) == 12) RefreshUiTermsHint(ds);
-                if (TabCtrl_GetCurSel(ds->tabCtrl) == 13) RefreshIdPrefsHint(ds);
+                if (TabCtrl_GetCurSel(ds->tabCtrl) == 4) RefreshPowerPrivilegeText(ds);
+                if (TabCtrl_GetCurSel(ds->tabCtrl) == 8) RefreshLlmRows(ds);
+                if (TabCtrl_GetCurSel(ds->tabCtrl) == 9) RefreshPermitRows(ds);
+                if (TabCtrl_GetCurSel(ds->tabCtrl) == 11) RefreshUiTermsHint(ds);
+                if (TabCtrl_GetCurSel(ds->tabCtrl) == 12) RefreshIdPrefsHint(ds);
                 return 0;
             }
             break;
@@ -22367,48 +21665,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     (SendMessageW(ds->chkRestoreUsageGraph, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 SetUsageHistoryPersistence(ds->dash->restoreUsageGraph);
                 SaveShellConfig(ds->dash);
-                return 0;
-            }
-            if (id == IDC_SET_TERM_LOCAL || id == IDC_SET_TERM_REMOTE) {
-                ApplyTerminalDialogConfig(ds);
-                return 0;
-            }
-            if (id == IDC_SET_TERM_TOKEN) {
-                if (HIWORD(wParam) == EN_KILLFOCUS) ApplyTerminalDialogConfig(ds);
-                return 0;
-            }
-            if (id == IDC_SET_TERM_TOKEN_UPDATE) {
-                wchar_t buf[256] = {};
-                if (ds->editTermToken) GetWindowTextW(ds->editTermToken, buf, 256);
-                std::wstring ws = buf;
-                size_t first = ws.find_first_not_of(L" \t\r\n");
-                if (first == std::wstring::npos) {
-                    std::string newToken = GenerateGuiToken();
-                    SetWindowTextW(ds->editTermToken, Utf8ToWide(newToken).c_str());
-                }
-                ApplyTerminalDialogConfig(ds);
-                DisplaySupervisorHint(ds->dash, Tr(L"WinConsoleServer", L"WinConsoleServer", L"WinConsoleServer"),
-                                      Tr(L"認証トークンを更新・反映しました。",
-                                         L"Authentication token updated and applied.",
-                                         L"Token de autenticación actualizado y aplicado."),
-                                      L"", 3);
-                return 0;
-            }
-            if (id == IDC_SET_TERM_TOKEN_ROLL) {
-                std::string newToken = GenerateGuiToken();
-                if (ds->editTermToken) {
-                    SetWindowTextW(ds->editTermToken, Utf8ToWide(newToken).c_str());
-                }
-                ApplyTerminalDialogConfig(ds);
-                DisplaySupervisorHint(ds->dash, Tr(L"WinConsoleServer", L"WinConsoleServer", L"WinConsoleServer"),
-                                      Tr(L"新しい認証トークンを生成し、反映しました。",
-                                         L"Generated and applied new authentication token.",
-                                         L"Nuevo token generado y aplicado."),
-                                      L"", 3);
-                return 0;
-            }
-            if (id == IDC_SET_TERM_SESSIONS_OPEN) {
-                ShowTermSessionsDialog(ds->dash);
                 return 0;
             }
             if (id == IDC_SET_WEBUI_ENABLED) {
@@ -22918,7 +22174,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 CommitSoundSettings(ds, false);
                 CommitPerformanceSettings(ds, false);
                 SaveShellConfig(ds->dash);
-                ApplyTerminalDialogConfig(ds);
             }
             DestroyWindow(hwnd);
             return 0;
@@ -27066,8 +26321,8 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 28, 24, hwnd, (HMENU)IDC_BTN_TOGGLE_LIST, nullptr, nullptr);
             st->hwndBtnToggleTerm = CreateWindowExW(0, L"BUTTON", L">_",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 30, 24, hwnd, (HMENU)IDC_BTN_TOGGLE_TERM, nullptr, nullptr);
-            st->hwndBtnTermSessions = CreateWindowExW(0, L"BUTTON", L"🔌",
-                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 28, 24, hwnd, (HMENU)IDC_BTN_TERM_SESSIONS, nullptr, nullptr);
+            st->hwndBtnLaunchWcs = CreateWindowExW(0, L"BUTTON", L"WCS",
+                WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 42, 24, hwnd, (HMENU)IDC_BTN_LAUNCH_WCS, nullptr, nullptr);
             st->hwndBtnHideTray = CreateWindowExW(0, L"BUTTON", L"⤓",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 28, 24, hwnd, (HMENU)IDC_BTN_HIDE_TRAY, nullptr, nullptr);
             st->hwndBtnViewTasks = CreateWindowExW(0, L"BUTTON", L"Task Queue",
@@ -27148,7 +26403,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 addTool(st->hwndBtnGridView);
                 addTool(st->hwndBtnToggleList);
                 addTool(st->hwndBtnToggleTerm);
-                addTool(st->hwndBtnTermSessions);
+                addTool(st->hwndBtnLaunchWcs);
                 addTool(st->hwndBtnStreamPane);
                 addTool(st->hwndBtnBtView);
                 addTool(st->hwndBtnHideTray);
@@ -27245,7 +26500,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             HWND uiCtrls[] = {
                 st->hwndBtnSettings, st->hwndBtnRoutines, st->hwndBtnDataDir, st->hwndBtnKillAll,
                 st->hwndBtnGridView,
-                st->hwndBtnToggleList, st->hwndBtnToggleTerm, st->hwndBtnTermSessions, st->hwndBtnStreamPane, st->hwndBtnBtView, st->hwndBtnHideTray, st->hwndBtnRefresh,
+                st->hwndBtnToggleList, st->hwndBtnToggleTerm, st->hwndBtnLaunchWcs, st->hwndBtnStreamPane, st->hwndBtnBtView, st->hwndBtnHideTray, st->hwndBtnRefresh,
                 st->hwndBtnHint, st->hwndBtnHistory, st->hwndBtnIpmsg, st->hwndClock,
                 st->hwndBtnViewTasks, st->hwndBtnTaskViewMode, st->hwndBtnCollapseAllTasks, st->hwndList, st->hwndTaskList, st->hwndTab
             };
@@ -27728,9 +26983,6 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (st && dis->hwndItem == st->hwndBtnIpmsg && st->chatUnread > 0) {
                 DrawCountBadge(dis->hDC, dis->rcItem, st->chatUnread);
             }
-            if (st && dis->hwndItem == st->hwndBtnTermSessions && st->termSessionCount > 0) {
-                DrawCountBadge(dis->hDC, dis->rcItem, st->termSessionCount);
-            }
             return TRUE;
         }
 
@@ -27823,8 +27075,8 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     LayoutControls(st, rcClient.right, rcClient.bottom);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
-            } else if (id == IDC_BTN_TERM_SESSIONS) {
-                ShowTermSessionsDialog(st);
+            } else if (id == IDC_BTN_LAUNCH_WCS) {
+                LaunchOrShowWinConsoleServer(hwnd);
             } else if (id == IDC_BTN_ROUTINES) {
                 ShowRoutinesDialog(st);
             } else if (id == IDC_BTN_DATA_DIR) {

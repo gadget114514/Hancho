@@ -3,6 +3,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
+
+#include "wcsp/protocol.h"
 
 namespace wcs_server {
 
@@ -38,6 +41,9 @@ public:
     bool RemoteEnabled() const;
     std::string Token() const;
     std::wstring EndpointPath() const;
+
+    std::vector<wcs::SessionInfo> ListSessions() const;
+    bool KillSession(uint32_t sessionId, std::string& outError);
 
 private:
     struct Impl;
