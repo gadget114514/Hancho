@@ -7021,7 +7021,7 @@ static void ShowMemoryListDialog(DashboardState* st) {
 }
 
 static void CopyTextToClipboard(HWND hwnd, const std::wstring& text);
-static void ShowTriageDialog(DashboardState* st, const std::wstring& filter = L"pendingTask",
+static void ShowTriageDialog(DashboardState* st, const std::wstring& filter = std::wstring(),
                              const std::string& selectId = std::string());
 static void DisplaySupervisorHint(DashboardState* st, const std::wstring& category,
                                   const std::wstring& summary, const std::wstring& prompt,
@@ -16099,9 +16099,9 @@ static void UpdateToolbarLabels(DashboardState* st) {
                    L"Evalúa y muestra ahora la guía del Supervisor.\nAvisa de consejos según el estado, desviaciones de tiempo y conflictos de recursos; pulsa de nuevo para cerrarla."));
         if (st->hwndBtnHistory)
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnHistory,
-                Tr(L"トリアージ画面を開きます。\n失敗したジョブ・プロセスの原因、対処候補、LLM の助言を確認して処置できます。\nバッジの数字は未処理の判断待ち件数です。",
-                   L"Opens triage.\nReview the cause, candidate actions and LLM advice for failed jobs and processes, then act.\nThe badge counts pending decisions.",
-                   L"Abre el triaje.\nRevisa la causa, las acciones candidatas y el consejo del LLM para tareas y procesos fallidos.\nLa insignia cuenta las decisiones pendientes."));
+                Tr(L"トリアージ画面を開きます。\n失敗したジョブ・プロセスの原因、対処候補、LLM の助言を確認して処置できます。\nバッジの数字は未処理の判断待ちと要フォロー件数です。",
+                   L"Opens triage.\nReview the cause, candidate actions and LLM advice for failed jobs and processes, then act.\nThe badge counts pending decisions and follow-ups.",
+                   L"Abre el triaje.\nRevisa la causa, las acciones candidatas y el consejo del LLM para tareas y procesos fallidos.\nLa insignia cuenta las decisiones pendientes y los seguimientos."));
         if (st->hwndBtnIpmsg)
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnIpmsg,
                 Tr(L"同じ LAN のホストやローカルエージェントとチャットします。\nバッジの数字は未読メッセージ数です。",
@@ -24016,7 +24016,8 @@ constexpr UINT WM_PC_TRIAGE_REFRESH = WM_APP + 108;
 struct TriageDlgState {
     DashboardState* dash = nullptr;
     HFONT fontUi = nullptr;
-    HWND filter = nullptr;
+    std::vector<HWND> filterChecks;          // one checkbox per lifecycle filter (OR)
+    std::vector<std::wstring> filterKeys;    // key for filterChecks[i]
     HWND search = nullptr;
     HWND btnSearch = nullptr;
     HWND modeLabel = nullptr;
@@ -24064,7 +24065,7 @@ struct TriageDlgState {
     // windows and invalidates all of them, so coalesce the work to roughly 40 fps.
     uint64_t lastLayoutTickMs = 0;
     bool layoutPending = false;
-    std::wstring filterKey = L"pendingTask";  // default filter: task triage awaiting decision
+    std::vector<std::wstring> selectedFilters = {L"pending", L"follow_up"};  // OR of the checked filters
     std::wstring searchText;
     std::string selectedId;
     // The open card stays in the list after it leaves the filter (e.g. a toast card the BT resolves
@@ -24199,6 +24200,74 @@ static int TriageTileForFilter(const std::wstring& key) {
     if (key == L"autoUnreviewed") return 6;
     if (key == L"done") return 7;
     return -1;
+}
+
+// Lifecycle filters shown as checkboxes. Checked boxes are OR'd together, so a person can see
+// "pending task" and "handling" at once instead of picking one entry from a combo box.
+struct TriageFilterOption {
+    const wchar_t* key;
+    const wchar_t* ja;
+    const wchar_t* en;
+    const wchar_t* es;
+};
+static const TriageFilterOption kTriageFilterOptions[] = {
+    {L"pending",         L"判断待ち",             L"Pending",              L"Pendientes"},
+    {L"pendingProcess",  L"プロセス判断待ち",     L"Process pending",      L"Procesos pendientes"},
+    {L"pendingTask",     L"タスク判断待ち",       L"Task pending",         L"Tareas pendientes"},
+    {L"autoUnreviewed",  L"自動処置・未確認",     L"Auto, unreviewed",     L"Auto sin revisar"},
+    {L"handling",        L"対応中",               L"Handling",             L"En curso"},
+    {L"running",         L"再実行中",             L"Rerunning",            L"Reintentando"},
+    {L"waiting",         L"完了待ち",             L"Waiting for completion", L"Esperando finalización"},
+    {L"follow_up",       L"要フォロー",           L"Follow-up",            L"Seguimiento"},
+    {L"done",            L"処置済",               L"Handled",              L"Tratado"},
+    {L"open",            L"未完了",               L"Open",                 L"Abierto"},
+    {L"all",             L"すべて",               L"All",                  L"Todos"},
+    {L"acted",           L"処置済み",             L"Acted",                L"Tratados"},
+    {L"ignored",         L"無視",                 L"Ignored",              L"Ignorados"},
+    {L"resolved",        L"自然解消",             L"Resolved",             L"Resueltos"}
+};
+static constexpr int kTriageFilterBase = 2940;   // checkbox IDs 2940 .. 2940 + count - 1
+
+static std::wstring TriageFilterLabel(const TriageFilterOption& option) {
+    return Tr(option.ja, option.en, option.es);
+}
+
+static bool TriageFilterSelected(const TriageDlgState* ds, const std::wstring& key) {
+    if (!ds) return false;
+    return std::find(ds->selectedFilters.begin(), ds->selectedFilters.end(), key) !=
+           ds->selectedFilters.end();
+}
+
+static void TriageSyncFilterChecks(TriageDlgState* ds) {
+    if (!ds) return;
+    for (size_t i = 0; i < ds->filterChecks.size() && i < ds->filterKeys.size(); ++i) {
+        if (!ds->filterChecks[i]) continue;
+        SendMessageW(ds->filterChecks[i], BM_SETCHECK,
+                     TriageFilterSelected(ds, ds->filterKeys[i]) ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+}
+
+static std::string TriageFilterSignature(const TriageDlgState* ds) {
+    std::string out;
+    for (const auto& option : kTriageFilterOptions) {
+        out += TriageFilterSelected(ds, option.key) ? '1' : '0';
+    }
+    return out;
+}
+
+static int TriageActiveTile(const TriageDlgState* ds) {
+    if (!ds || ds->selectedFilters.size() != 1) return -1;
+    return TriageTileForFilter(ds->selectedFilters.front());
+}
+
+// An empty filter selects the default: pending cards and follow-ups, the two groups a person
+// usually comes to triage for. An explicit key (toast, tile) replaces it with a single filter.
+static void TriageApplyFilterParam(TriageDlgState* ds, const std::wstring& filter) {
+    if (!ds) return;
+    if (filter.empty()) ds->selectedFilters = {L"pending", L"follow_up"};
+    else ds->selectedFilters.assign(1, filter);
+    ds->activeTile = TriageActiveTile(ds);
+    TriageSyncFilterChecks(ds);
 }
 
 static void TriageLayout(HWND hwnd, TriageDlgState* ds);
@@ -24856,6 +24925,25 @@ static void TriageUpdateKpis(TriageDlgState* ds, const nlohmann::json& counts) {
         InvalidateRect(GetParent(ds->list), &ds->tileRowRc, FALSE);
 }
 
+static bool TriageCardMatchesFilter(const nlohmann::json& card, const std::wstring& key) {
+    const std::string state = card.value("state", std::string());
+    const std::string kind = card.value("kind", std::string());
+    const std::string lifecycle = card.value("lifecycle", state == "pending" ? "pending" : "done");
+    if (key == L"pending") return state == "pending" && lifecycle == "pending";
+    if (key == L"pendingProcess") return state == "pending" && kind == "process_failure";
+    if (key == L"pendingTask")
+        return state == "pending" && (kind == "job_failure" || kind == "bt_escalation_failure");
+    if (key == L"autoUnreviewed") return TriageIsAutoUnreviewed(card);
+    if (key == L"all") return true;
+    if (key == L"open") return lifecycle != "done";
+    if (key == L"handling") return lifecycle == "handling";
+    if (key == L"running") return lifecycle == "running";
+    if (key == L"waiting") return lifecycle == "waiting_branch" || lifecycle == "waiting_next";
+    if (key == L"follow_up") return lifecycle == "follow_up";
+    if (key == L"done") return lifecycle == "done";
+    return state == WideToUtf8(key);
+}
+
 static void TriageReload(TriageDlgState* ds, const nlohmann::json* response = nullptr) {
     if (!ds || !ds->dash || !ds->list) return;
     nlohmann::json listed;
@@ -24870,8 +24958,8 @@ static void TriageReload(TriageDlgState* ds, const nlohmann::json* response = nu
     std::sort(hiddenIds.begin(), hiddenIds.end());
     std::string hiddenSignature;
     for (const auto& id : hiddenIds) { hiddenSignature += id; hiddenSignature += '\n'; }
-    const std::wstring filter = ds->filterKey;
-    std::string chrome = WideToUtf8(filter) + "|" + WideToUtf8(ds->searchText) + "|" +
+    const std::string filterSignature = TriageFilterSignature(ds);
+    std::string chrome = filterSignature + "|" + WideToUtf8(ds->searchText) + "|" +
         std::to_string(ds->sortColumn) + (ds->sortDescending ? "d|" : "a|") +
         listed.value("mode", std::string()) + "|" + listed.value("llmMode", std::string()) + "|" +
         counts.dump() + "|" + hiddenSignature + "|" + ds->selectedId;
@@ -24893,28 +24981,16 @@ static void TriageReload(TriageDlgState* ds, const nlohmann::json* response = nu
     if (hiddenChanged) SaveTriageHiddenCards(ds->dash);
     ds->rows.clear();
     int filterTotal = 0;
-    const std::wstring filterSearch = filter + L"\n" + ds->searchText;
+    const std::wstring filterSearch = Utf8ToWide(filterSignature) + L"\n" + ds->searchText;
     const bool keepSelected = !ds->selectedId.empty() &&
         (ds->keepSelectedOnce || filterSearch == ds->shownFilterSearch);
     ds->keepSelectedOnce = false;
     ds->shownFilterSearch = filterSearch;
     for (const auto& card : ds->allCards) {
-        const std::string state = card.value("state", std::string());
-        const std::string kind = card.value("kind", std::string());
-        const std::string lifecycle = card.value("lifecycle", state == "pending" ? "pending" : "done");
-        bool match = false;
-        if (filter == L"pending") match = state == "pending" && lifecycle == "pending";
-        else if (filter == L"pendingProcess") match = state == "pending" && kind == "process_failure";
-        else if (filter == L"pendingTask") match = state == "pending" &&
-            (kind == "job_failure" || kind == "bt_escalation_failure");
-        else if (filter == L"autoUnreviewed") match = TriageIsAutoUnreviewed(card);
-        else if (filter == L"all" || filter == L"open") match = filter == L"all" || lifecycle != "done";
-        else if (filter == L"handling") match = lifecycle == "handling";
-        else if (filter == L"running") match = lifecycle == "running";
-        else if (filter == L"waiting") match = lifecycle == "waiting_branch" || lifecycle == "waiting_next";
-        else if (filter == L"follow_up") match = lifecycle == "follow_up";
-        else if (filter == L"done") match = lifecycle == "done";
-        else match = state == WideToUtf8(filter);
+        bool match = ds->selectedFilters.empty();
+        for (const auto& key : ds->selectedFilters) {
+            if (TriageCardMatchesFilter(card, key)) { match = true; break; }
+        }
         const bool kept = keepSelected && card.value("id", std::string()) == ds->selectedId;
         if ((!match && !kept) || ds->dash->hiddenTriageCards.count(card.value("id", std::string()))) continue;
         ++filterTotal;
@@ -25045,7 +25121,7 @@ static void TriageReload(TriageDlgState* ds, const nlohmann::json* response = nu
     TriageUpdateTitle(GetParent(ds->list), ds);
     TriageUpdateSelection(ds);
     if (ds->btnShowPending) EnableWindow(ds->btnShowPending, !ds->dash->hiddenTriageCards.empty());
-    if (ds->btnAckAll) ShowWindow(ds->btnAckAll, filter == L"autoUnreviewed" ? SW_SHOW : SW_HIDE);
+    if (ds->btnAckAll) ShowWindow(ds->btnAckAll, TriageFilterSelected(ds, L"autoUnreviewed") ? SW_SHOW : SW_HIDE);
     bool anyPendingShown = false;
     for (const auto& card : ds->rows) if (card.value("state", std::string()) == "pending") anyPendingShown = true;
     if (ds->btnMarkAll) EnableWindow(ds->btnMarkAll, anyPendingShown);
@@ -25066,23 +25142,22 @@ static void TriageReload(TriageDlgState* ds, const nlohmann::json* response = nu
             std::to_wstring(ds->searchMatches) + L" / " + std::to_wstring(filterTotal) + Tr(L" 件", L" cards", L" tarjetas");
     }
     SetTriageText(ds->modeLabel, mode, ds->shownMode);
-    const bool taskOnly = filter == L"pendingTask";
     int hiddenPending = 0;
     for (const auto& card : ds->allCards) {
         if (card.value("state", std::string()) != "pending") continue;
-        const std::string kind = card.value("kind", std::string());
-        if (taskOnly && kind != "job_failure" && kind != "bt_escalation_failure") continue;
-        if (ds->dash->hiddenTriageCards.count(card.value("id", std::string()))) ++hiddenPending;
+        if (!ds->dash->hiddenTriageCards.count(card.value("id", std::string()))) continue;
+        bool matched = ds->selectedFilters.empty();
+        for (const auto& key : ds->selectedFilters) {
+            if (TriageCardMatchesFilter(card, key)) { matched = true; break; }
+        }
+        if (matched) ++hiddenPending;
     }
     const bool emptyWasVisible = ds->emptyState && IsWindowVisible(ds->emptyState);
     if (ds->emptyState) {
-        const bool allHiddenPending = (filter == L"pending" || taskOnly) && ds->searchText.empty() &&
-            ds->rows.empty() && hiddenPending > 0;
+        const bool allHiddenPending = ds->searchText.empty() && ds->rows.empty() && hiddenPending > 0;
         std::wstring emptyText;
         if (allHiddenPending) {
-            emptyText = std::wstring(Tr(L"判断待ち ", L"", L"")) +
-                std::to_wstring(taskOnly ? ds->dash->pendingTriageTask
-                                         : ds->dash->pendingTriageTask + ds->dash->pendingTriageProcess) +
+            emptyText = std::wstring(Tr(L"判断待ち ", L"", L"")) + std::to_wstring(hiddenPending) +
                 Tr(L" 件を非表示にしています。「判断待ちを再表示」で戻せます。",
                    L" pending cards are hidden. Use ‘Show pending again’ to restore them.",
                    L" tarjetas pendientes están ocultas. Usa ‘Mostrar pendientes’ para restaurarlas.");
@@ -25214,13 +25289,39 @@ static void TriageLayout(HWND hwnd, TriageDlgState* ds) {
     auto move = [](HWND child, int x, int y, int cx, int cy) {
         if (child) MoveWindow(child, x, y, cx, cy, FALSE);
     };
-    move(ds->filter, pad, pad, 205, 260);
-    const int searchX = pad + 213;
-    move(ds->search, searchX, pad, 260, 24);
-    move(ds->btnSearch, searchX + 266, pad, 64, 24);
-    const int modeX = searchX + 266 + 64 + 8;
-    move(ds->modeLabel, modeX, pad + 3, (std::max)(80, w - pad - modeX), 24);
-    const int tileTop = 40, tileH = 64, tileGap = 6, top = 110, splitterH = 6;
+    // Lifecycle filters: checkboxes wrap across as many rows as the width needs (OR).
+    const int filterRowH = 22;
+    int filterX = pad;
+    int filterY = pad;
+    int filterBottom = pad;
+    {
+        HDC measureDc = GetDC(hwnd);
+        HGDIOBJ oldFont = (measureDc && ds->fontUi) ? SelectObject(measureDc, ds->fontUi) : nullptr;
+        for (HWND check : ds->filterChecks) {
+            if (!check) continue;
+            wchar_t label[128] = {};
+            GetWindowTextW(check, label, static_cast<int>(std::size(label)));
+            SIZE sz = {};
+            if (measureDc) GetTextExtentPoint32W(measureDc, label, static_cast<int>(wcslen(label)), &sz);
+            const int checkW = (std::max)(90, static_cast<int>(sz.cx) + 24);
+            if (filterX > pad && filterX + checkW > w - pad) {
+                filterX = pad;
+                filterY += filterRowH;
+            }
+            move(check, filterX, filterY, checkW, filterRowH);
+            filterX += checkW + 8;
+            filterBottom = filterY + filterRowH;
+        }
+        if (oldFont) SelectObject(measureDc, oldFont);
+        if (measureDc) ReleaseDC(hwnd, measureDc);
+    }
+    const int searchTop = filterBottom + 6;
+    move(ds->search, pad, searchTop, 260, 24);
+    move(ds->btnSearch, pad + 266, searchTop, 64, 24);
+    const int modeX = pad + 266 + 64 + 8;
+    move(ds->modeLabel, modeX, searchTop + 3, (std::max)(80, w - pad - modeX), 24);
+    const int tileTop = searchTop + 30, tileH = 64, tileGap = 6, splitterH = 6;
+    const int top = tileTop + tileH + 6;
     ds->tileRowRc = {pad, tileTop, w - pad, tileTop + tileH};
     const int listWideH = 34;
     const int lowerBottom = h - pad;
@@ -25370,30 +25471,20 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         ds = static_cast<TriageDlgState*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ds));
         const HINSTANCE instance = cs->hInstance;
-        ds->filter = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-            10, 10, 230, 260, hwnd, reinterpret_cast<HMENU>(2907), instance, nullptr);
-        const std::pair<const wchar_t*, const wchar_t*> filters[] = {
-            {L"pending", Tr(L"判断待ち", L"Pending", L"Pendientes")},
-            {L"pendingProcess", Tr(L"プロセス判断待ち", L"Process pending", L"Procesos pendientes")},
-            {L"pendingTask", Tr(L"タスク判断待ち", L"Task pending", L"Tareas pendientes")},
-            {L"autoUnreviewed", Tr(L"自動処置・未確認", L"Auto, unreviewed", L"Auto sin revisar")},
-            {L"handling", Tr(L"対応中", L"Handling", L"En curso")},
-            {L"running", Tr(L"再実行中", L"Rerunning", L"Reintentando")},
-            {L"waiting", Tr(L"完了待ち", L"Waiting for completion", L"Esperando finalización")},
-            {L"follow_up", Tr(L"要フォロー", L"Follow-up", L"Seguimiento")},
-            {L"done", Tr(L"処置済", L"Handled", L"Tratado")},
-            {L"open", Tr(L"未完了", L"Open", L"Abierto")},
-            {L"all", Tr(L"すべて", L"All", L"Todos")},
-            {L"acted", Tr(L"処置済み", L"Acted", L"Tratados")},
-            {L"ignored", Tr(L"無視", L"Ignored", L"Ignorados")},
-            {L"resolved", Tr(L"自然解消", L"Resolved", L"Resueltos")}
-        };
-        int selected = 0;
-        for (size_t i = 0; i < std::size(filters); ++i) {
-            SendMessageW(ds->filter, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(filters[i].second));
-            if (ds->filterKey == filters[i].first) selected = static_cast<int>(i);
+        ds->filterChecks.clear();
+        ds->filterKeys.clear();
+        for (size_t i = 0; i < std::size(kTriageFilterOptions); ++i) {
+            const TriageFilterOption& option = kTriageFilterOptions[i];
+            const std::wstring label = TriageFilterLabel(option);
+            HWND check = CreateWindowExW(0, L"BUTTON", label.c_str(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                0, 0, 10, 22, hwnd,
+                reinterpret_cast<HMENU>(static_cast<intptr_t>(kTriageFilterBase + static_cast<int>(i))),
+                instance, nullptr);
+            ds->filterChecks.push_back(check);
+            ds->filterKeys.push_back(option.key);
         }
-        SendMessageW(ds->filter, CB_SETCURSEL, selected, 0);
+        TriageSyncFilterChecks(ds);
         ds->search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
             0, 0, 260, 24, hwnd, reinterpret_cast<HMENU>(2930), instance, nullptr);
         ds->btnSearch = CreateWindowExW(0, L"BUTTON", Tr(L"検索", L"Search", L"Buscar"),
@@ -25527,11 +25618,13 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                L"Actualiza la lista de triaje.\nIncluye nuevos fallos y resultados de acciones."));
         ds->listWideLabel = CreateWindowExW(0, L"STATIC", Tr(L"一覧全体:", L"List-wide:", L"Toda la lista:"),
             WS_CHILD | WS_VISIBLE, 0, 0, 82, 24, hwnd, nullptr, instance, nullptr);
-        HWND controls[] = {ds->filter, ds->search, ds->btnSearch, ds->modeLabel, ds->emptyState, ds->list, ds->infoLabel, ds->infoTable,
+        HWND controls[] = {ds->search, ds->btnSearch, ds->modeLabel, ds->emptyState, ds->list, ds->infoLabel, ds->infoTable,
             ds->actionLabel, ds->detail, ds->reasonLabel, ds->multiplier, ds->reason,
             ds->btnRun, ds->btnAdvise, ds->btnLog, ds->btnSupervisor, ds->btnManual, ds->btnAllSupervisor, ds->btnAck,
             ds->btnIgnore, ds->btnAckAll, ds->btnClear, ds->btnShowPending, ds->btnMarkAll, ds->btnReload, ds->listWideLabel};
         for (HWND control : controls) if (control && ds->fontUi) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(ds->fontUi), TRUE);
+        for (HWND check : ds->filterChecks)
+            if (check && ds->fontUi) SendMessageW(check, WM_SETFONT, reinterpret_cast<WPARAM>(ds->fontUi), TRUE);
         if (ds->dash && ds->dash->hFontUiBold) {
             for (HWND label : {ds->infoLabel, ds->actionLabel})
                 if (label) SendMessageW(label, WM_SETFONT, reinterpret_cast<WPARAM>(ds->dash->hFontUiBold), TRUE);
@@ -25541,7 +25634,6 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             // Drop-downs use the same dark combo theme as the memory dialog, and the owner-drawn
             // headers keep the list headers on the theme palette instead of the native grey.
             const wchar_t* comboTheme = IsDarkThemeActive() ? L"DarkMode_CFD" : L"";
-            SetWindowTheme(ds->filter, comboTheme, nullptr);
             SetWindowTheme(ds->multiplier, comboTheme, nullptr);
         }
         RegisterHotKey(hwnd, 1, MOD_CONTROL, 'F');
@@ -25555,7 +25647,7 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         TriageUpdateHeaders(ds);
         ApplyThemedListHeader(ds->list);
         ApplyThemedListHeader(ds->infoTable);
-        for (HWND child : {ds->filter, ds->search, ds->btnSearch, ds->list, ds->infoTable, ds->detail, ds->reason,
+        for (HWND child : {ds->search, ds->btnSearch, ds->list, ds->infoTable, ds->detail, ds->reason,
                            ds->btnRun, ds->btnAdvise, ds->btnLog, ds->btnSupervisor, ds->btnManual,
                            ds->btnAllSupervisor, ds->btnAck, ds->btnIgnore, ds->btnAckAll, ds->btnClear,
                            ds->btnShowPending, ds->btnMarkAll, ds->btnReload}) {
@@ -25755,12 +25847,15 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         if (id == 3201) { CopyTriageListSelection(hwnd, ds, false); return 0; }
         if (id == 3202) { CopyTriageListSelection(hwnd, ds, true); return 0; }
         if (id == 3203) { FitTriageColumns(ds->list); return 0; }
-        if (id == 2907 && HIWORD(wParam) == CBN_SELCHANGE) {
-            static const wchar_t* filters[] = {L"pending", L"pendingProcess", L"pendingTask", L"autoUnreviewed",
-                L"handling", L"running", L"waiting", L"follow_up", L"done", L"open", L"all", L"acted", L"ignored", L"resolved"};
-            int sel = static_cast<int>(SendMessageW(ds->filter, CB_GETCURSEL, 0, 0));
-            if (sel >= 0 && sel < static_cast<int>(std::size(filters))) ds->filterKey = filters[sel];
-            ds->activeTile = TriageTileForFilter(ds->filterKey);
+        if (id >= kTriageFilterBase && id < kTriageFilterBase + static_cast<int>(ds->filterKeys.size())) {
+            const size_t index = static_cast<size_t>(id - kTriageFilterBase);
+            const std::wstring& key = ds->filterKeys[index];
+            const bool checked = SendMessageW(ds->filterChecks[index], BM_GETCHECK, 0, 0) == BST_CHECKED;
+            auto it = std::find(ds->selectedFilters.begin(), ds->selectedFilters.end(), key);
+            if (checked && it == ds->selectedFilters.end()) ds->selectedFilters.push_back(key);
+            else if (!checked && it != ds->selectedFilters.end()) ds->selectedFilters.erase(it);
+            ds->activeTile = TriageActiveTile(ds);
+            TriageSyncFilterChecks(ds);
             TriageReload(ds); TriageLayout(hwnd, ds); return 0;
         }
         if (id == 2930 && HIWORD(wParam) == EN_CHANGE) {
@@ -25953,19 +26048,17 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             for (int i = 0; i < 8; ++i) if (PtInRect(&ds->tileRects[i], pt)) {
                 const int clicked = i;
                 if (ds->activeTile == clicked) {
-                    // Toggle back to the default (task awaiting decision); if that tile was the
-                    // active one, widen to every card awaiting decision.
-                    ds->filterKey = clicked == 0 ? L"pending" : L"pendingTask";
-                    ds->activeTile = TriageTileForFilter(ds->filterKey);
+                    // Toggle back to the default (pending + follow-up); the first tile widens
+                    // from task-pending to every pending card first.
+                    if (clicked == 0) ds->selectedFilters.assign(1, L"pending");
+                    else ds->selectedFilters = {L"pending", L"follow_up"};
+                    ds->activeTile = TriageActiveTile(ds);
                 } else {
                     static const wchar_t* tileFilters[] = {L"pendingTask", L"pendingProcess", L"handling", L"running",
                         L"waiting", L"follow_up", L"autoUnreviewed", L"done"};
-                    ds->filterKey = tileFilters[i]; ds->activeTile = i;
+                    ds->selectedFilters.assign(1, tileFilters[i]); ds->activeTile = i;
                 }
-                static const wchar_t* filterKeys[] = {L"pending", L"pendingProcess", L"pendingTask", L"autoUnreviewed",
-                    L"handling", L"running", L"waiting", L"follow_up", L"done", L"open", L"all", L"acted", L"ignored", L"resolved"};
-                for (int f = 0; f < static_cast<int>(std::size(filterKeys)); ++f)
-                    if (ds->filterKey == filterKeys[f]) SendMessageW(ds->filter, CB_SETCURSEL, f, 0);
+                TriageSyncFilterChecks(ds);
                 TriageReload(ds); TriageLayout(hwnd, ds); return 0;
             }
         }
@@ -26069,18 +26162,15 @@ static void ShowTriageDialog(DashboardState* st, const std::wstring& filter, con
     if (st->hwndHintHistory && IsWindow(st->hwndHintHistory)) {
         auto* ds = reinterpret_cast<TriageDlgState*>(GetWindowLongPtrW(st->hwndHintHistory, GWLP_USERDATA));
         if (ds) {
-            ds->filterKey = filter; ds->selectedId = selectId; ds->keepSelectedOnce = !selectId.empty();
-            static const std::wstring filters[] = {L"pending", L"pendingProcess", L"pendingTask", L"autoUnreviewed",
-                L"handling", L"running", L"waiting", L"follow_up", L"done", L"open", L"all", L"acted", L"ignored", L"resolved"};
-            for (size_t i = 0; i < std::size(filters); ++i) if (filters[i] == filter) SendMessageW(ds->filter, CB_SETCURSEL, i, 0);
-            ds->activeTile = TriageTileForFilter(filter);
+            TriageApplyFilterParam(ds, filter);
+            ds->selectedId = selectId; ds->keepSelectedOnce = !selectId.empty();
             TriageReload(ds);
         }
         ShowWindow(st->hwndHintHistory, SW_SHOW); SetForegroundWindow(st->hwndHintHistory); return;
     }
     auto* ds = new TriageDlgState(); ds->dash = st; ds->fontUi = st->hFontUi;
-    ds->filterKey = filter; ds->selectedId = selectId; ds->keepSelectedOnce = !selectId.empty();
-    ds->activeTile = TriageTileForFilter(filter);
+    TriageApplyFilterParam(ds, filter);
+    ds->selectedId = selectId; ds->keepSelectedOnce = !selectId.empty();
     static bool registered = false; const HINSTANCE instance = GetModuleHandleW(nullptr);
     if (!registered) {
         WNDCLASSEXW wc = {}; wc.cbSize = sizeof(wc); wc.style = 0;
@@ -27627,10 +27717,10 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             InflateRect(&rc, -4, 0);
             DrawTextW(dis->hDC, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(dis->hDC, oldFont);
-            if (st && dis->hwndItem == st->hwndBtnHistory &&
-                st->pendingTriageTask + st->pendingTriageProcess + st->pendingTriageOther > 0) {
-                DrawCountBadge(dis->hDC, dis->rcItem,
-                    st->pendingTriageTask + st->pendingTriageProcess + st->pendingTriageOther);
+            if (st && dis->hwndItem == st->hwndBtnHistory) {
+                const int triageBadge = st->pendingTriageTask + st->pendingTriageProcess +
+                                        st->pendingTriageOther + st->triageFollowUp;
+                if (triageBadge > 0) DrawCountBadge(dis->hDC, dis->rcItem, triageBadge);
             }
             if (st && dis->hwndItem == st->hwndBtnIpmsg && st->chatUnread > 0) {
                 DrawCountBadge(dis->hDC, dis->rcItem, st->chatUnread);
