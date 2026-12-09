@@ -25,14 +25,14 @@ void ShowUsage(HWND owner) {
     const wchar_t* text =
         L"HanchoTerm " PC_VERSION L" - WCSP ターミナル\n\n"
         L"オプション:\n"
-        L"  --host <host> --port <port> --token <token>  リモートコアに接続\n"
+        L"  --host <host> --port <port> --token <token>  リモート WinConsoleServer に接続\n"
         L"  --shell <shell>    powershell / cmd / bash (既定: powershell)\n"
-        L"  --target <target>  \"attach:<ジョブID>\" で既存ジョブを表示\n"
-        L"  --attach <id>      既存ジョブに接続\n"
-        L"  --local            ローカルコアへの接続を強制\n"
-        L"  --no-auto-attach   ローカル ConPTY ジョブへ自動接続しない\n"
+        L"  --target <target>  \"attach:<セッションID>\" で既存セッションに接続\n"
+        L"  --attach <id>      既存 WCSP セッションに接続\n"
+        L"  --local            ローカル WinConsoleServer への接続を強制\n"
+        L"  --no-auto-attach   ローカル WCSP セッションへ自動接続しない\n"
         L"  --no-connect       タブを開かない (自動接続も無効)\n"
-        L"  --data-dir <path>  ローカルコアのデータディレクトリ\n";
+        L"  --data-dir <path>  データディレクトリ指定\n";
     MessageBoxW(owner, text, L"HanchoTerm", MB_OK | MB_ICONINFORMATION);
 }
 

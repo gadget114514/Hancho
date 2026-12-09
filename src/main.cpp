@@ -37,7 +37,7 @@ using namespace pc;
 
 static void PrintUsage() {
     std::cout <<
-"Hancho " PC_VERSION R"( - Native Win32 Multi-LLM Process & ConPTY Manager + Live GUI Dashboard
+"Hancho " PC_VERSION R"( - Native Win32 Multi-LLM Process & Task Orchestrator + Live GUI Dashboard
 
 USAGE:
   Hancho.exe [gui] [--data-dir <path>] [--no-prompt]
