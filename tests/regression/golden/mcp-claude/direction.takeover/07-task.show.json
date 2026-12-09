@@ -1,0 +1,85 @@
+{
+  "content": [
+    {
+      "json": {
+        "cards": [
+          {
+            "after": [],
+            "directionId": "dir_1",
+            "number": "1",
+            "result": "succeeded",
+            "state": "closed",
+            "title": "regression takeover card",
+            "waitingFor": []
+          }
+        ],
+        "directions": [
+          {
+            "cardNumber": "1",
+            "id": "dir_1",
+            "kind": "card",
+            "result": "succeeded",
+            "state": "closed",
+            "title": "regression takeover card"
+          }
+        ],
+        "jobs": [],
+        "log": [
+          {
+            "kind": "created",
+            "text": "regression task for direction takeover"
+          },
+          {
+            "after": [],
+            "cardNumber": "1",
+            "directionId": "dir_1",
+            "kind": "card_added",
+            "text": "1: regression takeover card",
+            "title": "regression takeover card"
+          },
+          {
+            "by": "supervisor",
+            "cardNumber": "1",
+            "directionId": "dir_1",
+            "kind": "direction_takenover",
+            "reason": "supervisor does this card itself",
+            "text": "supervisor: supervisor does this card itself"
+          },
+          {
+            "directionId": "dir_1",
+            "kind": "direction_closed",
+            "reason": "finished by hand",
+            "result": "succeeded",
+            "text": "succeeded: finished by hand"
+          }
+        ],
+        "ok": true,
+        "repeatedFailures": 0,
+        "status": {
+          "closedDirections": 1,
+          "state": "succeeded"
+        },
+        "task": {
+          "cardDefaults": {
+            "escalateFallback": {
+              "afterSec": 300,
+              "engine": "opencode",
+              "model": "opencode/hy4-flash-free"
+            }
+          },
+          "closed": null,
+          "id": "task_regress-direction-takeover-1",
+          "intent": "",
+          "origin": {
+            "client": "hancho-regression 0",
+            "cwd": "<cwd>",
+            "label": ""
+          },
+          "removedJobs": [],
+          "title": "regression task for direction takeover"
+        },
+        "why": []
+      }
+    }
+  ]
+}

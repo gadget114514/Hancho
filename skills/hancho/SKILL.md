@@ -45,6 +45,7 @@ worker                      … the child process that does the actual work
 | One command only (build, test, install, dev server) | `start` / MCP `start_process` |
 | A one-character fix or a simple string replacement | `quickfix` (does not use an LLM) |
 | Split a large request into cards and advance them in order | `task create` → `direction add` (or `direction import`) → `direction run --ready` |
+| Do a planned card yourself instead of running its BT | `direction takeover <num\|dir_id> --reason "..."` → do the work → `direction close <num\|dir_id> --result succeeded\|failed --reason "..."` (the card shows running, not planned) |
 | Start a task / register work as a task | Create the task first with `task create --title "..." --intent "..."`, then attach that id to every submission: `routine run --task <id>`, `bt start --task <id>`, `taskqueue add --task <id>` (MCP: `task`). Never submit without a task. |
 | Multiple steps with order and dependencies | `taskqueue add` + `taskqueue wait` |
 | The next step changes based on the previous result (branching, fix loops, if/else) | `bt start` + `bt wait` / `bt resume`; for several trees, one `bt wait --all` (MCP `bt_wait_many`) instead of one wait per tree |

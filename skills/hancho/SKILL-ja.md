@@ -45,6 +45,7 @@ worker                      … 実際に手を動かす子プロセス
 | 1コマンドだけ（ビルド、テスト、インストール、dev サーバー） | `start` / MCP `start_process` |
 | 1文字修正・単純な文字列置換 | `quickfix`（LLM を使わない） |
 | 大きな依頼をカードに分割して順に進める | `task create` → `direction add`（または `direction import`）→ `direction run --ready` |
+| カードの BT を流さず自分でやる | `direction takeover <num\|dir_id> --reason "..."` → 作業 → `direction close <num\|dir_id> --result succeeded\|failed --reason "..."`（ダッシュボードで「予定」ではなく実行中になる） |
 | タスクをはじめて／タスクとして登録して | まず `task create --title "..." --intent "..."` で id を作り、`routine run --task <id>` / `bt start --task <id>` / `taskqueue add --task <id>`（MCP は `task`）で全投入に付ける。task なしの投入は禁止。 |
 | 複数ステップに順番・依存がある | `taskqueue add` + `taskqueue wait` |
 | 前の結果で次が変わる（分岐、修正ループ、if/else） | `bt start` + `bt wait` / `bt resume`。複数の木は `bt wait --all`（MCP `bt_wait_many`）でまとめて待ち、木ごとに wait をループしない |

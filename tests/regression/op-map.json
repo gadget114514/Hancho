@@ -200,6 +200,16 @@
     "cli": {"argv": ["direction", "show", "{card_id}", "--task", "{task_id}"]},
     "mcp": {"tool": "direction_show", "args": {"task": "{task_id}", "id": "{card_id}"}}
   },
+  "direction.takeover": {
+    "core": {"action": "direction_takeover", "args": {"id": "{card_number}", "taskId": "{task_id}", "reason": "{takeover_reason}"}},
+    "cli": {"argv": ["direction", "takeover", "{card_number}", "--task", "{task_id}", "--reason", "{takeover_reason}"]},
+    "mcp": {"tool": "direction_takeover", "args": {"id": "{card_number}", "taskId": "{task_id}", "reason": "{takeover_reason}"}}
+  },
+  "direction.close_by_number": {
+    "core": {"action": "direction_close", "args": {"id": "{card_number}", "taskId": "{task_id}", "result": "{close_result}", "reason": "{close_reason}"}},
+    "cli": {"argv": ["direction", "close", "{card_number}", "--task", "{task_id}", "--result", "{close_result}", "--reason", "{close_reason}"]},
+    "mcp": {"tool": "direction_close", "args": {"id": "{card_number}", "result": "{close_result}", "reason": "{close_reason}"}}
+  },
   "task.create": {
     "core": {"action": "task_create", "args": {"title": "{task_title}", "id": "{task_id}"}},
     "cli": {"argv": ["task", "create", "--title", "{task_title}", "--id", "{task_id}"]},

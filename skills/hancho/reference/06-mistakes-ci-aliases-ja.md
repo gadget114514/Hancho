@@ -14,7 +14,8 @@
 - モデルを勝手に切り替える → `taskqueue update --approve-model-change --reason "..."` で人の承認を記録する。
 - BT を書くときにハング対策を入れ忘れる → `bt template resilient-agent` から始め、`bt validate --strict` で警告ゼロにしてから `bt start` する（agent / consult の候補は `llm list --list agent` で選び、未承認なら承認をもらう）。
 - ワーカーがハングしたら委任をやめて自分で書く → `taskqueue takeover --id <id> --reason "..."`（BT なら `bt resume --answer takeover --rationale "..."`）で記録してから実装する。
-- 「supervisor 自身にコードを書かせない」ルールの例外は、この記録付きの引き取り（`takenOver`）だけ。黙って自分で書くのは禁止。
+- 流していないカードを自分でやる → `direction takeover <number|dir_id> --reason "..."` で引き取ってから始め、終わったら `direction close <number|dir_id> --result succeeded|failed --reason "..."` で結果を戻す。
+- 「supervisor 自身にコードを書かせない」ルールの例外は、この記録付きの引き取り（`takenOver` / `direction takeover`）だけ。黙って自分で書くのは禁止。
 
 ## CI での実行（すべてオプトイン）
 
