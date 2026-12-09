@@ -24,8 +24,8 @@ enum class EndpointStatus {
     StaleUnreachable,
 };
 
-// Returns default WCSP data directory: %LOCALAPPDATA%\Hancho\wcsp
-// (overridable via HANCHO_WCSP_DIR environment variable).
+// Returns default WCSP data directory: %LOCALAPPDATA%\WinConsoleServer
+// (overridable via WCS_DATA_DIR or HANCHO_WCSP_DIR environment variable).
 std::wstring GetDefaultWcsDir();
 
 // Joins <wcspDir>\endpoint.json.

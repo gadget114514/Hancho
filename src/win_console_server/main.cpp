@@ -106,7 +106,7 @@ void PrintUsage() {
         "  --token <token>        Authentication token (required; auto-generated if omitted)\n"
         "  --remote               Enable remote TCP listening (requires non-empty token; no TLS)\n"
         "  --config <path>        Path to WCSP config.json\n"
-        "  --data-dir <dir>       WCSP data directory (default: %%LOCALAPPDATA%%\\Hancho\\wcsp)\n"
+        "  --data-dir <dir>       WCSP data directory (default: %%LOCALAPPDATA%%\\WinConsoleServer)\n"
         "  --endpoint <path>      Path to endpoint.json\n"
         "  --no-single-instance   Disable single-instance mutex check\n"
         "  --gui                  Show the WinConsoleServer window on startup\n"

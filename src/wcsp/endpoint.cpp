@@ -71,8 +71,13 @@ uint64_t Fnv1a64(const std::wstring& s) {
 
 std::wstring GetDefaultWcsDir() {
     wchar_t envBuf[MAX_PATH * 2] = {};
-    DWORD envLen = GetEnvironmentVariableW(L"HANCHO_WCSP_DIR", envBuf,
+    DWORD envLen = GetEnvironmentVariableW(L"WCS_DATA_DIR", envBuf,
                                            static_cast<DWORD>(std::size(envBuf)));
+    if (envLen > 0 && envLen < std::size(envBuf)) {
+        return std::wstring(envBuf, envLen);
+    }
+    envLen = GetEnvironmentVariableW(L"HANCHO_WCSP_DIR", envBuf,
+                                     static_cast<DWORD>(std::size(envBuf)));
     if (envLen > 0 && envLen < std::size(envBuf)) {
         return std::wstring(envBuf, envLen);
     }
@@ -82,17 +87,17 @@ std::wstring GetDefaultWcsDir() {
         localAppData) {
         std::wstring base(localAppData);
         CoTaskMemFree(localAppData);
-        return base + L"\\Hancho\\wcsp";
+        return base + L"\\WinConsoleServer";
     }
 
     wchar_t buf[MAX_PATH * 2] = {};
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf,
                                       static_cast<DWORD>(std::size(buf)));
     if (n > 0 && n < std::size(buf)) {
-        return std::wstring(buf, n) + L"\\Hancho\\wcsp";
+        return std::wstring(buf, n) + L"\\WinConsoleServer";
     }
 
-    return L".\\wcsp";
+    return L".\\WinConsoleServer";
 }
 
 std::wstring GetDefaultEndpointPath(const std::wstring& wcspDir) {

@@ -10,7 +10,7 @@
 namespace wcs_server {
 
 struct WcsServerConfig {
-    std::wstring dataDir;       // Default: %LOCALAPPDATA%\Hancho\wcsp
+    std::wstring dataDir;       // Default: %LOCALAPPDATA%\WinConsoleServer
     std::wstring configPath;    // Default: <dataDir>\config.json
     std::wstring endpointPath;  // Default: <dataDir>\endpoint.json
     std::wstring logPath;       // Default: <dataDir>\server.log

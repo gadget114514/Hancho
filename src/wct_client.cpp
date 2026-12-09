@@ -267,7 +267,7 @@ bool ResolveEndpoint(const WctOptions& options, Endpoint& endpoint, std::string&
         endpoint.token = options.token.empty() ? EnvToken() : options.token;
         if (endpoint.token.empty()) {
             error = "a WCSP token is required for --host (use --token or HANCHO_TERM_TOKEN; "
-                    "or configure the host in %LOCALAPPDATA%\\Hancho\\wcsp\\remotes.json)";
+                    "or configure the host in %LOCALAPPDATA%\\WinConsoleServer\\remotes.json)";
             return false;
         }
         return true;

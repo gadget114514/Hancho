@@ -34,7 +34,7 @@ USAGE:
   Connects to WinConsoleServer over the WinConsoleServer protocol (WCSP) and
   relays the remote ConPTY to this console. Keyboard input goes to the remote
   shell unchanged. By default the local WinConsoleServer is found through
-  %LOCALAPPDATA%\Hancho\wcsp\endpoint.json, so WinConsoleServer.exe must be running.
+  %LOCALAPPDATA%\WinConsoleServer\endpoint.json, so WinConsoleServer.exe must be running.
 
   Leaving wct with Ctrl+] detaches: the WCSP session keeps running and can be
   reattached with `wct <session-id>`. Ctrl+\ ends the session (WCSP CLOSE),
@@ -44,10 +44,10 @@ USAGE:
 
 OPTIONS:
   --host <host>       Connect to a remote WinConsoleServer instead of local.
-                      If <host> is a name from wcsp\remotes.json, it is
+                      If <host> is a name from WinConsoleServer\remotes.json, it is
                       resolved like --remote.
   --remote <name>     Connect through a host configured in
-                      %LOCALAPPDATA%\Hancho\wcsp\remotes.json.
+                      %LOCALAPPDATA%\WinConsoleServer\remotes.json.
   --port <port>       Remote WCSP port (default 9139).
   --token <token>     WCSP shared token (or the HANCHO_TERM_TOKEN env var).
   --local             Force local WinConsoleServer discovery even if --host was given.
