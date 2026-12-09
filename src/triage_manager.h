@@ -82,7 +82,8 @@ private:
     void UpdateHandoffsLocked(const nlohmann::json& supervisorJobs);
     // Follows each handled card's job to the end of its lifecycle (rerunning, succeeded, failed again,
     // cancelled, not rerun) and links a card to the card that follows it.
-    void UpdateOutcomesLocked(const nlohmann::json& jobs, const nlohmann::json& btStates);
+    void UpdateOutcomesLocked(const nlohmann::json& jobs, const nlohmann::json& btStates,
+                              const nlohmann::json& btFailures);
     std::string DecideInternal(const std::string& id, const std::string& candidateId,
                                const std::string& reason, const nlohmann::json& params,
                                const std::string& by);

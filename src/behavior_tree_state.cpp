@@ -18,6 +18,8 @@ json NodeToJson(const BtNode& node, bool forceQueue = false) {
         st["state"] = node.state;
         if (node.runs > 0) st["runs"] = node.runs;
         if (node.launchSeq > 0) st["launchSeq"] = node.launchSeq;
+        // A retry with reset counters restarts runs at 1, so an escalation names each failed run by its start time.
+        if (node.type == "escalate" && !node.lastStartTimestamp.empty()) st["startedAt"] = node.lastStartTimestamp;
         if (!node.jobs.empty()) st["jobs"] = node.jobs;
         if (!node.detail.empty()) st["detail"] = node.detail;
         if (!node.answer.empty()) st["answer"] = node.answer;
@@ -198,6 +200,7 @@ void BehaviorTree::Impl::RestoreNodeStatus(BehaviorTree& bt,
         node.runs = st.value("runs", 0);
         // Older saves have no launchSeq; fall back to runs so new IDs still don't collide with them.
         node.launchSeq = st.value("launchSeq", node.runs);
+        if (st.contains("startedAt")) node.lastStartTimestamp = st.value("startedAt", std::string());
         node.detail = st.value("detail", std::string());
         node.answer = st.value("answer", std::string());
         node.rationale = st.value("rationale", std::string());

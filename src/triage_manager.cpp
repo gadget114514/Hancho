@@ -128,6 +128,8 @@ void CollectEscalations(const json& node, const std::string& btId, const json& t
                          {"guidance", GetString(node, "guidance")}, {"jobs", relatedJobs}};
             const long long timeout = GetNumber(node, "timeout_sec", GetNumber(node, "timeoutSec", 0));
             if (timeout > 0) item["timeoutSec"] = timeout;
+            const std::string startedAt = GetString(status, "startedAt");
+            if (!startedAt.empty()) item["startedAt"] = startedAt;
             failures.push_back(std::move(item));
         }
     }
@@ -539,7 +541,7 @@ void TriageManager::Refresh() {
             if (GetString(job, "taskqueue") == "_supervisor") supervisorJobs.push_back(job);
         }
         UpdateHandoffsLocked(supervisorJobs);
-        UpdateOutcomesLocked(jobs, inputs.btStates);
+        UpdateOutcomesLocked(jobs, inputs.btStates, inputs.btFailures);
         for (auto& card : store_["cards"]) {
             if (GetString(card, "state") != "pending") continue;
             const std::string cardId = GetString(card, "id");
@@ -1364,7 +1366,7 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
     return json{{"ok", true}, {"card", std::move(updated)}, {"result", result}}.dump();
 }
 
-void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates) {
+void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates, const json& btFailures) {
     const std::string now = GetCurrentTimestampStr();
     std::map<std::string, std::string> cardIdByKey;
     std::map<std::string, json> oldOutcomes;
@@ -1376,7 +1378,7 @@ void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates)
     std::map<std::string, std::string> previousByKey;
     for (auto& card : store_["cards"]) {
         if (!TracksOutcome(card)) continue;
-        json outcome = TriageOutcome(card, jobs, btStates);
+        json outcome = TriageOutcome(card, jobs, btStates, btFailures);
         if (!outcome.is_object()) {
             card.erase("outcome");
             continue;
@@ -1451,8 +1453,11 @@ void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates)
             const bool treeFinished = treeState.empty() || treeState == "succeeded" || treeState == "cancelled";
             const bool rootTerminal = outcomeState == "succeeded" || outcomeState == "cancelled" ||
                                       outcomeState == "gone";
+            // A BT escalation that failed again is followed by its successor card, which tracks the tree.
+            const bool supersededByCard = GetString(card, "kind") == "bt_escalation_failure" &&
+                                          outcomeState == "failed_again";
             const bool complete = (rootTerminal || (outcomeState == "failed_again" && nextClosed)) &&
-                                  branchClosed && (treeFinished || outcomeState == "gone");
+                                  branchClosed && (treeFinished || outcomeState == "gone" || supersededByCard);
             outcome["complete"] = complete;
             if (card.value("outcome", json::object()) != outcome) {
                 card["outcome"] = outcome;

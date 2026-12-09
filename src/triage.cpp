@@ -923,6 +923,26 @@ json BuildDirectionFailureCard(const DirectionFailure& dir, const TriageInputs& 
     return card;
 }
 
+// An escalation card is made per failed run of an escalate node. The run is the node's start time: a retry
+// with reset counters restarts the run count, so the count alone cannot tell two failures apart.
+std::string EscalationKey(const std::string& btId, const std::string& nodeId, const std::string& run) {
+    return "esc:" + btId + "/" + nodeId + (run.empty() ? std::string() : "#" + run);
+}
+
+// Cards made before escalations were keyed by run have no "#run" suffix.
+std::string LegacyEscalationKey(const std::string& key) {
+    if (key.rfind("esc:", 0) != 0) return std::string();
+    const size_t hash = key.find('#');
+    return hash == std::string::npos ? std::string() : key.substr(0, hash);
+}
+
+// The start time of the escalation that is failing now (empty when none is failing).
+std::string CurrentEscalationRun(const json& failures, const std::string& btId, const std::string& nodeId) {
+    for (const auto& failure : failures.is_array() ? failures : json::array())
+        if (String(failure, "btId") == btId && String(failure, "nodeId") == nodeId) return String(failure, "startedAt");
+    return std::string();
+}
+
 const json* FindCandidate(const json& card, const std::string& candidateId) {
     const auto candidates = card.find("candidates");
     if (candidates == card.end() || !candidates->is_array()) return nullptr;
@@ -1340,7 +1360,8 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
         // A tree with a direction is represented by its direction card; intermediate escalation
         // failures are not separate triage decisions (102-10).
         if (directionBtIds.count(btId)) continue;
-        const std::string key = "esc:" + btId + "/" + nodeId;
+        const std::string run = String(failure, "startedAt");
+        const std::string key = EscalationKey(btId, nodeId, run);
         const std::string detail = String(failure, "detail", "escalation failed");
         json info = {{"intent", json::array()}, {"cause", json::array()}, {"background", json::array()},
                      {"environment", json::array()}, {"conditions", json::array()},
@@ -1367,7 +1388,8 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
         AddCandidate(candidates, "fix_spec", "Ask the supervisor to fix the specification", "Launch the supervisor with the failure information.", false);
         AddCandidate(candidates, "ignore", "Ignore", "Record that this failure needs no action.", false);
         fresh.push_back(BuildSimpleCard(key, "bt_escalation_failure",
-            {{"btId", btId}, {"nodeId", nodeId}, {"treeName", String(failure, "treeName")}}, info, candidates, "", "low",
+            {{"btId", btId}, {"nodeId", nodeId}, {"treeName", String(failure, "treeName")}, {"startedAt", run}},
+            info, candidates, "", "low",
             "A human should inspect the failed decision request.", in.now));
     }
     return fresh;
@@ -1478,7 +1500,7 @@ nlohmann::json BuildRoutineStaleFailureCard(const std::string& name, const std::
 }
 
 std::vector<std::string> MergeTriageCards(nlohmann::json& store,
-                                          const nlohmann::json& fresh,
+                                          nlohmann::json fresh,
                                           const std::string& now) {
     if (!store.is_object()) store = json::object();
     if (String(store, "schema").empty()) store["schema"] = "hancho.triage/1";
@@ -1486,6 +1508,33 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
     if (!store.contains("autoRetries") || !store["autoRetries"].is_array()) store["autoRetries"] = json::array();
 
     json& cards = store["cards"];
+    // A pending or ignored escalation card from before runs were keyed adopts the first run that fails after
+    // the upgrade, so one failure does not get two cards. Cards that were acted on do not adopt: a new run
+    // after them is a new failure.
+    if (fresh.is_array()) {
+        for (auto& candidate : fresh) {
+            const std::string key = String(candidate, "key");
+            const std::string legacy = LegacyEscalationKey(key);
+            if (legacy.empty()) continue;
+            const bool exists = std::any_of(cards.begin(), cards.end(), [&](const json& card) {
+                return String(card, "key") == key;
+            });
+            if (exists) continue;
+            const std::string run = String(Object(candidate, "target"), "startedAt");
+            const auto adoptable = std::find_if(cards.begin(), cards.end(), [&](const json& card) {
+                const std::string state = String(card, "state");
+                const std::string cardRun = String(Object(card, "target"), "startedAt");
+                return String(card, "key") == legacy && (state == "pending" || state == "ignored") &&
+                       (cardRun.empty() || cardRun == run);
+            });
+            if (adoptable == cards.end()) continue;
+            // Record the run on the adopted card so a later re-failure is seen as a new run.
+            if (!(*adoptable)["target"].is_object()) (*adoptable)["target"] = json::object();
+            (*adoptable)["target"]["startedAt"] = run;
+            candidate["key"] = legacy;
+            candidate["id"] = TriageCardIdFromKey(legacy);
+        }
+    }
     std::unordered_set<std::string> keys;
     if (fresh.is_array()) {
         for (const auto& card : fresh) {
@@ -1896,7 +1945,7 @@ json TriageBranch(const std::string& jobId, const json& jobs) {
 } // namespace
 
 nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& jobs,
-                             const nlohmann::json& btStates) {
+                             const nlohmann::json& btStates, const nlohmann::json& btFailures) {
     const json target = Object(card, "target");
     const std::string jobId = String(target, "jobId");
     const std::string kind = String(card, "kind");
@@ -1918,8 +1967,19 @@ nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& j
         else if (treeState == "cancelled") { out["state"] = "cancelled"; out["detail"] = "tree cancelled"; out["complete"] = true; }
         else if (treeState == "failed") {
             if (state != "acted") return nullptr;
-            out["state"] = "not_rerun";
-            out["detail"] = "tree failed"; out["complete"] = false;
+            // The same escalation failing under a newer run means a retry ran and failed again: the
+            // successor card (keyed by that run) carries on. Otherwise nothing ran after the decision.
+            const std::string nodeId = String(target, "nodeId");
+            const std::string currentRun = CurrentEscalationRun(btFailures, btId, nodeId);
+            if (!currentRun.empty() && currentRun != String(target, "startedAt")) {
+                out["state"] = "failed_again";
+                out["detail"] = "the escalation failed again";
+                out["nextKey"] = EscalationKey(btId, nodeId, currentRun);
+            } else {
+                out["state"] = "not_rerun";
+                out["detail"] = "tree failed";
+            }
+            out["complete"] = false;
         } else { out["state"] = "rerunning"; out["detail"] = "tree " + treeState; out["complete"] = false; }
         return out;
     }

@@ -29,7 +29,7 @@ nlohmann::json BuildRoutineStaleFailureCard(const std::string& name, const std::
 std::string TriageCardIdFromKey(const std::string& key);
 std::string TriageTimeoutPattern(const nlohmann::json& job);
 std::vector<std::string> MergeTriageCards(nlohmann::json& store,
-                                          const nlohmann::json& fresh,
+                                          nlohmann::json fresh,
                                           const std::string& now);
 void ApplyTriageKindSettings(nlohmann::json& store, nlohmann::json& fresh,
                              const nlohmann::json& config, const std::string& now);
@@ -62,8 +62,10 @@ bool ParseTriageAdvice(const std::string& resultJson,
 //          "direction": {"id", "kind", "state"},               (the direction a direction_failure card tracks)
 //          "complete": true when the job / direction and every branch reached a final state}
 // or null when there is nothing to follow (still pending and untouched, ignored, no target).
+// btFailures is the escalation list from TriageInputs: a BT card whose escalation fails again under a new run
+// is failed_again, with nextKey naming the card for that run.
 nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& jobs,
-                             const nlohmann::json& btStates);
+                             const nlohmann::json& btStates, const nlohmann::json& btFailures = nlohmann::json());
 
 // interactive = true builds the prompt a person pastes into a conversation (the Claude desktop app):
 // no result file, no "exit when done", and it may ask the person before acting.

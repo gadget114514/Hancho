@@ -554,6 +554,59 @@ int main() {
               "closed jobs are finished and a running tree keeps the card open");
     }
 
+    // 15c. A BT escalation that fails again after a retry gets its own card: the escalation run is part of
+    //      the key, the acted card reports failed_again with the successor's key, and an older card without a
+    //      run adopts the first run that fails while it is still pending (no duplicate).
+    {
+        const std::string run1 = "2026-11-19T10:00:00.000Z";
+        const std::string run2 = "2026-11-19T10:05:00.000Z";
+        auto failureAt = [](const std::string& run) {
+            return json::array({{{"btId", "tree-2"}, {"nodeId", "ask"}, {"detail", "answer timed out"},
+                                  {"treeName", "Review"}, {"treeState", "failed"}, {"startedAt", run}}});
+        };
+        const json states = json{{"tree-2", "failed"}};
+        TriageInputs in;
+        in.btFailures = failureAt(run1);
+        in.now = now;
+        const json firstCards = BuildTriageCandidates(in);
+        json acted = FindCard(firstCards, "esc:tree-2/ask#" + run1);
+        acted["state"] = "acted";
+        const json notRerun = TriageOutcome(acted, json::array(), states, failureAt(run1));
+        json legacy = acted;
+        legacy["key"] = "esc:tree-2/ask";
+        legacy["target"].erase("startedAt");
+        const json legacyAgain = TriageOutcome(legacy, json::array(), states, failureAt(run2));
+        const json again = TriageOutcome(acted, json::array(), states, failureAt(run2));
+
+        in.btFailures = failureAt(run2);
+        json store = json::object();
+        store["cards"] = json::array({acted});
+        MergeTriageCards(store, BuildTriageCandidates(in), now);
+        const json successor = FindCard(store["cards"], "esc:tree-2/ask#" + run2);
+
+        json pendingLegacy = legacy;
+        pendingLegacy["state"] = "pending";
+        pendingLegacy["target"] = {{"btId", "tree-2"}, {"nodeId", "ask"}};
+        json adoptStore = json::object();
+        adoptStore["cards"] = json::array({pendingLegacy});
+        in.btFailures = failureAt(run1);
+        MergeTriageCards(adoptStore, BuildTriageCandidates(in), now);
+        MergeTriageCards(adoptStore, BuildTriageCandidates(in), now);
+        const json adopted = FindCard(adoptStore["cards"], "esc:tree-2/ask");
+
+        Check(!firstCards.empty() && !acted.empty() &&
+              notRerun.value("state", std::string()) == "not_rerun" &&
+              legacyAgain.value("state", std::string()) == "failed_again" &&
+              again.value("state", std::string()) == "failed_again" &&
+              again.value("nextKey", std::string()) == "esc:tree-2/ask#" + run2 &&
+              store["cards"].size() == 2 && !successor.empty() && successor["state"] == "pending" &&
+              successor["id"] == TriageCardIdFromKey("esc:tree-2/ask#" + run2) &&
+              adoptStore["cards"].size() == 1 && !adopted.empty() &&
+              FindCard(adoptStore["cards"], "esc:tree-2/ask#" + run1).empty() &&
+              adopted["target"].value("startedAt", std::string()) == run1,
+              "a re-failed BT escalation gets a new card linked by nextKey; a legacy card adopts without duplicating");
+    }
+
     // 16. The shared display catalog localizes keyed values, preserves legacy text, and
     //     keeps evidence and log output in independent rows.
     {
