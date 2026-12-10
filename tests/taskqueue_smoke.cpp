@@ -7445,6 +7445,34 @@ int main() {
         Check(crudTm.EnsureBtDirection("bt_crud_1", "", "task_crud", "Standby BT",
                                        R"({"session":"sess_crud"})", btDirId, crudErr),
               "dir crud: EnsureBtDirection created");
+
+        // A retried card keeps its direction but the retry is a new tree. The direction must
+        // follow the live tree; otherwise it stays stuck at the previous attempt's state
+        // (Hancho incident 2026-12-09/10, H1).
+        {
+            std::string retryDirId;
+            Check(crudTm.EnsureBtDirection("bt_retry_old", "", "task_crud", "Retried BT",
+                                           R"({"session":"sess_crud"})", retryDirId, crudErr),
+                  "dir retry: first attempt creates a direction");
+            crudTm.SetDirectionBtState("bt_retry_old", "waitingForLlm", "", retryDirId);
+
+            std::string reboundDirId;
+            Check(crudTm.EnsureBtDirection("bt_retry_new", retryDirId, "task_crud", "Retried BT",
+                                           R"({"session":"sess_crud"})", reboundDirId, crudErr) &&
+                      reboundDirId == retryDirId,
+                  "dir retry: the next attempt reuses the card direction");
+            const nlohmann::json rebound = nlohmann::json::parse(
+                crudTm.DirectionShow(retryDirId, crudErr), nullptr, false);
+            Check(rebound["direction"].value("btId", std::string()) == "bt_retry_new",
+                  "dir retry: the reused direction is rebound to the live tree");
+
+            crudTm.SetDirectionBtState("bt_retry_new", "failed", "stop", reboundDirId);
+            const nlohmann::json retryShow = nlohmann::json::parse(
+                crudTm.DirectionShow(retryDirId, crudErr), nullptr, false);
+            Check(retryShow["status"].value("state", std::string()) == "failed" &&
+                      retryShow["direction"].value("btState", std::string()) == "failed",
+                  "dir retry: answering the new tree updates the direction state");
+        }
         crudTm.SetDirectionBtState("bt_crud_1", "running", "");
         const nlohmann::json updRunningBt = nlohmann::json::parse(
             crudTm.DirectionUpdate(btDirId, "", true, "Running BT Renamed",

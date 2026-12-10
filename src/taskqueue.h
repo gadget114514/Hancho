@@ -1150,8 +1150,12 @@ public:
     std::vector<nlohmann::json> DirectionAll() const;
     // Cache the BT's own state on every direction bound to btId, so the direction keeps
     // reflecting the tree even after its live group row is gone or its state file is removed.
+    // When directionId is given it is authoritative: that record is updated (and rebound to
+    // btId) even if its cached btId went stale. Retries create a new tree for the same card
+    // direction, so a btId-only lookup would leave the direction stuck at the old tree's state.
     void SetDirectionBtState(const std::string& btId, const std::string& btState,
-                             const std::string& btDetail);
+                             const std::string& btDetail,
+                             const std::string& directionId = "");
     // 102-10: triage: false on a direction suppresses its triage card.
     bool SetDirectionTriage(const std::string& id, bool triage, std::string& outError);
     // 102-10: links a rescue direction to the direction it supersedes.

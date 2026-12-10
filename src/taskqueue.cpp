@@ -10287,12 +10287,15 @@ bool TaskQueueManager::EnsureBtDirection(const std::string& btId,
     if (!existingDirectionId.empty()) {
         nlohmann::json existing;
         if (directionStore_.Get(existingDirectionId, existing)) {
+            const std::string existingBtId = existing.value("btId", std::string());
             const bool needsPromote =
-                existing.value("kind", std::string()) == "card" ||
-                existing.value("btId", std::string()).empty();
+                existing.value("kind", std::string()) == "card" || existingBtId.empty();
+            // A card keeps one direction across retries, but each retry is a new tree. Point the
+            // direction at the live tree; otherwise its cached btState never changes again.
+            const bool needsRebind = !needsPromote && existingBtId != btId;
             const bool needsTriageUpdate = !triage && existing.value("triage", true);
-            if (needsPromote || needsTriageUpdate) {
-                if (needsPromote) {
+            if (needsPromote || needsTriageUpdate || needsRebind) {
+                if (needsPromote || needsRebind) {
                     existing["kind"] = "bt";
                     existing["btId"] = btId;
                     if (!taskId.empty() && existing.value("taskId", std::string()).empty()) {
@@ -10392,21 +10395,36 @@ std::vector<nlohmann::json> TaskQueueManager::DirectionAll() const {
 }
 
 void TaskQueueManager::SetDirectionBtState(const std::string& btId, const std::string& btState,
-                                           const std::string& btDetail) {
-    if (btId.empty() || btState.empty()) return;
+                                           const std::string& btDetail,
+                                           const std::string& directionId) {
+    if (btState.empty()) return;
+    if (btId.empty() && directionId.empty()) return;
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& record : directionStore_.All()) {
-        if (!record.is_object() || record.value("btId", std::string()) != btId) continue;
-        if (record.value("btState", std::string()) == btState &&
-            record.value("btDetail", std::string()) == btDetail) continue;
-        record["btState"] = btState;
-        record["btDetail"] = btDetail;
+        if (!record.is_object()) continue;
+        const std::string recordId = record.value("id", std::string());
+        const bool byId = !directionId.empty() && recordId == directionId;
+        const bool byBt = !btId.empty() && record.value("btId", std::string()) == btId;
+        if (!byId && !byBt) continue;
+        bool changed = false;
+        // A direction reused by a newer tree attempt must follow that tree, not the one it was
+        // first bound to (the card keeps one direction across retries).
+        if (byId && !btId.empty() && record.value("btId", std::string()) != btId) {
+            record["btId"] = btId;
+            changed = true;
+        }
+        if (record.value("btState", std::string()) != btState ||
+            record.value("btDetail", std::string()) != btDetail) {
+            record["btState"] = btState;
+            record["btDetail"] = btDetail;
+            changed = true;
+        }
+        if (!changed) continue;
         record["updatedAt"] = GetCurrentTimestampStr();
         record["rev"] = BumpRevLocked();
         std::string err;
         directionStore_.Save(record, err);
-        RefreshJobStateChainLocked(record.value("id", std::string()),
-                                   record.value("taskId", std::string()));
+        RefreshJobStateChainLocked(recordId, record.value("taskId", std::string()));
     }
 }
 
