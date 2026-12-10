@@ -1409,6 +1409,10 @@ static bool StartCoreHeadless() {
 }
 
 int main() {
+    // A core (or dashboard) may be started from a shell that is itself a Hancho worker
+    // (`hancho-cli core restart` run by an LLM). Job-only variables inherited that way
+    // would leak into every process this core launches later.
+    ClearJobEnvironment();
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
 

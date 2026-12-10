@@ -105,6 +105,15 @@ std::wstring PathJoinWide(const std::wstring& left, const std::wstring& right);
 bool WriteHanchoEventLine(const std::string& endpoint, const std::string& line,
                           std::string& outError);
 
+// Environment variables Hancho sets for a single job process. They must never outlive
+// that job: when a core is restarted from inside a worker shell (for example
+// `hancho-cli core restart` run by an LLM worker), the core would inherit the worker's
+// job id, event pipe, permits and engine permission block, and pass them on to every
+// later job. ClearJobEnvironment() removes them from this process at startup, and
+// IsJobEnvironmentName() lets the child environment builder drop any that still leak in.
+void ClearJobEnvironment();
+bool IsJobEnvironmentName(const std::string& name);
+
 std::string ExecModeToString(ExecMode mode);
 ExecMode StringToExecMode(const std::string& s);
 std::string ProcStateToString(ProcState state);
