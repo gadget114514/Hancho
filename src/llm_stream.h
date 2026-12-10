@@ -128,6 +128,12 @@ struct LlmAgentState {
 // Auto-detect agent type ("claude", "agy", "opencode") from command line or process name.
 std::string DetectAgentType(const std::string& commandLine, const std::string& name = "");
 
+// Detect only a direct engine launch: the executable (or the script a launcher runs)
+// must be the engine. Wrapper scripts that merely mention an engine in an argument
+// (for example `powershell ... ww-run.ps1 -Engine opencode`) return "". Used to decide
+// whether an engine-specific environment block belongs to this child (incident H2).
+std::string DetectDirectAgentType(const std::string& commandLine);
+
 // Parse a single raw JSON line emitted by claude, agy, or opencode.
 // Returns true if successfully parsed as a JSON event.
 // 102-1: maps a structured HTTP status / error code to a failure class. Returns "" when unknown.

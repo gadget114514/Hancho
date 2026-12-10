@@ -39,6 +39,7 @@ inline void PostMessageW(HWND, unsigned int, A, B) {}
 #include <cstdint>
 #include <ctime>
 #include <chrono>
+#include <cstring>
 
 namespace pc {
 
@@ -98,6 +99,30 @@ uint32_t GetCurrentProcessIdPortable();
 std::string GetIpcEndpointUtf8();
 bool WideEqualsIgnoreCase(const std::wstring& a, const std::wstring& b);
 std::wstring ToNativePathWide(const std::wstring& path);
+
+// True when a parent-process environment entry may be copied into a child launch.
+// Entries named in `unset` are per-launch engine controls (for example
+// OPENCODE_PERMISSION) that must not leak from the core's own environment into
+// unrelated children; an explicit override for this launch still wins.
+inline bool ShouldInheritEnvEntry(const std::string& key,
+                                  const std::map<std::string, std::string>& overrides,
+                                  const std::vector<std::string>& unset) {
+    auto same = [](const std::string& a, const std::string& b) {
+#ifdef _WIN32
+        return _stricmp(a.c_str(), b.c_str()) == 0;
+#else
+        return a == b;
+#endif
+    };
+    for (const auto& kv : overrides) {
+        if (same(kv.first, key)) return false;
+    }
+    for (const auto& name : unset) {
+        if (same(name, key)) return false;
+    }
+    return true;
+}
+
 std::wstring PathJoinWide(const std::wstring& left, const std::wstring& right);
 
 // Write one hancho.event/1 line to HANCHO_EVENT_PIPE. The endpoint is a

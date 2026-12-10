@@ -5082,6 +5082,29 @@ int main() {
                       dirRec1.value("taskId", std::string()).empty(),
                   "103-1: direction record stores kind/title/empty taskId");
 
+            // H1 (2026-12-10 incident): a direction reused by a rebuilt tree must follow
+            // the new BT id, not the cached state of the previous run.
+            std::string rebindId, rebindErr;
+            Check(dirTm.EnsureBtDirection("bt-old", "dir_rebind_h1", "", "Card", "{}",
+                                          rebindId, rebindErr),
+                  "H1: EnsureBtDirection creates the reused direction: " + rebindErr);
+            dirTm.SetDirectionBtState("bt-old", "waitingForLlm", "");
+            Check(dirTm.DirectionState("dir_rebind_h1").value("state", std::string()) == "waitingForLlm",
+                  "H1: the old tree drives the direction while it is bound");
+            Check(dirTm.EnsureBtDirection("bt-new", "dir_rebind_h1", "", "Card", "{}",
+                                          rebindId, rebindErr),
+                  "H1: the rebuilt tree rebinds the direction: " + rebindErr);
+            dirTm.SetDirectionBtState("bt-new", "succeeded", "");
+            Check(dirTm.DirectionState("dir_rebind_h1").value("state", std::string()) == "succeeded",
+                  "H1: the rebuilt tree's finished state wins");
+            dirTm.SetDirectionBtState("bt-old", "failed", "");
+            Check(dirTm.DirectionState("dir_rebind_h1").value("state", std::string()) == "succeeded",
+                  "H1: the replaced tree can no longer overwrite the direction");
+            nlohmann::json rebindRec;
+            Check(dirTm.DirectionGet("dir_rebind_h1", rebindRec) &&
+                      rebindRec.value("btId", std::string()) == "bt-new",
+                  "H1: the direction points at the live tree");
+
             Check(WaitForState(dirTm, "d1-a", "failed", 8000), "103-1: d1-a fails");
             Check(WaitForState(dirTm, "d1-b", "succeeded", 8000), "103-1: d1-b succeeds");
 

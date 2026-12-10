@@ -499,6 +499,66 @@ int main() {
         RemoveDirectoryW(dir.c_str());
     }
 
+    // R16 (2026-12-10 incident H1): "stop" must end the whole tree at once, must not be
+    // turned back into waiting/success by retry or forceSuccess wrappers, and a late
+    // answer must not finish an already finished tree a second time.
+    {
+        std::string err;
+        auto countEvents = [](const BehaviorTree& tree, const std::string& type) {
+            int n = 0;
+            for (const auto& ev : tree.Events()) {
+                if (ev.type == type) ++n;
+            }
+            return n;
+        };
+
+        BehaviorTree btRetryStop;
+        Check(btRetryStop.LoadDefinition(
+                  R"({"id":"rg-stop-retry","root":{"type":"retry","id":"r","max":3,"child":{"type":"escalate","id":"ask","question":"Q?","expect":["continue","stop"],"timeoutSec":500}}})",
+                  &catalog, err),
+              "R16 load stop-inside-retry: " + err);
+        FakeJobRunner retryRunner;
+        btRetryStop.SetJobRunner(&retryRunner);
+        btRetryStop.Start(1000);
+        Check(btRetryStop.State() == "waitingForLlm", "R16 escalate waits");
+        Check(btRetryStop.Resume("ask", "stop", "abort", {}, 1200, err),
+              "R16 resume stop accepted: " + err);
+        Check(btRetryStop.State() == "failed",
+              "R16 stop is not swallowed by the retry wrapper");
+        Check(countEvents(btRetryStop, "btFailed") == 1,
+              "R16 stop emits exactly one btFailed");
+        Check(!btRetryStop.Resume("ask", "stop", "abort again", {}, 1300, err),
+              "R16 a finished tree rejects a late answer: " + err);
+        btRetryStop.OnTimer(600000);
+        Check(countEvents(btRetryStop, "btFailed") == 1 &&
+                  btRetryStop.State() == "failed",
+              "R16 a late timer does not finish the tree twice");
+
+        BehaviorTree btParallelStop;
+        Check(btParallelStop.LoadDefinition(
+                  R"({"id":"rg-stop-parallel","root":{"type":"parallel","children":[)"
+                  R"({"type":"job","id":"work","summary":"work","command":"work","timeoutSec":900},)"
+                  R"({"type":"forceSuccess","id":"fs","child":{"type":"escalate","id":"ask","question":"Q?","expect":["continue","stop"],"timeoutSec":500}}]}})",
+                  &catalog, err),
+              "R16 load stop-inside-forceSuccess: " + err);
+        FakeJobRunner parallelRunner;
+        btParallelStop.SetJobRunner(&parallelRunner);
+        btParallelStop.Start(1000);
+        Check(parallelRunner.startedJobs.size() == 1, "R16 the parallel sibling job starts");
+        const std::string workJob = parallelRunner.startedJobs.empty()
+            ? std::string()
+            : parallelRunner.startedJobs.back().proposedJobId;
+        Check(btParallelStop.State() == "waitingForLlm", "R16 parallel waits at the escalate");
+        Check(btParallelStop.Resume("ask", "stop", "abort", {}, 1200, err),
+              "R16 resume stop on the forceSuccess-wrapped escalate: " + err);
+        Check(btParallelStop.State() == "failed",
+              "R16 stop fails the tree instead of being forced to success");
+        Check(!workJob.empty() && parallelRunner.WasCancelled(workJob),
+              "R16 stop cancels the remaining sibling job");
+        Check(countEvents(btParallelStop, "btFailed") == 1,
+              "R16 the parallel stop emits exactly one btFailed");
+    }
+
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);
     return g_failures ? 1 : 0;
 }

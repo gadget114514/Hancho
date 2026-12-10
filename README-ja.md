@@ -194,6 +194,11 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 
 ## リリースノート
 
+### v0.10.17
+- **escalate の `stop` 即時反映と `btFinished` 重複の解消（H1, `src/behavior_tree_escalate.cpp`, `src/taskqueue.cpp`）**: `stop` 回答時に残りのジョブをキャンセルして同じ処理でツリーを終了させるようにし、`retry` / `forceSuccess` の wrapper が `waitingForLlm` に戻したり成功に化けたりしないようにしました。終了済みのツリーは遅れて届いた `bt_resume` を拒否し、タイマーで `btFinished` が二重に出ることもなくなりました。再構築した BT が既存 direction を再利用するときは新しい BT id に rebind し、前回実行のキャッシュ状態（`waitingForLlm`）を引きずらないようにしました。
+- **エンジン権限の環境変数がジョブへ漏れないように修正（H2, `src/taskqueue.cpp`, `src/process_manager.cpp`, `src/process_manager_posix.cpp`, `src/llm_stream.cpp`）**: `OPENCODE_PERMISSION` は直接 opencode を起動するジョブにだけ設定し、`ww-run` のような wrapper ジョブ（`HANCHO_WORKER_PERMITS` から自前の権限ブロックを作る）には渡さないようにしました。Core の環境から継承した `OPENCODE_PERMISSION` も、ジョブが明示的に設定しない限り起動時に除外します（`StartProcessRequest::envUnset`）。`DetectDirectAgentType` と環境変数の回帰テストを追加しました。
+- Hancho 0.11.0〜0.11.2 の障害レポート `doc/HanchoIncident_20261209-10.md`（H1/H2）への対応です。
+
 ### v0.10.16
 - **パイプハンドル継承リーク修正と終了時出力ドレイン (`src/process_manager.cpp`)**: `StartProcess` が `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` で子プロセスに継承させるハンドルを `{hChildStdinRead, hChildStdoutWrite}` に限定し、並行起動した別プロセスが stdout 書き込み端を掴み続ける問題を防ぎました。`~ManagedProcess` では `CancelSynchronousIo` と `readerThread.join()` の後に `hStdoutRead` を閉じ、`MonitorThreadFunc` は Pipe モード終了時に最大 250ms 末尾出力のドレインを待ちます。回帰テスト `pipe_handle_inheritance_smoke` を追加しました。
 - **escalate 既定 supervisor フォールバック・`stop` 失敗扱い・auto-run の `origin` 引き継ぎ (`src/behavior_tree_escalate.cpp`, `src/bt_manager_api.cpp`)**: `escalate` で `fallback` を省略した場合も、`config.json` の `escalate_fallback_after_sec`（既定 60 秒、0 で無効）と `escalate_fallback_list`（既定 `supervisor`）に従い承認済みで健全な LLM が自動回答します（`fallback.list` で `consult` / `supervisor` を選択可、`list` のみ指定時は `defaults.worker` のカタログ登録不要）。`"stop"` 回答は `escalate` ノードおよびツリーを `failed` にし、`catch`/`otherwise` で成功に化けなくなりました。`--after` による auto-run カードは `direction.origin` の `cwd` を引き継ぎ、フォールバック不可時は `escalationUnattended` で即失敗します。

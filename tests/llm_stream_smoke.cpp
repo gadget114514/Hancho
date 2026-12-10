@@ -682,6 +682,20 @@ int main() {
               "102-1: a bare string error has no structured class");
     }
 
+    // H2 (2026-12-10 incident): an engine env block belongs only to a direct engine launch.
+    // A wrapper that mentions the engine in an argument must not look like the engine.
+    Check(DetectDirectAgentType("opencode.cmd run --format json --model x") == "opencode",
+          "H2: direct opencode launch detected");
+    Check(DetectDirectAgentType("cmd /c opencode run --format json") == "opencode",
+          "H2: launcher-wrapped direct opencode launch detected");
+    Check(DetectDirectAgentType(
+              "powershell -NoProfile -File tools\\ww\\ww-run.ps1 -Engine opencode") == "",
+          "H2: a ww-run wrapper is not a direct opencode launch");
+    Check(DetectDirectAgentType("tools\\ww\\ww-run.cmd 932c -Main -Engine opencode") == "",
+          "H2: a ww-run.cmd wrapper is not a direct opencode launch");
+    Check(DetectAgentType("powershell -File tools\\ww\\ww-run.ps1 -Engine opencode") == "opencode",
+          "H2: whole-command detection remains unchanged for stream parsing");
+
     if (g_failures == 0) std::printf("ALL PASS\n");
     else std::printf("%d check(s) failed\n", g_failures);
     return g_failures == 0 ? 0 : 1;

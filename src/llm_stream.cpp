@@ -1308,9 +1308,7 @@ static bool IsLauncherToken(const std::string& lowerToken) {
     return false;
 }
 
-std::string DetectAgentType(const std::string& commandLine, const std::string& name) {
-    std::string lcmd = ToLowerStr(commandLine);
-
+static std::string DetectAgentTypeFromCommandTokens(const std::string& lcmd) {
     // Prefer the executable (or the script run by a launcher) so that model names in
     // later arguments, e.g. "opencode run -m anthropic/claude-sonnet-4", do not win.
     for (const std::string& tok : SplitCommandLine(lcmd)) {
@@ -1322,8 +1320,20 @@ std::string DetectAgentType(const std::string& commandLine, const std::string& n
         if (!t.empty()) return t;
         break;
     }
+    return "";
+}
 
-    std::string t = MatchAgentKeyword(ToLowerStr(name));
+std::string DetectDirectAgentType(const std::string& commandLine) {
+    return DetectAgentTypeFromCommandTokens(ToLowerStr(commandLine));
+}
+
+std::string DetectAgentType(const std::string& commandLine, const std::string& name) {
+    std::string lcmd = ToLowerStr(commandLine);
+
+    std::string t = DetectAgentTypeFromCommandTokens(lcmd);
+    if (!t.empty()) return t;
+
+    t = MatchAgentKeyword(ToLowerStr(name));
     if (!t.empty()) return t;
     return MatchAgentKeyword(lcmd);
 }

@@ -188,6 +188,22 @@ int main() {
 
     SetDataDirectoryOverride(L"");
 
+    // H2 (2026-12-10 incident): an engine permission block from the core's own
+    // environment must not be inherited unless this launch sets it explicitly.
+    {
+        std::map<std::string, std::string> overrides;
+        const std::vector<std::string> unset = {"OPENCODE_PERMISSION"};
+        Check(!ShouldInheritEnvEntry("OPENCODE_PERMISSION", overrides, unset),
+              "H2: inherited OPENCODE_PERMISSION is dropped");
+        Check(!ShouldInheritEnvEntry("opencode_permission", overrides, unset),
+              "H2: the drop is case-insensitive on Windows");
+        Check(ShouldInheritEnvEntry("PATH", overrides, unset),
+              "H2: unrelated inherited variables still pass through");
+        overrides["OPENCODE_PERMISSION"] = R"({"bash":{"*":"deny"}})";
+        Check(!ShouldInheritEnvEntry("OPENCODE_PERMISSION", overrides, unset),
+              "H2: an explicit override replaces the inherited value");
+    }
+
     RemoveDirBestEffort(testRoot);
 
     std::printf("%d failure(s)\n", g_failures);

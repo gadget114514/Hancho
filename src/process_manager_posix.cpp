@@ -26,20 +26,15 @@ namespace pc {
 namespace {
 
 std::vector<std::string> BuildEnvList(const std::map<std::string, std::string>& extra,
-                                      const std::string& cwd) {
+                                      const std::string& cwd,
+                                      const std::vector<std::string>& unset) {
     std::vector<std::string> env;
     for (char** it = environ; it && *it; ++it) {
         std::string entry(*it);
         std::string key = entry.substr(0, entry.find('='));
         if (key == "PWD" || key == "OLDPWD" || key == "INIT_CWD") continue;
-        bool overridden = false;
-        for (const auto& kv : extra) {
-            if (kv.first == key) {
-                overridden = true;
-                break;
-            }
-        }
-        if (!overridden) env.push_back(entry);
+        if (!ShouldInheritEnvEntry(key, extra, unset)) continue;
+        env.push_back(entry);
     }
     if (!cwd.empty()) {
         env.push_back("PWD=" + cwd);
@@ -253,7 +248,7 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
         platform::PtySpawnOptions opts;
         opts.command = req.commandLine;
         opts.workingDir = cwdUtf8;
-        opts.env = BuildEnvList(childEnv, cwdUtf8);
+        opts.env = BuildEnvList(childEnv, cwdUtf8, req.envUnset);
         std::string spawnErr;
         proc->pty = platform::SpawnPty(opts, spawnErr);
         if (!proc->pty) {

@@ -32,6 +32,10 @@ struct StartProcessRequest {
     int idleFirstEventSec = 0; // 0 = no limit (first normalized event idle)
     std::string estimatedEndTimeStr;  // optional estimated end time for display
     std::map<std::string, std::string> env;  // extra environment variables (UTF-8)
+    // Names that must not be inherited from the core's environment for this launch.
+    // An entry in `env` with the same name still wins. Used for engine controls such
+    // as OPENCODE_PERMISSION (2026-12-09 incident H2).
+    std::vector<std::string> envUnset;
     std::vector<std::string> killExclude;    // image names excluded from tree kill (reserved)
     std::string jobKey;      // taskqueue job id (display / callback correlation)
     int jobId = 0;           // taskqueue numeric job id

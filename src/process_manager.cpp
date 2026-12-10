@@ -92,18 +92,13 @@ static std::wstring ResolveCommandLineForWin32(const std::string& rawCmdUtf8, co
     return cmd;
 }
 
-static std::vector<wchar_t> BuildChildEnvironment(const std::wstring& cwd, const std::map<std::string, std::string>& extra) {    std::vector<wchar_t> block;
+static std::vector<wchar_t> BuildChildEnvironment(const std::wstring& cwd,
+                                                  const std::map<std::string, std::string>& extra,
+                                                  const std::vector<std::string>& unset) {
+    std::vector<wchar_t> block;
     auto append = [&block](const std::wstring& entry) {
         block.insert(block.end(), entry.begin(), entry.end());
         block.push_back(L'\0');
-    };
-
-    auto isOverridden = [&extra](const std::wstring& key) {
-        std::string k = WideToUtf8(key);
-        for (const auto& kv : extra) {
-            if (_stricmp(kv.first.c_str(), k.c_str()) == 0) return true;
-        }
-        return false;
     };
 
     LPWCH env = GetEnvironmentStringsW();
@@ -119,7 +114,7 @@ static std::vector<wchar_t> BuildChildEnvironment(const std::wstring& cwd, const
                     _wcsicmp(key.c_str(), L"INIT_CWD") == 0) {
                     continue;
                 }
-                if (isOverridden(key)) {
+                if (!ShouldInheritEnvEntry(WideToUtf8(key), extra, unset)) {
                     continue;
                 }
             }
@@ -280,7 +275,7 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
             eventPipeName.clear();
         }
     }
-    std::vector<wchar_t> childEnv = BuildChildEnvironment(cwdWide, childEnvVars);
+    std::vector<wchar_t> childEnv = BuildChildEnvironment(cwdWide, childEnvVars, req.envUnset);
 
     auto proc = std::make_shared<ManagedProcess>();
     proc->tree = platform::CreateProcessTree();

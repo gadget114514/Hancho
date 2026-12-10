@@ -8592,12 +8592,17 @@ bool TaskQueueManager::BuildLaunchRequest(TaskQueue& tq, TaskQueueJob& job, int 
             std::string engErr;
             if (PathExistsWide(enginesPath)) registry.LoadFromJson(ReadFileUtf8Wide(enginesPath), engErr);
             std::vector<std::string> warnings;
-            const WorkerEngineDef* def = registry.Find(req.agentType);
-            const std::string envConfig = registry.BuildPermitEnvironment(req.agentType, approved, warnings);
+            // An engine's environment block belongs only to a direct launch of that engine.
+            // A wrapper such as ww-run may mention "-Engine opencode", but it converts
+            // HANCHO_WORKER_PERMITS itself; injecting the deny-all OPENCODE_PERMISSION block
+            // here reached the wrapped engine and disabled its tools (incident H2).
+            const std::string directEngine = DetectDirectAgentType(req.commandLine);
+            const WorkerEngineDef* def = registry.Find(directEngine);
+            const std::string envConfig = registry.BuildPermitEnvironment(directEngine, approved, warnings);
             if (def && !def->permitEnv.empty() && !envConfig.empty()) {
                 req.env[def->permitEnv] = envConfig;
             }
-            const std::string permitArgs = registry.BuildPermitArgs(req.agentType, approved, warnings);
+            const std::string permitArgs = registry.BuildPermitArgs(directEngine, approved, warnings);
             ReplaceAllInPlace(req.commandLine, "{permitArgs}", permitArgs);
             for (const auto& warning : warnings) {
                 if (!job.holdReason.empty()) job.holdReason += "; ";
@@ -8605,6 +8610,9 @@ bool TaskQueueManager::BuildLaunchRequest(TaskQueue& tq, TaskQueueJob& job, int 
             }
         }
     }
+    // Never inherit an engine permission block from the core's own environment. The
+    // explicit override above (direct engine launch) or the job's env still wins.
+    req.envUnset.push_back("OPENCODE_PERMISSION");
     auto adapterIt = req.env.find("HANCHO_ADAPTER");
     if (adapterIt != req.env.end()) {
         if (!adapterIt->second.empty()) {
@@ -9989,17 +9997,31 @@ bool TaskQueueManager::EnsureBtDirection(const std::string& btId,
     if (!existingDirectionId.empty()) {
         nlohmann::json existing;
         if (directionStore_.Get(existingDirectionId, existing)) {
+            const std::string previousBtId = existing.value("btId", std::string());
             const bool needsPromote =
                 existing.value("kind", std::string()) == "card" ||
-                existing.value("btId", std::string()).empty();
+                previousBtId.empty();
+            // A direction reused by a rebuilt tree (same card, new BT id) must follow the
+            // live tree. Otherwise SetDirectionBtState(newBtId, ...) matches no direction
+            // and the cached btState of the old run wins, leaving the direction stuck at
+            // waitingForLlm until that old tree finally times out (incident H1).
+            const bool needsRebind = !btId.empty() && previousBtId != btId;
             const bool needsTriageUpdate = !triage && existing.value("triage", true);
-            if (needsPromote || needsTriageUpdate) {
+            if (needsPromote || needsRebind || needsTriageUpdate) {
                 if (needsPromote) {
                     existing["kind"] = "bt";
                     existing["btId"] = btId;
                     if (!taskId.empty() && existing.value("taskId", std::string()).empty()) {
                         existing["taskId"] = taskId;
                     }
+                } else if (needsRebind) {
+                    existing["btId"] = btId;
+                }
+                if (needsPromote || needsRebind) {
+                    // Do not carry the previous run's cached tree state into the new one;
+                    // the new tree writes its own state on the next persist.
+                    existing["btState"] = "";
+                    existing["btDetail"] = "";
                 }
                 if (!triage) {
                     existing["triage"] = false;

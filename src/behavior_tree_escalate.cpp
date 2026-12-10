@@ -558,6 +558,19 @@ bool BehaviorTree::Impl::ApplyEscalateAnswer(BehaviorTree& bt,
     }
 
     bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+
+    // "stop" means the tree must stop now, not only after every other branch reaches its
+    // own deadline. Failing just this node left parallel/sibling work running, so the
+    // direction could stay waitingForLlm until another escalate timed out (2026-12-10
+    // incident H1: a stop answer took 20 minutes to take effect). Cancel the remaining
+    // jobs and finish the tree once; Tick()/Resume() then become no-ops.
+    if (isStop && bt.state_ != "failed" && bt.state_ != "cancelled" &&
+        bt.state_ != "succeeded") {
+        CancelSubtreeJobs(bt, *root, true);
+        bt.state_ = "failed";
+        bt.detail_ = node.detail;
+        bt.EmitEvent(nowMs, "btFailed", bt.id_, bt.state_, bt.detail_, bt.nodeRuns_);
+    }
     return true;
 }
 
@@ -570,6 +583,13 @@ bool BehaviorTree::Resume(const std::string& nodeKey,
     err.clear();
     if (!impl_ || !impl_->root) {
         err = "behavior tree is not loaded";
+        return false;
+    }
+    // A finished tree must stay finished. Answering a late escalation used to force the
+    // state back to "running", tick an already failed root and emit a second btFinished
+    // (incident H1: the same BT appeared to finish twice).
+    if (state_ == "succeeded" || state_ == "failed" || state_ == "cancelled") {
+        err = "behavior tree is already " + state_;
         return false;
     }
     BtNode* target = nullptr;

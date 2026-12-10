@@ -136,7 +136,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 
 `fallback` を書かなかった場合も、`config.json` の `escalate_fallback_after_sec`（既定 60、0 で無効）と `escalate_fallback_list`（既定 `supervisor`）に従い、承認済みで健全な supervisor LLM が自動で回答する。`supervisor` リストに使える候補がないときだけ、従来どおり `bt resume` を待つ。自動実行カード（`--after`）は監督者が `bt wait` していないため、候補がなければ待たずに失敗する。
 
-既定の `timeoutSec` は 1200 だが、テンプレートでは 600 を明示している。期限切れ時は `expect` に `stop` があれば自動で `stop` を回答し、無ければ `escalationTimeout` で失敗する。`stop` の回答は木を失敗させる（成功扱いにしない）。
+既定の `timeoutSec` は 1200 だが、テンプレートでは 600 を明示している。期限切れ時は `expect` に `stop` があれば自動で `stop` を回答し、無ければ `escalationTimeout` で失敗する。`stop` の回答は残りの実行中ジョブをキャンセルしてその場で木を失敗させる（成功扱いにしない。`retry` / `forceSuccess` の wrapper も貫通する）。終了済みの木は `bt_resume` を受け付けず、タイマーで `btFinished` を二重に記録しない。
 
 判断パケットには `intent` / `question` / `guidance` / `expect` / 実行経路 / `include` で指定したログ末尾・失敗診断・変数・ファイルが入る。`bt resume --answer <a> --rationale "..."` で回答する。`takeover` は常に合法。`include` は必要最小限にする。
 
