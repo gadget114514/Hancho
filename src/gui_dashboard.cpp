@@ -2543,7 +2543,28 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
 
         bool tasksChanged = false;
         {
-            nlohmann::json req = {{"action", "task_list"}, {"since_version", workerTasksVersion}, {"finished_limit", 0}};
+            // The last live job just ended: fetch every task once. The incremental gate returns
+            // "unchanged" when the task store did not move, which would leave a finished task
+            // counted as running in the KPI strip until some unrelated task edit bumps it.
+            bool liveNow = false;
+            for (const auto& job : st->fetchedJobs) {
+                const std::string s = job.value("state", std::string());
+                if (s == "running" || s == "waitingForLlm" || s == "waitingForUser" || s == "paused") {
+                    liveNow = true;
+                    break;
+                }
+            }
+            if (!liveNow) {
+                for (const auto& kv : st->virtualRows) {
+                    const std::string s = kv.second.value("state", std::string());
+                    if (s == "running" || s == "waitingForLlm" || s == "waitingForUser" || s == "paused") {
+                        liveNow = true;
+                        break;
+                    }
+                }
+            }
+            const int64_t sinceTasks = (lastWasLive && !liveNow) ? -1 : workerTasksVersion;
+            nlohmann::json req = {{"action", "task_list"}, {"since_version", sinceTasks}, {"finished_limit", 0}};
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
                 if (!resp.value("unchanged", false) && resp.contains("tasks") && resp["tasks"].is_array()) {

@@ -1501,6 +1501,39 @@ std::string BuildQuickFixCommandLine(const std::wstring& scriptPath) {
            WideToUtf8(scriptPath) + "\"";
 }
 
+namespace {
+
+struct JobEnvironmentName {
+    const wchar_t* wide;
+    const char* utf8;
+};
+
+const JobEnvironmentName kJobEnvironmentNames[] = {
+    { L"HANCHO_ACTIVE", "HANCHO_ACTIVE" },
+    { L"HANCHO_EVENT_PIPE", "HANCHO_EVENT_PIPE" },
+    { L"HANCHO_JOB_ID", "HANCHO_JOB_ID" },
+    { L"HANCHO_WORKER_PERMITS", "HANCHO_WORKER_PERMITS" },
+    { L"PC_JOB_ID", "PC_JOB_ID" },
+    // Builtin opencode engine's `permitEnv` (worker_engines.cpp). Engines loaded from
+    // engines.json may define more; see the note on ClearJobEnvironment().
+    { L"OPENCODE_PERMISSION", "OPENCODE_PERMISSION" },
+};
+
+} // namespace
+
+void ClearJobEnvironment() {
+    for (const auto& name : kJobEnvironmentNames) {
+        SetEnvironmentVariableW(name.wide, nullptr);
+    }
+}
+
+bool IsJobEnvironmentName(const std::string& name) {
+    for (const auto& known : kJobEnvironmentNames) {
+        if (_stricmp(name.c_str(), known.utf8) == 0) return true;
+    }
+    return false;
+}
+
 bool WriteHanchoEventLine(const std::string& endpoint, const std::string& line,
                           std::string& outError) {
     std::wstring fullPipe = Utf8ToWide(endpoint);

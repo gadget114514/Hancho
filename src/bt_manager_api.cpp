@@ -659,7 +659,7 @@ std::string BtManager::Register(const std::string& jsonTextIn, const std::string
     trees_[btId] = std::move(entry);
 
     // Persist a planned state (no Start/Tick, no jobs) and make the direction reflect it.
-    tqm_.SetDirectionBtState(btId, "planned", "");
+    tqm_.SetDirectionBtState(btId, "planned", "", dirId);
     PersistEntryLocked(*entryPtr);
 
     json resp = {
@@ -1153,7 +1153,8 @@ std::string BtManager::Remove(const std::string& id) {
     it->second->tree->Cancel(NowEpochMs());
     // The direction caches the tree's state, and that cache outlives the state file removed below.
     // Record the cancellation now, or the direction would stay "running" after the tree is gone.
-    tqm_.SetDirectionBtState(btId, it->second->tree->State(), it->second->tree->Detail());
+    tqm_.SetDirectionBtState(btId, it->second->tree->State(), it->second->tree->Detail(),
+                             it->second->tree->DirectionId());
     CancelQueuedJobsForTree(btId);
     // Drop the tree's jobs from the queues too, so its rows leave the task list.
     std::string tqErr;
