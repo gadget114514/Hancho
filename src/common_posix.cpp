@@ -921,6 +921,33 @@ std::string CallerSelfOriginFilter() {
     return "pid:" + std::to_string(CallerPid());
 }
 
+namespace {
+
+const char* const kJobEnvironmentNames[] = {
+    "HANCHO_ACTIVE",
+    "HANCHO_EVENT_PIPE",
+    "HANCHO_JOB_ID",
+    "HANCHO_WORKER_PERMITS",
+    "PC_JOB_ID",
+    // Builtin opencode engine's `permitEnv` (worker_engines.cpp).
+    "OPENCODE_PERMISSION",
+};
+
+} // namespace
+
+void ClearJobEnvironment() {
+    for (const char* name : kJobEnvironmentNames) {
+        unsetenv(name);
+    }
+}
+
+bool IsJobEnvironmentName(const std::string& name) {
+    for (const char* known : kJobEnvironmentNames) {
+        if (name == known) return true;
+    }
+    return false;
+}
+
 bool WriteHanchoEventLine(const std::string& endpoint, const std::string& line,
                           std::string& outError) {
     std::string err;

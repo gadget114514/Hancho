@@ -33,6 +33,8 @@ std::vector<std::string> BuildEnvList(const std::map<std::string, std::string>& 
         std::string entry(*it);
         std::string key = entry.substr(0, entry.find('='));
         if (key == "PWD" || key == "OLDPWD" || key == "INIT_CWD") continue;
+        // Job-only variables belong to the job, not to the core: drop any inherited copy.
+        if (IsJobEnvironmentName(key)) continue;
         bool overridden = false;
         for (const auto& kv : extra) {
             if (kv.first == key) {

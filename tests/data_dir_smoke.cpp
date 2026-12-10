@@ -188,6 +188,33 @@ int main() {
 
     SetDataDirectoryOverride(L"");
 
+    // 9. Job-only environment variables must not survive a core restart from a worker shell.
+    {
+        SetEnvironmentVariableW(L"OPENCODE_PERMISSION", L"{\"bash\":{\"*\":\"deny\"}}");
+        SetEnvironmentVariableW(L"HANCHO_ACTIVE", L"1");
+        SetEnvironmentVariableW(L"HANCHO_EVENT_PIPE", L"\\\\.\\pipe\\hancho_stale_event");
+        SetEnvironmentVariableW(L"HANCHO_JOB_ID", L"cards-1");
+        SetEnvironmentVariableW(L"HANCHO_WORKER_PERMITS", L"{\"permits\":[]}");
+        SetEnvironmentVariableW(L"PC_JOB_ID", L"job-1");
+        Check(IsJobEnvironmentName("opencode_permission"),
+              "job env: names are matched case-insensitively");
+        Check(!IsJobEnvironmentName("PATH"), "job env: unrelated variables are left alone");
+        ClearJobEnvironment();
+        wchar_t buf[64] = {};
+        Check(GetEnvironmentVariableW(L"OPENCODE_PERMISSION", buf, 64) == 0,
+              "job env: ClearJobEnvironment removes OPENCODE_PERMISSION");
+        Check(GetEnvironmentVariableW(L"HANCHO_ACTIVE", buf, 64) == 0,
+              "job env: ClearJobEnvironment removes HANCHO_ACTIVE");
+        Check(GetEnvironmentVariableW(L"HANCHO_EVENT_PIPE", buf, 64) == 0,
+              "job env: ClearJobEnvironment removes HANCHO_EVENT_PIPE");
+        Check(GetEnvironmentVariableW(L"HANCHO_JOB_ID", buf, 64) == 0,
+              "job env: ClearJobEnvironment removes HANCHO_JOB_ID");
+        Check(GetEnvironmentVariableW(L"HANCHO_WORKER_PERMITS", buf, 64) == 0,
+              "job env: ClearJobEnvironment removes HANCHO_WORKER_PERMITS");
+        Check(GetEnvironmentVariableW(L"PC_JOB_ID", buf, 64) == 0,
+              "job env: ClearJobEnvironment removes PC_JOB_ID");
+    }
+
     RemoveDirBestEffort(testRoot);
 
     std::printf("%d failure(s)\n", g_failures);
