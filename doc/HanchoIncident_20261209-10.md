@@ -106,4 +106,7 @@
 
 - **H1**: `stop` 回答時に残りの実行中ジョブをキャンセルし、同じ処理でツリーを `failed` に終了させるようにした（`retry` / `forceSuccess` の wrapper も貫通する）。終了済みのツリーは遅延した `bt_resume` を拒否し、タイマーで `btFinished` が二重に出ないようにした。再構築した BT が既存 direction を使う場合は、direction の `btId` を新しいツリーへ rebind し、前回実行のキャッシュ状態（`waitingForLlm`）を引きずらないようにした。
 - **H2**: `OPENCODE_PERMISSION` は直接 opencode を起動するジョブにだけ設定する。`ww-run` などの wrapper ジョブには渡さず、Core の環境から継承した値もジョブ起動時に除外する（ジョブが明示的に設定した場合はその値を優先）。
-- 回帰テスト: `bt_regression_smoke` R16、`taskqueue_smoke` 103-1（direction rebind）、`llm_stream_smoke`（直接起動判定）、`data_dir_smoke`（継承環境の除外）。
+- **H4**: `llm list --list worker --json` は正規の `agent` キーに加えて `worker` キーにも同じ行を返すようにした。`ww-enqueue` など旧来の `worker` キーを読む consumer がワーカー候補を拾える。
+- **W3**: Shared 実行のワーカーに「コミットするな」と指示するのをやめ、Authorised edits とレポートだけを狭い `git add` でコミットさせる（`git add -A` 禁止、index lock は再試行）。
+- **W4**: `ww-enqueue` は `Mode: unity` / `editor` か、スコープが `Assets/` を書くカードだけに `@unity-editor` を付ける。`Mode: none` と、本文に `uloop.cmd` が出てくるだけの非 Unity カードは Unity 待ちにならない。
+- 回帰テスト: `bt_regression_smoke` R16、`taskqueue_smoke` 103-1（direction rebind）、`llm_stream_smoke`（直接起動判定）、`data_dir_smoke`（継承環境の除外）、`worker_engines_smoke`（`worker` キー）。

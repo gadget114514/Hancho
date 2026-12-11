@@ -197,7 +197,10 @@ New-Item -ItemType Junction -Path .claude\skills\hancho -Target (Resolve-Path sk
 ### v0.10.17
 - **escalate の `stop` 即時反映と `btFinished` 重複の解消（H1, `src/behavior_tree_escalate.cpp`, `src/taskqueue.cpp`）**: `stop` 回答時に残りのジョブをキャンセルして同じ処理でツリーを終了させるようにし、`retry` / `forceSuccess` の wrapper が `waitingForLlm` に戻したり成功に化けたりしないようにしました。終了済みのツリーは遅れて届いた `bt_resume` を拒否し、タイマーで `btFinished` が二重に出ることもなくなりました。再構築した BT が既存 direction を再利用するときは新しい BT id に rebind し、前回実行のキャッシュ状態（`waitingForLlm`）を引きずらないようにしました。
 - **エンジン権限の環境変数がジョブへ漏れないように修正（H2, `src/taskqueue.cpp`, `src/process_manager.cpp`, `src/process_manager_posix.cpp`, `src/llm_stream.cpp`）**: `OPENCODE_PERMISSION` は直接 opencode を起動するジョブにだけ設定し、`ww-run` のような wrapper ジョブ（`HANCHO_WORKER_PERMITS` から自前の権限ブロックを作る）には渡さないようにしました。Core の環境から継承した `OPENCODE_PERMISSION` も、ジョブが明示的に設定しない限り起動時に除外します（`StartProcessRequest::envUnset`）。`DetectDirectAgentType` と環境変数の回帰テストを追加しました。
-- Hancho 0.11.0〜0.11.2 の障害レポート `doc/HanchoIncident_20261209-10.md`（H1/H2）への対応です。
+- **`llm list --list worker --json` が `worker` キーも返すように修正（H4, `src/llm_config.cpp`）**: 行は引き続き正規名 `agent` の下に出しつつ、`--list worker` では同じ行を `worker` キーにも入れます。`ww-enqueue` など旧来の `worker` キーを読むスクリプトがワーカー候補を拾えるようになります。
+- **Shared 実行でワーカー自身がコミットするように修正（W3, `tools/ww/ww-run.ps1`, `tools/ww-unity/ww-run.ps1`）**: Shared 実行のプロンプトを「コミットするな」から「Authorised edits とレポートだけを狭い `git add` でコミット（`git add -A` 禁止、index lock 時は少し待って再試行）」に変更し、監督役が手でコミットする必要をなくしました。
+- **Unity カードだけが Unity ロックを取るように修正（W4, `tools/ww-unity/ww-enqueue.ps1`）**: `@unity-editor` は `Mode: unity` / `editor`、またはスコープが `Assets/` を書くカードだけに付けます。`Mode: none` や、本文に `uloop.cmd` が出てくるだけの非 Unity カードは Unity 待ちになりません。
+- Hancho 0.11.0〜0.11.2 の障害レポート `doc/HanchoIncident_20261209-10.md`（H1/H2/H4/W3/W4）への対応です。
 
 ### v0.10.16
 - **パイプハンドル継承リーク修正と終了時出力ドレイン (`src/process_manager.cpp`)**: `StartProcess` が `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` で子プロセスに継承させるハンドルを `{hChildStdinRead, hChildStdoutWrite}` に限定し、並行起動した別プロセスが stdout 書き込み端を掴み続ける問題を防ぎました。`~ManagedProcess` では `CancelSynchronousIo` と `readerThread.join()` の後に `hStdoutRead` を閉じ、`MonitorThreadFunc` は Pipe モード終了時に最大 250ms 末尾出力のドレインを待ちます。回帰テスト `pipe_handle_inheritance_smoke` を追加しました。

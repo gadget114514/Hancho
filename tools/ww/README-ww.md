@@ -139,7 +139,9 @@ do not overlap (design: [doc/obsoleted/resource-locks.md](../../doc/obsoleted/re
   Two runs that only read the same file can run together; an edit of a file another run edits or
   reads is refused. A plain main run, or a card without Authorised edits, locks the whole checkout.
 - The agent is told it shares the checkout: edit only the Authorised edits, skip compile/tests
-  (listed under "Verification pending"), do not commit. Run the build/tests afterwards on their own.
+  (listed under "Verification pending"), and commit only those paths plus its report with a narrow
+  `git add` (never `git add -A`; retry once if another run holds the index lock). Build/test
+  afterwards on their own.
 - After the run, edits outside the Authorised edits (from the event log, `ww-data` excluded) are
   written to the log and to `EditViolations` in `<id>.last.json`, with a warning.
 - **Shared is the default** when the card has `## Authorised edits`; `-Main` forces an exclusive
