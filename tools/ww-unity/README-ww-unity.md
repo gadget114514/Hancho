@@ -39,7 +39,9 @@ what is different.
   claims more than it did is caught after the fact. `ww-enqueue -ReviewEngine <engine>` picks the
   reviewer (default `claude`; use a different engine from the worker). `-NoReview` turns it off.
 - **`ww-enqueue`**: registers cards as hancho-cli jobs, locking `@unity-editor` for Unity cards.
-  Card `Mode:` lines `static` and `tools` skip the Unity lock. The card path prefixes it accepts
+  Card `Mode:` lines `static` and `tools` skip the Unity lock. A card with no `Mode:` line and no
+  `Assets/` path still takes the Unity lock (the safe default); ww-enqueue warns and marks the job
+  summary so the author can add `Mode: tools` when the card does not drive the editor. The card path prefixes it accepts
   (`Assets/`, `Tools/`, `data/`) are fixed in `Get-CardPaths`; change them for another project.
   Pass `-HanchoDataDir <dir>` (or set `HANCHO_LOG_DIR`) when the dashboard uses `--data-dir`, so the
   jobs land in the core the dashboard is watching. `taskqueue add` reports the `data_dir` it used.
