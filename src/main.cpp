@@ -40,7 +40,7 @@ static void PrintUsage() {
 "Hancho " PC_VERSION R"( - Native Win32 Multi-LLM Process & Task Orchestrator + Live GUI Dashboard
 
 USAGE:
-  Hancho.exe [gui] [--data-dir <path>] [--no-prompt]
+  Hancho.exe [gui] [--data-dir <path>] [--no-prompt] [--reset-config]
       Launch the Win32 Dashboard GUI as an independent IPC client.
       Connects to the running core over Named Pipe. If the core is not running,
       starts it in headless mode automatically (no confirmation prompt).
@@ -74,6 +74,10 @@ USAGE:
       Show the version.
 
 OPTIONS (per launch):
+  --reset-config            (GUI) Delete <data-dir>\config.json before opening the
+                            dashboard, so window placement and column widths return
+                            to their defaults. A running dashboard is closed first;
+                            the core and its jobs keep running. Alias: --reset-settings.
   --webui-host <host>       WebUI bind address: 127.0.0.1 (default) or 0.0.0.0 for LAN.
   --webui-scope <scope>     loopback (default), lan, or custom. Also config.json "webui.scope".
   --webui-allowed-hosts <csv>    Extra hostnames allowed in Host/Origin (LAN scope).
@@ -407,6 +411,15 @@ static std::wstring QuoteArg(const std::wstring& arg) {
     out.append(backslashes * 2, L'\\');
     out += L'"';
     return out;
+}
+
+// Deletes <data-dir>/config.json (dashboard window placement, column widths and other
+// shell settings). A missing file is not an error.
+static bool DeleteDashboardConfigFile(std::wstring& outPath) {
+    outPath = GetLogsDirectoryWide() + L"\\config.json";
+    if (DeleteFileW(outPath.c_str())) return true;
+    const DWORD err = GetLastError();
+    return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
 }
 
 // Relaunches the current command under the role-named executable. Returns true when a
@@ -1476,6 +1489,8 @@ int main() {
 #endif
 
     std::string subcmd = (args.size() >= 2) ? args[1] : "gui";
+    // `Hancho.exe --reset-config` (without the explicit "gui" word) still opens the GUI.
+    if (subcmd == "--reset-config" || subcmd == "--reset-settings") subcmd = "gui";
 
     const bool isGuiOrHeadless = (subcmd == "gui" || subcmd == "--gui" ||
                                   subcmd == "chat" || subcmd == "ipmsg" ||
@@ -1504,10 +1519,12 @@ int main() {
     // Like hancho-cli, --json may come before or after the command.
     bool jsonOutput = false;
     bool noPrompt = false;
+    bool resetConfig = false;
     std::string firstCmd;
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "--json" || args[i] == "-j") jsonOutput = true;
         else if (args[i] == "--no-prompt" || args[i] == "--no-start-core") noPrompt = true;
+        else if (args[i] == "--reset-config" || args[i] == "--reset-settings") resetConfig = true;
         else if (args[i] == "--no-autostart") SetNoAutoStart(true);
         // Starting is now the default; keep the old flag accepted so existing shortcuts still work.
         else if (args[i] == "--auto-start-core" || args[i] == "--start-core") {}
@@ -1620,11 +1637,31 @@ int main() {
         // GUI standalone client launch (doc/obsoleted/design-v3.md §2.3 段階 A, Card 060c):
         // 1. If a dashboard window is already open, bring it to front and exit.
         HWND existingDash = FindDashboardForDataDir();
+        if (existingDash && resetConfig) {
+            // Close the running dashboard (the core and its jobs keep running), let it
+            // write its last config, then delete that config and start a fresh dashboard.
+            SendMessageW(existingDash, WM_CLOSE, 1, 0);
+            for (int i = 0; i < 100 && IsWindow(existingDash); ++i) Sleep(30);
+            if (IsWindow(existingDash)) {
+                std::cerr << "Could not close the running dashboard to reset its settings."
+                          << std::endl;
+                return 1;
+            }
+            existingDash = nullptr;
+        }
         if (existingDash) {
             if (IsIconic(existingDash)) ShowWindow(existingDash, SW_RESTORE);
             else ShowWindow(existingDash, SW_SHOW);
             SetForegroundWindow(existingDash);
             return 0;
+        }
+        if (resetConfig) {
+            std::wstring cfgPath;
+            if (!DeleteDashboardConfigFile(cfgPath)) {
+                std::cerr << "Could not delete " << WideToUtf8(cfgPath) << std::endl;
+                return 1;
+            }
+            std::cout << "Deleted " << WideToUtf8(cfgPath) << std::endl;
         }
 
         // 2. Check if the Hancho core is running and ready.

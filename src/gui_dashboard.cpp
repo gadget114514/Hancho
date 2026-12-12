@@ -992,7 +992,10 @@ struct DashboardState {
     bool hasWindowPlacement = false;
     WINDOWPLACEMENT windowPlacement = {sizeof(WINDOWPLACEMENT)};
     int processListColumnWidths[14] = {52, 78, 100, 100, 120, 140, 85, 65, 72, 78, 70, 185, 175, 80};
-    int taskListColumnWidths[14] = {90, 350, 104, 100, 150, 105, 115, 190, 110, 82, 150, 140, 180, 160};
+    int taskListColumnWidths[14] = {150, 350, 104, 100, 150, 105, 115, 190, 110, 82, 150, 240, 180, 160};
+    // Widths this code last applied. A different current width means the user dragged
+    // the header, even if the HDN_ENDTRACK notification did not reach us.
+    int lastTaskColumnWidths[14] = {};
     bool taskListWidthsCustomized = false;
     HWND hwndBtnSettings = nullptr;
     HWND hwndBtnKillSel = nullptr;
@@ -4439,6 +4442,9 @@ static void UpdateTaskListColumnWidths(DashboardState* st);
 // Columns of the task list sized to their text: ID, State, Start, End.
 static constexpr int kTaskFitCols[4] = {0, 3, 5, 6};
 static constexpr int kTaskFitColMax[4] = {220, 200, 110, 280};
+// The ID column never auto-shrinks below this: 150px is the default width, even
+// when the visible job IDs are short.
+static constexpr int kTaskFitIdMinWidth = 150;
 
 struct TaskListRow {
     std::wstring cells[kTaskListColumns];
@@ -9776,12 +9782,22 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                 jobId, j, JsonGetString(j, "command", ""), st->initialTaskUsagePending);
             if (usageFinal) g_finishedTaskUsage[usageKey] = ownerUsage;
         }
-        std::wstring ownerUsageStr;
-        if (!ownerUsage.engine.empty()) ownerUsageStr = Utf8ToWide(ownerUsage.engine);
         // Cost first: it is what the column is for, and it stays visible when the cell is narrow.
+        // The provider (engine) and the model follow so the cell says who ran the job, and the
+        // token count comes last.
+        std::wstring ownerUsageStr;
         if (ownerUsage.hasUsage && ownerUsage.costUsd > 0.0) {
+            ownerUsageStr = FormatTaskCost(ownerUsage.costUsd);
+        }
+        std::wstring ownerNameStr;
+        if (!ownerUsage.engine.empty()) ownerNameStr = Utf8ToWide(ownerUsage.engine);
+        if (!ownerUsage.model.empty()) {
+            if (!ownerNameStr.empty()) ownerNameStr += L"/";
+            ownerNameStr += Utf8ToWide(ownerUsage.model);
+        }
+        if (!ownerNameStr.empty()) {
             if (!ownerUsageStr.empty()) ownerUsageStr += L"  ";
-            ownerUsageStr += FormatTaskCost(ownerUsage.costUsd);
+            ownerUsageStr += ownerNameStr;
         }
         if (ownerUsage.hasUsage) {
             if (!ownerUsageStr.empty()) ownerUsageStr += L"  ";
@@ -10525,6 +10541,7 @@ static bool MeasureTaskFitColumns(DashboardState* st) {
             if (!cell.empty()) need = (std::max)(need, ListView_GetStringWidth(st->hwndTaskList, cell.c_str()));
         }
         need = (std::min)(need + kPad, kTaskFitColMax[k]);
+        if (col == 0) need = (std::max)(need, kTaskFitIdMinWidth);
         int& cur = st->taskFitColW[k];
         if (need > cur || need < cur - 24) {
             cur = need;
@@ -10540,6 +10557,29 @@ static void UpdateTaskListColumnWidths(DashboardState* st) {
     GetClientRect(st->hwndTaskList, &rc);
     int total = rc.right - rc.left;
     if (total < 400) return;
+
+    // A window resize (or maximize/restore) must never throw away a width the user set.
+    // HDN_ENDTRACK is not always delivered (for example right after the header is
+    // recreated), so compare the live widths with the ones this code applied last.
+    bool resizedByUser = false;
+    for (int i = 0; i < kTaskListColumns; ++i) {
+        const int cur = ListView_GetColumnWidth(st->hwndTaskList, i);
+        if (cur > 0 && st->lastTaskColumnWidths[i] > 0 && cur != st->lastTaskColumnWidths[i]) {
+            resizedByUser = true;
+            break;
+        }
+    }
+    if (resizedByUser) {
+        for (int i = 0; i < kTaskListColumns; ++i) {
+            const int cur = ListView_GetColumnWidth(st->hwndTaskList, i);
+            if (cur > 0) {
+                st->taskListColumnWidths[i] = cur;
+                st->lastTaskColumnWidths[i] = cur;
+            }
+        }
+        st->taskListWidthsCustomized = true;
+        SaveShellConfig(st);
+    }
     if (st->taskListWidthsCustomized) {
         // Columns the user (or a saved config) sized are kept as-is when the window changes.
         for (int i = 0; i < kTaskListColumns; ++i) {
@@ -10547,6 +10587,7 @@ static void UpdateTaskListColumnWidths(DashboardState* st) {
             if (ListView_GetColumnWidth(st->hwndTaskList, i) != width) {
                 ListView_SetColumnWidth(st->hwndTaskList, i, width);
             }
+            st->lastTaskColumnWidths[i] = width;
         }
         return;
     }
@@ -10554,7 +10595,8 @@ static void UpdateTaskListColumnWidths(DashboardState* st) {
 
     int widths[kTaskListColumns] = {};
     // ID, State, Start and End get the width their text needs, so the times and the remaining
-    // time are never cut off. They give up room only when the list is very narrow.
+    // time are never cut off. ID is never narrower than its 150px default. They give up room
+    // only when the list is very narrow.
     int fitSum = 0;
     for (int k = 0; k < 4; ++k) fitSum += st->taskFitColW[k];
     const int fitLimit = total * 45 / 100;
@@ -10576,7 +10618,8 @@ static void UpdateTaskListColumnWidths(DashboardState* st) {
     int other = rest - widths[1];
     // Triage, Running, Depends, Queue, Origin, Owner / Cost, Resources, Task.
     constexpr int kFlex[8] = {4, 7, 8, 9, 10, 11, 12, 13};
-    const int base[8] = {150, 190, 110, 62, 150, 140, 180, 150};
+    // Owner / Cost is wider so the provider/model and the cost fit together.
+    const int base[8] = {150, 190, 110, 62, 150, 240, 180, 150};
     int baseSum = 0;
     for (int b : base) baseSum += b;
     int assigned = 0;
@@ -10586,7 +10629,10 @@ static void UpdateTaskListColumnWidths(DashboardState* st) {
     }
     widths[kFlex[7]] = other - assigned;
 
-    for (int i = 0; i < kTaskListColumns; ++i) ListView_SetColumnWidth(st->hwndTaskList, i, widths[i]);
+    for (int i = 0; i < kTaskListColumns; ++i) {
+        ListView_SetColumnWidth(st->hwndTaskList, i, widths[i]);
+        st->lastTaskColumnWidths[i] = widths[i];
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -16545,6 +16591,9 @@ static void CloseDashboardOnly(DashboardState* st) {
         HideToTray(st);
         return;
     }
+    // "Exit" destroys the window directly, so WM_CLOSE never runs. Save here as well
+    // so column widths and window placement survive closing from the tray.
+    SaveShellConfig(st);
     st->allowExit = true;
     DestroyWindow(st->hwndMain);
 }
@@ -17319,6 +17368,7 @@ static void ShowTrayContextMenu(DashboardState* st) {
         }
         const bool sent = GuiIpcCall(st, {{"action", "quit"}}, response, &error, 5000);
         if (!IsHanchoRunningForDataDirWide()) {
+            SaveShellConfig(st);
             st->allowExit = true;
             DestroyWindow(st->hwndMain);
             return;
@@ -26488,7 +26538,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             ListView_SetTextBkColor(st->hwndTaskList, g_theme.panel);
             ListView_SetTextColor(st->hwndTaskList, g_theme.listText);
             {
-                const int taskDefaultWidths[kTaskListColumns] = {90, 320, 104, 100, 150, 105, 115, 190, 110, 82, 150, 140, 180, 160};
+                const int taskDefaultWidths[kTaskListColumns] = {150, 320, 104, 100, 150, 105, 115, 190, 110, 82, 150, 240, 180, 160};
                 for (int i = 0; i < kTaskListColumns; ++i) {
                     LVCOLUMNW lvc = {};
                     lvc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -26674,6 +26724,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                     st->waitingForCoreExit = false;
                     KillTimer(hwnd, TIMER_QUIT_WAIT_ID);
+                    SaveShellConfig(st);
                     st->allowExit = true;
                     DestroyWindow(hwnd);
                 };
@@ -27265,11 +27316,15 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
             } else if (nmhdr->idFrom == IDC_LIST_TASKS) {
                 if (nmhdr->code == HDN_ENDTRACKW) {
-                    // A column the user just resized must survive window/layout changes.
+                    // A column the user just resized must survive window/layout changes,
+                    // restarts and any exit path (including tray "Exit", which does not
+                    // pass through WM_CLOSE).
                     for (int i = 0; i < kTaskListColumns; ++i) {
                         st->taskListColumnWidths[i] = ListView_GetColumnWidth(st->hwndTaskList, i);
+                        st->lastTaskColumnWidths[i] = st->taskListColumnWidths[i];
                     }
                     st->taskListWidthsCustomized = true;
+                    SaveShellConfig(st);
                     return 0;
                 }
                 if (nmhdr->code == LVN_GETDISPINFOW) {
