@@ -71,11 +71,15 @@ function Get-CardPaths([string]$Root, [string]$Section) {
 
 # Job plan for one card: id, command, summary, timeout, report and resources. Pure apart from the
 # card file read, so the tests can check the JSON without hancho-cli.
-# Resources by "Mode:" line (card 288); the lock only costs time when wrong, so no mode = Unity:
+# Resources by "Mode:" line (card 288). The Unity lock is taken only when the card drives the
+# editor, so a passing mention of uloop.cmd in the body does not park it behind Unity (W4):
 #   static: write = report only; read = the backticked paths under "## Reads". No Unity lock. The
 #           scope must list nothing but the report (an error otherwise).
 #   tools:  write = scope paths + report. No Unity lock. The scope needs a path and no Assets/ path.
-#   other / none: write = @unity-editor + scope paths + report.
+#   none:   write = scope paths + report. No Unity lock (explicit non-Unity card).
+#   unity:  write = @unity-editor + scope paths + report (explicit Unity card).
+#   other / no mode: @unity-editor only when the scope writes an Assets/ path; otherwise just
+#           the scope paths + report.
 function New-CardJob {
     param(
         [Parameter(Mandatory = $true)][string]$CardId,
@@ -104,7 +108,6 @@ function New-CardJob {
     $scopePaths = @(Get-CardPaths -Root $Root -Section $scope | Where-Object { $_ -ne $report })
     $write = New-Object System.Collections.Generic.List[string]
     $read = @()
-    $unityLockNote = ""
     switch ($mode) {
         'static' {
             if ($scopePaths.Count -gt 0) { throw "[ww-enqueue] card $($cardFile.Name) is Mode: static but its scope lists $($scopePaths -join ', '); a static card writes only its report" }
@@ -116,21 +119,16 @@ function New-CardJob {
             if ($assetPaths.Count -gt 0) { throw "[ww-enqueue] card $($cardFile.Name) is Mode: tools but its scope names Assets/ paths ($($assetPaths -join ', ')); use a card without Mode: tools" }
             $write.AddRange([string[]]$scopePaths)
         }
-        default {
-            # Unity Editor: one shared instance, so every card that drives it takes the same lock.
-            $write.Add('@unity-editor')
+        'none' {
             $write.AddRange([string[]]$scopePaths)
-            # W4 (2026-12-10): a card without a "Mode:" line is treated as Unity work, but cards
-            # that never touch Assets/ (ww tooling, docs, data) then wait for the editor for no
-            # reason. Keep the lock (a shared Unity run must not slip through) and say so in the
-            # job summary so the author can declare "- Mode: tools" or "- Mode: static".
-            if ($mode -eq '') {
-                $assetPaths = @($scopePaths | Where-Object { $_ -like 'Assets/*' })
-                if ($assetPaths.Count -eq 0) {
-                    $unityLockNote = " [Unity lock: add Mode: tools if this card does not drive Unity]"
-                    Write-Host "[ww-enqueue] card $($cardFile.Name): no 'Mode:' line and no Assets/ path in scope; adding the @unity-editor lock. Add '- Mode: tools' (or static) when this card does not drive the Unity Editor." -ForegroundColor Yellow
-                }
-            }
+        }
+        default {
+            # Unity Editor: one shared instance, so cards that drive it take the same lock.
+            # Only an explicit Mode: unity/editor or an Assets/ write counts; merely naming
+            # uloop.cmd in the card text must not queue the card behind Unity (incident W4).
+            $unityScope = @($scopePaths | Where-Object { $_ -like 'Assets/*' }).Count -gt 0
+            if ($mode -in @('unity', 'editor') -or $unityScope) { $write.Add('@unity-editor') }
+            $write.AddRange([string[]]$scopePaths)
         }
     }
     if (-not $write.Contains($report)) { $write.Add($report) }
@@ -139,7 +137,7 @@ function New-CardJob {
         id         = $JobId
         command    = "cmd /c $toolRel\ww-run.cmd $CardId -Engine $Engine -JsonStdout -QueueLocked"
         cwd        = $Root
-        summary    = "ww-run ${CardId}: $title (est $estimate min, $Engine)$unityLockNote"
+        summary    = "ww-run ${CardId}: $title (est $estimate min, $Engine)"
         timeoutSec = $estimate * 60
         maxAttempts = 1
         # Success is not "the report file changed": ww-run tells the worker to finish the report
