@@ -998,6 +998,11 @@ struct DashboardState {
     int processListColumnWidths[14] = {52, 78, 100, 100, 120, 140, 85, 65, 72, 78, 70, 185, 175, 80};
     int taskListColumnWidths[14] = {90, 350, 104, 100, 150, 105, 115, 190, 110, 82, 150, 140, 180, 160};
     bool taskListWidthsCustomized = false;
+    // Widths of the last automatic layout. A column that no longer matches them was
+    // resized by the user, so the auto layout must stop touching the columns (the header
+    // drag is not always reported to the window, but the widths themselves are reliable).
+    int taskListAutoWidths[14] = {};
+    bool taskListAutoLayoutValid = false;
     HWND hwndBtnSettings = nullptr;
     HWND hwndBtnKillSel = nullptr;
     HWND hwndBtnKillAll = nullptr;
@@ -10561,6 +10566,27 @@ static void UpdateTaskListColumnWidths(DashboardState* st) {
         }
         return;
     }
+    // The header's end-track notification is not guaranteed to reach this window (the
+    // column drag can be consumed by the list or its header subclass). Compare the live
+    // widths with the ones the last automatic layout applied instead: a difference means
+    // the user sized a column, and those widths must survive the resize that brought us
+    // here. The reset the user sees is this function laying every column out again.
+    if (st->taskListAutoLayoutValid) {
+        bool userSizedColumns = false;
+        for (int i = 0; i < kTaskListColumns; ++i) {
+            if (ListView_GetColumnWidth(st->hwndTaskList, i) != st->taskListAutoWidths[i]) {
+                userSizedColumns = true;
+                break;
+            }
+        }
+        if (userSizedColumns) {
+            for (int i = 0; i < kTaskListColumns; ++i) {
+                st->taskListColumnWidths[i] = ListView_GetColumnWidth(st->hwndTaskList, i);
+            }
+            st->taskListWidthsCustomized = true;
+            return;
+        }
+    }
     if (st->taskFitColW[0] == 0) MeasureTaskFitColumns(st);
 
     int widths[kTaskListColumns] = {};
@@ -10597,7 +10623,11 @@ static void UpdateTaskListColumnWidths(DashboardState* st) {
     }
     widths[kFlex[7]] = other - assigned;
 
-    for (int i = 0; i < kTaskListColumns; ++i) ListView_SetColumnWidth(st->hwndTaskList, i, widths[i]);
+    for (int i = 0; i < kTaskListColumns; ++i) {
+        ListView_SetColumnWidth(st->hwndTaskList, i, widths[i]);
+        st->taskListAutoWidths[i] = widths[i];
+    }
+    st->taskListAutoLayoutValid = true;
 }
 
 // ---------------------------------------------------------------------------
