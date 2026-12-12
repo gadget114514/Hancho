@@ -214,6 +214,10 @@ Result List(const std::wstring& path, const std::string& list) {
     } else {
         if (!IsValidList(list)) return {false, "invalid list: " + list, json::object()};
         emit(CanonicalListName(list).c_str());
+        // The canonical name is "agent", but `--list worker` used to label the rows "worker".
+        // Keep that key as well so scripts that read the alias (ww-enqueue did) keep working;
+        // both keys carry the same rows.
+        if (list == kWorker && out.contains(kAgent)) out[kWorker] = out[kAgent];
     }
     json pending = json::array();
     for (const auto& name : {kAgent, kConsult, kSupervisor}) {

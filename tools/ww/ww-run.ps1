@@ -61,7 +61,8 @@ MODES (one card per run; the same card never runs twice)
              '## Authorised edits' paths are written, '## Read-only' (or '## Reads') paths are
              read. Read/read is fine; an edit of a path another run edits or reads is refused.
              A card without Authorised edits locks the whole checkout. The agent is told to
-             edit only its Authorised edits, skip compile/tests and not commit. Edits outside
+             edit only its Authorised edits, skip compile/tests and not commit (the supervisor
+             commits the verified edits after the run). Edits outside
              the declaration are reported (EditViolations in ww-data\running\<id>.last.json).
              Run the build/tests afterwards, on their own.
              This is the DEFAULT when the card has '## Authorised edits'.
