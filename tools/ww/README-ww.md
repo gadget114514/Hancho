@@ -139,11 +139,13 @@ do not overlap (design: [doc/obsoleted/resource-locks.md](../../doc/obsoleted/re
   Two runs that only read the same file can run together; an edit of a file another run edits or
   reads is refused. A plain main run, or a card without Authorised edits, locks the whole checkout.
 - The agent is told it shares the checkout: edit only the Authorised edits, skip compile/tests
-  (listed under "Verification pending"), do not commit. Run the build/tests afterwards on their own.
-- **A shared card must not ask the worker to commit.** ww-run tells the worker not to commit so
-  parallel runs cannot race each other; the supervisor commits the verified edits after the run.
-  If the point of a card is to commit (or otherwise touch git), run it with `-Main` (exclusive) or
-  `-Worktree` instead of sharing the checkout.
+  (listed under "Verification pending"), and commit only those paths plus its report with a narrow
+  `git add` (never `git add -A`; retry once if another run holds the index lock). Build/test
+  afterwards on their own.
+- **A shared card commits only its own paths.** ww-run tells the worker to commit just the
+  Authorised edits and its report with a narrow `git add`, so parallel runs cannot stage each
+  other's files. If the point of a card is to commit more than that (or otherwise touch git), run
+  it with `-Main` (exclusive) or `-Worktree` instead of sharing the checkout.
 - After the run, edits outside the Authorised edits (from the event log, `ww-data` excluded) are
   written to the log and to `EditViolations` in `<id>.last.json`, with a warning.
 - **Shared is the default** when the card has `## Authorised edits`; `-Main` forces an exclusive
