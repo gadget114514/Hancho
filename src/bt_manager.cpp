@@ -567,7 +567,8 @@ void BtManager::CancelJob(const std::string& jobId) {
 void BtManager::SaveStateFileLocked(const TreeEntry& entry) {
     if (!entry.tree) return;
     WriteFileAtomicWide(GetBtStateFileWide(entry.tree->Id()), entry.tree->ToStateJson());
-    tqm_.SetDirectionBtState(entry.tree->Id(), entry.tree->State(), entry.tree->Detail());
+    tqm_.SetDirectionBtState(entry.tree->Id(), entry.tree->State(), entry.tree->Detail(),
+                             entry.tree->DirectionId());
 }
 
 void BtManager::PersistEntryLocked(TreeEntry& entry) {
@@ -866,6 +867,12 @@ void BtManager::LoadPersistedTrees() {
                                        tqm_.BtOriginJson(btId), dirId, dirErr)) {
                 entryPtr->tree->SetDirectionId(dirId);
             }
+        }
+        // The direction caches the tree's state. Refresh (and rebind) it on load so a direction
+        // that was left on an earlier attempt's state does not stay stuck after a core restart.
+        if (!entryPtr->tree->DirectionId().empty()) {
+            tqm_.SetDirectionBtState(btId, st, entryPtr->tree->Detail(),
+                                     entryPtr->tree->DirectionId());
         }
         if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser")) {
             auto runningIds = entryPtr->tree->RunningJobIds();

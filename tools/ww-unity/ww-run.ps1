@@ -54,8 +54,9 @@ MODES (one card per run; the same card never runs twice)
              '## Authorised edits' paths are written, '## Read-only' (or '## Reads') paths are
              read. Read/read is fine; an edit of a path another run edits or reads is refused.
              A card without Authorised edits locks the whole checkout. The agent is told to
-             edit only its Authorised edits, skip compile/tests and not commit. Edits outside
-             the declaration are reported (EditViolations in ww-data\running\<id>.last.json).
+             edit only its Authorised edits, skip compile/tests, and commit only those paths
+             plus its report with a narrow `git add` (retry on a concurrent index lock). Edits
+             outside the declaration are reported (EditViolations in ww-data\running\<id>.last.json).
              Run the build/tests afterwards, on their own.
              This is the DEFAULT when the card has '## Authorised edits'.
   -Main      main checkout, exclusive (locks the whole checkout); the agent may build/test.
@@ -318,7 +319,7 @@ if ($Worktree) {
 $prompt = "Execute $promptCard. Read AGENTS.md first. $Extra".Trim()
 $workDir = $root
 if ($Shared) {
-    $prompt += " SHARED RUN: other runs edit this checkout in parallel. Edit only the files listed under Authorised edits. Skip compile/tests and do NOT run uloop (the Unity Editor is shared with the other runs); list them under 'Verification pending' in the report. Do not commit."
+    $prompt += " SHARED RUN: other runs edit this checkout in parallel. Edit only the files listed under Authorised edits. Skip compile/tests and do NOT run uloop (the Unity Editor is shared with the other runs); list them under 'Verification pending' in the report. Commit only your Authorised edits and your report with a narrow git add that names those paths (never git add -A or other files); use git add -f for the report, and if git reports an index lock, wait a moment and retry. Do not push."
 }
 if ($Worktree) {
     $workDir = $plan.Path

@@ -38,9 +38,11 @@ what is different.
   Only CORRECT passes; INCORRECT or a missing verdict fails the review job, so a card whose report
   claims more than it did is caught after the fact. `ww-enqueue -ReviewEngine <engine>` picks the
   reviewer (default `claude`; use a different engine from the worker). `-NoReview` turns it off.
-- **`ww-enqueue`**: registers cards as hancho-cli jobs, locking `@unity-editor` for Unity cards.
-  Card `Mode:` lines `static` and `tools` skip the Unity lock. The card path prefixes it accepts
-  (`Assets/`, `Tools/`, `data/`) are fixed in `Get-CardPaths`; change them for another project.
+- **`ww-enqueue`**: registers cards as hancho-cli jobs, locking `@unity-editor` only for Unity
+  cards. `Mode: static`, `tools` and `none` skip the lock; `Mode: unity` (or `editor`) forces it.
+  With no Mode line the lock is taken when the card's scope writes an `Assets/` path; a passing
+  mention of `uloop.cmd` in the body does not. The card path prefixes it accepts (`Assets/`,
+  `Tools/`, `data/`) are fixed in `Get-CardPaths`; change them for another project.
   Pass `-HanchoDataDir <dir>` (or set `HANCHO_LOG_DIR`) when the dashboard uses `--data-dir`, so the
   jobs land in the core the dashboard is watching. `taskqueue add` reports the `data_dir` it used.
 - **`ww-wait`**: blocks until named hancho-cli jobs finish.

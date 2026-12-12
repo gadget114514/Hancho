@@ -239,6 +239,8 @@ int main() {
 
         // 103-5: "agent" and "worker" read/write the same list, JSON output uses "agent",
         // and llms.json on disk keeps the "worker" key for 0.9.x compatibility.
+        // 2026-12-11 H4: `--list worker` also keeps the requested "worker" key in the JSON,
+        // because consumers (ww-enqueue) read rows from that key.
         r = llm::Add(cfgPath, "agent", "claude", "claude-opus-5-5",
                      "", 0, false, "via agent alias", "cli", "seed agent");
         Check(r.ok && r.data.value("list", "") == "agent", "llm add agent succeeds and returns list=agent");
@@ -254,9 +256,12 @@ int main() {
             Check(lrAgent.ok && lrAgent.data.contains("agent") && !lrAgent.data.contains("worker") &&
                   lrAgent.data["agent"].size() == 2,
                   "llm list agent returns 'agent' key with both entries");
-            Check(lrWorker.ok && lrWorker.data.contains("agent") && !lrWorker.data.contains("worker") &&
-                  lrWorker.data["agent"].size() == 2,
-                  "llm list worker alias returns 'agent' key with both entries");
+            Check(lrWorker.ok && lrWorker.data.contains("agent") && lrWorker.data.contains("worker") &&
+                  lrWorker.data["agent"].size() == 2 && lrWorker.data["worker"].size() == 2,
+                  "llm list worker alias returns both 'agent' and 'worker' keys with the same rows");
+            Check(lrWorker.data.contains("agent") && lrWorker.data.contains("worker") &&
+                  lrWorker.data["agent"] == lrWorker.data["worker"],
+                  "llm list worker alias: the alias rows match the canonical rows");
             const auto& proposed = lrWorker.data.value("proposed", json::array());
             Check(!proposed.empty() && proposed[0].value("list", "") == "agent",
                   "llm list proposed entries report list=agent");

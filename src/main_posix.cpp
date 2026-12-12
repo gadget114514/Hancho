@@ -38,6 +38,8 @@ void PrintUsage() {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Do not inherit job-only variables from a worker shell that restarted the core.
+    ClearJobEnvironment();
     std::string dataDir;
     bool headless = true;
     for (int i = 1; i < argc; ++i) {

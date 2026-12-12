@@ -123,6 +123,13 @@ static std::vector<wchar_t> BuildChildEnvironment(const std::wstring& cwd, const
                 if (isOverridden(key)) {
                     continue;
                 }
+                // Job-only variables belong to the job that owns this child. If one is still in
+                // the core's own environment (a core started from a worker shell, or a build that
+                // predates ClearJobEnvironment), never pass it down: the profiles below add the
+                // values this child actually needs.
+                if (IsJobEnvironmentName(WideToUtf8(key))) {
+                    continue;
+                }
             }
             append(entry);
         }
