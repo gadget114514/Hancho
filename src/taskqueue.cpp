@@ -2741,6 +2741,15 @@ std::string TaskQueueManager::BuildError(const std::string& msg) {
 }
 
 TaskQueueManager::TaskQueueManager() {
+    {
+        // A fresh id for this run. Clients keep incremental cursors (task_list / direction_list
+        // since_version, taskqueue_changes since) across cores, but the counters behind them
+        // restart with every core, so the id tells them when a cursor no longer applies.
+        static std::atomic<uint64_t> bootSeq{0};
+        bootId_ = std::to_string(GetCurrentProcessId()) + "-" +
+                  std::to_string(GetNowTickMs()) + "-" +
+                  std::to_string(++bootSeq);
+    }
     taskStore_.Open(PathJoinWide(GetEffectiveDataDirectoryWide(), L"tasks"));
     directionStore_.Open(PathJoinWide(GetEffectiveDataDirectoryWide(), L"directions"));
     LoadQueues();
@@ -5869,7 +5878,8 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
 
     if (!includeAll && since >= currentRev_) {
         return "{\"ok\":true,\"rev\":" + std::to_string(currentRev_) +
-               ",\"jobs\":[],\"removed\":[],\"tasks\":[],\"directions\":[]}";
+               ",\"boot\":\"" + JsonEscape(bootId_) +
+               "\",\"jobs\":[],\"removed\":[],\"tasks\":[],\"directions\":[]}";
     }
 
     std::vector<const TaskQueueJob*> changedJobs;
@@ -5889,7 +5899,7 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
     }
 
     std::ostringstream oss;
-    oss << "{\"ok\":true,\"rev\":" << currentRev_;
+    oss << "{\"ok\":true,\"rev\":" << currentRev_ << ",\"boot\":\"" << JsonEscape(bootId_) << "\"";
     if (isReset) oss << ",\"reset\":true";
 
     oss << ",\"jobs\":[";
@@ -10818,7 +10828,8 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
     const int64_t version = directionStore_.Version();
     if (sinceVersion >= 0 && sinceVersion == version && taskIdFilter.empty() &&
         stateFilter.empty() && limit <= 0) {
-        return nlohmann::json{{"ok", true}, {"version", version}, {"unchanged", true}}.dump();
+        return nlohmann::json{{"ok", true}, {"version", version}, {"unchanged", true},
+                              {"boot", bootId_}}.dump();
     }
     std::lock_guard<std::mutex> lock(mutex_);
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> numberToDirIdByTask;
@@ -10936,7 +10947,8 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
             if (limit > 0 && static_cast<int64_t>(directions.size()) >= limit) break;
         }
     }
-    return nlohmann::json{{"ok", true}, {"version", version}, {"directions", directions}}.dump();
+    return nlohmann::json{{"ok", true}, {"version", version}, {"boot", bootId_},
+                          {"directions", directions}}.dump();
 }
 
 namespace {
@@ -12380,7 +12392,8 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
     const int64_t version = taskStore_.Version();
     if (sinceVersion >= 0 && sinceVersion == version && stateFilter.empty() && limit <= 0 &&
         finishedLimit == 0 && before.empty() && query.empty()) {
-        return nlohmann::json{{"ok", true}, {"version", version}, {"unchanged", true}}.dump();
+        return nlohmann::json{{"ok", true}, {"version", version}, {"unchanged", true},
+                              {"boot", bootId_}}.dump();
     }
     const int64_t effectiveLimit = (finishedLimit < 0) ? GetTaskListRecentCount() : finishedLimit;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -12494,7 +12507,8 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
         if (limit > 0 && static_cast<int64_t>(tasks.size()) >= limit) break;
         tasks.push_back(std::move(t.item));
     }
-    return nlohmann::json{{"ok", true}, {"version", version}, {"tasks", tasks},
+    return nlohmann::json{{"ok", true}, {"version", version}, {"boot", bootId_},
+                          {"tasks", tasks},
                           {"more", more}, {"next_before", nextBefore}, {"remaining", remaining}}.dump();
 }
 
