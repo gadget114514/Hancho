@@ -3260,6 +3260,17 @@ static COLORREF ListRowTextFor(COLORREF bg) {
     return luma < 140 ? RGB(255, 255, 255) : RGB(0, 0, 0);
 }
 
+// A list view paints a selected item's background itself and ignores the custom draw colour, so a
+// selected row keeps the system highlight while the theme's text colour is still applied: in a
+// light theme that is black on dark blue (unreadable). Use the selection colours the system is
+// about to use, so the text contrast matches. An unfocused window uses the inactive pair.
+static COLORREF SelectionBackColor(HWND list) {
+    return GetSysColor(GetFocus() == list ? COLOR_HIGHLIGHT : COLOR_BTNFACE);
+}
+static COLORREF SelectionTextColor(HWND list) {
+    return ListRowTextFor(SelectionBackColor(list));
+}
+
 static bool ParseHexColor(const std::string& text, COLORREF& out) {
     if (text.size() != 7 || text[0] != '#') return false;
     unsigned int v = 0;
@@ -15124,8 +15135,15 @@ static LRESULT CALLBACK LlmStreamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                     if (lvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                         bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
+                        if (selected) {
+                            // The selection background is the system's; use its text colour so a
+                            // themed (dark or light) text colour cannot land on it.
+                            lvcd->clrTextBk = SelectionBackColor(lvcd->nmcd.hdr.hwndFrom);
+                            lvcd->clrText = SelectionTextColor(lvcd->nmcd.hdr.hwndFrom);
+                            return CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
+                        }
                         lvcd->clrText = g_theme.listText;
-                        lvcd->clrTextBk = selected ? g_theme.rowSelected : g_theme.panel;
+                        lvcd->clrTextBk = g_theme.panel;
                         int idx = static_cast<int>(lvcd->nmcd.lItemlParam);  // treeRows index, see RebuildMonitorList
                         if (idx >= 0 && idx < static_cast<int>(ds->treeRows.size())) {
                             const ActivityRow r = ToActivityRow(ds->treeRows[idx]);
@@ -15133,7 +15151,7 @@ static LRESULT CALLBACK LlmStreamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                                 bool longStep = r.startMs > 0 && r.endMs >= r.startMs &&
                                                 (r.endMs - r.startMs) >= kLongStepMs;
                                 lvcd->clrText = ActivityColor(r.kind);
-                                if (!selected) lvcd->clrTextBk = ActivityRowBackground(r.kind, r.ongoing, longStep);
+                                lvcd->clrTextBk = ActivityRowBackground(r.kind, r.ongoing, longStep);
                             }
                         }
                         return CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
@@ -25921,6 +25939,12 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                if ((cd->nmcd.uItemState & CDIS_SELECTED) != 0) {
+                    // Selected rows keep the system highlight background; use its text colour.
+                    cd->clrTextBk = SelectionBackColor(cd->nmcd.hdr.hwndFrom);
+                    cd->clrText = SelectionTextColor(cd->nmcd.hdr.hwndFrom);
+                    return CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
+                }
                 const size_t i = static_cast<size_t>(cd->nmcd.dwItemSpec);
                 if (i < ds->rows.size()) {
                     const auto& card = ds->rows[i];
@@ -28297,6 +28321,58 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                 } else if (nmhdr->code == NM_CUSTOMDRAW) {
                     auto* lvcd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                    // One row's colours. Needed for the item and again for every subitem: a
+                    // report-view list paints its subitems itself, and for a selected row it used
+                    // its own highlight background there. Leaving that to the system put the
+                    // theme's text colour (black in a light theme) on the dark highlight, so a
+                    // selected row became unreadable. Selecting a row now uses the theme's
+                    // selection colour and contrast text, like the process list.
+                    auto applyTaskRowColors = [&](NMLVCUSTOMDRAW* cd, bool selected) {
+                        const int idx = static_cast<int>(cd->nmcd.dwItemSpec);
+                        std::string kind;
+                        if (idx >= 0 && idx < static_cast<int>(st->taskJobStates.size())) {
+                            kind = st->taskJobStates[idx];
+                        }
+                        cd->clrText = g_theme.listText;
+                        bool isCustom = false;
+                        cd->clrTextBk = JobKindBaseColor(kind, isCustom);
+                        if (selected) {
+                            // The list paints the selection itself and ignores clrTextBk for a
+                            // selected item, so match the colour it is about to use and pick the
+                            // text contrast from that. Before this the theme's text colour (black
+                            // in a light theme) stayed on the dark highlight.
+                            const COLORREF selBg = SelectionBackColor(cd->nmcd.hdr.hwndFrom);
+                            cd->clrTextBk = selBg;
+                            cd->clrText = ListRowTextFor(selBg);
+                            return;
+                        }
+                        if (isCustom) cd->clrText = ListRowTextFor(cd->clrTextBk);
+                        // Task headings, direction headings and jobs are told apart by saturation.
+                        if (!selected && idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size())) {
+                            const auto& dr = st->taskDisplayRows[idx];
+                            int satKind = -1;
+                            if (dr.kind == pc::TaskDisplayRowKind::TaskHeading) satKind = static_cast<int>(RowSatKind::Task);
+                            else if (dr.kind == pc::TaskDisplayRowKind::DirectionHeading) satKind = static_cast<int>(RowSatKind::Direction);
+                            else if (dr.kind == pc::TaskDisplayRowKind::Job) satKind = static_cast<int>(RowSatKind::Job);
+                            if (satKind >= 0 && g_rowSatPercent[satKind] != 100) {
+                                cd->clrTextBk = ApplyRowSaturation(cd->clrTextBk, g_rowSatPercent[satKind]);
+                                cd->clrText = ListRowTextFor(cd->clrTextBk);
+                            }
+                        }
+                        if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size()) &&
+                            (st->taskDisplayRows[idx].isSuperseded ||
+                             (st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::DirectionHeading &&
+                              st->taskDisplayRows[idx].isCard &&
+                              st->taskDisplayRows[idx].directionState == "planned"))) {
+                            cd->clrText = selected ? ListRowTextFor(cd->clrTextBk) : g_theme.muted;
+                        }
+                        if (idx >= 0 && idx < static_cast<int>(st->taskJobIds.size()) &&
+                            IsEndBlinkOn(st, st->taskEndBlinkUntil, st->taskJobIds[idx])) {
+                            const COLORREF blink = BlendColor(cd->clrTextBk, g_theme.accent, 0.6f);
+                            cd->clrTextBk = blink;
+                            cd->clrText = ListRowTextFor(blink);
+                        }
+                    };
                     if (lvcd->nmcd.dwDrawStage == CDDS_PREPAINT) {
                         return CDRF_NOTIFYITEMDRAW;
                     }
@@ -28305,41 +28381,12 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         return CDRF_DODEFAULT;
                     }
                     if (lvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                        int idx = static_cast<int>(lvcd->nmcd.dwItemSpec);
-                        std::string kind;
-                        if (idx >= 0 && idx < static_cast<int>(st->taskJobStates.size())) {
-                            kind = st->taskJobStates[idx];
-                        }
-                        lvcd->clrText = g_theme.listText;
-                        bool isCustom = false;
-                        lvcd->clrTextBk = JobKindBaseColor(kind, isCustom);
-                        if (isCustom) lvcd->clrText = ListRowTextFor(lvcd->clrTextBk);
-                        // Task headings, direction headings and jobs are told apart by saturation.
-                        if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size())) {
-                            const auto& dr = st->taskDisplayRows[idx];
-                            int satKind = -1;
-                            if (dr.kind == pc::TaskDisplayRowKind::TaskHeading) satKind = static_cast<int>(RowSatKind::Task);
-                            else if (dr.kind == pc::TaskDisplayRowKind::DirectionHeading) satKind = static_cast<int>(RowSatKind::Direction);
-                            else if (dr.kind == pc::TaskDisplayRowKind::Job) satKind = static_cast<int>(RowSatKind::Job);
-                            if (satKind >= 0 && g_rowSatPercent[satKind] != 100) {
-                                lvcd->clrTextBk = ApplyRowSaturation(lvcd->clrTextBk, g_rowSatPercent[satKind]);
-                                lvcd->clrText = ListRowTextFor(lvcd->clrTextBk);
-                            }
-                        }
-                        if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size()) &&
-                            (st->taskDisplayRows[idx].isSuperseded ||
-                             (st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::DirectionHeading &&
-                              st->taskDisplayRows[idx].isCard &&
-                              st->taskDisplayRows[idx].directionState == "planned"))) {
-                            lvcd->clrText = g_theme.muted;
-                        }
-                        if (idx >= 0 && idx < static_cast<int>(st->taskJobIds.size()) &&
-                            IsEndBlinkOn(st, st->taskEndBlinkUntil, st->taskJobIds[idx])) {
-                            const COLORREF blink = BlendColor(lvcd->clrTextBk, g_theme.accent, 0.6f);
-                            lvcd->clrTextBk = blink;
-                            lvcd->clrText = ListRowTextFor(blink);
-                        }
-                        return CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
+                        applyTaskRowColors(lvcd, (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0);
+                        return CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+                    }
+                    if (lvcd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                        applyTaskRowColors(lvcd, (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0);
+                        return CDRF_NEWFONT;
                     }
                 }
             } else if (nmhdr->idFrom == IDC_LIST_PROCS) {
@@ -28439,8 +28486,15 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                             bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
                             COLORREF custom = 0;
                             const bool hasCustom = !selected && ProcessRowCustomBg(snap, custom);
-                            lvcd->clrTextBk = selected ? g_theme.rowSelected : GetStateRowBgColor(snap);
-                            lvcd->clrText = hasCustom ? ListRowTextFor(custom) : g_theme.listText;
+                            if (selected) {
+                                // The selection background is the system's, whatever clrTextBk
+                                // says, so derive the text colour from it (see SelectionBackColor).
+                                lvcd->clrTextBk = SelectionBackColor(lvcd->nmcd.hdr.hwndFrom);
+                                lvcd->clrText = SelectionTextColor(lvcd->nmcd.hdr.hwndFrom);
+                            } else {
+                                lvcd->clrTextBk = GetStateRowBgColor(snap);
+                                lvcd->clrText = hasCustom ? ListRowTextFor(custom) : g_theme.listText;
+                            }
                             if (!selected && IsEndBlinkOn(st, st->procEndBlinkUntil, snap.id)) {
                                 const COLORREF blink = BlendColor(GetStateRowBgColor(snap), g_theme.accent, 0.6f);
                                 lvcd->clrTextBk = blink;
@@ -28455,7 +28509,9 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                             const auto& snap = st->cachedSnapshots[itemIdx];
                             COLORREF custom = 0;
                             const bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
-                            if (!selected && ProcessRowCustomBg(snap, custom)) {
+                            if (selected) {
+                                lvcd->clrText = SelectionTextColor(lvcd->nmcd.hdr.hwndFrom);
+                            } else if (ProcessRowCustomBg(snap, custom)) {
                                 lvcd->clrText = ListRowTextFor(custom);
                             } else {
                                 lvcd->clrText = (lvcd->iSubItem == 5 && snap.state == ProcState::Running)
