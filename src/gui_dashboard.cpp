@@ -2469,11 +2469,42 @@ static void DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp
 
 constexpr int kIdleRefreshMultiplier = 4;
 
+// The incremental cursors (changesRev, since_version, virtual_since) only mean something within
+// one core run: the counters behind them start over with every core. A cursor kept from the
+// previous run can therefore equal the new run's counter and make the core answer "unchanged"
+// for every later change, which is how a task created after a core restart stayed out of the
+// list (doc/20261213-hancho-bt.md, B8). Responses carry the core's boot id; when it changes, drop
+// the cursors and the tables built from them so the next pass asks for everything.
+static bool NoteDashboardCoreBoot(const nlohmann::json& resp, std::string& coreBoot,
+                                  DashboardState* st, int64_t& workerTasksVersion,
+                                  int64_t& workerDirectionsVersion) {
+    if (!resp.is_object() || !st) return false;
+    const std::string boot = resp.value("boot", std::string());
+    if (boot.empty() || boot == coreBoot) return false;  // unchanged, or an older core
+    const bool restarted = !coreBoot.empty();
+    coreBoot = boot;
+    if (!restarted) return false;  // the first response just records the run
+    workerTasksVersion = -1;
+    workerDirectionsVersion = -1;
+    st->changesRev = 0;
+    st->virtualRevSeen = 0;
+    st->fetchedJobs.clear();
+    st->fetchedJobIndex.clear();
+    st->virtualRows.clear();
+    st->fetchedTasks.clear();
+    st->fetchedTasksIndex.clear();
+    st->fetchedDirections.clear();
+    st->fetchedDirectionsIndex.clear();
+    WriteAuditLog("DASH_CORE_BOOT", "core restarted; incremental cursors reset (boot=" + boot + ")");
+    return true;
+}
+
 static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
     if (!st) return;
 
     int64_t workerTasksVersion = -1;
     int64_t workerDirectionsVersion = -1;
+    std::string coreBoot;  // the core run the cursors above belong to
     std::string lastPublishedTaskListJson;
     int64_t lastPublishedTasksVer = -1;
     int64_t lastPublishedDirsVer = -1;
@@ -2503,6 +2534,18 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
                 st->fetchedJobs.clear();
                 st->fetchedJobIndex.clear();
                 st->virtualRows.clear();
+                // The data directory may have changed: the cursors (and the boot id they belong
+                // to) describe the old core's data, so start over instead of trusting them.
+                workerTasksVersion = -1;
+                workerDirectionsVersion = -1;
+                coreBoot.clear();
+                st->fetchedTasks.clear();
+                st->fetchedTasksIndex.clear();
+                st->fetchedDirections.clear();
+                st->fetchedDirectionsIndex.clear();
+                lastPublishedTaskListJson.clear();
+                lastPublishedTasksVer = -1;
+                lastPublishedDirsVer = -1;
             }
             showHidden = st->showHiddenTasks;
         }
@@ -2510,6 +2553,7 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
 
         bool usedChanges = false;
         bool changesUnsupported = false;
+        bool coreRestarted = false;
         if (kUseIncrementalTaskChanges && st->changesSupported) {
             nlohmann::json req = {
                 {"action", "taskqueue_changes"},
@@ -2519,11 +2563,18 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
             };
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp, &changesUnsupported)) {
-                DashboardApplyChanges(st, resp);
+                coreRestarted = NoteDashboardCoreBoot(resp, coreBoot, st, workerTasksVersion,
+                                                      workerDirectionsVersion);
+                // A changes answer built against another core's rev would apply the wrong rows.
+                if (!coreRestarted) DashboardApplyChanges(st, resp);
                 usedChanges = true;
             } else if (changesUnsupported) {
                 st->changesSupported = false;  // older core explicitly reported unknown action
             }
+        }
+        if (coreRestarted) {
+            WakeDashboardDataFetch(st);  // fetch everything again right away
+            continue;
         }
         if (!usedChanges && !st->changesSupported) {
             nlohmann::json req = {
@@ -2581,7 +2632,10 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
             nlohmann::json req = {{"action", "task_list"}, {"since_version", sinceTasks}, {"finished_limit", 0}};
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
-                if (!resp.value("unchanged", false) && resp.contains("tasks") && resp["tasks"].is_array()) {
+                coreRestarted = NoteDashboardCoreBoot(resp, coreBoot, st, workerTasksVersion,
+                                                      workerDirectionsVersion);
+                if (!coreRestarted && !resp.value("unchanged", false) &&
+                    resp.contains("tasks") && resp["tasks"].is_array()) {
                     DashboardSetTable(st->fetchedTasks, st->fetchedTasksIndex,
                                       resp["tasks"], "id");
                     workerTasksVersion = resp.value("version", workerTasksVersion);
@@ -2589,18 +2643,29 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
                 }
             }
         }
+        if (coreRestarted) {
+            WakeDashboardDataFetch(st);
+            continue;
+        }
         bool dirsChanged = false;
         {
             nlohmann::json req = {{"action", "direction_list"}, {"since_version", workerDirectionsVersion}};
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
-                if (!resp.value("unchanged", false) && resp.contains("directions") && resp["directions"].is_array()) {
+                coreRestarted = NoteDashboardCoreBoot(resp, coreBoot, st, workerTasksVersion,
+                                                      workerDirectionsVersion);
+                if (!coreRestarted && !resp.value("unchanged", false) &&
+                    resp.contains("directions") && resp["directions"].is_array()) {
                     DashboardSetTable(st->fetchedDirections, st->fetchedDirectionsIndex,
                                       resp["directions"], "id");
                     workerDirectionsVersion = resp.value("version", workerDirectionsVersion);
                     dirsChanged = true;
                 }
             }
+        }
+        if (coreRestarted) {
+            WakeDashboardDataFetch(st);
+            continue;
         }
 
         DashboardFetchSnapshot snapshot;

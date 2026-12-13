@@ -1035,6 +1035,12 @@ public:
                               int64_t finishedLimit = 0, const std::string& before = "",
                               const std::string& query = "");
     std::string TaskQueueChanges(uint64_t since, bool includeHidden, std::string& outError);
+    // Identifies this manager's run. The incremental cursors (task_list / direction_list
+    // since_version, taskqueue_changes since, virtual_since) are counters that start over with
+    // every core start, so a cursor a client kept from a previous run can equal the new run's
+    // counter and make the core answer "unchanged" forever. Responses carry this id; a client
+    // that sees it change drops its cursors and asks for a full list. See doc/20261213-hancho-bt.md (B8).
+    const std::string& BootId() const { return bootId_; }
     // Compact supervisor digest: open tasks, running/blocked/failed jobs, counts and the
     // latest failure. maxItems caps each list; brief keeps only ids, states and one-line
     // summaries. Built under one lock so the sections describe the same moment.
@@ -1454,6 +1460,7 @@ private:
     std::map<std::string, std::string> lastNotice_; // taskqueue -> last emitted notice type
     int nextJobNum_ = 1;
     uint64_t currentRev_ = 0;
+    std::string bootId_;  // identifies this manager's run (see BootId())
     struct JobTombstone {
         std::string id;
         std::string taskqueue;

@@ -4931,6 +4931,38 @@ int main() {
         const nlohmann::json l3 = parse(vTm.TaskList("", 0, vErr, ver1));
         Check(l3.value("ok", false) && !l3.value("unchanged", false) && l3.value("version", int64_t(-1)) > ver1,
               "100-5: TaskList with stale since_version returns updated tasks and higher version");
+
+        // B8 (doc/20261213-hancho-bt.md): the counters behind since_version start over with every
+        // core, so a cursor a client kept from the previous run can equal the new run's counter.
+        // Every incremental answer names the run it belongs to; a client that sees a new id drops
+        // its cursors instead of trusting an "unchanged" that was meant for another run.
+        const std::string boot1 = l1.value("boot", std::string());
+        Check(!boot1.empty(), "B8: task_list names the core run");
+        Check(l2.value("boot", std::string()) == boot1,
+              "B8: task_list unchanged answer keeps the core run id");
+        {
+            TaskQueueManager restarted;  // same data directory, a new core run
+            std::string rErr;
+            const nlohmann::json r1 = parse(restarted.TaskList("", 0, rErr));
+            const std::string boot2 = r1.value("boot", std::string());
+            Check(!boot2.empty() && boot2 != boot1,
+                  "B8: a restarted core reports a different run id");
+            // The trap: a fresh counter starts at 0, so the old cursor can match exactly and the
+            // task list is withheld. The answer still carries the new run id, which is what tells
+            // the dashboard to refetch.
+            const nlohmann::json r2 = parse(restarted.TaskList("", 0, rErr, 0));
+            Check(r2.value("ok", false) &&
+                  ((r2.value("unchanged", false) && r2.value("boot", std::string()) == boot2) ||
+                   !r2.value("unchanged", false)),
+                  "B8: a colliding cursor cannot hide the new run");
+            const nlohmann::json ch = parse(restarted.TaskQueueChanges(0, true, rErr));
+            Check(ch.value("boot", std::string()) == boot2,
+                  "B8: taskqueue_changes names the core run");
+            const nlohmann::json dl = parse(restarted.DirectionList("", "", 0, rErr));
+            Check(dl.value("boot", std::string()) == boot2,
+                  "B8: direction_list names the core run");
+            restarted.ShutdownTaskQueueManager();
+        }
         vTm.ShutdownTaskQueueManager();
         vTm.SetProcessManager(nullptr);
     }
