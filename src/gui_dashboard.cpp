@@ -445,6 +445,13 @@ static void PaintThemedListScrollBars(HWND hwnd) {
 // loop, so refreshes check this and leave that control alone until the button is released.
 static HWND g_scrollDragWnd = nullptr;
 
+// Window class of the main dashboard, used to recognise its list controls from the subclass.
+static constexpr wchar_t kDashboardWindowClass[] = L"HanchoDashboardWnd";
+
+// Defined after DashboardState. Called from the list subclass because a header's HDN_ENDTRACK is
+// delivered to the list view itself, not necessarily to the dashboard window above it.
+static void HandleListHeaderEndTrack(HWND list);
+
 static LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                              UINT_PTR, DWORD_PTR) {
     if (msg == WM_DRAWITEM) {
@@ -452,6 +459,12 @@ static LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam,
         if (dis && dis->CtlType == ODT_HEADER) {
             DrawHeaderItem(dis);
             return TRUE;
+        }
+    }
+    if (msg == WM_NOTIFY) {
+        auto* nmhdr = reinterpret_cast<NMHDR*>(lParam);
+        if (nmhdr && nmhdr->code == HDN_ENDTRACKW && nmhdr->hwndFrom == ListView_GetHeader(hwnd)) {
+            HandleListHeaderEndTrack(hwnd);
         }
     }
     bool scrollBarPress = msg == WM_NCLBUTTONDOWN && (wParam == HTVSCROLL || wParam == HTHSCROLL);
@@ -3146,13 +3159,14 @@ static COLORREF GetStateBadgeColor(const ProcessSnapshot& s) {
 // built-in theme color. Stored in the config as "row_bg_<dark|light>_<key>": "#RRGGBB".
 // Every process state (ProcState, with Running split into running / idle) and every task-queue
 // job state (TaskQueueState, with failed split into failed / timeout, and "planned" = pending)
-// has its own slot, so each one can be colored independently.
+// has its own slot, so each one can be colored independently. Task headings have their own slot,
+// and tasks that are still open (no job yet) get a separate one.
 enum class ListRowKey : int {
     ProcRunning = 0, ProcIdle, ProcCompleted, ProcFailed, ProcKilled,
     ProcTimeout, ProcIdleTimeout, ProcStartupTimeout,
     JobPlanned, JobStandby, JobRunning, JobSucceeded, JobFailed, JobTimeout, JobBlocked,
     JobCancelled, JobClosed, JobTakenOver, JobWaitingPermit, JobWaitingUser,
-    TaskHeading,
+    TaskHeading, TaskOpen,
     // Triage cards, one key per kind (colored in the triage list, set on the triage tab).
     TriageHang, TriageTimeout, TriageFailure, TriageEscalation, TriageProcessFailure,
     TriageTimingDivergence, TriageResourceWait,
@@ -3167,7 +3181,7 @@ static const char* const kListRowKeyNames[kListRowKeyCount] = {
     "proc_timeout", "proc_idle_timeout", "proc_startup_timeout",
     "job_planned", "job_standby", "job_running", "job_succeeded", "job_failed", "job_timeout", "job_blocked",
     "job_cancelled", "job_closed", "job_taken_over", "job_waiting_permit", "job_waiting_user",
-    "task_heading",
+    "task_heading", "task_open",
     "triage_hang", "triage_timeout", "triage_failure", "triage_escalation", "triage_process_failure",
     "triage_timing_divergence", "triage_resource_wait"
 };
@@ -3249,6 +3263,13 @@ static COLORREF ListRowTextFor(COLORREF bg) {
     return luma < 140 ? RGB(255, 255, 255) : RGB(0, 0, 0);
 }
 
+// Faded text for a row that has its own background color (superseded rows, planned cards).
+// It is the contrasting text pulled toward the background so it still reads as muted, but it
+// can never end up black on a black background.
+static COLORREF FadedRowTextFor(COLORREF bg) {
+    return BlendColor(ListRowTextFor(bg), bg, 0.45f);
+}
+
 static bool ParseHexColor(const std::string& text, COLORREF& out) {
     if (text.size() != 7 || text[0] != '#') return false;
     unsigned int v = 0;
@@ -3306,9 +3327,11 @@ static COLORREF JobKindBaseColor(const std::string& kind, bool& isCustom) {
         ListRowKey::JobTimeout, ListRowKey::JobBlocked, ListRowKey::JobCancelled, ListRowKey::JobClosed,
         ListRowKey::JobTakenOver, ListRowKey::JobWaitingPermit, ListRowKey::JobWaitingUser};
     isCustom = false;
-    if (kind == "taskHeading") {
+    if (kind == "taskHeading" || kind == "taskOpen") {
+        const ListRowKey headingKey =
+            kind == "taskOpen" ? ListRowKey::TaskOpen : ListRowKey::TaskHeading;
         COLORREF c = 0;
-        if (GetListRowBgOverride(ListRowKey::TaskHeading, c)) {
+        if (GetListRowBgOverride(headingKey, c)) {
             isCustom = true;
             return c;
         }
@@ -3344,6 +3367,8 @@ static COLORREF ComputeRowDefault(int k) {
         case ListRowKey::ProcIdleTimeout:
         case ListRowKey::ProcStartupTimeout: return MutedRowColor(g_theme.rowFailed);
         case ListRowKey::TaskHeading: return BlendColor(g_theme.panel, g_theme.accent, 0.08f);
+        // Open tasks have no job yet; use the same "not started" tint as planned jobs.
+        case ListRowKey::TaskOpen:     return MutedRowColor(g_theme.rowIdle);
         // Same tints the triage list used before the per-kind keys existed.
         // Saturation raised by 10% so the kinds are easier to tell apart.
         case ListRowKey::TriageHang:
@@ -4951,6 +4976,41 @@ static void EnsureStreamPane(DashboardState* st);
 static void SaveShellConfig(const DashboardState* st);
 static void UpdateUsageViewTipText(HWND panel, DashboardState* st);
 static void EvaluateSupervisorHint(DashboardState* st, bool forceShow);
+
+// Copies the live column widths of one of the dashboard lists into the state and persists
+// them. The dashboard window does not see HDN_ENDTRACK reliably (the list view consumes it
+// when the header is owner-drawn), so the list subclass forwards it through here as well.
+static void CaptureListColumnWidths(DashboardState* st, HWND list) {
+    if (!st || !list) return;
+    if (list == st->hwndList) {
+        for (int i = 0; i < 14; ++i) {
+            const int width = ListView_GetColumnWidth(list, i);
+            if (width > 0) st->processListColumnWidths[i] = width;
+        }
+        SaveShellConfig(st);
+    } else if (list == st->hwndTaskList) {
+        for (int i = 0; i < kTaskListColumns; ++i) {
+            const int width = ListView_GetColumnWidth(list, i);
+            if (width > 0) {
+                st->taskListColumnWidths[i] = width;
+                st->lastTaskColumnWidths[i] = width;
+            }
+        }
+        st->taskListWidthsCustomized = true;
+        SaveShellConfig(st);
+    }
+}
+
+static void HandleListHeaderEndTrack(HWND list) {
+    if (!list) return;
+    HWND parent = GetParent(list);
+    if (!parent) return;
+    wchar_t className[64] = {};
+    if (GetClassNameW(parent, className, 64) == 0) return;
+    if (wcscmp(className, kDashboardWindowClass) != 0) return;
+    DashboardState* st = GetState(parent);
+    if (st) CaptureListColumnWidths(st, list);
+}
 
 static std::vector<std::string> SplitJsonObjectArray(const std::string& json, const std::string& key) {
     std::vector<std::string> objs;
@@ -9208,6 +9268,54 @@ static std::wstring TaskStateLabelWide(const std::string& state) {
     return Utf8ToWide(state);
 }
 
+// Background and text style of one task-list row. Used by both the item and the subitem paint
+// stages: a selected ListView row otherwise keeps its own selection text color, which can be
+// black on a dark custom row color.
+struct TaskRowPaint {
+    COLORREF bg = 0;
+    bool isCustom = false;
+    bool faded = false;
+};
+
+static TaskRowPaint TaskRowPaintFor(const DashboardState* st, int idx, bool selected) {
+    TaskRowPaint p;
+    std::string kind;
+    if (st && idx >= 0 && idx < static_cast<int>(st->taskJobStates.size())) kind = st->taskJobStates[idx];
+    p.bg = JobKindBaseColor(kind, p.isCustom);
+    if (st && idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size())) {
+        const auto& dr = st->taskDisplayRows[idx];
+        int satKind = -1;
+        if (dr.kind == pc::TaskDisplayRowKind::TaskHeading) satKind = static_cast<int>(RowSatKind::Task);
+        else if (dr.kind == pc::TaskDisplayRowKind::DirectionHeading) satKind = static_cast<int>(RowSatKind::Direction);
+        else if (dr.kind == pc::TaskDisplayRowKind::Job) satKind = static_cast<int>(RowSatKind::Job);
+        if (satKind >= 0 && g_rowSatPercent[satKind] != 100) {
+            p.bg = ApplyRowSaturation(p.bg, g_rowSatPercent[satKind]);
+            p.isCustom = true;
+        }
+        p.faded = dr.isSuperseded ||
+                  (dr.kind == pc::TaskDisplayRowKind::DirectionHeading && dr.isCard &&
+                   dr.directionState == "planned");
+    }
+    if (st && idx >= 0 && idx < static_cast<int>(st->taskJobIds.size()) &&
+        IsEndBlinkOn(st, st->taskEndBlinkUntil, st->taskJobIds[idx])) {
+        p.bg = BlendColor(p.bg, g_theme.accent, 0.6f);
+        p.isCustom = true;
+        p.faded = false;
+    }
+    if (selected) {
+        p.bg = g_theme.rowSelected;
+        p.isCustom = false;
+        p.faded = false;
+    }
+    return p;
+}
+
+// The text color that goes with a task row's background.
+static COLORREF TaskRowTextFor(const TaskRowPaint& p) {
+    if (p.faded) return FadedRowTextFor(p.bg);
+    return p.isCustom ? ListRowTextFor(p.bg) : g_theme.listText;
+}
+
 static std::wstring DirectionStateLabelWide(const std::string& state,
                                             const std::string& supersededBy,
                                             bool isCard = true,
@@ -9459,6 +9567,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             row.indent = drow.indent;
             row.kind = (drow.taskState == "running") ? "running"
                      : (drow.taskState == "failed") ? "failed"
+                     : (drow.taskState == "open") ? "taskOpen"
                      : "taskHeading";
             row.cells[0] = (drow.expanded ? L"\x25BE " : L"\x25B8 ") + LiveUiIdW(st, drow.taskId);
             row.cells[1] = drow.taskTitle.empty() ? LiveUiIdW(st, drow.taskId)
@@ -12612,7 +12721,7 @@ static LRESULT CALLBACK BtDebugWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         COLORREF bg = BtDebugStateColor(ds->items[idx]->state, has);
                         if (has) {
                             cd->clrTextBk = bg;
-                            cd->clrText = g_theme.listText;
+                            cd->clrText = ListRowTextFor(bg);
                         }
                     }
                     return CDRF_DODEFAULT;
@@ -20025,6 +20134,7 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
         { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
         { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
         { L"タスク見出し", L"Task heading", L"Encabezado de tarea" },
+        { L"タスク: オープン", L"Task: open", L"Tarea: abierta" },
         { L"ハング", L"Hang", L"Bloqueo" },
         { L"タイムアウト", L"Timeout", L"Tiempo agotado" },
         { L"失敗", L"Failure", L"Fallo" },
@@ -23757,6 +23867,39 @@ static bool TriageRowKeyFor(const nlohmann::json& card, ListRowKey& key) {
     return true;
 }
 
+// Background and text of one triage row. Shared by the item and the subitem paint stages: a
+// selected ListView row otherwise uses its own selection text color, which can be unreadable on
+// a custom dark row color.
+static void TriageRowColorsFor(const nlohmann::json& card, COLORREF& bg, COLORREF& text) {
+    bg = g_theme.panel;
+    text = g_theme.listText;
+    const std::string lifecycle = card.value("lifecycle", std::string());
+    if (lifecycle == "done") {
+        bg = MutedRowColor(g_theme.panel);
+        text = FadedRowTextFor(bg);
+        return;
+    }
+    bool colored = false;
+    ListRowKey kindKey = ListRowKey::TriageHang;
+    COLORREF custom = 0;
+    // Cards with a triage kind are colored by that kind (set on the triage tab).
+    // Only cards without a kind fall back to the lifecycle colors.
+    if (TriageRowKeyFor(card, kindKey) && GetListRowBgOverride(kindKey, custom)) {
+        bg = custom;
+        colored = true;
+    } else if (lifecycle == "pending" || lifecycle == "follow_up") {
+        bg = GetListRowBgOverride(ListRowKey::ProcFailed, custom) ? custom
+                                                                 : MutedRowColor(g_theme.rowFailed);
+        colored = true;
+    } else if (lifecycle == "handling" || lifecycle == "running" ||
+               lifecycle == "waiting_branch" || lifecycle == "waiting_next") {
+        bg = GetListRowBgOverride(ListRowKey::ProcRunning, custom) ? custom
+                                                                  : MutedRowColor(g_theme.rowRunning);
+        colored = true;
+    }
+    if (colored) text = ListRowTextFor(bg);
+}
+
 static std::wstring TriageCandidateLabel(const nlohmann::json& card, const std::string& candidateId) {
     if (card.contains("candidates") && card["candidates"].is_array()) {
         for (const auto& candidate : card["candidates"]) {
@@ -25230,32 +25373,14 @@ static LRESULT CALLBACK TriageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                 const size_t i = static_cast<size_t>(cd->nmcd.dwItemSpec);
-                if (i < ds->rows.size()) {
-                    const auto& card = ds->rows[i];
-                    const std::string lifecycle = card.value("lifecycle", std::string());
-                    if (lifecycle == "done") {
-                        cd->clrText = g_theme.muted; cd->clrTextBk = MutedRowColor(g_theme.panel);
-                    } else {
-                        // Cards with a triage kind are colored by that kind (set on the triage tab).
-                        // Only cards without a kind fall back to the lifecycle colors.
-                        ListRowKey kindKey = ListRowKey::TriageHang;
-                        COLORREF custom = 0;
-                        if (TriageRowKeyFor(card, kindKey) && GetListRowBgOverride(kindKey, custom)) {
-                            cd->clrTextBk = custom;
-                            cd->clrText = ListRowTextFor(custom);
-                        } else if (lifecycle == "pending" || lifecycle == "follow_up") {
-                            if (GetListRowBgOverride(ListRowKey::ProcFailed, custom)) cd->clrTextBk = custom;
-                            else cd->clrTextBk = MutedRowColor(g_theme.rowFailed);
-                            cd->clrText = ListRowTextFor(cd->clrTextBk);
-                        } else if (lifecycle == "handling" || lifecycle == "running" ||
-                                   lifecycle == "waiting_branch" || lifecycle == "waiting_next") {
-                            if (GetListRowBgOverride(ListRowKey::ProcRunning, custom)) cd->clrTextBk = custom;
-                            else cd->clrTextBk = MutedRowColor(g_theme.rowRunning);
-                            cd->clrText = ListRowTextFor(cd->clrTextBk);
-                        }
-                    }
-                }
-                return CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
+                if (i < ds->rows.size()) TriageRowColorsFor(ds->rows[i], cd->clrTextBk, cd->clrText);
+                return CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+            }
+            if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                // Set the colors again per cell so selected rows keep readable text.
+                const size_t i = static_cast<size_t>(cd->nmcd.dwItemSpec);
+                if (i < ds->rows.size()) TriageRowColorsFor(ds->rows[i], cd->clrTextBk, cd->clrText);
+                return CDRF_NEWFONT;
             }
             if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
                 DrawTriageGridLines(cd);
@@ -27384,12 +27509,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     // A column the user just resized must survive window/layout changes,
                     // restarts and any exit path (including tray "Exit", which does not
                     // pass through WM_CLOSE).
-                    for (int i = 0; i < kTaskListColumns; ++i) {
-                        st->taskListColumnWidths[i] = ListView_GetColumnWidth(st->hwndTaskList, i);
-                        st->lastTaskColumnWidths[i] = st->taskListColumnWidths[i];
-                    }
-                    st->taskListWidthsCustomized = true;
-                    SaveShellConfig(st);
+                    CaptureListColumnWidths(st, st->hwndTaskList);
                     return 0;
                 }
                 if (nmhdr->code == LVN_GETDISPINFOW) {
@@ -27577,44 +27697,33 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         return CDRF_DODEFAULT;
                     }
                     if (lvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                        int idx = static_cast<int>(lvcd->nmcd.dwItemSpec);
-                        std::string kind;
-                        if (idx >= 0 && idx < static_cast<int>(st->taskJobStates.size())) {
-                            kind = st->taskJobStates[idx];
-                        }
-                        lvcd->clrText = g_theme.listText;
-                        bool isCustom = false;
-                        lvcd->clrTextBk = JobKindBaseColor(kind, isCustom);
-                        if (isCustom) lvcd->clrText = ListRowTextFor(lvcd->clrTextBk);
-                        // Task headings, direction headings and jobs are told apart by saturation.
-                        if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size())) {
-                            const auto& dr = st->taskDisplayRows[idx];
-                            int satKind = -1;
-                            if (dr.kind == pc::TaskDisplayRowKind::TaskHeading) satKind = static_cast<int>(RowSatKind::Task);
-                            else if (dr.kind == pc::TaskDisplayRowKind::DirectionHeading) satKind = static_cast<int>(RowSatKind::Direction);
-                            else if (dr.kind == pc::TaskDisplayRowKind::Job) satKind = static_cast<int>(RowSatKind::Job);
-                            if (satKind >= 0 && g_rowSatPercent[satKind] != 100) {
-                                lvcd->clrTextBk = ApplyRowSaturation(lvcd->clrTextBk, g_rowSatPercent[satKind]);
-                                lvcd->clrText = ListRowTextFor(lvcd->clrTextBk);
-                            }
-                        }
-                        if (idx >= 0 && idx < static_cast<int>(st->taskDisplayRows.size()) &&
-                            (st->taskDisplayRows[idx].isSuperseded ||
-                             (st->taskDisplayRows[idx].kind == pc::TaskDisplayRowKind::DirectionHeading &&
-                              st->taskDisplayRows[idx].isCard &&
-                              st->taskDisplayRows[idx].directionState == "planned"))) {
-                            lvcd->clrText = g_theme.muted;
-                        }
-                        if (idx >= 0 && idx < static_cast<int>(st->taskJobIds.size()) &&
-                            IsEndBlinkOn(st, st->taskEndBlinkUntil, st->taskJobIds[idx])) {
-                            const COLORREF blink = BlendColor(lvcd->clrTextBk, g_theme.accent, 0.6f);
-                            lvcd->clrTextBk = blink;
-                            lvcd->clrText = ListRowTextFor(blink);
-                        }
-                        return CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
+                        const int idx = static_cast<int>(lvcd->nmcd.dwItemSpec);
+                        const bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
+                        const TaskRowPaint p = TaskRowPaintFor(st, idx, selected);
+                        lvcd->clrTextBk = p.bg;
+                        lvcd->clrText = TaskRowTextFor(p);
+                        return CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+                    }
+                    if (lvcd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                        // Repeat the colors for every cell. Without this the control draws a
+                        // selected row's text in its own selection color, which can be black on
+                        // a dark custom row color (the reported black-on-black row).
+                        const int idx = static_cast<int>(lvcd->nmcd.dwItemSpec);
+                        const bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
+                        const TaskRowPaint p = TaskRowPaintFor(st, idx, selected);
+                        lvcd->clrTextBk = p.bg;
+                        lvcd->clrText = TaskRowTextFor(p);
+                        return CDRF_NEWFONT;
                     }
                 }
             } else if (nmhdr->idFrom == IDC_LIST_PROCS) {
+                if (nmhdr->code == HDN_ENDTRACKW) {
+                    // The process list has no automatic layout, but a width the user
+                    // dragged must still be persisted right away so a restart (or any
+                    // later layout) cannot bring the old widths back.
+                    CaptureListColumnWidths(st, st->hwndList);
+                    return 0;
+                }
                 if (nmhdr->code == LVN_GETINFOTIPW) {
                     // The preview cell shortens the agent activity; rebuild it in full for the tip.
                     auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(lParam);
@@ -27913,7 +28022,7 @@ int RunGuiDashboard(ProcessManager* pm, IpcServer* ipc, TaskQueueManager* tqm) {
     wc.hIconSm = LoadAppSmallIcon();
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
-    wc.lpszClassName = L"HanchoDashboardWnd";
+    wc.lpszClassName = kDashboardWindowClass;
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(
