@@ -14739,6 +14739,13 @@ struct MonitorDetailDlgState {
     HWND btnClose = nullptr;
 };
 
+// Control ids. Close uses IDCANCEL, so Copy must have a different id: giving it 2 as well
+// made WM_COMMAND treat a Close click as Copy and the window never closed.
+enum : int {
+    kMonitorDetailEditId = 1,
+    kMonitorDetailCopyId = 100,
+};
+
 static LRESULT CALLBACK MonitorDetailWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* ds = reinterpret_cast<MonitorDetailDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
@@ -14750,9 +14757,9 @@ static LRESULT CALLBACK MonitorDetailWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             ds->edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", ds->text.c_str(),
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY |
                 ES_AUTOVSCROLL | ES_AUTOHSCROLL,
-                0, 0, 100, 100, hwnd, (HMENU)1, hInst, nullptr);
+                0, 0, 100, 100, hwnd, (HMENU)kMonitorDetailEditId, hInst, nullptr);
             ds->btnCopy = CreateWindowExW(0, L"BUTTON", Tr(L"コピー", L"Copy", L"Copiar"),
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 100, 28, hwnd, (HMENU)2, hInst, nullptr);
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 100, 28, hwnd, (HMENU)kMonitorDetailCopyId, hInst, nullptr);
             ds->btnClose = CreateWindowExW(0, L"BUTTON", Tr(L"閉じる", L"Close", L"Cerrar"),
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 100, 28, hwnd, (HMENU)IDCANCEL, hInst, nullptr);
             AddControlHelp(hwnd, ds->btnCopy,
@@ -14785,7 +14792,7 @@ static LRESULT CALLBACK MonitorDetailWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         }
         case WM_COMMAND: {
             int id = LOWORD(wParam);
-            if (id == 2) {
+            if (id == kMonitorDetailCopyId) {
                 if (ds) CopyTextToClipboard(hwnd, ds->text);
             } else if (id == IDCANCEL) {
                 DestroyWindow(hwnd);
