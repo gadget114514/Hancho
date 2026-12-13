@@ -3276,6 +3276,25 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 resp = tqm_.DirectionClose(id, JsonGetString(reqJson, "result", ""),
                                            JsonGetString(reqJson, "reason", ""), err, nullptr,
                                            closeTaskId);
+                // A card taken over and completed by hand has no BT success event; keep the
+                // task-level flow moving from this point.
+                if (btm_ && !id.empty()) {
+                    const nlohmann::json closed = nlohmann::json::parse(resp, nullptr, false);
+                    if (closed.is_object() && closed.value("ok", false) &&
+                        closed.value("result", std::string()) == "succeeded") {
+                        std::string flowTaskId = closeTaskId;
+                        if (flowTaskId.empty()) {
+                            std::string showErr;
+                            const nlohmann::json shown =
+                                nlohmann::json::parse(tqm_.DirectionShow(id, showErr), nullptr, false);
+                            if (shown.is_object() && shown.value("ok", false) &&
+                                shown.contains("direction") && shown["direction"].is_object()) {
+                                flowTaskId = shown["direction"].value("taskId", std::string());
+                            }
+                        }
+                        btm_->WakeTaskFlow(flowTaskId);
+                    }
+                }
             }
         } else if (dirAction == "direction_takeover") {
             std::string takeTaskId = JsonGetString(reqJson, "taskId", "");
@@ -3476,9 +3495,25 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 if (req.contains("origin") && req["origin"].is_object()) {
                     originJson = req["origin"].dump();
                 }
+                // Task-level "Run" (`flow`) keeps starting the next ready card after each
+                // success, so a task with dependency-free cards does not stop after one.
+                const bool flow = JsonGetBool(reqJson, "flow", false);
+                if (flow) btm_->SetTaskFlow(getTaskId(), true);
                 resp = btm_->CardRun(getTaskId(),
                                      JsonGetString(reqJson, "number", ""),
                                      ready, maxConcurrent, force, originJson);
+                if (flow) {
+                    const nlohmann::json runDoc = nlohmann::json::parse(resp, nullptr, false);
+                    bool keep = false;
+                    if (runDoc.is_object() && runDoc.value("ok", false)) {
+                        if (runDoc.contains("started") && runDoc["started"].is_array()) {
+                            keep = !runDoc["started"].empty() || runDoc.value("activeCount", 0) > 0;
+                        } else {
+                            keep = runDoc.contains("number");
+                        }
+                    }
+                    if (!keep) btm_->SetTaskFlow(getTaskId(), false);
+                }
             } else if (dirAction == "direction_redo") {
                 const bool run = JsonGetBool(reqJson, "run", false);
                 if (run && !btm_) {

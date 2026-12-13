@@ -8063,7 +8063,8 @@ static void ShowTaskHeadingContextMenu(DashboardState* st, const pc::TaskDisplay
         st->taskExpandedOverrides[row.taskId] = !row.expanded;
         RefreshTaskQueueDataWithWaitCursor(st);
     } else if (cmd == 3303) {
-        nlohmann::json req = {{"action", "direction_run"}, {"taskId", row.taskId}, {"ready", true}};
+        nlohmann::json req = {{"action", "direction_run"}, {"taskId", row.taskId}, {"ready", true},
+                              {"flow", true}};
         nlohmann::json rdoc;
         std::string ipcErr;
         if (!GuiIpcCall(st, req, rdoc, &ipcErr) && st->ipc) {

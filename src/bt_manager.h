@@ -147,6 +147,12 @@ public:
                         const std::string& originJson = "",
                         bool autoRun = false);
     void TriggerAutoRun(const std::string& taskId);
+    // Task-level "Run" keeps a task flowing: after each card succeeds, the next ready planned
+    // card is started one at a time, including cards that have no `after` dependency.
+    bool SetTaskFlow(const std::string& taskId, bool on);
+    // Re-runs the flow step after something other than a BT success finished a card (a taken
+    // over card closed as succeeded, for example).
+    void WakeTaskFlow(const std::string& taskId);
 
     static int64_t NowEpochMs();
     static std::wstring GetBtDirectoryWide();
@@ -178,6 +184,7 @@ private:
                                  int64_t nowMs,
                                  const AgentExtractedResult* preExtracted);
     void PersistEntryLocked(TreeEntry& entry);
+    void ContinueFlow(const std::string& taskId);
     void SaveStateFileLocked(const TreeEntry& entry);
     std::string StartLocked(const std::string& jsonTextIn, bool paused, bool triage, bool replace);
     std::string LookupQueueNameForBtLocked(const std::string& btId) const;
@@ -196,6 +203,7 @@ private:
     std::condition_variable timerCv_;
     std::map<std::string, std::unique_ptr<TreeEntry>> trees_;
     std::set<std::string> pendingAutoRunTasks_;
+    std::set<std::string> flowTasks_;
     std::string activeLaunchingQueueName_;
 
     std::atomic<bool> stopped_{false};

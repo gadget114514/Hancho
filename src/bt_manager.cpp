@@ -609,6 +609,11 @@ void BtManager::PersistEntryLocked(TreeEntry& entry) {
                 pendingAutoRunTasks_.insert(entry.tree->TaskId());
                 timerCv_.notify_all();
             }
+            // A failed or cancelled card ends a task-level flow; the rest stays planned for the
+            // supervisor (or the person) to inspect.
+            if ((ev.type == "btFailed" || ev.type == "btCancelled") && !entry.tree->TaskId().empty()) {
+                flowTasks_.erase(entry.tree->TaskId());
+            }
             if (!entry.tree->TaskId().empty() && ev.type == "engineSwitched") {
                 tqm_.TaskLog(entry.tree->TaskId(), "engine_switched", "", entry.tree->Id(),
                              ev.detail, "");
@@ -902,6 +907,49 @@ void BtManager::TriggerAutoRun(const std::string& taskId) {
     }
 }
 
+bool BtManager::SetTaskFlow(const std::string& taskId, bool on) {
+    if (taskId.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (on) flowTasks_.insert(taskId);
+    else flowTasks_.erase(taskId);
+    return true;
+}
+
+void BtManager::WakeTaskFlow(const std::string& taskId) {
+    if (taskId.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (flowTasks_.find(taskId) == flowTasks_.end()) return;
+    pendingAutoRunTasks_.insert(taskId);
+    timerCv_.notify_all();
+}
+
+// One step of a task-level flow. CardRun(ready=true, max=1) picks the first planned card whose
+// dependencies are satisfied, so cards without an `after` entry also continue the flow. It is
+// kept to one card at a time so cards that touch the same worktree do not run together.
+void BtManager::ContinueFlow(const std::string& taskId) {
+    if (taskId.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (flowTasks_.find(taskId) == flowTasks_.end()) return;
+    }
+    const std::string resp = CardRun(taskId, "", true, 1, false, "", false);
+    const nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
+    bool keep = false;
+    if (doc.is_object() && doc.value("ok", false)) {
+        // The ready path answers with `started`; a single card started by number answers with
+        // the card itself. Either way, anything started keeps the flow alive.
+        if (doc.contains("started") && doc["started"].is_array()) {
+            keep = !doc["started"].empty() || doc.value("activeCount", 0) > 0;
+        } else {
+            keep = doc.contains("number");
+        }
+    }
+    if (!keep) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        flowTasks_.erase(taskId);
+    }
+}
+
 void BtManager::TimerLoop() {
     while (!stopped_.load()) {
         bool hasTrees = false;
@@ -913,7 +961,15 @@ void BtManager::TimerLoop() {
         }
         for (const std::string& taskId : autoRunTasks) {
             if (stopped_.load()) break;
-            TriggerAutoRun(taskId);
+            bool flow = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                flow = flowTasks_.find(taskId) != flowTasks_.end();
+            }
+            // A flow runs the next ready card (with or without `after`); the normal auto-run
+            // only starts cards that declared `after` dependencies.
+            if (flow) ContinueFlow(taskId);
+            else TriggerAutoRun(taskId);
         }
         if (hasTrees) {
             // Probe any due down engines OUTSIDE mutex_ so BT IPC and dashboard
