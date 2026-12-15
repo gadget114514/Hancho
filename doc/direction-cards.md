@@ -17,7 +17,7 @@
 | 項目 | 仮の答え |
 |---|---|
 | direction の id | 種類によらず `dir_` + 連番（`dir_1`、`dir_2`、…）で採番する。BT の id とは別。BT の direction は `btId` を持ち、BT の状態にも `directionId` を書く |
-| 保存場所 | `<data-dir>/directions/<id>.json`。タスクのレコードと同じく、job を purge しても残す。消えた job は `removedJobs` に写す（タスクと同じやり方） |
+| 保存場所 | `<data-dir>/directions/<id>.json`。タスクのレコードと同じく、job を purge しても残す。消えた job は `removedJobs` に写す（タスクと同じやり方）。外部（エディタや別ツール）が保存した変更・追加・削除は core が読み込み時に検知して反映する（restart 不要。壊れた JSON は無視して直前の有効なレコードを保つ。変更されたレコードには新しい `rev` を振る） |
 | 状態 | 保存せず中の job から計算する（タスクと同じ）。`planned`（104-x）/ `running` / `succeeded` / `failed` / `cancelled`、それと明示的に閉じた `closed`（結果と理由付き）。`supersededBy`（104-3 の救済）を持つ direction は引き継がれたものとして扱い、タスクの状態計算やトリアージ対象からは外す。BT の direction は BT の状態をそのまま使う |
 | ロックの順番 | `TaskQueueManager::mutex_` → direction の store → `TaskStore`。store は `TaskQueueManager` を呼び返さない |
 | 暗黙の direction | 0.10 より前の job（`directionId` がない）は、読み込み時に job 1 つにつき 1 本の暗黙の direction とみなす（id は `job:<jobId>`、レコードは作らない）。102-7 の「古い失敗の移行」はこれを使う |

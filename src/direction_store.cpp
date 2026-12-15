@@ -76,12 +76,62 @@ bool ParseAutoNumber(const std::string& id, long long& outN, const std::string& 
     return false;
 }
 
+// Compare records ignoring rev: rev is assigned by the core and can be ahead of what an
+// external editor has on disk. Only an actual content change counts as an external edit.
+bool SameRecordContent(const nlohmann::json& a, const nlohmann::json& b) {
+    if (!a.is_object() || !b.is_object()) return a == b;
+    nlohmann::json ca = a;
+    nlohmann::json cb = b;
+    ca.erase("rev");
+    cb.erase("rev");
+    return ca == cb;
+}
+
 } // namespace
+
+bool DirectionStore::ReadFileStamp(const std::wstring& path, FileStamp& outStamp) {
+    outStamp = FileStamp{};
+    uint64_t mtime = 0;
+    if (!GetFileMtimeWide(path, mtime)) return false;
+    std::error_code ec;
+    const std::uintmax_t size = std::filesystem::file_size(std::filesystem::path(path), ec);
+    if (ec) return false;
+    outStamp.mtime = mtime;
+    outStamp.size = static_cast<uint64_t>(size);
+    outStamp.valid = true;
+    return true;
+}
+
+void DirectionStore::RememberFileLocked(const std::string& id, const std::wstring& path) const {
+    auto old = idToFile_.find(id);
+    if (old != idToFile_.end() && old->second != path) {
+        fileToId_.erase(old->second);
+        fileStamps_.erase(old->second);
+    }
+    idToFile_[id] = path;
+    fileToId_[path] = id;
+    FileStamp stamp;
+    if (ReadFileStamp(path, stamp)) fileStamps_[path] = stamp;
+    else fileStamps_.erase(path);
+}
+
+void DirectionStore::ForgetFileLocked(const std::string& id) const {
+    auto it = idToFile_.find(id);
+    if (it == idToFile_.end()) return;
+    fileToId_.erase(it->second);
+    fileStamps_.erase(it->second);
+    idToFile_.erase(it);
+}
 
 void DirectionStore::Open(const std::wstring& dir) {
     std::lock_guard<std::mutex> lock(mutex_);
     dir_ = dir;
     records_.clear();
+    fileToId_.clear();
+    idToFile_.clear();
+    fileStamps_.clear();
+    pendingExternalChangedIds_.clear();
+    pendingExternalAnyChange_ = false;
     EnsureDirectoryWide(dir_);
     maxAutoNumber_ = ReadSeqFile(dir_);
     const std::string activePref = ActiveDirectionIdPrefix(dir_);
@@ -103,7 +153,146 @@ void DirectionStore::Open(const std::wstring& dir) {
         long long n = 0;
         if (ParseAutoNumber(key, n, activePref) && n > maxAutoNumber_) maxAutoNumber_ = n;
         records_[key] = std::move(record);
+        RememberFileLocked(key, p.wstring());
     }
+}
+
+bool DirectionStore::ReloadExternalLocked() const {
+    if (dir_.empty()) return false;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(std::filesystem::path(dir_), ec);
+    if (ec) return false;  // directory temporarily missing: keep the loaded records
+    std::string activePref;
+    bool activePrefLoaded = false;
+    bool anyChanged = false;
+    std::set<std::string> seenIds;
+    for (const auto& entry : it) {
+        std::error_code entryEc;
+        if (!entry.is_regular_file(entryEc)) continue;
+        const std::filesystem::path p = entry.path();
+        if (p.extension() != ".json") continue;
+        const std::wstring pathW = p.wstring();
+        FileStamp stamp;
+        auto fileIdIt = fileToId_.find(pathW);
+        if (!ReadFileStamp(pathW, stamp)) {
+            // Locked by an editor or vanished after enumeration: keep the last good record.
+            if (fileIdIt != fileToId_.end() && records_.count(fileIdIt->second) > 0) {
+                seenIds.insert(fileIdIt->second);
+            }
+            continue;
+        }
+
+        auto stampIt = fileStamps_.find(pathW);
+        if (fileIdIt != fileToId_.end() && stampIt != fileStamps_.end() &&
+            stampIt->second.valid && stampIt->second.mtime == stamp.mtime &&
+            stampIt->second.size == stamp.size && records_.count(fileIdIt->second) > 0) {
+            seenIds.insert(fileIdIt->second);
+            continue;
+        }
+
+        const std::string raw = ReadFileUtf8Wide(pathW);
+        nlohmann::json record = nlohmann::json::parse(raw, nullptr, false);
+        if (record.is_discarded() || !record.is_object() ||
+            !record.contains("id") || !record["id"].is_string()) {
+            // A partially written or invalid file must not drop the last good record.
+            // Leave the stamp alone so the next read tries again.
+            if (fileIdIt != fileToId_.end() && records_.count(fileIdIt->second) > 0) {
+                seenIds.insert(fileIdIt->second);
+            }
+            continue;
+        }
+        const std::string key = record["id"].get<std::string>();
+
+        // The file at this path may have been replaced with a different record id.
+        if (fileIdIt != fileToId_.end() && fileIdIt->second != key) {
+            const std::string previousId = fileIdIt->second;
+            auto prevLoc = idToFile_.find(previousId);
+            if (prevLoc != idToFile_.end() && prevLoc->second == pathW) {
+                idToFile_.erase(prevLoc);
+                if (records_.erase(previousId) > 0) {
+                    ++version_;
+                    pendingExternalAnyChange_ = true;
+                    anyChanged = true;
+                }
+            }
+        }
+        // The same id moved to another file: forget the stale location.
+        auto oldLoc = idToFile_.find(key);
+        if (oldLoc != idToFile_.end() && oldLoc->second != pathW) {
+            fileToId_.erase(oldLoc->second);
+            fileStamps_.erase(oldLoc->second);
+        }
+        fileToId_[pathW] = key;
+        idToFile_[key] = pathW;
+        fileStamps_[pathW] = stamp;
+        seenIds.insert(key);
+
+        if (!activePrefLoaded) {
+            activePref = ActiveDirectionIdPrefix(dir_);
+            activePrefLoaded = true;
+        }
+        long long n = 0;
+        if (ParseAutoNumber(key, n, activePref) && n > maxAutoNumber_) {
+            maxAutoNumber_ = n;
+            WriteSeqFile(dir_, maxAutoNumber_);
+        }
+        auto existing = records_.find(key);
+        if (existing == records_.end()) {
+            records_[key] = record;
+            ++version_;
+            pendingExternalChangedIds_.insert(key);
+            pendingExternalAnyChange_ = true;
+            anyChanged = true;
+        } else if (!SameRecordContent(existing->second, record)) {
+            existing->second = record;
+            ++version_;
+            pendingExternalChangedIds_.insert(key);
+            pendingExternalAnyChange_ = true;
+            anyChanged = true;
+        }
+    }
+
+    std::vector<std::string> missingIds;
+    for (const auto& [id, path] : idToFile_) {
+        (void)path;
+        if (seenIds.count(id) == 0) missingIds.push_back(id);
+    }
+    for (const std::string& id : missingIds) {
+        ForgetFileLocked(id);
+        if (records_.erase(id) > 0) {
+            pendingExternalChangedIds_.erase(id);
+            ++version_;
+            pendingExternalAnyChange_ = true;
+            anyChanged = true;
+        }
+    }
+    return anyChanged;
+}
+
+bool DirectionStore::ReloadExternal() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ReloadExternalLocked();
+}
+
+std::vector<std::string> DirectionStore::TakeExternalChangedIds() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> ids(pendingExternalChangedIds_.begin(), pendingExternalChangedIds_.end());
+    pendingExternalChangedIds_.clear();
+    return ids;
+}
+
+bool DirectionStore::TakeExternalAnyChange() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool any = pendingExternalAnyChange_;
+    pendingExternalAnyChange_ = false;
+    return any;
+}
+
+void DirectionStore::SetInMemoryRev(const std::string& id, uint64_t rev) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = records_.find(id);
+    if (it == records_.end() || !it->second.is_object()) return;
+    it->second["rev"] = rev;
 }
 
 bool DirectionStore::ValidateId(const std::string& id, std::string& outError) {
@@ -189,6 +378,7 @@ bool DirectionStore::ValidateSize(const char* field, const std::string& value, s
 
 std::string DirectionStore::NextId() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     const std::string prefix = ActiveDirectionIdPrefix(dir_);
     long long maxN = maxAutoNumber_;
     for (const auto& [id, record] : records_) {
@@ -202,12 +392,14 @@ std::string DirectionStore::NextId() const {
 bool DirectionStore::WriteRecordLocked(const nlohmann::json& record, std::string& outError) {
     outError.clear();
     const std::string id = record.value("id", std::string());
+    const std::wstring path = RecordPathWide(dir_, id);
     try {
-        WriteFileAtomicWide(RecordPathWide(dir_, id), record.dump(2) + "\n");
+        WriteFileAtomicWide(path, record.dump(2) + "\n");
     } catch (const std::exception& e) {
         outError = std::string("failed to write direction record: ") + e.what();
         return false;
     }
+    RememberFileLocked(id, path);
     return true;
 }
 
@@ -219,6 +411,7 @@ bool DirectionStore::Create(const nlohmann::json& record, std::string& outError)
     }
     const std::string id = record["id"].get<std::string>();
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     if (records_.count(id) > 0) {
         outError = "direction '" + id + "' already exists";
         return false;
@@ -231,6 +424,7 @@ bool DirectionStore::Create(const nlohmann::json& record, std::string& outError)
         WriteSeqFile(dir_, maxAutoNumber_);
     }
     records_[id] = record;
+    pendingExternalChangedIds_.erase(id);
     ++version_;
     return true;
 }
@@ -243,6 +437,7 @@ bool DirectionStore::Save(const nlohmann::json& record, std::string& outError) {
     }
     const std::string id = record["id"].get<std::string>();
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     if (records_.count(id) == 0) {
         outError = "direction '" + id + "' not found";
         return false;
@@ -255,6 +450,7 @@ bool DirectionStore::Save(const nlohmann::json& record, std::string& outError) {
         WriteSeqFile(dir_, maxAutoNumber_);
     }
     records_[id] = record;
+    pendingExternalChangedIds_.erase(id);
     ++version_;
     return true;
 }
@@ -262,19 +458,23 @@ bool DirectionStore::Save(const nlohmann::json& record, std::string& outError) {
 bool DirectionStore::Remove(const std::string& id, std::string& outError) {
     outError.clear();
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     if (records_.count(id) == 0) {
         outError = "direction '" + id + "' not found";
         return false;
     }
     std::error_code ec;
     std::filesystem::remove(std::filesystem::path(RecordPathWide(dir_, id)), ec);
+    ForgetFileLocked(id);
     records_.erase(id);
+    pendingExternalChangedIds_.erase(id);
     ++version_;
     return true;
 }
 
 bool DirectionStore::Get(const std::string& id, nlohmann::json& outRecord) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     auto it = records_.find(id);
     if (it == records_.end()) return false;
     outRecord = it->second;
@@ -283,11 +483,13 @@ bool DirectionStore::Get(const std::string& id, nlohmann::json& outRecord) const
 
 bool DirectionStore::Exists(const std::string& id) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     return records_.count(id) > 0;
 }
 
 std::vector<nlohmann::json> DirectionStore::All() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     std::vector<nlohmann::json> out;
     out.reserve(records_.size());
     for (const auto& [id, record] : records_) {
@@ -299,11 +501,13 @@ std::vector<nlohmann::json> DirectionStore::All() const {
 
 int64_t DirectionStore::Version() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     return version_;
 }
 
 uint64_t DirectionStore::MaxRev() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     uint64_t maxRev = 0;
     for (const auto& [id, record] : records_) {
         (void)id;
@@ -317,6 +521,7 @@ uint64_t DirectionStore::MaxRev() const {
 
 std::vector<nlohmann::json> DirectionStore::SinceRev(uint64_t sinceRev, bool includeZero) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    ReloadExternalLocked();
     std::vector<nlohmann::json> out;
     for (const auto& [id, record] : records_) {
         (void)id;

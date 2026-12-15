@@ -3613,6 +3613,26 @@ uint64_t TaskQueueManager::BumpRevLocked() {
     return currentRev_;
 }
 
+bool TaskQueueManager::SyncExternalDirectionChangesLocked() {
+    bool changed = directionStore_.ReloadExternal();
+    if (directionStore_.TakeExternalAnyChange()) changed = true;
+    const std::vector<std::string> ids = directionStore_.TakeExternalChangedIds();
+    if (ids.empty()) return changed;
+    const uint64_t rev = BumpRevLocked();
+    for (const std::string& id : ids) directionStore_.SetInMemoryRev(id, rev);
+    return true;
+}
+
+bool TaskQueueManager::SyncExternalTaskChangesLocked() {
+    bool changed = taskStore_.ReloadExternal();
+    if (taskStore_.TakeExternalAnyChange()) changed = true;
+    const std::vector<std::string> ids = taskStore_.TakeExternalChangedIds();
+    if (ids.empty()) return changed;
+    const uint64_t rev = BumpRevLocked();
+    for (const std::string& id : ids) taskStore_.SetInMemoryRev(id, rev);
+    return true;
+}
+
 void TaskQueueManager::MarkJobChangedLocked(TaskQueueJob& job) {
     job.rev = BumpRevLocked();
     job.cachedJsonFull_.clear();
@@ -5873,6 +5893,8 @@ std::string TaskQueueManager::TaskQueueList(const std::string& taskqueue, const 
 std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidden, std::string& outError) {
     outError.clear();
     std::lock_guard<std::mutex> lock(mutex_);
+    SyncExternalDirectionChangesLocked();
+    SyncExternalTaskChangesLocked();
     const bool isReset = (evictedBeforeRev_ > 0 && since < evictedBeforeRev_);
     const bool includeAll = isReset || (since == 0);
 
@@ -10825,13 +10847,14 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
         outError = "unknown direction state: " + stateFilter;
         return BuildError(outError);
     }
+    std::lock_guard<std::mutex> lock(mutex_);
+    SyncExternalDirectionChangesLocked();
     const int64_t version = directionStore_.Version();
     if (sinceVersion >= 0 && sinceVersion == version && taskIdFilter.empty() &&
         stateFilter.empty() && limit <= 0) {
         return nlohmann::json{{"ok", true}, {"version", version}, {"unchanged", true},
                               {"boot", bootId_}}.dump();
     }
-    std::lock_guard<std::mutex> lock(mutex_);
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> numberToDirIdByTask;
     for (const auto& rec : directionStore_.All()) {
         if (!rec.contains("card") || !rec["card"].is_object()) continue;
@@ -12389,14 +12412,16 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
         outError = "unknown task state: " + stateFilter;
         return BuildError(outError);
     }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool dirsChanged = SyncExternalDirectionChangesLocked();
+    const bool tasksChanged = SyncExternalTaskChangesLocked();
     const int64_t version = taskStore_.Version();
-    if (sinceVersion >= 0 && sinceVersion == version && stateFilter.empty() && limit <= 0 &&
-        finishedLimit == 0 && before.empty() && query.empty()) {
+    if (!dirsChanged && !tasksChanged && sinceVersion >= 0 && sinceVersion == version &&
+        stateFilter.empty() && limit <= 0 && finishedLimit == 0 && before.empty() && query.empty()) {
         return nlohmann::json{{"ok", true}, {"version", version}, {"unchanged", true},
                               {"boot", bootId_}}.dump();
     }
     const int64_t effectiveLimit = (finishedLimit < 0) ? GetTaskListRecentCount() : finishedLimit;
-    std::lock_guard<std::mutex> lock(mutex_);
 
     std::unordered_map<std::string, std::vector<std::string>> taskDirTitles;
     std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> taskJobs;

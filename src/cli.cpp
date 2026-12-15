@@ -2939,6 +2939,10 @@ DIRECTIONS (指示; a task card is a planned direction inside a task):
    direction close <id> --result succeeded|failed|ignored --reason "..."
    direction close --state failed --before <timestamp> --reason "..."   (bulk-close legacy failures)
    direction reopen <id> --reason "..." | direction purge --older-than <sec>
+   NOTE: external edits to <data-dir>/directions/*.json and <data-dir>/tasks/*.json are
+         reloaded automatically by the running core on the next read/list.
+         Do NOT run `core restart` to reload cards or tasks; use `direction list/show`
+         (or `direction import`) and `task show/list`.
 
 UI TECHNICAL TERMS (UI-only display labels; APIs always stay canonical task/direction/card/job):
    term [show|get]
@@ -3170,6 +3174,7 @@ void PrintCliUsageJson() {
     "wait_changes": "taskqueue wait also returns timedOut, rev and changes (jobs that changed or were removed since the wait started). bt wait also returns eventSeq and changes (recent tree events); pass eventSeq back as --since-event-seq / sinceEventSeq to continue from a previous reply.",
     "process_ids": "Numeric IDs assigned by the dashboard (#1, #2, ...); use them with list/logs/send/wait/kill.",
     "data_dir": "Logs, state, task queues and config live in one data directory. Pass --data-dir <path> on every hancho-cli invocation (or embed it with hancho-cli mcp install --data-dir) to keep that data inside the current project for git. Each data directory has its own dashboard instance and Named Pipe.",
+    "reload_without_restart": "The running core reloads direction/card records (<data-dir>/directions/*.json) and task records (<data-dir>/tasks/*.json) that were edited, added or deleted by another process on the next read or list. Do NOT run 'core restart' to reload cards or tasks; call direction list/show (or direction import for Markdown) and task show/list. Broken or partially written JSON is ignored and the last good record is kept.",
     "modes": {
       "pipe": "Default. Anonymous pipes for stdout/stdin; best for non-interactive programs and LLM CLIs. Use --close-stdin for programs that wait for EOF.",
       "console": "Separate visible console window."
@@ -3433,13 +3438,13 @@ void PrintCliUsageJson() {
     },
     {
       "name": "task",
-      "description": "Manage task records: group jobs and behavior trees with a shared title, intent, computed state and progress log.",
+      "description": "Manage task records: group jobs and behavior trees with a shared title, intent, computed state and progress log. External edits/adds/deletes in <data-dir>/tasks/*.json are reloaded by the running core on the next read/list; do not restart the core to reload tasks.",
       "usage": "hancho-cli task <create|update|show|list|note|close|reopen|purge|wait> ...",
       "subcommands": [
         {"name": "create", "usage": "hancho-cli task create --title \"...\" [--intent \"...\" | --intent-file <path>] [--id <id>] [--card-defaults <json>] [--json]", "description": "Create a task record and return its id."},
         {"name": "update", "usage": "hancho-cli task update <id> [--title \"...\"] [--intent \"...\" | --intent-file <path>] [--card-defaults <json>]", "description": "Update a task's title, intent, or cardDefaults."},
-        {"name": "show", "usage": "hancho-cli task show <id> [--log-limit N] [--why] [--json]", "description": "Show task record, computed state, jobs and progress log. --why prints the deterministic open reasons (kind/id/detail; taskId for task ids, otherwise jobId). The same list is in the 'why' array of --json, MCP task_show and task_wait; no LLM call is made."},
-        {"name": "list", "usage": "hancho-cli task list [--state open|running|failed|cancelled|succeeded|closed] [--limit N] [--all] [--before <cursor>] [--query <text>] [--json]", "description": "List tasks, optionally filtered by state or query. --limit N caps finished tasks (default from config.json task_list_recent_count, 30); --all shows all."},
+        {"name": "show", "usage": "hancho-cli task show <id> [--log-limit N] [--why] [--json]", "description": "Show task record, computed state, jobs and progress log (picks up external edits from <data-dir>/tasks/*.json without a core restart). --why prints the deterministic open reasons (kind/id/detail; taskId for task ids, otherwise jobId). The same list is in the 'why' array of --json, MCP task_show and task_wait; no LLM call is made."},
+        {"name": "list", "usage": "hancho-cli task list [--state open|running|failed|cancelled|succeeded|closed] [--limit N] [--all] [--before <cursor>] [--query <text>] [--json]", "description": "List tasks, optionally filtered by state or query; reloads external edits from <data-dir>/tasks/*.json without a core restart. --limit N caps finished tasks (default from config.json task_list_recent_count, 30); --all shows all."},
         {"name": "note", "usage": "hancho-cli task note <id> --text \"...\"", "description": "Append a note to the task's progress log."},
         {"name": "close", "usage": "hancho-cli task close <id> --result succeeded|failed --reason \"...\"", "description": "Close a task with result and reason."},
         {"name": "reopen", "usage": "hancho-cli task reopen <id> --reason \"...\"", "description": "Reopen a closed task with a reason."},
@@ -3451,13 +3456,13 @@ void PrintCliUsageJson() {
     },
     {
       "name": "direction",
-      "description": "Manage directions (指示): full CRUD for BTs, job groups and planned task cards; run, move and rescue cards through the card BT template. All CRUD mutations are recorded in both the task log and audit log.",
+      "description": "Manage directions (指示): full CRUD for BTs, job groups and planned task cards; run, move and rescue cards through the card BT template. All CRUD mutations are recorded in both the task log and audit log. External edits/adds/deletes in <data-dir>/directions/*.json are reloaded by the running core on the next read/list; do not restart the core to reload cards (use direction list/show or direction import).",
       "usage": "hancho-cli direction <create|add|list|show|update|edit|delete|remove|move|run|redo|import|export|translate|close|reopen|purge> ...",
       "subcommands": [
         {"name": "create", "usage": "hancho-cli direction create --title \"...\" [--task <id>] [--kind jobs|card] [--number <num>] [--body \"...\" | --body-file <md>] [--triage true|false]", "description": "Create a direction record (kind 'jobs' or 'card'). Kind 'bt' must be created via bt start or bt register."},
         {"name": "add", "usage": "hancho-cli direction add --task <id> --number <num> --title \"...\" [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]", "description": "Add a planned task card to an open task. --after auto-runs independent cards when dependencies succeed; --after-planned keeps them planned until direction run."},
-        {"name": "list", "usage": "hancho-cli direction list [--task <id>] [--state <state>] [--limit N]", "description": "List directions, optionally filtered by task or state."},
-        {"name": "show", "usage": "hancho-cli direction show <number|dir_<id>> [--task <id>] [--json]", "description": "Show a direction or task card by direction id or card number, including its body, dependencies and jobs."},
+        {"name": "list", "usage": "hancho-cli direction list [--task <id>] [--state <state>] [--limit N]", "description": "List directions, optionally filtered by task or state; reloads external edits from <data-dir>/directions/*.json without a core restart."},
+        {"name": "show", "usage": "hancho-cli direction show <number|dir_<id>> [--task <id>] [--json]", "description": "Show a direction or task card by direction id or card number, including its body, dependencies and jobs. External edits from <data-dir>/directions/*.json are read without a core restart."},
         {"name": "update", "usage": "hancho-cli direction update <id|number> [--task <id>] [--title \"...\"] [--triage true|false] [--body \"...\" | --body-file <md>]", "description": "Update any direction's title or triage flag (and body while it is a planned card)."},
         {"name": "edit", "usage": "hancho-cli direction edit <number> --task <id> [--title \"...\"] [--body \"...\" | --body-file <md>] [--after <n1,n2> | --after-planned <n1,n2>] [--template <name>] [--params <json>]", "description": "Edit a planned task card."},
         {"name": "delete", "usage": "hancho-cli direction delete <id|number> [--task <id>]", "description": "Delete a single non-active direction record (rejects if active jobs or an active BT remain; cleans up standby/finished BT files)."},
@@ -3465,7 +3470,7 @@ void PrintCliUsageJson() {
         {"name": "move", "usage": "hancho-cli direction move <id|number> --to <taskId>", "description": "Move a direction and its jobs to another open task."},
         {"name": "run", "usage": "hancho-cli direction run (<number> | --ready [--max <n>]) --task <id> [--force]", "description": "Run a planned card or all dependency-satisfied ready cards."},
         {"name": "redo", "usage": "hancho-cli direction redo <number> --task <id> [--body \"...\" | --body-file <md>] [--params <json>] [--reason \"...\"] [--run] [--force]", "description": "Create a rescue card (<number>-r<n>) superseding a failed, cancelled, or closed card."},
-        {"name": "import", "usage": "hancho-cli direction import --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]", "description": "Import task cards from Markdown."},
+        {"name": "import", "usage": "hancho-cli direction import --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]", "description": "Import task cards from Markdown into the running core; no core restart is needed to reload revised cards."},
         {"name": "export", "usage": "hancho-cli direction export --task <id> [--file <md>] [--lang <en|ja|es>]", "description": "Export the task's cards as Markdown."},
         {"name": "translate", "usage": "hancho-cli direction translate --task <id> [--translate-cards <all|title|off>]", "description": "Translate stored non-English card titles and bodies to English."},
         {"name": "takeover", "usage": "hancho-cli direction takeover <number|dir_<id>> [--task <id>] --reason \"...\"", "description": "Take a planned card over so the supervisor does the work itself; the card shows running until direction close finishes it."},
@@ -3733,7 +3738,7 @@ void PrintCliUsageJson() {
       "usage": "hancho-cli core <status|restart> [options]",
       "subcommands": [
         {"name": "status", "usage": "hancho-cli core status [--json]", "description": "Ping the Core and report status, PID, pipe, data directory, and failure marker state."},
-        {"name": "restart", "usage": "hancho-cli core restart [--cancel-jobs] [--timeout <sec>] [--json]", "description": "Stop the running Core (forcing termination if stuck), clear any auto-start failure marker, and launch a fresh headless Core."}
+        {"name": "restart", "usage": "hancho-cli core restart [--cancel-jobs] [--timeout <sec>] [--json]", "description": "Stop the running Core (forcing termination if stuck), clear any auto-start failure marker, and launch a fresh headless Core. Do not use this just to reload cards or tasks: direction and task records are reloaded automatically while the core runs."}
       ],
       "options": [
         {"name": "--cancel-jobs", "value": "", "description": "For restart: cancel active jobs while stopping the existing Core."},
@@ -10234,6 +10239,7 @@ if (subcmd == "start" || subcmd == "run") {
                 std::cout << nlohmann::json{
                     {"ok", true},
                     {"command", "direction"},
+                    {"reload", "External edits/adds/deletes in <data-dir>/directions/*.json and <data-dir>/tasks/*.json are reloaded by the running core on the next read/list. Do not restart the core to reload cards or tasks; use direction list/show or direction import."},
                     {"subcommands", nlohmann::json::array({
                         "add", "list", "show", "edit", "remove", "run", "redo", "move",
                         "import", "export", "translate", "takeover", "force-state", "close", "reopen", "purge"
@@ -10261,7 +10267,10 @@ if (subcmd == "start" || subcmd == "run") {
                     << "  force-state <number|dir_<id>> --state <state> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]   (override computed state)\n"
                     << "  close     <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"\n"
                     << "  reopen    <id> --reason \"...\"\n"
-                    << "  purge     --older-than <sec>\n";
+                    << "  purge     --older-than <sec>\n\n"
+                    << "External edits to <data-dir>/directions/*.json and <data-dir>/tasks/*.json are\n"
+                    << "reloaded automatically by the running core; do not run `core restart` to reload\n"
+                    << "cards or tasks. Use direction list/show or direction import and task show/list.\n";
             }
             return 0;
         }

@@ -15,6 +15,7 @@
 - BT を書くときにハング対策を入れ忘れる → `bt template resilient-agent` から始め、`bt validate --strict` で警告ゼロにしてから `bt start` する（agent / consult の候補は `llm list --list agent` で選び、未承認なら承認をもらう）。
 - ワーカーがハングしたら委任をやめて自分で書く → `taskqueue takeover --id <id> --reason "..."`（BT なら `bt resume --answer takeover --rationale "..."`）で記録してから実装する。
 - 流していないカードを自分でやる → `direction takeover <number|dir_id> --reason "..."` で引き取ってから始め、終わったら `direction close <number|dir_id> --result succeeded|failed --reason "..."` で結果を戻す。
+- 外部での編集・レビュー後にカード・タスクを読み直すために core を再起動する → 不要。`direction import` で Markdown を取り込み直すか `direction list/show` / `task show/list` で読み直す。`<data-dir>/directions/` と `<data-dir>/tasks/` のレコード変更は稼働中の core が自動で読み込む。
 - 実際は終わっているのに古いジョブや残骸の BT 行が勝って失敗表示になる → `direction force-state <number|dir_id> --state succeeded --reason "..."`（戻すときは `--clear`）。
 - 「supervisor 自身にコードを書かせない」ルールの例外は、この記録付きの引き取り（`takenOver` / `direction takeover`）だけ。黙って自分で書くのは禁止。
 

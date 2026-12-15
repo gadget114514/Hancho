@@ -1334,6 +1334,11 @@ private:
     void InitRevLocked();
     uint64_t BumpRevLocked();
     void PersistLastRevLocked();
+    // Picks up direction records edited/added/deleted outside the core and assigns a fresh rev
+    // to changed ones so incremental clients see them without a core restart.
+    bool SyncExternalDirectionChangesLocked();
+    // Same for task records under <data-dir>/tasks.
+    bool SyncExternalTaskChangesLocked();
     void MarkJobChangedLocked(TaskQueueJob& job);
     void RecordJobTombstoneLocked(const std::string& jobId, const std::string& taskqueue = "");
     // Requeues one job (caller holds mutex_, has validated the state, and saves the queue).

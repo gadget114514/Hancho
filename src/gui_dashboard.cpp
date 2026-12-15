@@ -1118,6 +1118,9 @@ struct DashboardState {
     int lastTotalListHeight = 0;
     std::vector<std::string> taskJobIds;
     std::vector<std::string> taskJobStates;
+    // Per-row color inputs from the row model (kind | faded | saturation group). A change here
+    // must repaint the list even when the visible cell text did not change.
+    std::vector<std::string> taskRowPaintKeys;
     std::vector<std::wstring> taskOriginTips;  // per task row: full origin details for the hover tip
     std::vector<int> taskJobProcIds;     // latest attempt's process per task row (0 = none)
     std::vector<std::wstring> taskUsageTips;  // per task row: full engine / token details for the hover tip
@@ -2520,7 +2523,11 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
         const int baseMs = (std::max)(100, st->refreshIntervalMs.load());
         const int configuredIdleMs = st->idleRefreshIntervalMs.load();
         const int idleMs = configuredIdleMs > 0 ? (std::max)(100, configuredIdleMs) : baseMs * kIdleRefreshMultiplier;
-        const int waitMs = lastWasLive ? baseMs : idleMs;
+        // The task queue list is visible while the window is open: keep its light incremental
+        // poll on the normal refresh interval so state and row colours change at a predictable
+        // time even when nothing is running yet (for example a queued or externally started card).
+        const bool windowVisible = hwnd && IsWindow(hwnd) && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+        const int waitMs = (windowVisible || lastWasLive) ? baseMs : idleMs;
 
         bool showHidden = false;
         {
@@ -10201,10 +10208,10 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     if (!st->taskViewMode) {
         SortTaskRows(rows, keptDisplayRows, st->taskSortColumn, st->taskSortDirection);
     }
-    st->taskDisplayRows = std::move(keptDisplayRows);
 
     std::vector<std::string> newJobIds;
     std::vector<std::string> newJobStates;
+    std::vector<std::string> newRowPaintKeys;
     std::vector<int> newJobProcIds;
     std::vector<std::wstring> newRows;  // kTaskListColumns cells per row, flattened
     std::vector<std::wstring> newOriginTips;  // full origin details per row, for the Origin hover tip
@@ -10212,13 +10219,28 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     std::vector<std::wstring> newTitleTips;   // per row: the translated title with its original
     newJobIds.reserve(rows.size());
     newJobStates.reserve(rows.size());
+    newRowPaintKeys.reserve(rows.size());
     newJobProcIds.reserve(rows.size());
     newRows.reserve(rows.size() * kTaskListColumns);
     newOriginTips.reserve(rows.size());
     newUsageTips.reserve(rows.size());
-    for (const auto& r : rows) {
+    newTitleTips.reserve(rows.size());
+    for (size_t rowIdx = 0; rowIdx < rows.size(); ++rowIdx) {
+        const auto& r = rows[rowIdx];
         newJobIds.push_back(r.id);
         newJobStates.push_back(r.kind);
+        bool faded = false;
+        int satKind = -1;
+        if (rowIdx < keptDisplayRows.size()) {
+            const auto& dr = keptDisplayRows[rowIdx];
+            faded = dr.isSuperseded ||
+                    (dr.kind == pc::TaskDisplayRowKind::DirectionHeading && dr.isCard &&
+                     dr.directionState == "planned");
+            if (dr.kind == pc::TaskDisplayRowKind::TaskHeading) satKind = 0;
+            else if (dr.kind == pc::TaskDisplayRowKind::DirectionHeading) satKind = 1;
+            else if (dr.kind == pc::TaskDisplayRowKind::Job) satKind = 2;
+        }
+        newRowPaintKeys.push_back(r.kind + "|" + (faded ? "1" : "0") + "|" + std::to_string(satKind));
         newJobProcIds.push_back(r.procId);
         newOriginTips.push_back(r.originTip);
         newUsageTips.push_back(r.usageTip);
@@ -10240,36 +10262,26 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     if (justEnded) st->taskUsagePollUntilMs = GetTickCount64() + 15000;
     st->runningTaskJobs = std::move(nowRunning);
     const bool jobStatesChanged = newJobStates != st->taskJobStates;
-    st->taskJobStates = std::move(newJobStates);
+    const bool rowPaintChanged = newRowPaintKeys != st->taskRowPaintKeys;
+    const bool sameCount = newRows.size() == st->lastTaskRows.size() &&
+        (!st->hwndTaskList ||
+         ListView_GetItemCount(st->hwndTaskList) == static_cast<int>(newJobIds.size()));
+    const bool sameOrder = newJobIds == st->taskJobIds;
     st->taskJobProcIds = std::move(newJobProcIds);
     st->taskOriginTips = std::move(newOriginTips);
     st->taskTitleTips = std::move(newTitleTips);
     st->taskUsageTips = std::move(newUsageTips);
-    const bool sameCount = newRows.size() == st->lastTaskRows.size() &&
-        (!st->hwndTaskList ||
-         ListView_GetItemCount(st->hwndTaskList) == static_cast<int>(newJobIds.size()));
-    if (newRows == st->lastTaskRows && newJobIds == st->taskJobIds && sameCount && !jobStatesChanged) {
+    if (newRows == st->lastTaskRows && sameOrder && sameCount && !jobStatesChanged && !rowPaintChanged) {
+        st->taskDisplayRows = std::move(keptDisplayRows);
+        st->taskJobStates = std::move(newJobStates);
+        st->taskRowPaintKeys = std::move(newRowPaintKeys);
         return;
     }
-    // Same row count (the usual case, including when duplicate ids reshuffle the order): rewrite
-    // the changed cells in place. A virtual list reads text from lastTaskRows through
-    // LVN_GETDISPINFO, so SetItemCountEx is only needed when the number of rows actually changes.
-    // Recreating the items on every 5 s tick made the whole task list blink.
-    if (sameCount) {
-        for (size_t i = 0; i < newRows.size(); ++i) {
-            if (newRows[i] == st->lastTaskRows[i]) continue;
-            st->lastTaskRows[i] = newRows[i];
-            const int row = static_cast<int>(i / kTaskListColumns);
-            // Owner-data rows are supplied by LVN_GETDISPINFO; invalidate the changed cell.
-            RECT cellRect = {};
-            if (ListView_GetItemRect(st->hwndTaskList, row, &cellRect, LVIR_BOUNDS)) {
-                InvalidateRect(st->hwndTaskList, &cellRect, FALSE);
-            }
-        }
-    }
-    // Rebuilding the list drops the highlight, so remember every selected job and select them again.
+    // Remember the selected rows by id before the row arrays move. If the order or count changes,
+    // clear the old index-based selection first, otherwise the highlight (and its row color) stays
+    // on whichever row happened to take the old index.
     std::vector<std::string> keepSelectedJobs;
-    {
+    if (!sameCount || !sameOrder) {
         int sel = -1;
         while ((sel = ListView_GetNextItem(st->hwndTaskList, sel, LVNI_SELECTED)) >= 0) {
             if (sel >= 0 && sel < static_cast<int>(st->taskJobIds.size())) {
@@ -10277,25 +10289,30 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             }
         }
     }
-    // It also resets the scroll position, so put that back afterwards too.
     int keepTopIndex = ListView_GetTopIndex(st->hwndTaskList);
     int keepScrollX = GetScrollPos(st->hwndTaskList, SB_HORZ);
 
+    // Update every row snapshot before the control can paint again, so a custom-draw pass never
+    // mixes new colors with old text (or old ids) for a row.
+    SendMessageW(st->hwndTaskList, WM_SETREDRAW, FALSE, 0);
+    st->taskDisplayRows = std::move(keptDisplayRows);
+    st->taskJobStates = std::move(newJobStates);
+    st->taskRowPaintKeys = std::move(newRowPaintKeys);
     st->taskJobIds = std::move(newJobIds);
     st->lastTaskRows = std::move(newRows);
     if (!sameCount) {
-        SendMessageW(st->hwndTaskList, WM_SETREDRAW, FALSE, 0);
         // 102-5: virtual list — the control only needs the row count; text comes from
         // LVN_GETDISPINFO. Selection is restored by row id, so it survives data swaps.
         ListView_SetItemCountEx(st->hwndTaskList, static_cast<int>(st->taskJobIds.size()),
                                 LVSICF_NOSCROLL);
     }
-    if (!keepSelectedJobs.empty()) {
+    if (!sameCount || !sameOrder) {
+        ListView_SetItemState(st->hwndTaskList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
         bool focused = false;
         for (int r = 0; r < static_cast<int>(st->taskJobIds.size()); ++r) {
             if (std::find(keepSelectedJobs.begin(), keepSelectedJobs.end(), st->taskJobIds[r]) ==
                 keepSelectedJobs.end()) continue;
-            UINT state = LVIS_SELECTED | (focused ? 0 : LVIS_FOCUSED);
+            const UINT state = LVIS_SELECTED | (focused ? 0 : LVIS_FOCUSED);
             ListView_SetItemState(st->hwndTaskList, r, state, LVIS_SELECTED | LVIS_FOCUSED);
             focused = true;
         }
@@ -10305,8 +10322,8 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         int rowHeight = ListView_GetItemRect(st->hwndTaskList, 0, &firstRow, LVIR_BOUNDS) ? firstRow.bottom - firstRow.top : 0;
         ListView_Scroll(st->hwndTaskList, keepScrollX - GetScrollPos(st->hwndTaskList, SB_HORZ),
                         (keepTopIndex - ListView_GetTopIndex(st->hwndTaskList)) * rowHeight);
-        SendMessageW(st->hwndTaskList, WM_SETREDRAW, TRUE, 0);
     }
+    SendMessageW(st->hwndTaskList, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(st->hwndTaskList, nullptr, FALSE);
 }
 
@@ -15820,7 +15837,9 @@ static void ApplyDashboardRefreshTimer(DashboardState* st) {
     if (!st || !st->hwndMain) return;
     // A waitingForLlm task group is interactive even with no running process: keep the full
     // refresh rate so its row (and the answer prompt) appears without a doubled delay.
-    const bool needFast = st->runningTotalCount > 0 || TaskListHasLiveState(st->lastTaskListJson);
+    const bool settling = GetTickCount64() < st->taskUsagePollUntilMs;
+    const bool needFast = st->runningTotalCount > 0 || settling ||
+                          TaskListHasLiveState(st->lastTaskListJson);
     const int ms = needFast ? st->refreshIntervalMs : st->idleRefreshIntervalMs;
     if (ms == st->appliedRefreshMs) return;
     st->appliedRefreshMs = ms;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -64,14 +65,41 @@ public:
     // Snapshot of every record with rev > sinceRev (or all records when includeZero is true).
     std::vector<nlohmann::json> SinceRev(uint64_t sinceRev, bool includeZero = false) const;
 
+    // Re-reads the directory and applies records edited, added or deleted by another process
+    // (for example when <data-dir>/directions/<id>.json is edited by hand). Files are never
+    // written back. Returns true when any record changed.
+    bool ReloadExternal() const;
+    // Ids replaced or added since the last call, then clears the list. The caller assigns a
+    // fresh rev so incremental clients (taskqueue_changes / direction_list) see the change.
+    std::vector<std::string> TakeExternalChangedIds() const;
+    // True when any external edit/add/delete has happened since the last call, then clears it.
+    bool TakeExternalAnyChange() const;
+    // Updates the in-memory rev of a record without writing its file.
+    void SetInMemoryRev(const std::string& id, uint64_t rev) const;
+
 private:
+    struct FileStamp {
+        uint64_t mtime = 0;
+        uint64_t size = 0;
+        bool valid = false;
+    };
+
+    bool ReloadExternalLocked() const;
     bool WriteRecordLocked(const nlohmann::json& record, std::string& outError);
+    static bool ReadFileStamp(const std::wstring& path, FileStamp& outStamp);
+    void RememberFileLocked(const std::string& id, const std::wstring& path) const;
+    void ForgetFileLocked(const std::string& id) const;
 
     std::wstring dir_;
     mutable std::mutex mutex_;
-    std::map<std::string, nlohmann::json> records_;
-    long long maxAutoNumber_ = 0;
-    int64_t version_ = 0;
+    mutable std::map<std::string, nlohmann::json> records_;
+    mutable long long maxAutoNumber_ = 0;
+    mutable int64_t version_ = 0;
+    mutable std::map<std::wstring, std::string> fileToId_;
+    mutable std::map<std::string, std::wstring> idToFile_;
+    mutable std::map<std::wstring, FileStamp> fileStamps_;
+    mutable std::set<std::string> pendingExternalChangedIds_;
+    mutable bool pendingExternalAnyChange_ = false;
 };
 
 } // namespace pc

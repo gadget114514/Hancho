@@ -5691,6 +5691,168 @@ int main() {
         SetDataDirectoryOverride(dir);
     }
 
+    // External edits to card/direction records are picked up while the core keeps running.
+    {
+        auto parse = [](const std::string& s) {
+            return nlohmann::json::parse(s, nullptr, false);
+        };
+        const std::wstring extDir = PathJoinWide(dir, L"dir_external_reload");
+        std::filesystem::remove_all(extDir);
+        std::filesystem::create_directories(extDir);
+        SetDataDirectoryOverride(extDir);
+        {
+            TaskQueueManager tm;
+            std::string err;
+            const nlohmann::json task = parse(tm.TaskCreate("External reload task", "external card edits", "", "{}", err, kFallbackParams));
+            const std::string taskId = task.value("id", std::string());
+            const nlohmann::json added = parse(tm.CardAdd(
+                taskId, "1-1", "Original card title", "original body", {}, "", kFallbackParams, "{}", err));
+            const std::string dirId = added.value("directionId", std::string());
+            Check(added.value("ok", false) && !dirId.empty(), "external reload: card added");
+
+            const nlohmann::json list0 = parse(tm.DirectionList("", "", 0, err));
+            const int64_t version0 = list0.value("version", int64_t(0));
+            const uint64_t rev0 = tm.GetCurrentRev();
+            const std::wstring dirPath = PathJoinWide(
+                PathJoinWide(GetEffectiveDataDirectoryWide(), L"directions"), Utf8ToWide(dirId + ".json"));
+            nlohmann::json rec = parse(ReadFileUtf8Wide(dirPath));
+            rec["title"] = "Externally reviewed title";
+            rec["card"]["title"] = "Externally reviewed card title";
+            rec["card"]["body"] = "rewritten by a reviewer outside the core";
+            WriteFileAtomicWide(dirPath, rec.dump(2) + "\n");
+
+            const nlohmann::json show = parse(tm.CardShow("1-1", taskId, err));
+            Check(show.value("ok", false) &&
+                      show["card"].value("title", std::string()) == "Externally reviewed card title" &&
+                      show["card"].value("body", std::string()) == "rewritten by a reviewer outside the core",
+                  "external reload: card show reads an edited file without a restart");
+            const nlohmann::json showDir = parse(tm.DirectionShow(dirId, err));
+            Check(showDir.value("ok", false) &&
+                      showDir["direction"].value("title", std::string()) == "Externally reviewed title",
+                  "external reload: direction show reads an edited file without a restart");
+
+            const nlohmann::json list1 = parse(tm.DirectionList("", "", 0, err, version0));
+            bool listHasNewTitle = false;
+            for (const auto& d : list1.value("directions", nlohmann::json::array())) {
+                if (d.value("id", std::string()) == dirId &&
+                    d.value("title", std::string()) == "Externally reviewed title") listHasNewTitle = true;
+            }
+            Check(!list1.value("unchanged", false) &&
+                      list1.value("version", int64_t(0)) > version0 && listHasNewTitle,
+                  "external reload: direction_list notices the external edit");
+
+            const nlohmann::json changes = parse(tm.TaskQueueChanges(rev0, false, err));
+            bool changesHasDir = false;
+            for (const auto& d : changes.value("directions", nlohmann::json::array())) {
+                if (d.value("id", std::string()) == dirId &&
+                    d.value("title", std::string()) == "Externally reviewed title" &&
+                    d.value("rev", uint64_t(0)) > rev0) {
+                    changesHasDir = true;
+                }
+            }
+            Check(changesHasDir, "external reload: taskqueue_changes includes the edited direction with a fresh rev");
+
+            // A broken write keeps the last good record and retries on the next read.
+            WriteFileAtomicWide(dirPath, "{ not valid json");
+            nlohmann::json kept;
+            Check(tm.DirectionGet(dirId, kept) &&
+                      kept["card"].value("body", std::string()) == "rewritten by a reviewer outside the core",
+                  "external reload: invalid JSON does not drop the last good record");
+            rec["card"]["body"] = "fixed after the broken write";
+            WriteFileAtomicWide(dirPath, rec.dump(2) + "\n");
+            const nlohmann::json showFixed = parse(tm.CardShow("1-1", taskId, err));
+            Check(showFixed.value("ok", false) &&
+                      showFixed["card"].value("body", std::string()) == "fixed after the broken write",
+                  "external reload: the next valid write is picked up");
+
+            // A direction file created or deleted outside the core is reflected too.
+            nlohmann::json extra = rec;
+            extra["id"] = "dir_900";
+            extra["title"] = "Added by another tool";
+            extra["card"]["number"] = "9-9";
+            extra["card"]["title"] = "Added by another tool";
+            extra["card"]["body"] = "body from an external file";
+            const std::wstring extraPath = PathJoinWide(
+                PathJoinWide(GetEffectiveDataDirectoryWide(), L"directions"), L"dir_900.json");
+            WriteFileAtomicWide(extraPath, extra.dump(2) + "\n");
+            const nlohmann::json showAdded = parse(tm.CardShow("9-9", taskId, err));
+            Check(showAdded.value("ok", false) &&
+                      showAdded["card"].value("body", std::string()) == "body from an external file",
+                  "external reload: a direction file added outside the core appears");
+            std::filesystem::remove(std::filesystem::path(extraPath));
+            const nlohmann::json showGone = parse(tm.CardShow("9-9", taskId, err));
+            Check(!showGone.value("ok", true),
+                  "external reload: a direction file deleted outside the core disappears");
+
+            // Task records edited/add/deleted outside the core are reloaded too.
+            const std::wstring tasksDir = PathJoinWide(GetEffectiveDataDirectoryWide(), L"tasks");
+            const std::wstring taskPath = PathJoinWide(tasksDir, Utf8ToWide(taskId + ".json"));
+            nlohmann::json taskRec = parse(ReadFileUtf8Wide(taskPath));
+            const int64_t taskVersion0 = parse(tm.TaskList("", 0, err)).value("version", int64_t(0));
+            const uint64_t taskRev0 = tm.GetCurrentRev();
+            taskRec["title"] = "Externally reviewed task title";
+            taskRec["intent"] = "edited by a reviewer outside the core";
+            WriteFileAtomicWide(taskPath, taskRec.dump(2) + "\n");
+
+            const nlohmann::json taskShow = parse(tm.TaskShow(taskId, 5, err));
+            Check(taskShow.value("ok", false) &&
+                      taskShow["task"].value("title", std::string()) == "Externally reviewed task title" &&
+                      taskShow["task"].value("intent", std::string()) == "edited by a reviewer outside the core",
+                  "external reload: task show reads an edited file without a restart");
+            const nlohmann::json taskList = parse(tm.TaskList("", 0, err, taskVersion0));
+            bool taskListHasNewTitle = false;
+            for (const auto& t : taskList.value("tasks", nlohmann::json::array())) {
+                if (t.value("id", std::string()) == taskId &&
+                    t.value("title", std::string()) == "Externally reviewed task title") {
+                    taskListHasNewTitle = true;
+                }
+            }
+            Check(!taskList.value("unchanged", false) &&
+                      taskList.value("version", int64_t(0)) > taskVersion0 && taskListHasNewTitle,
+                  "external reload: task_list notices the external edit");
+            const nlohmann::json taskChanges = parse(tm.TaskQueueChanges(taskRev0, false, err));
+            bool taskChangesHasTask = false;
+            for (const auto& t : taskChanges.value("tasks", nlohmann::json::array())) {
+                if (t.value("id", std::string()) == taskId &&
+                    t.value("title", std::string()) == "Externally reviewed task title" &&
+                    t.value("rev", uint64_t(0)) > taskRev0) {
+                    taskChangesHasTask = true;
+                }
+            }
+            Check(taskChangesHasTask,
+                  "external reload: taskqueue_changes includes the edited task with a fresh rev");
+
+            WriteFileAtomicWide(taskPath, "{ broken task json");
+            nlohmann::json keptTask;
+            Check(tm.TaskGet(taskId, keptTask) &&
+                      keptTask.value("title", std::string()) == "Externally reviewed task title",
+                  "external reload: invalid task JSON does not drop the last good record");
+            taskRec["title"] = "Task fixed after the broken write";
+            WriteFileAtomicWide(taskPath, taskRec.dump(2) + "\n");
+            const nlohmann::json taskFixed = parse(tm.TaskShow(taskId, 5, err));
+            Check(taskFixed.value("ok", false) &&
+                      taskFixed["task"].value("title", std::string()) == "Task fixed after the broken write",
+                  "external reload: the next valid task write is picked up");
+
+            nlohmann::json extraTask = taskRec;
+            extraTask["id"] = "task_900";
+            extraTask["title"] = "Task added by another tool";
+            const std::wstring extraTaskPath = PathJoinWide(tasksDir, L"task_900.json");
+            WriteFileAtomicWide(extraTaskPath, extraTask.dump(2) + "\n");
+            const nlohmann::json addedTaskShow = parse(tm.TaskShow("task_900", 5, err));
+            Check(addedTaskShow.value("ok", false) &&
+                      addedTaskShow["task"].value("title", std::string()) == "Task added by another tool",
+                  "external reload: a task file added outside the core appears");
+            std::filesystem::remove(std::filesystem::path(extraTaskPath));
+            nlohmann::json goneTask;
+            Check(!tm.TaskGet("task_900", goneTask),
+                  "external reload: a task file deleted outside the core disappears");
+
+            tm.ShutdownTaskQueueManager();
+        }
+        SetDataDirectoryOverride(dir);
+    }
+
     // 104-3: CardRedo (rescue cards, lineage, dependency resolution, chain limit).
     {
         auto parse = [](const std::string& s) {
