@@ -3166,6 +3166,7 @@ enum class ListRowKey : int {
     ProcTimeout, ProcIdleTimeout, ProcStartupTimeout,
     JobPlanned, JobStandby, JobRunning, JobSucceeded, JobFailed, JobTimeout, JobBlocked,
     JobCancelled, JobClosed, JobTakenOver, JobWaitingPermit, JobWaitingUser,
+    JobPaused, JobWaitingLlm,
     TaskHeading, TaskOpen,
     // Triage cards, one key per kind (colored in the triage list, set on the triage tab).
     TriageHang, TriageTimeout, TriageFailure, TriageEscalation, TriageProcessFailure,
@@ -3181,6 +3182,7 @@ static const char* const kListRowKeyNames[kListRowKeyCount] = {
     "proc_timeout", "proc_idle_timeout", "proc_startup_timeout",
     "job_planned", "job_standby", "job_running", "job_succeeded", "job_failed", "job_timeout", "job_blocked",
     "job_cancelled", "job_closed", "job_taken_over", "job_waiting_permit", "job_waiting_user",
+    "job_paused", "job_waiting_llm",
     "task_heading", "task_open",
     "triage_hang", "triage_timeout", "triage_failure", "triage_escalation", "triage_process_failure",
     "triage_timing_divergence", "triage_resource_wait"
@@ -3300,7 +3302,8 @@ static COLORREF ListRowBgOrDefault(ListRowKey key, COLORREF fallback) {
 // The job-state kinds shown in the task list, in ListRowKey order (JobPlanned .. JobWaitingUser).
 static const char* const kJobStateKinds[] = {
     "planned", "standby", "running", "succeeded", "failed", "timeout", "blocked",
-    "cancelled", "closed", "takenOver", "waitingForPermit", "waitingForUser"};
+    "cancelled", "closed", "takenOver", "waitingForPermit", "waitingForUser",
+    "paused", "waitingForLlm"};
 static const int kJobStateKindCount = static_cast<int>(sizeof(kJobStateKinds) / sizeof(kJobStateKinds[0]));
 
 // Base row color for a job-state kind before saturation: the user's color when set (isCustom = true),
@@ -3308,8 +3311,8 @@ static const int kJobStateKindCount = static_cast<int>(sizeof(kJobStateKinds) / 
 // The built-in tint for a job-state kind under the active theme. It is only used to seed the
 // initial value of each job key (see SeedJobDefaults); after that the stored color is the value.
 static COLORREF ComputeJobKindDefault(const std::string& kind) {
-    if (kind == "running") return MutedRowColor(g_theme.rowSelected);
-    if (kind == "timeout") return MutedRowColor(g_theme.rowIdle);
+    if (kind == "running" || kind == "waitingForLlm") return MutedRowColor(g_theme.rowSelected);
+    if (kind == "timeout" || kind == "paused") return MutedRowColor(g_theme.rowIdle);
     if (kind == "planned") return MutedRowColor(g_theme.rowIdle);
     if (kind == "standby") return BlendColor(MutedRowColor(g_theme.rowIdle), g_theme.accent, 0.22f);
     if (kind == "failed") return MutedRowColor(g_theme.rowFailed);
@@ -3325,7 +3328,8 @@ static COLORREF JobKindBaseColor(const std::string& kind, bool& isCustom) {
     static const ListRowKey kKeys[] = {
         ListRowKey::JobPlanned, ListRowKey::JobStandby, ListRowKey::JobRunning, ListRowKey::JobSucceeded, ListRowKey::JobFailed,
         ListRowKey::JobTimeout, ListRowKey::JobBlocked, ListRowKey::JobCancelled, ListRowKey::JobClosed,
-        ListRowKey::JobTakenOver, ListRowKey::JobWaitingPermit, ListRowKey::JobWaitingUser};
+        ListRowKey::JobTakenOver, ListRowKey::JobWaitingPermit, ListRowKey::JobWaitingUser,
+        ListRowKey::JobPaused, ListRowKey::JobWaitingLlm};
     isCustom = false;
     if (kind == "taskHeading" || kind == "taskOpen") {
         const ListRowKey headingKey =
@@ -4751,9 +4755,9 @@ static void UpdatePanelToggleLabels(DashboardState* st) {
         }
         if (st->hwndBtnRefresh) {
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnRefresh,
-                Tr(L"プロセス一覧・タスクキュー・ターミナル・監視ペインを今すぐ更新します。\n通常は設定した更新間隔で自動更新されます。",
-                   L"Refreshes the process list, task queue, terminals and monitor pane now.\nThey otherwise update automatically at the configured interval.",
-                   L"Actualiza ahora las listas, las terminales y el panel de monitor.\nNormalmente se actualizan solos según el intervalo configurado."));
+                Tr(L"プロセス一覧・タスクキュー・ターミナル・監視ペインを今すぐ更新します。\n通常は設定した更新間隔で自動更新されます。\n状態や色が古く見えるときは全件を再取得して色を塗り直します。",
+                   L"Refreshes the process list, task queue, terminals and monitor pane now.\nThey otherwise update automatically at the configured interval.\nIf states or colors look stale, it refetches everything and repaints the row colors.",
+                   L"Actualiza ahora las listas, las terminales y el panel de monitor.\nNormalmente se actualizan solos según el intervalo configurado.\nSi los estados o colores parecen antiguos, vuelve a obtener todo y repinta los colores de las filas."));
         }
         if (st->hwndBtnCollapseAllTasks) {
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnCollapseAllTasks,
@@ -9035,6 +9039,59 @@ static void TaskUsageAccumulateFile(std::map<std::wstring, TaskUsageFileCache>& 
     }
 }
 
+// The model argument of a worker command ("--model X", "--model=X", "-m X", "-Model X").
+static std::string ExtractOwnerCommandModel(const std::string& command) {
+    std::vector<std::string> tokens;
+    std::string current;
+    bool quoted = false;
+    for (size_t i = 0; i < command.size(); ++i) {
+        const char c = command[i];
+        if (c == '"') {
+            quoted = !quoted;
+            continue;
+        }
+        if (!quoted && (c == ' ' || c == '\t')) {
+            if (!current.empty()) { tokens.push_back(current); current.clear(); }
+            continue;
+        }
+        current.push_back(c);
+    }
+    if (!current.empty()) tokens.push_back(current);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const std::string& t = tokens[i];
+        if ((t == "--model" || t == "-m" || t == "-Model") && i + 1 < tokens.size()) return tokens[i + 1];
+        if (t.rfind("--model=", 0) == 0) return t.substr(8);
+        if (t.rfind("-m=", 0) == 0) return t.substr(3);
+        if (t.rfind("-Model=", 0) == 0) return t.substr(7);
+    }
+    return "";
+}
+
+static std::string ExtractOwnerStreamModel(const nlohmann::json& j) {
+    auto strField = [](const nlohmann::json& obj, const char* key) -> std::string {
+        if (!obj.is_object()) return "";
+        auto it = obj.find(key);
+        return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string();
+    };
+    std::string model = strField(j, "model");
+    if (model.empty()) model = strField(j, "modelId");
+    if (model.empty()) model = strField(j, "model_name");
+    if (model.empty() && j.contains("llm") && j["llm"].is_object()) {
+        model = strField(j["llm"], "model");
+        if (model.empty()) model = strField(j["llm"], "name");
+    }
+    if (model.empty() && j.contains("metadata") && j["metadata"].is_object()) {
+        model = strField(j["metadata"], "model");
+    }
+    if (model.empty() && j.contains("message") && j["message"].is_object()) {
+        model = strField(j["message"], "model");
+    }
+    if (model.empty() && j.contains("agent") && j["agent"].is_object()) {
+        model = strField(j["agent"], "model");
+    }
+    return model;
+}
+
 // Fallback: if .events.jsonl had no usage events (e.g. older agy runs), scan _stream.jsonl
 static void TaskUsageAccumulateStreamFile(std::map<std::wstring, TaskUsageFileCache>& usageCache,
                                           const std::wstring& path, TaskOwnerUsage& out) {
@@ -9060,6 +9117,7 @@ static void TaskUsageAccumulateStreamFile(std::map<std::wstring, TaskUsageFileCa
                     if (line.empty()) continue;
                     nlohmann::json j = nlohmann::json::parse(line, nullptr, false);
                     if (j.is_discarded() || !j.is_object()) continue;
+                    if (entry.model.empty()) entry.model = ExtractOwnerStreamModel(j);
                     const nlohmann::json* u = nullptr;
                     if (j.contains("step_update") && j["step_update"].is_object() &&
                         j["step_update"].contains("usage") && j["step_update"]["usage"].is_object()) {
@@ -9091,6 +9149,8 @@ static void TaskUsageAccumulateStreamFile(std::map<std::wstring, TaskUsageFileCa
             }
         }
     }
+    if (out.engine.empty()) out.engine = entry.engine;
+    if (out.model.empty()) out.model = entry.model;
     out.inputTokens += entry.inputTokens;
     out.outputTokens += entry.outputTokens;
     out.thinkingTokens += entry.thinkingTokens;
@@ -9107,10 +9167,14 @@ static TaskOwnerUsage TaskOwnerUsageForJob(
     const std::string& jobId, const std::string& jobJson,
     const std::string& command, bool deferUsage = false) {
     TaskOwnerUsage out;
-    // Shows the worker engine before its first usage event arrives, and for plain commands
+    // Shows the worker engine/model before the first usage event arrives, and for plain commands
     // (empty when the command is not one of the known agent CLIs).
     out.engine = DetectAgentType(command, "");
-    if (deferUsage) return out;
+    const std::string commandModel = ExtractOwnerCommandModel(command);
+    if (deferUsage) {
+        out.model = commandModel;
+        return out;
+    }
 
     const std::wstring logsDir = GetLogsDirectoryWide();
     const std::wstring tqDir = PathJoinWide(logsDir, L"taskqueue");
@@ -9149,6 +9213,7 @@ static TaskOwnerUsage TaskOwnerUsageForJob(
             }
         }
     }
+    if (out.model.empty()) out.model = commandModel;
     return out;
 }
 
@@ -9566,6 +9631,9 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             row.id = "task:" + drow.taskId;
             row.indent = drow.indent;
             row.kind = (drow.taskState == "running") ? "running"
+                     : (drow.taskState == "paused") ? "paused"
+                     : (drow.taskState == "waitingForLlm") ? "waitingForLlm"
+                     : (drow.taskState == "waitingForUser") ? "waitingForUser"
                      : (drow.taskState == "failed") ? "failed"
                      : (drow.taskState == "open") ? "taskOpen"
                      : "taskHeading";
@@ -9633,6 +9701,9 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             const bool isBtStandby = (!drow.isCard && drow.directionKind == "bt" &&
                                       drow.directionState == "planned" && drow.supersededBy.empty());
             row.kind = (drow.directionState == "running") ? "running"
+                     : (drow.directionState == "paused") ? "paused"
+                     : (drow.directionState == "waitingForLlm") ? "waitingForLlm"
+                     : (drow.directionState == "waitingForUser") ? "waitingForUser"
                      : (drow.directionState == "failed") ? "failed"
                      : isBtStandby ? "standby"
                      : (drow.directionState == "planned") ? "planned"
@@ -9765,6 +9836,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         row.isSuperseded = drow.isSuperseded;
         std::string jobId = JsonGetString(j, "id", "");
         std::string state = JsonGetString(j, "state", "");
+        const bool jobPaused = JsonGetBool(j, "paused", false);
         std::string lastReason = LastAttemptReason(j);
         std::string failureClass;
         std::string reportStatus;
@@ -9774,7 +9846,11 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             if (!failureClass.empty()) ++failureCounts[failureClass];
         }
         std::string kind = "other";
-        if (state == "running") {
+        if (jobPaused || state == "paused") {
+            kind = "paused";
+        } else if (state == "waitingForLlm") {
+            kind = "waitingForLlm";
+        } else if (state == "running") {
             kind = "running";
         } else if (state == "planned" || state == "pending") {
             kind = "planned";
@@ -9835,7 +9911,6 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                 }
             }
         }
-        const bool jobPaused = JsonGetBool(j, "paused", false);
         std::wstring stateStr = TaskQueueStateLabel(state, j, stateById, jobPaused);
         if (!failureClass.empty()) stateStr += L" \u00B7 " + Utf8ToWide(failureClass);
         if (!reportStatus.empty()) stateStr += L" [" + Utf8ToWide(reportStatus) + L"]";
@@ -9978,12 +10053,12 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             ownerUsageStr += FormatCompactTokens(ownerUsage.totalTokens) + L" tok";
         }
         if (ownerUsageStr.empty()) ownerUsageStr = L"-";
-        if (!ownerUsage.model.empty() || ownerUsage.hasUsage) {
+        if (!ownerUsage.engine.empty() || !ownerUsage.model.empty() || ownerUsage.hasUsage) {
             std::wostringstream tip;
             tip << Tr(L"担当: ", L"Owner: ", L"Responsable: ")
                 << (ownerUsage.engine.empty() ? std::wstring(L"-") : Utf8ToWide(ownerUsage.engine));
             if (!ownerUsage.model.empty()) {
-                tip << L"\r\n" << Tr(L"モデル: ", L"Model: ", L"Modelo: ") << Utf8ToWide(ownerUsage.model);
+                tip << L"/" << Utf8ToWide(ownerUsage.model);
             }
             if (ownerUsage.hasUsage) {
                 tip << L"\r\n" << Tr(L"トークン: ", L"Tokens: ", L"Tokens: ") << ownerUsage.totalTokens
@@ -10164,6 +10239,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     // Poll a little longer so a final usage / cost event written after the end is picked up.
     if (justEnded) st->taskUsagePollUntilMs = GetTickCount64() + 15000;
     st->runningTaskJobs = std::move(nowRunning);
+    const bool jobStatesChanged = newJobStates != st->taskJobStates;
     st->taskJobStates = std::move(newJobStates);
     st->taskJobProcIds = std::move(newJobProcIds);
     st->taskOriginTips = std::move(newOriginTips);
@@ -10172,7 +10248,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     const bool sameCount = newRows.size() == st->lastTaskRows.size() &&
         (!st->hwndTaskList ||
          ListView_GetItemCount(st->hwndTaskList) == static_cast<int>(newJobIds.size()));
-    if (newRows == st->lastTaskRows && newJobIds == st->taskJobIds && sameCount) {
+    if (newRows == st->lastTaskRows && newJobIds == st->taskJobIds && sameCount && !jobStatesChanged) {
         return;
     }
     // Same row count (the usual case, including when duplicate ids reshuffle the order): rewrite
@@ -10232,6 +10308,21 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         SendMessageW(st->hwndTaskList, WM_SETREDRAW, TRUE, 0);
     }
     InvalidateRect(st->hwndTaskList, nullptr, FALSE);
+}
+
+// Rebuilds the task rows from the cached list and repaints both lists completely, so a row whose
+// cached kind/color went stale is recolored even when its text did not change.
+static void RecolorDashboardLists(DashboardState* st) {
+    if (!st) return;
+    if (st->hwndTaskList) RefreshTaskQueueData(st, true, true);
+    if (st->hwndTaskList) {
+        InvalidateRect(st->hwndTaskList, nullptr, FALSE);
+        RedrawWindow(st->hwndTaskList, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+    }
+    if (st->hwndList) {
+        InvalidateRect(st->hwndList, nullptr, FALSE);
+        RedrawWindow(st->hwndList, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+    }
 }
 
 // ---- Plain-language agent activity (from the JSON stream, see DescribeLlmActivity) ----
@@ -18045,6 +18136,8 @@ static const wchar_t* const kSampleJobNames[kJobStateKindCount][3] = {
     { L"引き継ぎ", L"Taken over", L"Traspasado" },
     { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
     { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
+    { L"一時停止 (paused)", L"Paused", L"En pausa" },
+    { L"LLM待ち (waitingForLlm)", L"Waiting for LLM", L"Esperando LLM" },
 };
 
 // Sample grid on the 色詳細 tab: each job state (rows) under each saturation setting (columns).
@@ -18066,8 +18159,11 @@ static LRESULT CALLBACK ColorSampleWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, g_theme.listText);
 
-            const int labelX = 8, cellW = 150, cellH = 22, rowH = 24;
-            const int cellX0 = 250;
+            const int labelX = 8, cellH = 22, rowH = 24, cellGap = 6;
+            const int cellX0 = 306;
+            const int rightPad = 8;
+            const int cellsW = rc.right - cellX0 - rightPad;
+            const int cellW = (std::max)(40, (cellsW - cellGap * (kRowSatKindCount - 1)) / kRowSatKindCount);
             const int headerY = 6;
             static const wchar_t* const kColHeads[kRowSatKindCount][3] = {
                 { L"タスク", L"Tasks", L"Tareas" },
@@ -18082,7 +18178,7 @@ static LRESULT CALLBACK ColorSampleWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             for (int c = 0; c < kRowSatKindCount; ++c) {
                 std::wstring head = std::wstring(Tr(kColHeads[c][0], kColHeads[c][1], kColHeads[c][2])) +
                                     L" " + std::to_wstring(g_rowSatPercent[c]) + L"%";
-                RECT cr = {cellX0 + c * (cellW + 6), headerY, cellX0 + c * (cellW + 6) + cellW, headerY + cellH};
+                RECT cr = {cellX0 + c * (cellW + cellGap), headerY, cellX0 + c * (cellW + cellGap) + cellW, headerY + cellH};
                 DrawTextW(hdc, head.c_str(), -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
 
@@ -18095,7 +18191,7 @@ static LRESULT CALLBACK ColorSampleWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
                 const COLORREF base = JobKindBaseColor(kJobStateKinds[r], isCustom);
                 for (int c = 0; c < kRowSatKindCount; ++c) {
                     const COLORREF col = ApplyRowSaturation(base, g_rowSatPercent[c]);
-                    RECT cell = {cellX0 + c * (cellW + 6), y, cellX0 + c * (cellW + 6) + cellW, y + cellH};
+                    RECT cell = {cellX0 + c * (cellW + cellGap), y, cellX0 + c * (cellW + cellGap) + cellW, y + cellH};
                     HBRUSH b = CreateSolidBrush(col);
                     FillRect(hdc, &cell, b);
                     DeleteObject(b);
@@ -20133,6 +20229,8 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
         { L"引き継ぎ", L"Taken over", L"Traspasado" },
         { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
         { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
+        { L"一時停止 (paused)", L"Paused", L"En pausa" },
+        { L"LLM待ち (waitingForLlm)", L"Waiting for LLM", L"Esperando LLM" },
         { L"タスク見出し", L"Task heading", L"Encabezado de tarea" },
         { L"タスク: オープン", L"Task: open", L"Tarea: abierta" },
         { L"ハング", L"Hang", L"Bloqueo" },
@@ -20402,7 +20500,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ds->btnClear = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 402, 48, 180, 32, hwnd, (HMENU)IDC_SET_CLEAR_ENDED, hInst, nullptr);
             ds->btnClose = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                710, 784, 110, 32, hwnd, (HMENU)IDCANCEL, hInst, nullptr);
+                840, 904, 110, 32, hwnd, (HMENU)IDCANCEL, hInst, nullptr);
             // Static version of the power status, so a person can see before arming a job
             // whether this Hancho can actually suspend or shut the PC down.
             ds->hwndPowerPrivilege = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
@@ -20562,45 +20660,45 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 
             // Row colors live on their own 色 tab, so these start at the top of the page.
             ds->lblListBg = CreateWindowExW(0, L"STATIC", L"", WS_CHILD,
-                18, 48, 640, 20, hwnd, nullptr, hInst, nullptr);
+                18, 48, 958, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblListBg, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             SendMessageW(ds->lblWebUiTitle, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
-            // Process states: 4 per row. Job states follow under their own heading, 4 per row.
+            // Process states: 3 per row (310px wide). Job states follow under their own heading.
             ds->lblJobBg = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 144, 640, 20, hwnd, nullptr, hInst, nullptr);
+                18, 178, 958, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblJobBg, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             for (int k = 0; k < kTriageKeyFirst; ++k) {
                 int x = 0, y = 0;
                 if (k < static_cast<int>(ListRowKey::JobPlanned)) {
-                    x = 18 + (k % 4) * 165;
-                    y = 72 + (k / 4) * 34;
+                    x = 18 + (k % 3) * 324;
+                    y = 72 + (k / 3) * 34;
                 } else {
                     const int j = k - static_cast<int>(ListRowKey::JobPlanned);
-                    x = 18 + (j % 4) * 165;
-                    y = 168 + (j / 4) * 34;
+                    x = 18 + (j % 3) * 324;
+                    y = 202 + (j / 3) * 34;
                 }
                 ds->btnListBg[k] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    x, y, 158, 30, hwnd,
+                    x, y, 310, 30, hwnd,
                     (HMENU)(INT_PTR)(IDC_SET_LIST_BG_RUNNING + k), hInst, nullptr);
             }
             ds->lblSat = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 308, 640, 20, hwnd, nullptr, hInst, nullptr);
+                18, 376, 958, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblSat, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             static const int kSatIds[kRowSatKindCount] = {IDC_SET_SAT_TASK, IDC_SET_SAT_DIRECTION, IDC_SET_SAT_JOB};
             static const int kSatEditIds[kRowSatKindCount] = {IDC_SET_SAT_EDIT_TASK, IDC_SET_SAT_EDIT_DIRECTION, IDC_SET_SAT_EDIT_JOB};
             for (int s = 0; s < kRowSatKindCount; ++s) {
-                const int x = 18 + s * 236;
+                const int x = 18 + s * 324;
                 ds->btnSat[s] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                    x, 332, 150, 28, hwnd, (HMENU)(INT_PTR)kSatIds[s], hInst, nullptr);
+                    x, 400, 216, 28, hwnd, (HMENU)(INT_PTR)kSatIds[s], hInst, nullptr);
                 ds->editSat[s] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
-                    x + 156, 332, 52, 24, hwnd, (HMENU)(INT_PTR)kSatEditIds[s], hInst, nullptr);
+                    x + 222, 400, 68, 24, hwnd, (HMENU)(INT_PTR)kSatEditIds[s], hInst, nullptr);
                 SendMessageW(ds->editSat[s], WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
                 ds->lblSatPct[s] = CreateWindowExW(0, L"STATIC", L"%", WS_CHILD | WS_VISIBLE,
-                    x + 212, 336, 16, 20, hwnd, nullptr, hInst, nullptr);
+                    x + 294, 404, 16, 20, hwnd, nullptr, hInst, nullptr);
             }
             ds->btnListBgReset = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                18, 368, 220, 26, hwnd, (HMENU)IDC_SET_LIST_BG_RESET, hInst, nullptr);
+                18, 436, 958, 26, hwnd, (HMENU)IDC_SET_LIST_BG_RESET, hInst, nullptr);
             // Triage kind colors live on the triage tab (below the permission checkboxes).
             ds->lblTriageColor = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
                 18, 448, 640, 20, hwnd, nullptr, hInst, nullptr);
@@ -20625,7 +20723,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 }
                 // Lower half of the 色詳細 tab: state x saturation sample grid.
                 ds->colorSample = CreateWindowExW(WS_EX_CLIENTEDGE, L"HanchoColorSampleWnd", L"",
-                    WS_CHILD | WS_VISIBLE, 18, 430, 840, 384, hwnd, nullptr, hInst, nullptr);
+                    WS_CHILD | WS_VISIBLE, 18, 470, 958, 420, hwnd, nullptr, hInst, nullptr);
             }
 
             ds->chkEndBlink = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
@@ -27344,8 +27442,9 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             } else if (id == IDC_BTN_DATA_DIR) {
                 ShowDataDirDialog(st, hwnd);
             } else if (id == IDC_BTN_REFRESH) {
-                WakeDashboardDataFetch(st);
+                ResetDashboardIncrementalFetch(st);
                 RefreshDashboardData(st);
+                RecolorDashboardLists(st);
                 if (st->streamPane && st->hwndStreamPane && IsWindowVisible(st->hwndStreamPane)) {
                     ReloadStreamDialogData(st->hwndStreamPane, st->streamPane);
                 }
