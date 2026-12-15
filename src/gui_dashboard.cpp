@@ -3163,6 +3163,7 @@ enum class ListRowKey : int {
     ProcTimeout, ProcIdleTimeout, ProcStartupTimeout,
     JobPlanned, JobStandby, JobRunning, JobSucceeded, JobFailed, JobTimeout, JobBlocked,
     JobCancelled, JobClosed, JobTakenOver, JobWaitingPermit, JobWaitingUser,
+    JobPaused, JobWaitingLlm,
     TaskHeading,
     // Triage cards, one key per kind (colored in the triage list, set on the triage tab).
     TriageHang, TriageTimeout, TriageFailure, TriageEscalation, TriageProcessFailure,
@@ -3178,6 +3179,7 @@ static const char* const kListRowKeyNames[kListRowKeyCount] = {
     "proc_timeout", "proc_idle_timeout", "proc_startup_timeout",
     "job_planned", "job_standby", "job_running", "job_succeeded", "job_failed", "job_timeout", "job_blocked",
     "job_cancelled", "job_closed", "job_taken_over", "job_waiting_permit", "job_waiting_user",
+    "job_paused", "job_waiting_llm",
     "task_heading",
     "triage_hang", "triage_timeout", "triage_failure", "triage_escalation", "triage_process_failure",
     "triage_timing_divergence", "triage_resource_wait"
@@ -3298,10 +3300,11 @@ static COLORREF ListRowBgOrDefault(ListRowKey key, COLORREF fallback) {
     return GetListRowBgOverride(key, c) ? c : fallback;
 }
 
-// The job-state kinds shown in the task list, in ListRowKey order (JobPlanned .. JobWaitingUser).
+// The job-state kinds shown in the task list, in ListRowKey order (JobPlanned .. JobWaitingLlm).
 static const char* const kJobStateKinds[] = {
     "planned", "standby", "running", "succeeded", "failed", "timeout", "blocked",
-    "cancelled", "closed", "takenOver", "waitingForPermit", "waitingForUser"};
+    "cancelled", "closed", "takenOver", "waitingForPermit", "waitingForUser",
+    "paused", "waitingForLlm"};
 static const int kJobStateKindCount = static_cast<int>(sizeof(kJobStateKinds) / sizeof(kJobStateKinds[0]));
 
 // Base row color for a job-state kind before saturation: the user's color when set (isCustom = true),
@@ -3310,6 +3313,8 @@ static const int kJobStateKindCount = static_cast<int>(sizeof(kJobStateKinds) / 
 // initial value of each job key (see SeedJobDefaults); after that the stored color is the value.
 static COLORREF ComputeJobKindDefault(const std::string& kind) {
     if (kind == "running") return MutedRowColor(g_theme.rowSelected);
+    if (kind == "waitingForLlm") return MutedRowColor(g_theme.rowSelected);
+    if (kind == "paused") return MutedRowColor(g_theme.rowIdle);
     if (kind == "timeout") return MutedRowColor(g_theme.rowIdle);
     if (kind == "planned") return MutedRowColor(g_theme.rowIdle);
     if (kind == "standby") return BlendColor(MutedRowColor(g_theme.rowIdle), g_theme.accent, 0.22f);
@@ -3326,7 +3331,8 @@ static COLORREF JobKindBaseColor(const std::string& kind, bool& isCustom) {
     static const ListRowKey kKeys[] = {
         ListRowKey::JobPlanned, ListRowKey::JobStandby, ListRowKey::JobRunning, ListRowKey::JobSucceeded, ListRowKey::JobFailed,
         ListRowKey::JobTimeout, ListRowKey::JobBlocked, ListRowKey::JobCancelled, ListRowKey::JobClosed,
-        ListRowKey::JobTakenOver, ListRowKey::JobWaitingPermit, ListRowKey::JobWaitingUser};
+        ListRowKey::JobTakenOver, ListRowKey::JobWaitingPermit, ListRowKey::JobWaitingUser,
+        ListRowKey::JobPaused, ListRowKey::JobWaitingLlm};
     isCustom = false;
     if (kind == "taskHeading") {
         COLORREF c = 0;
@@ -4744,9 +4750,9 @@ static void UpdatePanelToggleLabels(DashboardState* st) {
         }
         if (st->hwndBtnRefresh) {
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnRefresh,
-                Tr(L"プロセス一覧・タスクキュー・ターミナル・監視ペインを今すぐ更新します。\n通常は設定した更新間隔で自動更新されます。",
-                   L"Refreshes the process list, task queue, terminals and monitor pane now.\nThey otherwise update automatically at the configured interval.",
-                   L"Actualiza ahora las listas, las terminales y el panel de monitor.\nNormalmente se actualizan solos según el intervalo configurado."));
+                Tr(L"プロセス一覧・タスクキュー・ターミナル・監視ペインを今すぐ更新します。\nタスクや実行中の色が古く見えるときは、全データを再取得して一覧の色をすべて塗り直します。\n通常は設定した更新間隔で自動更新されます。",
+                   L"Refreshes the process list, task queue, terminals and monitor pane now.\nIf task states or running colours look stale, it re-fetches all data and repaints every row colour.\nThey otherwise update automatically at the configured interval.",
+                   L"Actualiza ahora las listas, las terminales y el panel de monitor.\nSi los estados o los colores de ejecución parecen anticuados, vuelve a obtener todos los datos y repinta los colores de todas las filas.\nNormalmente se actualizan solos según el intervalo configurado."));
         }
         if (st->hwndBtnCollapseAllTasks) {
             UpdateControlTooltip(st->hwndToolbarTip, st->hwndMain, st->hwndBtnCollapseAllTasks,
@@ -9479,6 +9485,9 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             row.indent = drow.indent;
             row.kind = (drow.taskState == "running") ? "running"
                      : (drow.taskState == "failed") ? "failed"
+                     : (drow.taskState == "paused") ? "paused"
+                     : (drow.taskState == "waitingForLlm") ? "waitingForLlm"
+                     : (drow.taskState == "waitingForUser") ? "waitingForUser"
                      : "taskHeading";
             row.cells[0] = (drow.expanded ? L"\x25BE " : L"\x25B8 ") + LiveUiIdW(st, drow.taskId);
             row.cells[1] = drow.taskTitle.empty() ? LiveUiIdW(st, drow.taskId)
@@ -9545,6 +9554,9 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                                       drow.directionState == "planned" && drow.supersededBy.empty());
             row.kind = (drow.directionState == "running") ? "running"
                      : (drow.directionState == "failed") ? "failed"
+                     : (drow.directionState == "paused") ? "paused"
+                     : (drow.directionState == "waitingForLlm") ? "waitingForLlm"
+                     : (drow.directionState == "waitingForUser") ? "waitingForUser"
                      : isBtStandby ? "standby"
                      : (drow.directionState == "planned") ? "planned"
                      : "taskHeading";
@@ -9685,14 +9697,18 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             if (!failureClass.empty()) ++failureCounts[failureClass];
         }
         std::string kind = "other";
-        if (state == "running") {
+        const bool jobPaused = JsonGetBool(j, "paused", false);
+        if (jobPaused || state == "paused") {
+            kind = "paused";
+        } else if (state == "running") {
             kind = "running";
         } else if (state == "planned" || state == "pending") {
             kind = "planned";
         } else if (state == "failed") {
             kind = (lastReason == "timed_out" || lastReason == "idle_timed_out" || lastReason == "startup_timed_out") ? "timeout" : "failed";
         } else if (state == "takenOver" || state == "succeeded" || state == "blocked" || state == "cancelled" ||
-                   state == "closed" || state == "waitingForPermit" || state == "waitingForUser") {
+                   state == "closed" || state == "waitingForPermit" || state == "waitingForUser" ||
+                   state == "waitingForLlm") {
             kind = state;
         }
         row.id = jobId;
@@ -9746,7 +9762,6 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                 }
             }
         }
-        const bool jobPaused = JsonGetBool(j, "paused", false);
         std::wstring stateStr = TaskQueueStateLabel(state, j, stateById, jobPaused);
         if (!failureClass.empty()) stateStr += L" \u00B7 " + Utf8ToWide(failureClass);
         if (!reportStatus.empty()) stateStr += L" [" + Utf8ToWide(reportStatus) + L"]";
@@ -10065,6 +10080,10 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     // Poll a little longer so a final usage / cost event written after the end is picked up.
     if (justEnded) st->taskUsagePollUntilMs = GetTickCount64() + 15000;
     st->runningTaskJobs = std::move(nowRunning);
+    // Row colours come from taskJobStates, not from the cell text. A state/colour change can
+    // therefore happen while every visible cell stays the same (for example failed -> timeout),
+    // so compare the kinds too; otherwise the cached colours would never be repainted.
+    const bool rowKindsChanged = newJobStates != st->taskJobStates;
     st->taskJobStates = std::move(newJobStates);
     st->taskJobProcIds = std::move(newJobProcIds);
     st->taskOriginTips = std::move(newOriginTips);
@@ -10073,7 +10092,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     const bool sameCount = newRows.size() == st->lastTaskRows.size() &&
         (!st->hwndTaskList ||
          ListView_GetItemCount(st->hwndTaskList) == static_cast<int>(newJobIds.size()));
-    if (newRows == st->lastTaskRows && newJobIds == st->taskJobIds && sameCount) {
+    if (newRows == st->lastTaskRows && newJobIds == st->taskJobIds && sameCount && !rowKindsChanged) {
         return;
     }
     // Same row count (the usual case, including when duplicate ids reshuffle the order): rewrite
@@ -10133,6 +10152,25 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         SendMessageW(st->hwndTaskList, WM_SETREDRAW, TRUE, 0);
     }
     InvalidateRect(st->hwndTaskList, nullptr, FALSE);
+}
+
+// Manual recovery for stale row colours: rebuild the task rows from the cached JSON with the
+// current state mapping, then force both lists to paint every row again. Callers that also want
+// a fresh core snapshot call ResetDashboardIncrementalFetch first.
+static void RecolorDashboardLists(DashboardState* st) {
+    if (!st) return;
+    RefreshTaskQueueData(st, true, true);
+    if (st->hwndTaskList && IsWindow(st->hwndTaskList)) {
+        InvalidateRect(st->hwndTaskList, nullptr, TRUE);
+        RedrawWindow(st->hwndTaskList, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+    }
+    if (st->hwndList && IsWindow(st->hwndList)) {
+        InvalidateRect(st->hwndList, nullptr, TRUE);
+        RedrawWindow(st->hwndList, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+    }
+    if (st->hwndMain && IsWindow(st->hwndMain)) {
+        InvalidateRect(st->hwndMain, nullptr, FALSE);
+    }
 }
 
 // ---- Plain-language agent activity (from the JSON stream, see DescribeLlmActivity) ----
@@ -18008,6 +18046,8 @@ static const wchar_t* const kSampleJobNames[kJobStateKindCount][3] = {
     { L"引き継ぎ", L"Taken over", L"Traspasado" },
     { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
     { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
+    { L"一時停止 (paused)", L"Paused", L"En pausa" },
+    { L"LLM待ち (waitingForLlm)", L"Waiting for LLM", L"Esperando LLM" },
 };
 
 // Sample grid on the 色詳細 tab: each job state (rows) under each saturation setting (columns).
@@ -18029,8 +18069,11 @@ static LRESULT CALLBACK ColorSampleWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, g_theme.listText);
 
-            const int labelX = 8, cellW = 150, cellH = 22, rowH = 24;
-            const int cellX0 = 250;
+            const int labelX = 10, cellH = 20, rowH = 21;
+            const int cellX0 = 300;
+            const int cellGap = 8;
+            const int clientW = static_cast<int>(rc.right);
+            const int cellW = (std::max)(120, (clientW - cellX0 - 8 - cellGap * (kRowSatKindCount - 1)) / kRowSatKindCount);
             const int headerY = 6;
             static const wchar_t* const kColHeads[kRowSatKindCount][3] = {
                 { L"タスク", L"Tasks", L"Tareas" },
@@ -18045,12 +18088,14 @@ static LRESULT CALLBACK ColorSampleWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             for (int c = 0; c < kRowSatKindCount; ++c) {
                 std::wstring head = std::wstring(Tr(kColHeads[c][0], kColHeads[c][1], kColHeads[c][2])) +
                                     L" " + std::to_wstring(g_rowSatPercent[c]) + L"%";
-                RECT cr = {cellX0 + c * (cellW + 6), headerY, cellX0 + c * (cellW + 6) + cellW, headerY + cellH};
+                const int cx = cellX0 + c * (cellW + cellGap);
+                RECT cr = {cx, headerY, cx + cellW, headerY + cellH};
                 DrawTextW(hdc, head.c_str(), -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
 
+            const int firstRowY = 32;
             for (int r = 0; r < kJobStateKindCount; ++r) {
-                const int y = 36 + r * rowH;
+                const int y = firstRowY + r * rowH;
                 RECT lr = {labelX, y, cellX0 - 8, y + cellH};
                 DrawTextW(hdc, Tr(kSampleJobNames[r][0], kSampleJobNames[r][1], kSampleJobNames[r][2]), -1, &lr,
                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -18058,7 +18103,8 @@ static LRESULT CALLBACK ColorSampleWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
                 const COLORREF base = JobKindBaseColor(kJobStateKinds[r], isCustom);
                 for (int c = 0; c < kRowSatKindCount; ++c) {
                     const COLORREF col = ApplyRowSaturation(base, g_rowSatPercent[c]);
-                    RECT cell = {cellX0 + c * (cellW + 6), y, cellX0 + c * (cellW + 6) + cellW, y + cellH};
+                    const int cx = cellX0 + c * (cellW + cellGap);
+                    RECT cell = {cx, y, cx + cellW, y + cellH};
                     HBRUSH b = CreateSolidBrush(col);
                     FillRect(hdc, &cell, b);
                     DeleteObject(b);
@@ -18072,7 +18118,7 @@ static LRESULT CALLBACK ColorSampleWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
                 }
             }
 
-            const int noteY = 36 + kJobStateKindCount * rowH + 8;
+            const int noteY = firstRowY + kJobStateKindCount * rowH + 8;
             RECT nr = {labelX, noteY, rc.right - 8, rc.bottom - 4};
             DrawTextW(hdc, Tr(
                 L"プロセス状態は彩度の対象外です（上の色ボタンで色を設定）。\n"
@@ -20633,6 +20679,8 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
         { L"引き継ぎ", L"Taken over", L"Traspasado" },
         { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
         { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
+        { L"一時停止 (paused)", L"Paused", L"En pausa" },
+        { L"LLM待ち (waitingForLlm)", L"Waiting for LLM", L"Esperando LLM" },
         { L"タスク見出し", L"Task heading", L"Encabezado de tarea" },
         { L"ハング", L"Hang", L"Bloqueo" },
         { L"タイムアウト", L"Timeout", L"Tiempo agotado" },
@@ -20901,7 +20949,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ds->btnClear = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 402, 48, 180, 32, hwnd, (HMENU)IDC_SET_CLEAR_ENDED, hInst, nullptr);
             ds->btnClose = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                710, 784, 110, 32, hwnd, (HMENU)IDCANCEL, hInst, nullptr);
+                840, 904, 110, 32, hwnd, (HMENU)IDCANCEL, hInst, nullptr);
             // Static version of the power status, so a person can see before arming a job
             // whether this Hancho can actually suspend or shut the PC down.
             ds->hwndPowerPrivilege = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
@@ -21060,46 +21108,47 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             SendMessageW(ds->lblPerformanceHint, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
 
             // Row colors live on their own 色 tab, so these start at the top of the page.
+            // Use nearly the full dialog width with 3 columns so state labels are not cramped.
             ds->lblListBg = CreateWindowExW(0, L"STATIC", L"", WS_CHILD,
-                18, 48, 640, 20, hwnd, nullptr, hInst, nullptr);
+                18, 44, 940, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblListBg, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             SendMessageW(ds->lblWebUiTitle, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
-            // Process states: 4 per row. Job states follow under their own heading, 4 per row.
+            // Process states: 3 per row. Job states follow under their own heading, 3 per row.
             ds->lblJobBg = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 144, 640, 20, hwnd, nullptr, hInst, nullptr);
+                18, 174, 940, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblJobBg, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             for (int k = 0; k < kTriageKeyFirst; ++k) {
                 int x = 0, y = 0;
                 if (k < static_cast<int>(ListRowKey::JobPlanned)) {
-                    x = 18 + (k % 4) * 165;
-                    y = 72 + (k / 4) * 34;
+                    x = 18 + (k % 3) * 318;
+                    y = 68 + (k / 3) * 34;
                 } else {
                     const int j = k - static_cast<int>(ListRowKey::JobPlanned);
-                    x = 18 + (j % 4) * 165;
-                    y = 168 + (j / 4) * 34;
+                    x = 18 + (j % 3) * 318;
+                    y = 198 + (j / 3) * 34;
                 }
                 ds->btnListBg[k] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                    x, y, 158, 30, hwnd,
+                    x, y, 310, 30, hwnd,
                     (HMENU)(INT_PTR)(IDC_SET_LIST_BG_RUNNING + k), hInst, nullptr);
             }
             ds->lblSat = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                18, 308, 640, 20, hwnd, nullptr, hInst, nullptr);
+                18, 374, 940, 20, hwnd, nullptr, hInst, nullptr);
             SendMessageW(ds->lblSat, WM_SETFONT, (WPARAM)ds->dash->hFontUiBold, TRUE);
             static const int kSatIds[kRowSatKindCount] = {IDC_SET_SAT_TASK, IDC_SET_SAT_DIRECTION, IDC_SET_SAT_JOB};
             static const int kSatEditIds[kRowSatKindCount] = {IDC_SET_SAT_EDIT_TASK, IDC_SET_SAT_EDIT_DIRECTION, IDC_SET_SAT_EDIT_JOB};
             for (int s = 0; s < kRowSatKindCount; ++s) {
-                const int x = 18 + s * 236;
+                const int x = 18 + s * 316;
                 ds->btnSat[s] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                    x, 332, 150, 28, hwnd, (HMENU)(INT_PTR)kSatIds[s], hInst, nullptr);
+                    x, 398, 220, 28, hwnd, (HMENU)(INT_PTR)kSatIds[s], hInst, nullptr);
                 ds->editSat[s] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
-                    x + 156, 332, 52, 24, hwnd, (HMENU)(INT_PTR)kSatEditIds[s], hInst, nullptr);
+                    x + 226, 400, 52, 24, hwnd, (HMENU)(INT_PTR)kSatEditIds[s], hInst, nullptr);
                 SendMessageW(ds->editSat[s], WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
                 ds->lblSatPct[s] = CreateWindowExW(0, L"STATIC", L"%", WS_CHILD | WS_VISIBLE,
-                    x + 212, 336, 16, 20, hwnd, nullptr, hInst, nullptr);
+                    x + 282, 404, 16, 20, hwnd, nullptr, hInst, nullptr);
             }
             ds->btnListBgReset = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                18, 368, 220, 26, hwnd, (HMENU)IDC_SET_LIST_BG_RESET, hInst, nullptr);
+                18, 438, 320, 28, hwnd, (HMENU)IDC_SET_LIST_BG_RESET, hInst, nullptr);
             // Triage kind colors live on the triage tab (below the permission checkboxes).
             ds->lblTriageColor = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
                 18, 448, 640, 20, hwnd, nullptr, hInst, nullptr);
@@ -21124,7 +21173,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 }
                 // Lower half of the 色詳細 tab: state x saturation sample grid.
                 ds->colorSample = CreateWindowExW(WS_EX_CLIENTEDGE, L"HanchoColorSampleWnd", L"",
-                    WS_CHILD | WS_VISIBLE, 18, 430, 840, 384, hwnd, nullptr, hInst, nullptr);
+                    WS_CHILD | WS_VISIBLE, 18, 474, 958, 420, hwnd, nullptr, hInst, nullptr);
             }
 
             ds->chkEndBlink = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
@@ -27975,8 +28024,12 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             } else if (id == IDC_BTN_DATA_DIR) {
                 ShowDataDirDialog(st, hwnd);
             } else if (id == IDC_BTN_REFRESH) {
-                WakeDashboardDataFetch(st);
+                // Manual refresh is also the recovery path for stale states/colours after a long
+                // run. Drop the incremental cursors so the core sends every task, direction and
+                // job again, then repaint all rows with freshly derived colours.
+                ResetDashboardIncrementalFetch(st);
                 RefreshDashboardData(st);
+                RecolorDashboardLists(st);
                 if (st->streamPane && st->hwndStreamPane && IsWindowVisible(st->hwndStreamPane)) {
                     ReloadStreamDialogData(st->hwndStreamPane, st->streamPane);
                 }
