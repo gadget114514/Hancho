@@ -111,6 +111,7 @@ void TerminalEmulator::reset(TerminalBuffer* buffer) {
     currentAttrs_     = TerminalCell();
     isBold_           = false;
     isInverseMode_    = false;
+    fgBasicIndex_     = -1;
     lineDrawingG0_    = false;
     activeHyperlinkUrl_.clear();
 
@@ -297,9 +298,14 @@ void TerminalEmulator::process(const std::wstring& text) {
                 cluster += ch;
                 pendingHighSurrogate_ = 0;
 
-                // stamp active hyperlink URL onto attributes
-                currentAttrs_.hyperlinkUrl = activeHyperlinkUrl_;
-                buffer_->putText(cluster, currentAttrs_);
+                // stamp active hyperlink URL onto attributes (xterm.js underlines OSC 8 links)
+                {
+                    TerminalCell attrs = currentAttrs_;
+                    attrs.hyperlinkUrl = activeHyperlinkUrl_;
+                    if (!activeHyperlinkUrl_.empty() && attrs.underlineStyle == 0)
+                        attrs.underlineStyle = 1;
+                    buffer_->putText(cluster, attrs);
+                }
                 continue;
             } else {
                 // The pending high surrogate was lonely. Process it now.
@@ -307,8 +313,13 @@ void TerminalEmulator::process(const std::wstring& text) {
                 cluster += pendingHighSurrogate_;
                 pendingHighSurrogate_ = 0;
 
-                currentAttrs_.hyperlinkUrl = activeHyperlinkUrl_;
-                buffer_->putText(cluster, currentAttrs_);
+                {
+                    TerminalCell attrs = currentAttrs_;
+                    attrs.hyperlinkUrl = activeHyperlinkUrl_;
+                    if (!activeHyperlinkUrl_.empty() && attrs.underlineStyle == 0)
+                        attrs.underlineStyle = 1;
+                    buffer_->putText(cluster, attrs);
+                }
                 // Do not continue. Process 'ch' normally in the Ground state.
             }
         }
@@ -344,10 +355,14 @@ void TerminalEmulator::process(const std::wstring& text) {
             if (lineDrawingG0_ && cluster.size() == 1)
                 cluster[0] = mapLineDrawingChar(cluster[0]);
 
-            // stamp active hyperlink URL onto attributes
-            currentAttrs_.hyperlinkUrl = activeHyperlinkUrl_;
-
-            buffer_->putText(cluster, currentAttrs_);
+            // stamp active hyperlink URL onto attributes (xterm.js underlines OSC 8 links)
+            {
+                TerminalCell attrs = currentAttrs_;
+                attrs.hyperlinkUrl = activeHyperlinkUrl_;
+                if (!activeHyperlinkUrl_.empty() && attrs.underlineStyle == 0)
+                    attrs.underlineStyle = 1;
+                buffer_->putText(cluster, attrs);
+            }
         }
     }
 }
@@ -404,12 +419,12 @@ void TerminalEmulator::handleCsi(const std::wstring& raw, wchar_t fin) {
     // strip leading parameter bytes that aren't digits/semicolons
     std::wstring params;
     for (wchar_t c : raw)
-        if ((c >= L'0' && c <= L'9') || c == L';' || c == L':' || c == L'?' || c == L'>' || c == L'<' || c == L'!' || c == L'$' || c == L'"' || c == L' ')
+        if ((c >= L'0' && c <= L'9') || c == L';' || c == L':' || c == L'?' || c == L'>' || c == L'<' || c == L'=' || c == L'!' || c == L'$' || c == L'"' || c == L' ')
             params += c;
 
     // --- private / extended first-byte prefixes ---
     wchar_t prefix = 0;
-    if (!params.empty() && (params[0] == L'?' || params[0] == L'>')) {
+    if (!params.empty() && (params[0] == L'?' || params[0] == L'>' || params[0] == L'=' || params[0] == L'<')) {
         prefix = params[0];
         std::wstring rest = params.substr(1);
         if (prefix == L'?' && (fin == L'h' || fin == L'l')) {
@@ -434,6 +449,18 @@ void TerminalEmulator::handleCsi(const std::wstring& raw, wchar_t fin) {
         }
         if (prefix == L'?' && fin == L'u') {
             queryKittyKeyboardProtocol();
+            return;
+        }
+        if (prefix == L'>' && fin == L'u') {
+            pushKittyKeyboardProtocol(rest);
+            return;
+        }
+        if (prefix == L'<' && fin == L'u') {
+            popKittyKeyboardProtocol(rest);
+            return;
+        }
+        if (prefix == L'=' && fin == L'u') {
+            handleKittyKeyboardProtocol(rest);
             return;
         }
         if (prefix == L'?' && fin == L'J') {
@@ -538,6 +565,7 @@ void TerminalEmulator::handleCsi(const std::wstring& raw, wchar_t fin) {
                 case 5:    enabled = buffer_->reverseVideo();                  break;
                 case 6:    enabled = buffer_->originMode();                   break;
                 case 7:    enabled = buffer_->autoWrapEnabled();              break;
+                case 45:   enabled = buffer_->reverseWraparound();             break;
                 case 69:   enabled = buffer_->leftRightMarginEnabled();       break;
                 case 12:   enabled = buffer_->cursorBlink();                  break;
                 case 25:   enabled = buffer_->cursorVisible();                break;
@@ -615,6 +643,9 @@ void TerminalEmulator::handleCsi(const std::wstring& raw, wchar_t fin) {
         if (params.empty()) { buffer_->restoreCursor(); break; }
         if (params[0] == L'?' || params[0] == L'>' || params[0] == L'<' || params[0] == L'=') {
             if (params[0] == L'?') { queryKittyKeyboardProtocol(); break; }
+            if (params[0] == L'>') { pushKittyKeyboardProtocol(params.substr(1)); break; }
+            if (params[0] == L'<') { popKittyKeyboardProtocol(params.substr(1)); break; }
+            if (params[0] == L'=') { handleKittyKeyboardProtocol(params.substr(1)); break; }
             handleKittyKeyboardProtocol(params); break;
         }
         buffer_->restoreCursor(); break;
@@ -646,6 +677,7 @@ void TerminalEmulator::handleCsi(const std::wstring& raw, wchar_t fin) {
             currentAttrs_     = TerminalCell();
             isBold_           = false;
             isInverseMode_    = false;
+            fgBasicIndex_     = -1;
             lineDrawingG0_    = false;
             activeHyperlinkUrl_.clear();
         }
@@ -701,6 +733,7 @@ void TerminalEmulator::handlePrivateMode(const std::wstring& params, bool enable
         case 5:    buffer_->setReverseVideo(enabled);                 break; // DECSCNM
         case 6:    buffer_->setOriginMode(enabled);                   break;
         case 7:    buffer_->setAutoWrapEnabled(enabled);              break;
+        case 45:   buffer_->setReverseWraparound(enabled);             break; // Reverse wraparound
         case 69:   buffer_->setLeftRightMarginEnabled(enabled);       break; // DECLRMM
         case 12:   buffer_->setCursorBlink(enabled);                  break;
         case 25:   buffer_->setCursorVisible(enabled);                break;
@@ -769,10 +802,12 @@ void TerminalEmulator::handleSgr(const std::vector<std::wstring>& parts) {
             currentAttrs_  = TerminalCell();
             isBold_        = false;
             isInverseMode_ = false;
+            fgBasicIndex_  = -1;
             break;
         case 1:  // bold
             isBold_             = true;
             currentAttrs_.bold  = true;
+            updateBoldBrightness();
             break;
         case 2:  // dim / faint
             currentAttrs_.dim   = true;
@@ -780,8 +815,17 @@ void TerminalEmulator::handleSgr(const std::vector<std::wstring>& parts) {
         case 3:  // italic (terminalpp)
             currentAttrs_.italic = true;
             break;
-        case 4:  // underline
-            currentAttrs_.underline = true;
+        case 4:  // underline (SGR 4 or 4:x)
+            if (p[i].find(L':') != std::wstring::npos) {
+                auto sub = splitParams(p[i], L':');
+                int style = 1;
+                if (sub.size() > 1) {
+                    try { style = std::stoi(sub[1]); } catch(...) { style = 1; }
+                }
+                currentAttrs_.underlineStyle = (uint8_t)std::clamp(style, 0, 5);
+            } else {
+                currentAttrs_.underlineStyle = 1;
+            }
             break;
         case 5:  // blink (terminalpp)
             currentAttrs_.blink = true;
@@ -793,21 +837,20 @@ void TerminalEmulator::handleSgr(const std::vector<std::wstring>& parts) {
         case 9:  // strikethrough (terminalpp)
             currentAttrs_.strikethrough = true;
             break;
-        case 21: // bold off
-            isBold_             = false;
-            currentAttrs_.bold  = false;
+        case 21: // double underline (ECMA-48 / xterm.js)
+            currentAttrs_.underlineStyle = 2;
             break;
-        case 22: // normal intensity
+        case 22: // normal intensity (bold + dim only; italic is SGR 23)
             isBold_             = false;
             currentAttrs_.bold  = false;
             currentAttrs_.dim   = false;
-            currentAttrs_.italic= false;
+            updateBoldBrightness();
             break;
         case 23: // italic off (terminalpp)
             currentAttrs_.italic = false;
             break;
         case 24: // underline off
-            currentAttrs_.underline = false;
+            currentAttrs_.underlineStyle = 0;
             break;
         case 25: // blink off (terminalpp)
             currentAttrs_.blink = false;
@@ -820,26 +863,35 @@ void TerminalEmulator::handleSgr(const std::vector<std::wstring>& parts) {
             currentAttrs_.strikethrough = false;
             break;
         case 38: { // extended foreground
-            TermColor c = parseSgrExtendedColor(p, i);
-            currentAttrs_.foreground = c;
-            currentAttrs_.decorColor = c;
+            bool ok = true;
+            TermColor c = (p[i].find(L':') != std::wstring::npos)
+                        ? parseSgrColonColor(p[i], ok)
+                        : parseSgrExtendedColor(p, i);
+            if (ok && !c.isDefault) currentAttrs_.foreground = c;
+            fgBasicIndex_ = -1;
             break;
         }
-        case 39: // default foreground
+        case 39: // default foreground (does NOT reset SGR 58 decor colour)
             currentAttrs_.foreground = DefaultFg();
-            currentAttrs_.decorColor = DefaultDecor();
+            fgBasicIndex_ = -1;
             break;
         case 48: { // extended background
-            TermColor c = parseSgrExtendedColor(p, i);
-            currentAttrs_.background = c;
+            bool ok = true;
+            TermColor c = (p[i].find(L':') != std::wstring::npos)
+                        ? parseSgrColonColor(p[i], ok)
+                        : parseSgrExtendedColor(p, i);
+            if (ok && !c.isDefault) currentAttrs_.background = c;
             break;
         }
         case 49: // default background
             currentAttrs_.background = DefaultBg();
             break;
         case 58: { // underline/decoration colour (terminalpp / kitty)
-            TermColor c = parseSgrExtendedColor(p, i);
-            currentAttrs_.decorColor = c;
+            bool ok = true;
+            TermColor c = (p[i].find(L':') != std::wstring::npos)
+                        ? parseSgrColonColor(p[i], ok)
+                        : parseSgrExtendedColor(p, i);
+            if (ok && !c.isDefault) currentAttrs_.decorColor = c;
             break;
         }
         case 59: // reset decoration colour
@@ -847,13 +899,14 @@ void TerminalEmulator::handleSgr(const std::vector<std::wstring>& parts) {
             break;
         default:
             if (v >= 30 && v <= 37) {
-                int idx = v - 30;
-                if (boldIsBright_ && isBold_) idx += 8;
+                fgBasicIndex_ = v - 30;
+                int idx = fgBasicIndex_ + ((boldIsBright_ && isBold_) ? 8 : 0);
                 currentAttrs_.foreground = ansiColor(idx, buffer_);
                 currentAttrs_.decorColor = currentAttrs_.foreground;
             } else if (v >= 40 && v <= 47) {
                 currentAttrs_.background = ansiColor(v - 40, buffer_);
             } else if (v >= 90 && v <= 97) {
+                fgBasicIndex_ = -1;
                 currentAttrs_.foreground = ansiColor(v - 82, buffer_); // 90-97 → 8-15
                 currentAttrs_.decorColor = currentAttrs_.foreground;
             } else if (v >= 100 && v <= 107) {
@@ -862,6 +915,17 @@ void TerminalEmulator::handleSgr(const std::vector<std::wstring>& parts) {
             break;
         }
     }
+}
+
+// Re-evaluate SGR 30-37 foreground when bold changes (bold-is-bright),
+// so "31;1" and "1;31" produce the same colour.
+void TerminalEmulator::updateBoldBrightness() {
+    if (fgBasicIndex_ < 0) return;
+    const TermColor oldFg = currentAttrs_.foreground;
+    const int idx = fgBasicIndex_ + ((boldIsBright_ && isBold_) ? 8 : 0);
+    currentAttrs_.foreground = ansiColor(idx, buffer_);
+    if (currentAttrs_.decorColor == oldFg)
+        currentAttrs_.decorColor = currentAttrs_.foreground;
 }
 
 // Extended colour parsing (38;5;n or 38;2;r;g;b)
@@ -877,14 +941,49 @@ TermColor TerminalEmulator::parseSgrExtendedColor(const std::vector<std::wstring
         try { idx = std::stoi(parts[i]); } catch(...) {}
         return color256(idx, buffer_);
     }
-    if (mode == 2) { // truecolor
-        if (i + 3 >= parts.size()) { i += 3; return DefaultFg(); }
+    if (mode == 2) { // truecolor: 38;2;r;g;b (xterm.js compatible)
+        size_t rIdx = i + 1;
+        if (rIdx + 2 >= parts.size()) { i += 3; return DefaultFg(); }
         int r = 0, g = 0, b = 0;
-        try { r = std::stoi(parts[i+1]); } catch(...) {}
-        try { g = std::stoi(parts[i+2]); } catch(...) {}
-        try { b = std::stoi(parts[i+3]); } catch(...) {}
-        i += 3;
-        return TermColor::fromRgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
+        try { r = parts[rIdx].empty() ? 0 : std::stoi(parts[rIdx]); } catch(...) {}
+        try { g = parts[rIdx + 1].empty() ? 0 : std::stoi(parts[rIdx + 1]); } catch(...) {}
+        try { b = parts[rIdx + 2].empty() ? 0 : std::stoi(parts[rIdx + 2]); } catch(...) {}
+        i = rIdx + 2;
+        return TermColor::fromRgb((uint8_t)std::clamp(r, 0, 255),
+                                  (uint8_t)std::clamp(g, 0, 255),
+                                  (uint8_t)std::clamp(b, 0, 255));
+    }
+    return DefaultFg();
+}
+
+// Colon-separated SGR colour form, e.g. "38:2::255:0:0" / "38:5:196".
+TermColor TerminalEmulator::parseSgrColonColor(const std::wstring& token, bool& ok) {
+    ok = false;
+    auto sub = splitParams(token, L':');
+    if (sub.size() < 2) return DefaultFg();
+
+    int mode = 0;
+    try { mode = std::stoi(sub[1]); } catch(...) { return DefaultFg(); }
+
+    if (mode == 5) {
+        if (sub.size() < 3) return DefaultFg();
+        int idx = 0;
+        try { idx = std::stoi(sub[2]); } catch(...) {}
+        ok = true;
+        return color256(idx, buffer_);
+    }
+    if (mode == 2) {
+        // [code, 2, (colour-space), r, g, b]
+        const size_t base = (sub.size() >= 6) ? 3 : 2;
+        if (sub.size() < base + 3) return DefaultFg();
+        int r = 0, g = 0, b = 0;
+        try { r = std::stoi(sub[base]);     } catch(...) {}
+        try { g = std::stoi(sub[base + 1]); } catch(...) {}
+        try { b = std::stoi(sub[base + 2]); } catch(...) {}
+        ok = true;
+        return TermColor::fromRgb((uint8_t)std::clamp(r, 0, 255),
+                                  (uint8_t)std::clamp(g, 0, 255),
+                                  (uint8_t)std::clamp(b, 0, 255));
     }
     return DefaultFg();
 }
@@ -921,11 +1020,12 @@ static bool parseRgbColor(const std::wstring& s, uint8_t& r, uint8_t& g, uint8_t
 // ---------------------------------------------------------------------------
 void TerminalEmulator::handleOsc(const std::wstring& text) {
     const size_t sep = text.find(L';');
-    if (sep == std::wstring::npos) return;
 
     int num = 0;
-    try { num = std::stoi(text.substr(0, sep)); } catch(...) { return; }
-    std::wstring arg1 = text.substr(sep + 1);
+    try {
+        num = std::stoi(sep == std::wstring::npos ? text : text.substr(0, sep));
+    } catch(...) { return; }
+    std::wstring arg1 = (sep == std::wstring::npos) ? L"" : text.substr(sep + 1);
 
     switch (num) {
     case 0:
@@ -988,44 +1088,111 @@ void TerminalEmulator::handleOsc(const std::wstring& text) {
         break;
     }
 
-    case 4: { // set colour palette: OSC 4 ; index ; #RRGGBB
-        const size_t sep2 = arg1.find(L';');
-        if (sep2 != std::wstring::npos) {
-            int idx = 0;
-            try { idx = std::stoi(arg1.substr(0, sep2)); } catch(...) { idx = -1; }
-            if (idx >= 0 && idx < 16) {
-                std::wstring val = arg1.substr(sep2 + 1);
-                if (val == L"?") { markUnsupported(); break; }
+    case 4: { // set/query colour palette: OSC 4 ; index ; #RRGGBB or OSC 4 ; index ; ?
+        size_t pos = 0;
+        while (pos <= arg1.size()) {
+            const size_t sep2 = arg1.find(L';', pos);
+            const std::wstring idxStr = arg1.substr(
+                pos, sep2 == std::wstring::npos ? std::wstring::npos : sep2 - pos);
+
+            int idx = -1;
+            try { idx = std::stoi(idxStr); } catch(...) { idx = -1; }
+
+            if (sep2 == std::wstring::npos) break;
+            const size_t sep3 = arg1.find(L';', sep2 + 1);
+            const std::wstring val = arg1.substr(
+                sep2 + 1, sep3 == std::wstring::npos ? std::wstring::npos : sep3 - sep2 - 1);
+
+            if (val == L"?") {
+                if (buffer_ && idx >= 0 && idx < 16) {
+                    TermColor c = buffer_->paletteColor(idx);
+                    wchar_t resp[64];
+                    swprintf(resp, 64, L"\x1b]4;%d;rgb:%02x/%02x/%02x\x1b\\", idx, c.r, c.g, c.b);
+                    emitResponse(resp);
+                }
+            } else if (idx >= 0 && idx < 16) {
                 uint8_t r, g, b;
                 if (parseRgbColor(val, r, g, b))
                     buffer_->setPaletteColor(idx, TermColor::fromRgb(r, g, b));
             }
+
+            if (sep3 == std::wstring::npos) break;
+            pos = sep3 + 1;
         }
         break;
     }
 
-    case 10: { // set default foreground: OSC 10 ; #RRGGBB
-        if (arg1 == L"?") { markUnsupported(); break; }
+    case 10: { // set/query default foreground
+        if (arg1 == L"?") {
+            if (buffer_) {
+                TermColor c = buffer_->defaultFgColor();
+                wchar_t resp[64];
+                swprintf(resp, 64, L"\x1b]10;rgb:%02x/%02x/%02x\x1b\\", c.r, c.g, c.b);
+                emitResponse(resp);
+            }
+            break;
+        }
         uint8_t r, g, b;
         if (parseRgbColor(arg1, r, g, b))
             buffer_->setDefaultFgColor(TermColor::fromRgb(r, g, b));
         break;
     }
 
-    case 11: { // set default background: OSC 11 ; #RRGGBB
-        if (arg1 == L"?") { markUnsupported(); break; }
+    case 11: { // set/query default background
+        if (arg1 == L"?") {
+            if (buffer_) {
+                TermColor c = buffer_->defaultBgColor();
+                wchar_t resp[64];
+                swprintf(resp, 64, L"\x1b]11;rgb:%02x/%02x/%02x\x1b\\", c.r, c.g, c.b);
+                emitResponse(resp);
+            }
+            break;
+        }
         uint8_t r, g, b;
         if (parseRgbColor(arg1, r, g, b))
             buffer_->setDefaultBgColor(TermColor::fromRgb(r, g, b));
         break;
     }
 
-    case 12: { // set cursor colour: OSC 12 ; #RRGGBB
+    case 12: { // set/query cursor colour
+        if (arg1 == L"?") {
+            if (buffer_) {
+                TermColor c = buffer_->cursorColor();
+                wchar_t resp[64];
+                swprintf(resp, 64, L"\x1b]12;rgb:%02x/%02x/%02x\x1b\\", c.r, c.g, c.b);
+                emitResponse(resp);
+            }
+            break;
+        }
         uint8_t r, g, b;
         if (parseRgbColor(arg1, r, g, b))
             buffer_->setCursorColor(TermColor::fromRgb(r, g, b));
         break;
     }
+
+    case 104: { // reset palette: OSC 104 [; index ...]
+        if (arg1.empty()) {
+            for (int i = 0; i < 16; ++i)
+                buffer_->setPaletteColor(i, kAnsiPalette[i]);
+            break;
+        }
+        auto ids = splitParams(arg1);
+        for (const auto& s : ids) {
+            int idx = -1;
+            try { idx = std::stoi(s); } catch(...) { idx = -1; }
+            if (idx >= 0 && idx < 16)
+                buffer_->setPaletteColor(idx, kAnsiPalette[idx]);
+        }
+        break;
+    }
+
+    case 110: // reset default foreground
+        buffer_->setDefaultFgColor(DefaultFg());
+        break;
+
+    case 111: // reset default background
+        buffer_->setDefaultBgColor(DefaultBg());
+        break;
 
     case 112: // reset cursor colour
         buffer_->resetCursorColor();
@@ -1093,21 +1260,35 @@ static void parseDimension(const std::wstring& s, int cellSize, int viewportSize
 
     if (s.empty() || s == L"auto") return;
 
-    outAuto = false;
+    auto parseInt = [](const std::wstring& t, int& out) -> bool {
+        try {
+            size_t idx = 0;
+            int v = std::stoi(t, &idx);
+            if (idx != t.size()) return false;
+            out = v;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
 
+    int value = 0;
+    bool ok = false;
     if (s.size() >= 3 && s.substr(s.size() - 2) == L"px") {
         // Npx
-        outPixels = std::stoi(s.substr(0, s.size() - 2));
+        ok = parseInt(s.substr(0, s.size() - 2), value);
+        if (ok) outPixels = value;
     } else if (s.back() == L'%') {
         // N%
-        std::wstring numStr = s.substr(0, s.size() - 1);
-        int pct = std::stoi(numStr);
-        outPixels = viewportSize * pct / 100;
+        ok = parseInt(s.substr(0, s.size() - 1), value);
+        if (ok) outPixels = viewportSize * value / 100;
     } else {
         // N (character cells)
-        int cells = std::stoi(s);
-        outPixels = cells * cellSize;
+        ok = parseInt(s, value);
+        if (ok) outPixels = value * cellSize;
     }
+    if (!ok) { outPixels = 0; outAuto = true; return; }
+    outAuto = false;
     if (outPixels < 1) outPixels = 1;
 }
 
@@ -1303,6 +1484,7 @@ void TerminalEmulator::saveCursorFull() {
     savedDecIsBold_         = isBold_;
     savedDecBoldIsBright_   = boldIsBright_;
     savedDecIsInverseMode_  = isInverseMode_;
+    savedDecFgBasicIndex_   = fgBasicIndex_;
 }
 
 void TerminalEmulator::restoreCursorFull() {
@@ -1312,6 +1494,7 @@ void TerminalEmulator::restoreCursorFull() {
     isBold_          = savedDecIsBold_;
     boldIsBright_    = savedDecBoldIsBright_;
     isInverseMode_   = savedDecIsInverseMode_;
+    fgBasicIndex_    = savedDecFgBasicIndex_;
 }
 
 // ---------------------------------------------------------------------------
@@ -1379,16 +1562,38 @@ void TerminalEmulator::queryKeyModifierOptions(const std::wstring& params) {
 
 void TerminalEmulator::handleKittyKeyboardProtocol(const std::wstring& params) {
     auto parts = splitParams(params);
-    // strip leading '?' if present
     std::wstring first = parts.empty() ? L"" : parts[0];
-    if (!first.empty() && first[0] == L'?') first = first.substr(1);
+    if (!first.empty() && (first[0] == L'?' || first[0] == L'=')) first = first.substr(1);
     int flags = 0;
-    try { flags = std::stoi(first); } catch(...) {}
+    if (!first.empty()) {
+        try { flags = std::stoi(first); } catch(...) { flags = 0; }
+    }
     buffer_->setKittyKeyboardFlags(flags);
 }
 
+void TerminalEmulator::pushKittyKeyboardProtocol(const std::wstring& params) {
+    auto parts = splitParams(params);
+    int flags = 0;
+    if (!parts.empty() && !parts[0].empty()) {
+        try { flags = std::stoi(parts[0]); } catch(...) { flags = 0; }
+    }
+    buffer_->pushKittyKeyboardFlags(flags);
+}
+
+void TerminalEmulator::popKittyKeyboardProtocol(const std::wstring& params) {
+    auto parts = splitParams(params);
+    int n = 1;
+    if (!parts.empty() && !parts[0].empty()) {
+        try { n = std::stoi(parts[0]); } catch(...) { n = 1; }
+    }
+    buffer_->popKittyKeyboardFlags(n);
+}
+
 void TerminalEmulator::queryKittyKeyboardProtocol() {
-    emitResponse(L"\x1b[>1;0u");
+    wchar_t buf[32];
+    int flags = buffer_ ? buffer_->kittyKeyboardFlags() : 0;
+    swprintf(buf, 32, L"\x1b[?%du", flags);
+    emitResponse(buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -1445,28 +1650,48 @@ static std::string hexDecode(const std::string& hex) {
 void TerminalEmulator::handleDcs(const std::string& data) {
     if (data.empty()) return;
 
-    // XTGETTCAP: DCS + q <hex-capability> ST
+    // XTGETTCAP: DCS + q <hex-capability> [; <hex-capability> ...] ST
     if (data.size() >= 2 && data[0] == '+' && data[1] == 'q') {
-        std::string hexCap = data.substr(2);
-        std::string capName = hexDecode(hexCap);
+        std::string payload = data.substr(2);
+        size_t start = 0;
+        while (start <= payload.size()) {
+            size_t sep = payload.find(';', start);
+            std::string hexCap = payload.substr(start, sep == std::string::npos ? std::string::npos : sep - start);
+            std::string capName = hexDecode(hexCap);
 
-        std::string value;
-        if (capName == "RGB") {
-            value = "true";
-        } else if (capName == "Ss" || capName == "Se") {
-            value = "true";
-        }
+            std::string value;
+            bool known = false;
+            if (capName == "RGB") {
+                value = "8"; known = true; // 24-bit direct color supported
+            } else if (capName == "Ss" || capName == "Se") {
+                // terminfo set/reset cursor style (DECSCUSR) capability
+                known = true; // report supported (value not required)
+            } else if (capName == "TN" || capName == "name") {
+                value = "xterm-256color"; known = true;
+            } else if (capName == "Co" || capName == "colors") {
+                value = "256"; known = true;
+            }
 
-        if (!value.empty()) {
-            std::string respHex = hexEncode(value);
-            std::string respStr = "\x1bP1+r" + hexCap + "=" + respHex + "\x1b\\";
-            // Convert to wstring and emit
+            std::string respStr;
+            if (known && !value.empty()) {
+                respStr = "\x1bP1+r" + hexCap + "=" + hexEncode(value) + "\x1b\\";
+            } else if (known) {
+                // known but no value payload
+                respStr = "\x1bP1+r" + hexCap + "\x1b\\";
+            } else {
+                // unknown capability
+                respStr = "\x1bP0+r" + hexCap + "\x1b\\";
+            }
+
             int needed = MultiByteToWideChar(CP_UTF8, 0, respStr.c_str(), (int)respStr.size(), nullptr, 0);
             if (needed > 0) {
                 std::wstring ws(needed, L'\0');
                 MultiByteToWideChar(CP_UTF8, 0, respStr.c_str(), (int)respStr.size(), ws.data(), needed);
                 emitResponse(ws);
             }
+
+            if (sep == std::string::npos) break;
+            start = sep + 1;
         }
         return;
     }

@@ -7,25 +7,26 @@
 // ---------------------------------------------------------------------------
 static int clamp(int v, int lo, int hi) { return std::max(lo, std::min(v, hi)); }
 
+// Default ANSI palette (also restored by hardReset()).
+static const TermColor kDefaultPalette[16] = {
+    TermColor::fromRgb( 12,  12,  12), TermColor::fromRgb(197,  15,  31),
+    TermColor::fromRgb( 19, 161,  14), TermColor::fromRgb(193, 156,   0),
+    TermColor::fromRgb(  0,  55, 218), TermColor::fromRgb(136,  23, 152),
+    TermColor::fromRgb( 58, 150, 221), TermColor::fromRgb(204, 204, 204),
+    TermColor::fromRgb(118, 118, 118), TermColor::fromRgb(231,  72,  86),
+    TermColor::fromRgb( 22, 198,  12), TermColor::fromRgb(249, 241, 165),
+    TermColor::fromRgb( 59, 120, 255), TermColor::fromRgb(180,   0, 158),
+    TermColor::fromRgb( 97, 214, 214), TermColor::fromRgb(242, 242, 242),
+};
+
 // ---------------------------------------------------------------------------
 // ctor
 // ---------------------------------------------------------------------------
 TerminalBuffer::TerminalBuffer(int columns, int rows) {
     resize(columns, rows);
     resetTabStops();
-    // Default ANSI palette
-    static const TermColor kPalette[16] = {
-        TermColor::fromRgb( 12,  12,  12), TermColor::fromRgb(197,  15,  31),
-        TermColor::fromRgb( 19, 161,  14), TermColor::fromRgb(193, 156,   0),
-        TermColor::fromRgb(  0,  55, 218), TermColor::fromRgb(136,  23, 152),
-        TermColor::fromRgb( 58, 150, 221), TermColor::fromRgb(204, 204, 204),
-        TermColor::fromRgb(118, 118, 118), TermColor::fromRgb(231,  72,  86),
-        TermColor::fromRgb( 22, 198,  12), TermColor::fromRgb(249, 241, 165),
-        TermColor::fromRgb( 59, 120, 255), TermColor::fromRgb(180,   0, 158),
-        TermColor::fromRgb( 97, 214, 214), TermColor::fromRgb(242, 242, 242),
-    };
     for (int i = 0; i < 16; i++)
-        palette_[i] = kPalette[i];
+        palette_[i] = kDefaultPalette[i];
 }
 
 // ---------------------------------------------------------------------------
@@ -38,8 +39,8 @@ void TerminalBuffer::resize(int columns, int rows) {
     const int oldScrollTop   = scrollTop_;
     const int oldScrollBottom= scrollBottom_;
 
-    columns_ = std::max(20, columns);
-    rows_    = std::max(5,  rows);
+    columns_ = std::max(1, columns);
+    rows_    = std::max(1,  rows);
 
     // reset left/right margins on resize
     leftMargin_  = 0;
@@ -78,19 +79,13 @@ void TerminalBuffer::resize(int columns, int rows) {
     }
     // Count rows inserted at the top; shift cursor to stay at same content row
     const int insertCount = rows_ - (int)screen_.size();
-    if (insertCount > 0) {
-        std::vector<Line> blanks;
-        blanks.reserve(insertCount);
-        for (int i = 0; i < insertCount; ++i) blanks.push_back(blankLine());
-        screen_.insert(screen_.begin(),
-                       std::make_move_iterator(blanks.begin()),
-                       std::make_move_iterator(blanks.end()));
-    }
-    if (insertCount > 0) {
+    while ((int)screen_.size() < rows_)
+        screen_.insert(screen_.begin(), blankLine());
+    if (insertCount > 0 && !oldScreen.empty()) {
         cursorRow_         += insertCount;
         savedCursorRow_    += insertCount;
         savedCursorRowAlt_ += insertCount;
-    } else {
+    } else if (insertCount <= 0) {
         const int discardCount = (std::max)(0, (int)oldScreen.size() - rows_);
         cursorRow_         -= discardCount;
         savedCursorRow_    -= discardCount;
@@ -172,40 +167,36 @@ void TerminalBuffer::putText(const std::wstring& text, const TerminalCell& attri
     // combining / zero-width: attach to preceding cell
     if (width == 0) {
         int targetColumn = cursorColumn_ - 1;
-        if (cursorRow_ >= 0 && cursorRow_ < (int)screen_.size()) {
-            if (targetColumn >= 0 && targetColumn < (int)screen_[cursorRow_].size() &&
-                screen_[cursorRow_][targetColumn].wideContinuation)
-                --targetColumn;
-            if (targetColumn >= 0 && targetColumn < (int)screen_[cursorRow_].size())
-                screen_[cursorRow_][targetColumn].text += text;
-        }
+        if (targetColumn >= 0 && screen_[cursorRow_][targetColumn].wideContinuation)
+            --targetColumn;
+        if (targetColumn >= 0)
+            screen_[cursorRow_][targetColumn].text += text;
         return;
     }
 
     if (pendingWrap_) {
-        // mark current line as soft-wrapped before advancing
-        if (!screen_.empty() && cursorRow_ >= 0 && cursorRow_ < (int)screen_.size()) {
-            int rightCol = std::max(0, effectiveRight());
-            if (rightCol < (int)screen_[cursorRow_].size())
-                screen_[cursorRow_][rightCol].softWrapped = true;
+        if (autoWrapEnabled_) {
+            // mark current line as soft-wrapped before advancing
+            if (!screen_.empty())
+                screen_[cursorRow_][std::max(0, effectiveRight())].softWrapped = true;
+            carriageReturn();
+            lineFeed();
+            pendingWrap_ = false;
+        } else {
+            // DECAWM off: next char overwrites the last column
+            cursorColumn_ = effectiveRight();
+            pendingWrap_ = false;
         }
-        carriageReturn();
-        lineFeed();
-        pendingWrap_ = false;
     }
 
     // ZWJ cluster: attach to preceding cell
     int prevCol = cursorColumn_ - 1;
-    if (cursorRow_ >= 0 && cursorRow_ < (int)screen_.size()) {
-        if (prevCol >= 0 && prevCol < (int)screen_[cursorRow_].size() &&
-            screen_[cursorRow_][prevCol].wideContinuation)
-            --prevCol;
-        if (prevCol >= 0 && prevCol < (int)screen_[cursorRow_].size() &&
-            !screen_[cursorRow_][prevCol].text.empty() &&
-            screen_[cursorRow_][prevCol].text.back() == wchar_t(0x200d)) {
-            screen_[cursorRow_][prevCol].text += text;
-            return;
-        }
+    if (prevCol >= 0 && screen_[cursorRow_][prevCol].wideContinuation)
+        --prevCol;
+    if (prevCol >= 0 && !screen_[cursorRow_][prevCol].text.empty() &&
+        screen_[cursorRow_][prevCol].text.back() == wchar_t(0x200d)) {
+        screen_[cursorRow_][prevCol].text += text;
+        return;
     }
 
     const int eR = effectiveRight();
@@ -213,11 +204,8 @@ void TerminalBuffer::putText(const std::wstring& text, const TerminalCell& attri
     // autowrap: if character doesn't fit and DECAWM is set, wrap now.
     // When DECAWM is off the character at the right margin is overwritten in-place.
     if (autoWrapEnabled_ && cursorColumn_ + width > eR + 1) {
-        if (!screen_.empty() && cursorRow_ >= 0 && cursorRow_ < (int)screen_.size()) {
-            int rightCol = std::max(0, eR);
-            if (rightCol < (int)screen_[cursorRow_].size())
-                screen_[cursorRow_][rightCol].softWrapped = true;
-        }
+        if (!screen_.empty())
+            screen_[cursorRow_][std::max(0, eR)].softWrapped = true;
         carriageReturn();
         lineFeed();
     }
@@ -233,24 +221,19 @@ void TerminalBuffer::putText(const std::wstring& text, const TerminalCell& attri
     if (width == 2 && cursorColumn_ + 1 < columns_)
         eraseCell(cursorRow_, cursorColumn_ + 1);
 
-    if (cursorRow_ >= 0 && cursorRow_ < (int)screen_.size()) {
-        if (cursorColumn_ >= 0 && cursorColumn_ < (int)screen_[cursorRow_].size()) {
-            screen_[cursorRow_][cursorColumn_] = cell;
-        }
+    screen_[cursorRow_][cursorColumn_] = cell;
 
-        if (width == 2 && cursorColumn_ + 1 < columns_ &&
-            cursorColumn_ + 1 < (int)screen_[cursorRow_].size()) {
-            TerminalCell cont;
-            cont.text.clear();
-            cont.wideContinuation = true;
-            screen_[cursorRow_][cursorColumn_ + 1] = cont;
-        }
+    if (width == 2 && cursorColumn_ + 1 < columns_) {
+        TerminalCell cont;
+        cont.text.clear();
+        cont.wideContinuation = true;
+        screen_[cursorRow_][cursorColumn_ + 1] = cont;
     }
 
     cursorColumn_ += width;
     if (cursorColumn_ > eR) {
         cursorColumn_ = eR;
-        pendingWrap_  = autoWrapEnabled_;
+        pendingWrap_  = true; // set even when DECAWM is off (xterm pending-wrap position)
     }
 }
 
@@ -275,7 +258,19 @@ void TerminalBuffer::backspace() {
     pendingWrap_ = false;
     const int leftStop = (leftRightMarginEnabled_ && cursorColumn_ > leftMargin_)
                          ? leftMargin_ : 0;
-    if (cursorColumn_ > leftStop) --cursorColumn_;
+    if (cursorColumn_ > leftStop) {
+        --cursorColumn_;
+        return;
+    }
+    // Reverse wraparound (DECAWM/XTREVRAP): BS at left margin moves to end of
+    // previous soft-wrapped line.
+    if (reverseWraparound_ && cursorColumn_ == leftStop) {
+        int prevRow = cursorRow_ - 1;
+        if (prevRow >= 0 && !screen_.empty() && screen_[prevRow][effectiveRight()].softWrapped) {
+            cursorRow_ = prevRow;
+            cursorColumn_ = effectiveRight();
+        }
+    }
 }
 
 void TerminalBuffer::tab() {
@@ -531,6 +526,11 @@ void TerminalBuffer::scrollUpLines(int count) {
             screen_.insert(screen_.begin() + scrollBottom_, blankLine());
         }
     }
+    // Adjust saved cursor (DECSC) if it falls within the scroll region
+    if (savedCursorRow_ >= scrollTop_ && savedCursorRow_ <= scrollBottom_)
+        savedCursorRow_ = std::max(scrollTop_, savedCursorRow_ - amount);
+    if (savedCursorRowAlt_ >= scrollTop_ && savedCursorRowAlt_ <= scrollBottom_)
+        savedCursorRowAlt_ = std::max(scrollTop_, savedCursorRowAlt_ - amount);
 }
 
 void TerminalBuffer::scrollDownLines(int count) {
@@ -539,6 +539,11 @@ void TerminalBuffer::scrollDownLines(int count) {
         screen_.erase(screen_.begin() + scrollBottom_);
         screen_.insert(screen_.begin() + scrollTop_, blankLine());
     }
+    // Adjust saved cursor (DECSC) if it falls within the scroll region
+    if (savedCursorRow_ >= scrollTop_ && savedCursorRow_ <= scrollBottom_)
+        savedCursorRow_ = std::min(scrollBottom_, savedCursorRow_ + amount);
+    if (savedCursorRowAlt_ >= scrollTop_ && savedCursorRowAlt_ <= scrollBottom_)
+        savedCursorRowAlt_ = std::min(scrollBottom_, savedCursorRowAlt_ + amount);
 }
 
 // ---------------------------------------------------------------------------
@@ -607,6 +612,7 @@ void TerminalBuffer::softReset() {
     // modes
     originMode_     = false;
     autoWrapEnabled_ = true;
+    reverseWraparound_ = false;
     cursorVisible_  = true;
     cursorBlink_    = true;
     cursorShape_    = CursorShape::Block;
@@ -619,13 +625,57 @@ void TerminalBuffer::softReset() {
     focusEventReportingEnabled_ = false;
     applicationCursorMode_ = false;
     bracketedPasteEnabled_ = false;
-    // cursor home
-    cursorRow_    = 0;
-    cursorColumn_ = 0;
+    // DECSTR does not move cursor (xterm.js behavior); reset saved cursor.
     savedCursorRow_    = 0;
     savedCursorColumn_ = 0;
     // tab stops
     resetTabStops();
+}
+
+void TerminalBuffer::hardReset() {
+    // Leave the alternate screen and drop its contents, but keep scrollback.
+    alternateScreenActive_ = false;
+    alternateScreen_.clear();
+    mainScreen_.clear();
+    mainHistory_.clear();
+    mainCursorRow_      = 0;
+    mainCursorColumn_   = 0;
+    mainCursorVisible_  = true;
+
+    screen_.assign(rows_, blankLine());
+    cursorRow_    = 0;
+    cursorColumn_ = 0;
+
+    // Saved cursor slots (main + alternate)
+    savedCursorRow_    = 0;
+    savedCursorColumn_ = 0;
+    savedCursorVisible_ = true;
+    savedPendingWrap_   = false;
+    savedCursorRowAlt_    = 0;
+    savedCursorColumnAlt_ = 0;
+    savedCursorVisibleAlt_ = true;
+    savedPendingWrapAlt_   = false;
+
+    // Transient feature state not covered by softReset()
+    syncOutputEnabled_   = false;
+    modifyOtherKeysMode_ = 0;
+    kittyKeyboardFlags_  = 0;
+    kittyKeyboardStack_.clear();
+    attrChangeExtent_    = 2;
+    savedPrivateMode1_    = false;
+    savedPrivateMode25_   = true;
+    savedPrivateMode1049_ = false;
+    savedPrivateMode2026_ = false;
+
+    // OSC colour overrides
+    defaultFg_   = DefaultFg();
+    defaultBg_   = DefaultBg();
+    cursorColor_ = TermColor();
+    for (int i = 0; i < 16; ++i)
+        palette_[i] = kDefaultPalette[i];
+
+    // Modes, margins, cursor appearance, tab stops
+    softReset();
 }
 
 void TerminalBuffer::setOriginMode(bool enabled) {
@@ -642,6 +692,8 @@ void TerminalBuffer::setAutoWrapEnabled(bool enabled) {
 }
 
 bool TerminalBuffer::autoWrapEnabled() const { return autoWrapEnabled_; }
+void TerminalBuffer::setReverseWraparound(bool enabled) { reverseWraparound_ = enabled; }
+bool TerminalBuffer::reverseWraparound() const { return reverseWraparound_; }
 
 // ---------------------------------------------------------------------------
 // accessors
@@ -649,8 +701,8 @@ bool TerminalBuffer::autoWrapEnabled() const { return autoWrapEnabled_; }
 int TerminalBuffer::columns()          const { return columns_; }
 int TerminalBuffer::rows()             const { return rows_; }
 int TerminalBuffer::cursorRow()        const { return cursorRow_; }
-int TerminalBuffer::cursorColumn()     const { return std::min(cursorColumn_, columns_ - 1); }
-int TerminalBuffer::cursorColumnRaw()  const { return cursorColumn_; }
+int TerminalBuffer::cursorColumn()     const { return pendingWrap_ ? (effectiveRight() + 1) : std::min(cursorColumn_, columns_ - 1); }
+int TerminalBuffer::cursorColumnRaw()  const { return pendingWrap_ ? (effectiveRight() + 1) : cursorColumn_; }
 int TerminalBuffer::historyLineCount() const { return (int)history_.size(); }
 int TerminalBuffer::totalLineCount()   const { return (int)(history_.size() + screen_.size()); }
 
@@ -686,7 +738,22 @@ void TerminalBuffer::setModifyOtherKeysMode(int m)         { modifyOtherKeysMode
 int  TerminalBuffer::modifyOtherKeysMode()           const { return modifyOtherKeysMode_; }
 void TerminalBuffer::setKittyKeyboardFlags(int f)          { kittyKeyboardFlags_ = std::max(0,f); }
 int  TerminalBuffer::kittyKeyboardFlags()            const { return kittyKeyboardFlags_; }
-bool TerminalBuffer::kittyKeyboardEnabled()          const { return kittyKeyboardFlags_ != 0; }
+bool TerminalBuffer::kittyKeyboardEnabled()          const { return kittyKeyboardFlags_ != 0 || !kittyKeyboardStack_.empty(); }
+void TerminalBuffer::pushKittyKeyboardFlags(int flags) {
+    kittyKeyboardStack_.push_back(kittyKeyboardFlags_);
+    kittyKeyboardFlags_ = std::max(0, flags);
+}
+void TerminalBuffer::popKittyKeyboardFlags(int n) {
+    if (n < 1) n = 1;
+    for (int i = 0; i < n; ++i) {
+        if (kittyKeyboardStack_.empty()) {
+            kittyKeyboardFlags_ = 0;
+            break;
+        }
+        kittyKeyboardFlags_ = kittyKeyboardStack_.back();
+        kittyKeyboardStack_.pop_back();
+    }
+}
 void TerminalBuffer::setCellSize(int w, int h)             { cellWidth_ = std::max(1,w); cellHeight_ = std::max(1,h); }
 int  TerminalBuffer::cellWidth()                     const { return cellWidth_; }
 int  TerminalBuffer::cellHeight()                    const { return cellHeight_; }
@@ -761,7 +828,7 @@ void TerminalBuffer::savePrivateMode(int mode) {
     case 1049:
     case 1047:
     case 47:   savedPrivateMode1049_  = alternateScreenActive_; break;
-    case 2026: savedPrivateMode2026_  = syncOutputEnabled_;     break;
+    case 2026: savedPrivateMode2026_ = syncOutputEnabled_;       break;
     }
 }
 
@@ -845,8 +912,7 @@ int TerminalBuffer::characterWidth(unsigned int u, bool ambiguousWide) {
     if (u == 0x2b50 || u == 0x2b55
         || u == 0x231a || u == 0x231b || u == 0x23f0 || u == 0x23f3
         || (u >= 0x23e9 && u <= 0x23ec)
-        || (u >= 0x23f8 && u <= 0x23fa)
-        || u == 0x25b6 || u == 0x25c0)
+        || (u >= 0x23f8 && u <= 0x23fa))
         return 2;
 
     // Emojis in 2600-27BF range (always wide)
@@ -877,6 +943,14 @@ int TerminalBuffer::characterWidth(unsigned int u, bool ambiguousWide) {
 
     // Ambiguous-width classification (follow Unicode EastAsianWidth=A)
     if (ambiguousWide) {
+        // Box drawing / block elements / arrows are kept narrow even in CJK
+        // code pages; otherwise ASCII-art diagrams fall apart.  The triangle
+        // arrows (▶/◀) are common in diagrams and are text-width in practice.
+        if ((u >= 0x2190 && u <= 0x21ff) ||
+            (u >= 0x2500 && u <= 0x259f) ||
+            u == 0x25b6 || u == 0x25c0)
+            return 1;
+
         if ((u >= 0x01a8 && u <= 0x01a8)
             || (u >= 0x01c4 && u <= 0x01cc)
             || (u >= 0x01f1 && u <= 0x01f3)
@@ -943,7 +1017,6 @@ void TerminalBuffer::normalizeWideCells(Line& line) {
 }
 
 void TerminalBuffer::resizeLines(std::vector<Line>& lines, int oldColumns) {
-    if (lines.empty()) return;
     std::vector<Line> oldScreen = lines;
     lines.clear();
     lines.reserve(rows_);
@@ -960,15 +1033,8 @@ void TerminalBuffer::resizeLines(std::vector<Line>& lines, int oldColumns) {
         normalizeWideCells(line);
         lines.push_back(std::move(line));
     }
-    const int insertCount = rows_ - (int)lines.size();
-    if (insertCount > 0) {
-        std::vector<Line> blanks;
-        blanks.reserve(insertCount);
-        for (int i = 0; i < insertCount; ++i) blanks.push_back(blankLine());
-        lines.insert(lines.begin(),
-                     std::make_move_iterator(blanks.begin()),
-                     std::make_move_iterator(blanks.end()));
-    }
+    while ((int)lines.size() < rows_)
+        lines.insert(lines.begin(), blankLine());
 }
 
 void TerminalBuffer::eraseCell(int row, int column, const TerminalCell& attrs) {
@@ -1136,27 +1202,25 @@ void TerminalBuffer::copyRect(int top, int left, int bottom, int right,
                       screen_[top + r].begin() + left + width);
 
     // Compute destination with overlap-safe iteration
-    int dTop    = clamp(destTop,    0, rows_    - 1);
-    int dLeft   = clamp(destLeft,   0, columns_ - 1);
-    int dBottom = clamp(destTop + height - 1, 0, rows_ - 1);
-    int dRight  = clamp(destLeft + width  - 1, 0, columns_ - 1);
-    if (dTop > dBottom || dLeft > dRight) return;
+    int dTop  = clamp(destTop,  0, rows_    - 1);
+    int dLeft = clamp(destLeft, 0, columns_ - 1);
+    int copyH = std::min(height, rows_    - dTop);
+    int copyW = std::min(width,  columns_ - dLeft);
+    if (copyH <= 0 || copyW <= 0) return;
 
     // Determine iteration order to avoid self-overlap corruption
     int rStart, rEnd, rStep;
-    if (destTop <= top) { rStart = 0; rEnd = height; rStep = 1; }
-    else                { rStart = height - 1; rEnd = -1; rStep = -1; }
+    if (destTop <= top) { rStart = 0; rEnd = copyH; rStep = 1; }
+    else                { rStart = copyH - 1; rEnd = -1; rStep = -1; }
 
     int cStart, cEnd, cStep;
-    if (destLeft <= left) { cStart = 0; cEnd = width; cStep = 1; }
-    else                  { cStart = width - 1; cEnd = -1; cStep = -1; }
+    if (destLeft <= left) { cStart = 0; cEnd = copyW; cStep = 1; }
+    else                  { cStart = copyW - 1; cEnd = -1; cStep = -1; }
 
     for (int r = rStart; r != rEnd; r += rStep) {
-        int dr = destTop + r;
-        if (dr < dTop || dr > dBottom || dr < 0 || dr >= (int)screen_.size()) continue;
+        int dr = dTop + r;
         for (int c = cStart; c != cEnd; c += cStep) {
-            int dc = destLeft + c;
-            if (dc < dLeft || dc > dRight || dc < 0 || dc >= (int)screen_[dr].size()) continue;
+            int dc = dLeft + c;
             eraseCell(dr, dc);
             screen_[dr][dc] = src[r][c];
         }
@@ -1173,7 +1237,24 @@ int TerminalBuffer::attributeChangeExtent() const {
     return attrChangeExtent_;
 }
 
-static void applySgrToCell(TerminalCell& cell, const std::vector<int>& sgr) {
+// xterm 256-colour palette using this buffer's overridable 16-colour palette.
+static TermColor color256FromPalette(int index, const TermColor* palette) {
+    if (index < 0)   index = 0;
+    if (index > 255) index = 255;
+    if (index < 16)  return palette[index];
+    if (index >= 232) {
+        const int v = 8 + (index - 232) * 10;
+        return TermColor::fromRgb((uint8_t)v, (uint8_t)v, (uint8_t)v);
+    }
+    const int c = index - 16;
+    auto comp = [](int v) { return v == 0 ? 0 : 55 + v * 40; };
+    return TermColor::fromRgb(
+        (uint8_t)comp(c / 36),
+        (uint8_t)comp((c / 6) % 6),
+        (uint8_t)comp(c % 6));
+}
+
+void TerminalBuffer::applySgrToCell(TerminalCell& cell, const std::vector<int>& sgr) {
     for (size_t i = 0; i < sgr.size(); ++i) {
         int v = sgr[i];
         switch (v) {
@@ -1181,34 +1262,36 @@ static void applySgrToCell(TerminalCell& cell, const std::vector<int>& sgr) {
         case 1:  cell.bold = true; break;
         case 2:  cell.dim = true; break;
         case 3:  cell.italic = true; break;
-        case 4:  cell.underline = true; break;
+        case 4:  cell.underlineStyle = 1; break;
         case 5:  cell.blink = true; break;
         case 7:  cell.inverse = true; break;
         case 9:  cell.strikethrough = true; break;
         case 21: cell.bold = false; break;
         case 22: cell.bold = false; cell.dim = false; break;
         case 23: cell.italic = false; break;
-        case 24: cell.underline = false; break;
+        case 24: cell.underlineStyle = 0; break;
         case 25: cell.blink = false; break;
         case 27: cell.inverse = false; break;
         case 29: cell.strikethrough = false; break;
         case 38: case 48: case 58: {
             TermColor c;
-            if (i + 2 < sgr.size() && sgr[i+1] == 2) {
+            bool ok = false;
+            if (i + 4 < sgr.size() && sgr[i + 1] == 2) {
                 c = TermColor::fromRgb(
-                    (uint8_t)clamp(sgr[i+2], 0, 255),
-                    (uint8_t)clamp(sgr[i+3], 0, 255),
-                    (uint8_t)clamp(sgr[i+4], 0, 255));
+                    (uint8_t)clamp(sgr[i + 2], 0, 255),
+                    (uint8_t)clamp(sgr[i + 3], 0, 255),
+                    (uint8_t)clamp(sgr[i + 4], 0, 255));
                 i += 4;
-            } else if (i + 1 < sgr.size() && sgr[i+1] == 5) {
-                int idx = (i + 2 < sgr.size()) ? sgr[i+2] : 0;
-                c = TermColor::fromRgb(0, 0, 0);
-                (void)idx;
+                ok = true;
+            } else if (i + 2 < sgr.size() && sgr[i + 1] == 5) {
+                c = color256FromPalette(sgr[i + 2], palette_);
                 i += 2;
+                ok = true;
             }
+            if (!ok) break;
             if (v == 38) { cell.foreground = c; cell.decorColor = c; }
             else if (v == 48) cell.background = c;
-            else if (v == 58) cell.decorColor = c;
+            else cell.decorColor = c;
             break;
         }
         case 39: cell.foreground = DefaultFg(); cell.decorColor = DefaultDecor(); break;
@@ -1216,10 +1299,15 @@ static void applySgrToCell(TerminalCell& cell, const std::vector<int>& sgr) {
         case 59: cell.decorColor = DefaultDecor(); break;
         default:
             if (v >= 30 && v <= 37) {
-                cell.foreground = TermColor::fromRgb(0,0,0);
+                cell.foreground = palette_[v - 30];
                 cell.decorColor = cell.foreground;
             } else if (v >= 40 && v <= 47) {
-                cell.background = TermColor::fromRgb(0,0,0);
+                cell.background = palette_[v - 40];
+            } else if (v >= 90 && v <= 97) {
+                cell.foreground = palette_[v - 82];
+                cell.decorColor = cell.foreground;
+            } else if (v >= 100 && v <= 107) {
+                cell.background = palette_[v - 92];
             }
             break;
         }
@@ -1251,7 +1339,7 @@ void TerminalBuffer::reverseRectAttr(int top, int left, int bottom, int right) {
             cell.bold          = !cell.bold;
             cell.dim           = !cell.dim;
             cell.italic        = !cell.italic;
-            cell.underline     = !cell.underline;
+            cell.underlineStyle = cell.underlineStyle ? 0 : 1;
             cell.blink         = !cell.blink;
             cell.inverse       = !cell.inverse;
             cell.strikethrough = !cell.strikethrough;

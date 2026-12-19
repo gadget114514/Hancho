@@ -1,5 +1,6 @@
 #include "../include/TerminalView.h"
 #include <algorithm>
+#include <cmath>
 #include <climits>
 #include <cstring>
 #include <shellapi.h>   // ShellExecuteW for hyperlink open
@@ -1554,11 +1555,41 @@ void TerminalView::DrawCell(ID2D1RenderTarget* rt, int row, int col,
         }
     }
 
-    // Underline at text position
-    if (cell.underline) {
+    // Underline (SGR 4:x: single / double / curly / dotted / dashed)
+    if (cell.underlineStyle != 0) {
         if (auto* b = GetBrush(dc)) {
-            float uy = y + baseline_ + ScalePx(1.5f);
-            rt->DrawLine({textX, uy}, {textX + w, uy}, b, ScalePx(1.0f));
+            const float uy = y + baseline_ + ScalePx(1.5f);
+            switch (cell.underlineStyle) {
+            case 2: // double
+                rt->DrawLine({textX, uy},                       {textX + w, uy},                       b, ScalePx(1.0f));
+                rt->DrawLine({textX, uy + ScalePx(2.0f)},      {textX + w, uy + ScalePx(2.0f)},      b, ScalePx(1.0f));
+                break;
+            case 3: { // curly
+                const float amp = ScalePx(1.5f);
+                const float step = ScalePx(2.0f);
+                for (float wx = 0; wx < w; wx += step) {
+                    const float x0 = textX + wx;
+                    const float x1 = textX + (std::min)(wx + step, w);
+                    const float y0 = uy + amp * std::sinf(wx / ScalePx(4.0f) * 3.14159f);
+                    const float y1 = uy + amp * std::sinf((wx + step) / ScalePx(4.0f) * 3.14159f);
+                    rt->DrawLine({x0, y0}, {x1, y1}, b, ScalePx(1.0f));
+                }
+                break;
+            }
+            case 4: // dotted
+                for (float wx = 0; wx < w; wx += ScalePx(4.0f))
+                    rt->DrawLine({textX + wx, uy},
+                                 {textX + (std::min)(wx + ScalePx(1.5f), w), uy}, b, ScalePx(1.0f));
+                break;
+            case 5: // dashed
+                for (float wx = 0; wx < w; wx += ScalePx(6.0f))
+                    rt->DrawLine({textX + wx, uy},
+                                 {textX + (std::min)(wx + ScalePx(3.0f), w), uy}, b, ScalePx(1.0f));
+                break;
+            default: // single
+                rt->DrawLine({textX, uy}, {textX + w, uy}, b, ScalePx(1.0f));
+                break;
+            }
         }
     }
 

@@ -26,6 +26,7 @@ public:
     void resize(int columns, int rows);
     void clearScreen();
     void clearAll();
+    void hardReset();  // user "reset": clears screen + all transient modes (keeps scrollback)
     void clearLine(int mode, const TerminalCell& attrs = TerminalCell());       // 0=to EOL, 1=to BOL, 2=whole
     void clearScreenMode(int mode, const TerminalCell& attrs = TerminalCell()); // 0=to EOS, 1=to BOS, 2=all, 3=history
 
@@ -90,6 +91,8 @@ public:
     bool originMode() const;
     void setAutoWrapEnabled(bool enabled);
     bool autoWrapEnabled() const;
+    void setReverseWraparound(bool enabled);
+    bool reverseWraparound() const;
 
     // --- accessors ---
     int columns()         const;
@@ -150,6 +153,8 @@ public:
     void setKittyKeyboardFlags(int flags);
     int  kittyKeyboardFlags()            const;
     bool kittyKeyboardEnabled()          const;
+    void pushKittyKeyboardFlags(int flags);
+    void popKittyKeyboardFlags(int n = 1);
 
     // cell metrics (for renderer)
     void setCellSize(int width, int height);
@@ -204,6 +209,7 @@ private:
     void normalizeWideCells(Line& line);
     void resizeLines(std::vector<Line>& lines, int oldColumns);
     void eraseCell(int row, int column, const TerminalCell& attrs = TerminalCell());
+    void applySgrToCell(TerminalCell& cell, const std::vector<int>& sgr);
     void clampCursor();
     void trimHistory();
 
@@ -240,6 +246,7 @@ private:
     bool focusEventReportingEnabled_ = false;
     int  modifyOtherKeysMode_        = 0;
     int  kittyKeyboardFlags_         = 0;
+    std::vector<int> kittyKeyboardStack_;
     int  cellWidth_  = 8;
     int  cellHeight_ = 16;
 
@@ -254,6 +261,7 @@ private:
     // modes
     bool originMode_     = false;
     bool autoWrapEnabled_= true;
+    bool reverseWraparound_ = false;
     int  attrChangeExtent_ = 2;  // DECSACE: 1=stream, 2=rect, 3=line
     bool pendingWrap_    = false;
     bool alternateScreenActive_ = false;
