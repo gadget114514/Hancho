@@ -747,6 +747,117 @@ static bool ParseCommandEngineModel(const std::string& command, const std::strin
     return !engine.empty() && !model.empty();
 }
 
+static void ReplaceTextAll(std::string& text, const std::string& from, const std::string& to) {
+    if (from.empty()) return;
+    size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+struct CommandArgSpan {
+    size_t begin = 0;
+    size_t end = 0;
+    std::string value;
+    bool quoted = false;
+};
+
+static std::vector<CommandArgSpan> ScanCommandArgs(const std::string& command) {
+    std::vector<CommandArgSpan> args;
+    size_t i = 0;
+    while (i < command.size()) {
+        while (i < command.size() && (command[i] == ' ' || command[i] == '\t')) ++i;
+        if (i >= command.size()) break;
+        CommandArgSpan arg;
+        arg.begin = i;
+        bool quoted = false;
+        while (i < command.size()) {
+            const char c = command[i];
+            if (c == '"') {
+                quoted = !quoted;
+                arg.quoted = true;
+                ++i;
+                continue;
+            }
+            if (!quoted && (c == ' ' || c == '\t')) break;
+            arg.value.push_back(c);
+            ++i;
+        }
+        arg.end = i;
+        args.push_back(std::move(arg));
+    }
+    return args;
+}
+
+static std::string FormatCommandArgValue(const std::string& value, bool quoted) {
+    bool needQuote = quoted;
+    if (!needQuote) {
+        for (char c : value) {
+            if (c == ' ' || c == '\t' || c == '"') {
+                needQuote = true;
+                break;
+            }
+        }
+    }
+    return needQuote ? ("\"" + value + "\"") : value;
+}
+
+// Rewrites only the engine/model values (`-Engine`/`-Model`/`--model`/`-m` and their
+// `=value` forms) and the `{engine}`/`{model}` placeholders. A plain substring
+// replacement of the old engine would corrupt a model such as `claude-haiku-5-5`.
+static bool RewriteCommandEngineModel(std::string& command, const std::string& engine,
+                                      const std::string& model) {
+    bool changed = false;
+    if (!engine.empty() && command.find("{engine}") != std::string::npos) {
+        ReplaceTextAll(command, "{engine}", engine);
+        changed = true;
+    }
+    if (!model.empty() && command.find("{model}") != std::string::npos) {
+        ReplaceTextAll(command, "{model}", model);
+        changed = true;
+    }
+    const std::vector<CommandArgSpan> args = ScanCommandArgs(command);
+    struct Edit {
+        size_t begin = 0;
+        size_t end = 0;
+        std::string text;
+    };
+    std::vector<Edit> edits;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& value = args[i].value;
+        const std::string raw = command.substr(args[i].begin, args[i].end - args[i].begin);
+        auto replaceEqualsForm = [&](const std::string& flag, const std::string& newValue) -> bool {
+            const std::string prefix = flag + "=";
+            if (value.rfind(prefix, 0) != 0) return false;
+            const size_t eq = raw.find('=');
+            if (eq == std::string::npos) return false;
+            const bool oldQuoted = eq + 1 < raw.size() && raw[eq + 1] == '"';
+            edits.push_back({args[i].begin, args[i].end,
+                             raw.substr(0, eq + 1) +
+                                 FormatCommandArgValue(newValue, oldQuoted)});
+            return true;
+        };
+        if (replaceEqualsForm("-Engine", engine) || replaceEqualsForm("-Model", model) ||
+            replaceEqualsForm("--model", model) || replaceEqualsForm("-m", model)) {
+            changed = true;
+            continue;
+        }
+        if ((value == "-Engine" || value == "-Model" || value == "--model" || value == "-m") &&
+            i + 1 < args.size()) {
+            const std::string& newValue = value == "-Engine" ? engine : model;
+            edits.push_back({args[i + 1].begin, args[i + 1].end,
+                             FormatCommandArgValue(newValue, args[i + 1].quoted)});
+            ++i;
+            changed = true;
+        }
+    }
+    for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
+        command.replace(it->begin, it->end - it->begin, it->text);
+    }
+    return changed;
+}
+
 static std::string PickReportRelPath(const TaskQueueJob& job) {
     if (!job.success.contentFile.empty()) return job.success.contentFile;
     std::string firstMd;
@@ -1323,8 +1434,13 @@ static void FillPermissionDiagnostic(TaskQueueFailureDiagnostic& d, const TaskQu
 TaskQueueFailureDiagnostic ClassifyTaskQueueFailure(const TaskQueueFailureInput& in) {
     // Patterns are the built-in "fixed wording" the design refers to. They are tried in
     // this order only where a rule is reached; the rules themselves run top to bottom.
+    // 2026-12-23: the rate-limit wording must not match event/field names such as
+    // "rate_limit_event", "rate_limit_info" or "rateLimitType". A word boundary after
+    // "limit" keeps those identifiers out while real error lines ("rate limit exceeded",
+    // "rate_limited", "429", "usage limit", ...) still match.
     static const char* kRatePattern =
-        "(rate.?limit|too many requests|usage limit|quota exceeded|insufficient quota|resource exhausted|\\b429\\b)";
+        "(\\brate[ _-]?limit(?:ed|s|ing|error|exception)?\\b|too many requests|usage limit|"
+        "quota exceeded|insufficient quota|resource exhausted|\\b429\\b)";
     static const char* kAuthPattern =
         "(invalid api key|invalid_api_key|invalid x-api-key|api key not valid|missing api key|"
         "401 unauthorized|authentication failed|not authenticated|unauthorized request)";
@@ -2665,6 +2781,23 @@ static TaskQueueJob ParseJob(const std::string& j) {
     job.engineSwitch = !HasJsonKey(j, "engine_switch") || JsonFieldBool(j, "engine_switch", true);
     job.holdReason = JsonFieldStr(j, "hold_reason", "");
     job.retryAtMs = JsonFieldInt(j, "retry_at_ms", 0);
+    job.engineWaitRetry = JsonFieldBool(j, "engine_wait_retry", false);
+    job.engineSwitchState = TaskQueueEngineSwitchState();
+    if (HasJsonKey(j, "engine_switch_state")) {
+        const std::string stateObj = JsonFieldObj(j, "engine_switch_state", "");
+        if (!stateObj.empty()) {
+            job.engineSwitchState.active = JsonFieldBool(stateObj, "active", false);
+            job.engineSwitchState.fromEngine = JsonFieldStr(stateObj, "from_engine", "");
+            job.engineSwitchState.fromModel = JsonFieldStr(stateObj, "from_model", "");
+            job.engineSwitchState.toEngine = JsonFieldStr(stateObj, "to_engine", "");
+            job.engineSwitchState.toModel = JsonFieldStr(stateObj, "to_model", "");
+            job.engineSwitchState.attemptsAtSwitch =
+                static_cast<int>(JsonFieldInt(stateObj, "attempts_at_switch", 0));
+            if (!job.engineSwitchState.active || job.engineSwitchState.fromEngine.empty()) {
+                job.engineSwitchState = TaskQueueEngineSwitchState();
+            }
+        }
+    }
     if (HasJsonKey(j, "bt")) {
         std::string btObj = JsonFieldObj(j, "bt", "");
         if (!btObj.empty()) {
@@ -3889,6 +4022,15 @@ std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeIns
         << ",\"updated_at\":\"" << JsonEscape(job.updatedAt) << "\""
         << ",\"notes\":\"" << JsonEscape(job.notes) << "\""
         << ",\"engine_switch\":" << (job.engineSwitch ? "true" : "false");
+    if (job.engineSwitchState.active) {
+        oss << ",\"engine_switch_state\":{\"active\":true"
+            << ",\"from_engine\":\"" << JsonEscape(job.engineSwitchState.fromEngine) << "\""
+            << ",\"from_model\":\"" << JsonEscape(job.engineSwitchState.fromModel) << "\""
+            << ",\"to_engine\":\"" << JsonEscape(job.engineSwitchState.toEngine) << "\""
+            << ",\"to_model\":\"" << JsonEscape(job.engineSwitchState.toModel) << "\""
+            << ",\"attempts_at_switch\":" << job.engineSwitchState.attemptsAtSwitch << "}";
+    }
+    if (job.engineWaitRetry) oss << ",\"engine_wait_retry\":true";
     const std::string hold = JobHoldReasonLocked(job, static_cast<int64_t>(GetNowTickMs()));
     if (!hold.empty()) oss << ",\"hold_reason\":\"" << JsonEscape(hold) << "\"";
     if (!job.bt.id.empty()) {
@@ -4497,15 +4639,6 @@ bool TaskQueueManager::IsReadyLocked(const TaskQueueJob& job, int64_t nowMs) con
     return true;
 }
 
-static void ReplaceTextAll(std::string& text, const std::string& from, const std::string& to) {
-    if (from.empty()) return;
-    size_t pos = 0;
-    while ((pos = text.find(from, pos)) != std::string::npos) {
-        text.replace(pos, from.size(), to);
-        pos += to.size();
-    }
-}
-
 bool TaskQueueManager::JobEngineModel(const TaskQueueJob& job, std::string& engine,
                                       std::string& model) {
     return ParseCommandEngineModel(job.command, job.name, engine, model);
@@ -4556,8 +4689,22 @@ bool TaskQueueManager::TryEngineSwitchLocked(TaskQueueJob& job, const std::strin
         }
         const std::string oldEngine = engine;
         const std::string oldModel = model;
-        ReplaceTextAll(job.command, oldEngine, candidate.engine);
-        if (!oldModel.empty()) ReplaceTextAll(job.command, oldModel, candidate.model);
+        std::string newCommand = job.command;
+        if (!RewriteCommandEngineModel(newCommand, candidate.engine, candidate.model)) continue;
+        std::string verifyEngine, verifyModel;
+        if (!ParseCommandEngineModel(newCommand, job.name, verifyEngine, verifyModel) ||
+            verifyEngine != candidate.engine || verifyModel != candidate.model) {
+            continue;
+        }
+        job.command = std::move(newCommand);
+        if (!job.engineSwitchState.active) {
+            job.engineSwitchState.active = true;
+            job.engineSwitchState.fromEngine = oldEngine;
+            job.engineSwitchState.fromModel = oldModel;
+            job.engineSwitchState.attemptsAtSwitch = static_cast<int>(job.attempts.size());
+        }
+        job.engineSwitchState.toEngine = candidate.engine;
+        job.engineSwitchState.toModel = candidate.model;
         job.holdReason.clear();
         std::ostringstream note;
         note << "[engineSwitch] worker list #" << candidate.rank << " (approved via "
@@ -4565,10 +4712,44 @@ bool TaskQueueManager::TryEngineSwitchLocked(TaskQueueJob& job, const std::strin
              << candidate.engine << "/" << candidate.model << " (engine down)";
         job.notes = job.notes.empty() ? note.str() : (job.notes + "\n" + note.str());
         job.updatedAt = GetCurrentTimestampStr();
+        MarkJobChangedLocked(job);
         (void)nowMs;
         return true;
     }
     return false;
+}
+
+bool TaskQueueManager::TryRestoreEngineSwitchLocked(TaskQueueJob& job,
+                                                    const engine_health::Store& health) {
+    TaskQueueEngineSwitchState& state = job.engineSwitchState;
+    if (!state.active || job.state != "pending" || state.fromEngine.empty()) return false;
+    if (job.attempts.size() != static_cast<size_t>(state.attemptsAtSwitch)) return false;
+    if (engine_health::IsDown(health, state.fromEngine, state.fromModel)) return false;
+    std::string restored = job.command;
+    if (!RewriteCommandEngineModel(restored, state.fromEngine, state.fromModel)) return false;
+    std::string verifyEngine, verifyModel;
+    if (!ParseCommandEngineModel(restored, job.name, verifyEngine, verifyModel) ||
+        verifyEngine != state.fromEngine || verifyModel != state.fromModel) {
+        return false;
+    }
+    const std::string switchedEngine = state.toEngine;
+    const std::string switchedModel = state.toModel;
+    const std::string fromEngine = state.fromEngine;
+    const std::string fromModel = state.fromModel;
+    job.command = std::move(restored);
+    std::ostringstream note;
+    note << "[engineRestore] original engine recovered: " << switchedEngine << "/"
+         << switchedModel << " -> " << fromEngine << "/" << fromModel;
+    job.notes = job.notes.empty() ? note.str() : (job.notes + "\n" + note.str());
+    job.updatedAt = GetCurrentTimestampStr();
+    job.engineSwitchState = TaskQueueEngineSwitchState();
+    job.holdReason.clear();
+    if (job.engineWaitRetry) {
+        job.retryAtMs = 0;
+        job.engineWaitRetry = false;
+    }
+    MarkJobChangedLocked(job);
+    return true;
 }
 
 void TaskQueueManager::RefreshEngineHealthLocked(int64_t nowMs) {
@@ -8437,6 +8618,7 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
         }
     }
     job.updatedAt = a.end;
+    job.engineWaitRetry = false;
     MarkJobChangedLocked(job);
 
     if (job.state == "cancelled") {
@@ -8642,6 +8824,7 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
                     int64_t waitMs = e->nextProbeAtMs - NowEpochMs();
                     if (waitMs < 0) waitMs = 0;
                     job.retryAtMs = static_cast<int64_t>(GetNowTickMs()) + waitMs + 1000;
+                    job.engineWaitRetry = true;
                     job.holdReason = e->HoldReason();
                     EmitEventLocked(tq, "jobDeferred", job.id, a.n, &a.failure);
                     SaveAllLocked();
@@ -9085,14 +9268,26 @@ void TaskQueueManager::ProcessSchedulerTick() {
                 }
             }
         }
+        engine_health::Store health;
+        std::string healthErr;
+        const bool healthLoaded =
+            engine_health::Load(engine_health::DefaultPath(), health, healthErr);
         for (auto& [name, tq] : queues_) {
             (void)name;
             for (auto& j : tq.jobs) {
                 if (j.state != "pending") continue;
+                if (healthLoaded && TryRestoreEngineSwitchLocked(j, health)) {
+                    healthChanged = true;
+                }
                 const bool wasHeld = !j.holdReason.empty();
                 j.holdReason = JobHoldReasonLocked(j, now);
                 if (wasHeld && j.holdReason.empty()) {
                     healthChanged = true;
+                    if (j.engineWaitRetry) {
+                        j.retryAtMs = 0;
+                        j.engineWaitRetry = false;
+                        MarkJobChangedLocked(j);
+                    }
                 }
                 if (!j.holdReason.empty()) {
                     std::string eng, mod;
@@ -9190,6 +9385,10 @@ void TaskQueueManager::ProcessSchedulerTick() {
             job.resourceWaitStartMs = 0;
             job.attempts.push_back(a);
             job.state = "running";
+            job.engineWaitRetry = false;
+            // A job that actually starts on the switched engine is no longer "未開始";
+            // recovery of the original engine must not rewrite its command.
+            job.engineSwitchState = TaskQueueEngineSwitchState();
             if (hasEng) runningEngine[jobEng]++;
             job.updatedAt = a.start;
             MarkJobChangedLocked(job);

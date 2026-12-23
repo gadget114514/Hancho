@@ -1208,6 +1208,26 @@ int main() {
             Check(d.evidence[0].IsEvent() && d.evidence[0].seq == 77, "rate_limited evidence is the event seq");
         }
         {
+            // 2026-12-23: a tool output or raw event line mentioning rate_limit_event /
+            // rateLimitType is not evidence that the provider rejected the run.
+            TaskQueueFailureInput in = makeBase();
+            in.engine = "claude";
+            in.endKind = "failed";
+            in.exitCode = 1;
+            in.logText =
+                R"(tool: {"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour"}})" "\n"
+                "rateLimitType: allowed\n"
+                "rate_limit_event\n";
+            auto d = ClassifyTaskQueueFailure(in);
+            Check(d.failureClass != "rate_limited",
+                  "2026-12-23: rate_limit_event/rateLimitType tool output is not rate_limited (got " +
+                      d.failureClass + ")");
+            in.logText = "Error: rate limit exceeded (429)\n";
+            auto logDiag = classified(in, "rate_limited", "retry_after");
+            Check(logDiag.detail.value("source", std::string()) == "log",
+                  "2026-12-23: a real rate-limit error line is still classified from the log");
+        }
+        {
             TaskQueueFailureInput in = makeBase();
             in.endKind = "failed";
             in.exitCode = 1;
@@ -4003,6 +4023,139 @@ int main() {
         Sleep(700);
         Check(GetState(ehTqm, "EH-NOSWITCH") == "pending",
               "0916: engine_switch:false keeps the job held on its down engine");
+
+        // 2026-12-23: switching must rewrite -Engine/-Model individually and must not
+        // corrupt a model name that contains the engine name (claude -> agy inside
+        // claude-haiku-5-5 used to produce agy-haiku-5-5).
+        llm::Add(llmPath, "worker", "claude", "claude-haiku-5-5", "", 5, true, "", "dashboard", "");
+        llm::Add(llmPath, "worker", "agy", "agy-other", "", 6, true, "", "dashboard", "");
+        eh::MarkDown(healthPath, "claude", "claude-haiku-5-5", "startup_hang", "no events",
+                     eh::NowEpochMs(), 0, settings);
+        const std::string addModelSwitch = ehTqm.TaskQueueAdd("eh",
+            R"([{"id":"EH-MODELSWITCH","summary":"model switch","command":"cmd /c echo OK -Engine claude -Model claude-haiku-5-5","timeout_sec":10,"max_attempts":1}])",
+            1, "", errAdd);
+        Check(JsonGetBool(addModelSwitch, "ok", false),
+              "2026-12-23: model-switch job added: " + errAdd + " " + addModelSwitch);
+        Check(WaitForState(ehTqm, "EH-MODELSWITCH", "succeeded", 10000),
+              "2026-12-23: model-switch job succeeds on the candidate");
+        const nlohmann::json modelSwitched =
+            ParseJobJson(ehTqm.TaskQueueGet("EH-MODELSWITCH", false, 0, errAdd));
+        const std::string modelCmd = modelSwitched.value("command", "");
+        Check(modelCmd.find("-Engine agy") != std::string::npos &&
+              modelCmd.find("-Model agy-other") != std::string::npos &&
+              modelCmd.find("agy-haiku-5-5") == std::string::npos,
+              "2026-12-23: engine switch keeps the model name intact: " + modelCmd);
+
+        auto waitForCommand = [&](const std::string& id, const std::string& needle, bool present,
+                                  int timeoutMs) {
+            uint64_t start = GetNowTickMs();
+            nlohmann::json j;
+            while (static_cast<int>(GetNowTickMs() - start) < timeoutMs) {
+                std::string e;
+                j = ParseJobJson(ehTqm.TaskQueueGet(id, false, 0, e));
+                const bool has = j.is_object() &&
+                                 j.value("command", std::string()).find(needle) != std::string::npos;
+                if (has == present) return j;
+                Sleep(100);
+            }
+            std::string e;
+            return ParseJobJson(ehTqm.TaskQueueGet(id, false, 0, e));
+        };
+
+        // 2026-12-23: a switched job that has not started returns to its original engine/model
+        // when a manual probe marks the original engine healthy again.
+        Check(JsonGetBool(ehTqm.TaskQueuePause("eh", true, errAdd), "ok", false),
+              "2026-12-23: pause eh for restore test: " + errAdd);
+        eh::MarkDown(healthPath, "claude", "claude-haiku-5-5", "startup_hang", "no events",
+                     eh::NowEpochMs(), 0, settings);
+        const std::string addRestore = ehTqm.TaskQueueAdd("eh",
+            R"([{"id":"EH-RESTORE","summary":"restore","command":"cmd /c echo OK -Engine claude -Model claude-haiku-5-5","timeout_sec":10,"max_attempts":1}])",
+            1, "", errAdd);
+        Check(JsonGetBool(addRestore, "ok", false),
+              "2026-12-23: restore job added: " + errAdd + " " + addRestore);
+        nlohmann::json restoreSwitched = waitForCommand("EH-RESTORE", "-Engine agy", true, 6000);
+        Check(restoreSwitched.value("command", std::string()).find("-Model agy-other") != std::string::npos,
+              "2026-12-23: restore test first switches to the candidate");
+        eh::SyncManualProbe(healthPath, "claude", "claude-haiku-5-5", true, "", "ok",
+                            eh::NowEpochMs(), settings);
+        nlohmann::json restoredJob = waitForCommand("EH-RESTORE", "-Engine claude", true, 6000);
+        Check(restoredJob.value("command", std::string()).find("-Model claude-haiku-5-5") != std::string::npos &&
+              restoredJob.value("state", std::string()) == "pending",
+              "2026-12-23: manual probe restores the pending job's engine/model");
+        Check(restoredJob.value("notes", std::string()).find("[engineRestore]") != std::string::npos &&
+              restoredJob.value("notes", std::string()).find("claude/claude-haiku-5-5") != std::string::npos,
+              "2026-12-23: restore appends a note");
+        Check(JsonGetBool(ehTqm.TaskQueuePause("eh", false, errAdd), "ok", false),
+              "2026-12-23: unpause eh after manual restore: " + errAdd);
+        Check(WaitForState(ehTqm, "EH-RESTORE", "succeeded", 8000),
+              "2026-12-23: restored job runs on the original engine");
+
+        // 2026-12-23: the same restore happens after an automatic probe recovers the engine.
+        llm::Add(llmPath, "worker", "okdummy", "m4", "", 7, true, "", "dashboard", "");
+        llm::Add(llmPath, "worker", "agy", "agy-auto", "", 8, true, "", "dashboard", "");
+        eh::Settings autoProbeSettings = settings;
+        autoProbeSettings.probeInitialSec = 2;
+        eh::MarkDown(healthPath, "okdummy", "m4", "startup_hang", "no events",
+                     eh::NowEpochMs(), 0, autoProbeSettings);
+        Check(JsonGetBool(ehTqm.TaskQueuePause("eh", true, errAdd), "ok", false),
+              "2026-12-23: pause eh for auto-probe restore: " + errAdd);
+        const std::string addAutoRestore = ehTqm.TaskQueueAdd("eh",
+            R"([{"id":"EH-RESTORE-AUTO","summary":"auto restore","command":"cmd /c echo OK -Engine okdummy -Model m4","timeout_sec":10,"max_attempts":1}])",
+            1, "", errAdd);
+        Check(JsonGetBool(addAutoRestore, "ok", false),
+              "2026-12-23: auto-restore job added: " + errAdd + " " + addAutoRestore);
+        nlohmann::json autoSwitched = waitForCommand("EH-RESTORE-AUTO", "-Model agy-auto", true, 6000);
+        Check(autoSwitched.value("command", std::string()).find("-Engine agy") != std::string::npos,
+              "2026-12-23: auto-restore job switches while paused");
+        nlohmann::json autoRestored = waitForCommand("EH-RESTORE-AUTO", "-Engine okdummy", true, 12000);
+        Check(autoRestored.value("command", std::string()).find("-Model m4") != std::string::npos &&
+              autoRestored.value("state", std::string()) == "pending",
+              "2026-12-23: automatic probe restores the pending job's engine/model");
+        Check(!eh::IsEngineDown(healthPath, "okdummy", "m4"),
+              "2026-12-23: automatic probe recovered okdummy/m4");
+        Check(JsonGetBool(ehTqm.TaskQueuePause("eh", false, errAdd), "ok", false),
+              "2026-12-23: unpause eh after auto restore: " + errAdd);
+        Check(WaitForState(ehTqm, "EH-RESTORE-AUTO", "succeeded", 8000),
+              "2026-12-23: auto-restored job runs on the original engine");
+
+        // 2026-12-23: a job that already started on the switched engine is not rewritten when
+        // the original engine recovers, and a finished switched job is not rewritten either.
+        const std::wstring slowBatW = PathJoinWide(dataDir, L"slow_switch.cmd");
+        WriteFileAtomicWide(slowBatW, "@echo off\r\nping -n 8 127.0.0.1 >nul\r\necho OK\r\n");
+        eh::MarkDown(healthPath, "okdummy", "m4", "startup_hang", "no events",
+                     eh::NowEpochMs(), 0, autoProbeSettings);
+        nlohmann::json runningJob = nlohmann::json::array({{
+            {"id", "EH-RUNNING"},
+            {"summary", "running switch"},
+            {"command", "cmd /c " + WideToUtf8(slowBatW) + " -Engine okdummy -Model m4"},
+            {"timeout_sec", 30},
+            {"max_attempts", 1},
+        }});
+        const std::string addRunning = ehTqm.TaskQueueAdd("eh", runningJob.dump(), 1, "", errAdd);
+        Check(JsonGetBool(addRunning, "ok", false),
+              "2026-12-23: running-switch job added: " + errAdd + " " + addRunning);
+        Check(WaitForState(ehTqm, "EH-RUNNING", "running", 5000),
+              "2026-12-23: running-switch job starts on the switched engine");
+        {
+            uint64_t start = GetNowTickMs();
+            while (eh::IsEngineDown(healthPath, "okdummy", "m4") &&
+                   static_cast<int>(GetNowTickMs() - start) < 6000) {
+                Sleep(100);
+            }
+        }
+        Check(!eh::IsEngineDown(healthPath, "okdummy", "m4"),
+              "2026-12-23: original engine recovers while the switched job runs");
+        const nlohmann::json runningNow =
+            ParseJobJson(ehTqm.TaskQueueGet("EH-RUNNING", false, 0, errAdd));
+        Check(runningNow.value("state", std::string()) == "running" &&
+              runningNow.value("command", std::string()).find("-Model agy-auto") != std::string::npos,
+              "2026-12-23: a running switched job is not restored");
+        Check(WaitForState(ehTqm, "EH-RUNNING", "succeeded", 14000),
+              "2026-12-23: running-switch job succeeds on the switched engine");
+        const nlohmann::json finishedNow =
+            ParseJobJson(ehTqm.TaskQueueGet("EH-RUNNING", false, 0, errAdd));
+        Check(finishedNow.value("command", std::string()).find("-Model agy-auto") != std::string::npos,
+              "2026-12-23: a finished switched job is not restored");
 
         // Plain commands with no engine/model are never held.
         const std::string addPlain = ehTqm.TaskQueueAdd("eh",

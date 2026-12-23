@@ -638,6 +638,17 @@ struct TaskQueueNeed {
     std::string target;
 };
 
+// 2026-12-23: a job switched off a down engine remembers where it came from so an
+// unstarted pending job can return to the original engine/model once it recovers.
+struct TaskQueueEngineSwitchState {
+    bool active = false;
+    std::string fromEngine;
+    std::string fromModel;
+    std::string toEngine;
+    std::string toModel;
+    int attemptsAtSwitch = 0;
+};
+
 struct TaskQueueJob {
     std::string id;
     std::string taskqueue;
@@ -697,8 +708,10 @@ struct TaskQueueJob {
     std::string updatedAt;
     std::string notes;
     bool engineSwitch = true;       // false keeps a job on its down engine (091-6)
+    TaskQueueEngineSwitchState engineSwitchState; // original engine/model while switched
     std::string holdReason;         // "engine down: ..." shown while the job is held
     int64_t retryAtMs = 0;
+    bool engineWaitRetry = false;   // retryAtMs came from engineWaiting; cleared on recovery
     // 091-7 worker permissions.
     std::vector<TaskQueueNeed> needs;
     std::string onPermissionDenied; // "fail" stops immediately instead of waitingForPermit
@@ -1369,6 +1382,7 @@ private:
     std::string JobHoldReasonLocked(const TaskQueueJob& job, int64_t nowMs) const;
     bool TryEngineSwitchLocked(TaskQueueJob& job, const std::string& engine,
                                const std::string& model, int64_t nowMs);
+    bool TryRestoreEngineSwitchLocked(TaskQueueJob& job, const engine_health::Store& health);
     void RefreshEngineHealthLocked(int64_t nowMs);
     bool HasDependencyCycle(const TaskQueue& tq, const std::string& jobId,
                             const std::vector<TaskQueueDependency>& deps,
