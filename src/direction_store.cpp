@@ -91,6 +91,19 @@ bool SameRecordContent(const nlohmann::json& a, const nlohmann::json& b) {
 
 bool DirectionStore::ReadFileStamp(const std::wstring& path, FileStamp& outStamp) {
     outStamp = FileStamp{};
+#ifdef _WIN32
+    // One syscall and the exact same 100ns ftLastWriteTime / byte-size representation as
+    // FindFirstFileExW's WIN32_FIND_DATAW, so RememberFileLocked() matches the directory scan.
+    WIN32_FILE_ATTRIBUTE_DATA attr = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr)) return false;
+    if (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+    outStamp.mtime = (static_cast<uint64_t>(attr.ftLastWriteTime.dwHighDateTime) << 32) |
+                     static_cast<uint64_t>(attr.ftLastWriteTime.dwLowDateTime);
+    outStamp.size = (static_cast<uint64_t>(attr.nFileSizeHigh) << 32) |
+                    static_cast<uint64_t>(attr.nFileSizeLow);
+    outStamp.valid = true;
+    return true;
+#else
     uint64_t mtime = 0;
     if (!GetFileMtimeWide(path, mtime)) return false;
     std::error_code ec;
@@ -100,6 +113,7 @@ bool DirectionStore::ReadFileStamp(const std::wstring& path, FileStamp& outStamp
     outStamp.size = static_cast<uint64_t>(size);
     outStamp.valid = true;
     return true;
+#endif
 }
 
 void DirectionStore::RememberFileLocked(const std::string& id, const std::wstring& path) const {
@@ -123,8 +137,23 @@ void DirectionStore::ForgetFileLocked(const std::string& id) const {
     idToFile_.erase(it);
 }
 
+DirectionStore::~DirectionStore() {
+#ifdef _WIN32
+    if (changeHandle_ != INVALID_HANDLE_VALUE) {
+        FindCloseChangeNotification(changeHandle_);
+        changeHandle_ = INVALID_HANDLE_VALUE;
+    }
+#endif
+}
+
 void DirectionStore::Open(const std::wstring& dir) {
     std::lock_guard<std::mutex> lock(mutex_);
+#ifdef _WIN32
+    if (changeHandle_ != INVALID_HANDLE_VALUE) {
+        FindCloseChangeNotification(changeHandle_);
+        changeHandle_ = INVALID_HANDLE_VALUE;
+    }
+#endif
     dir_ = dir;
     records_.clear();
     fileToId_.clear();
@@ -155,26 +184,90 @@ void DirectionStore::Open(const std::wstring& dir) {
         records_[key] = std::move(record);
         RememberFileLocked(key, p.wstring());
     }
+#ifdef _WIN32
+    // Start watching after the initial scan so changes made during the scan are already loaded.
+    changeHandle_ = FindFirstChangeNotificationW(
+        dir_.c_str(), FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+    needsInitialScan_ = false;
+#endif
 }
 
 bool DirectionStore::ReloadExternalLocked() const {
     if (dir_.empty()) return false;
+#ifdef _WIN32
+    if (changeHandle_ != INVALID_HANDLE_VALUE && !needsInitialScan_) {
+        DWORD w = WaitForSingleObject(changeHandle_, 0);
+        if (w == WAIT_TIMEOUT) {
+            // No create/delete/rename/write in this directory: zero filesystem syscalls.
+            return false;
+        }
+        // Drain queued notifications before scanning (changes during the scan re-arm the handle).
+        while (w == WAIT_OBJECT_0) {
+            if (!FindNextChangeNotification(changeHandle_)) {
+                FindCloseChangeNotification(changeHandle_);
+                changeHandle_ = INVALID_HANDLE_VALUE;
+                break;
+            }
+            w = WaitForSingleObject(changeHandle_, 0);
+        }
+    }
+    needsInitialScan_ = false;
+#endif
+    struct ScannedFile {
+        std::wstring path;
+        FileStamp stamp;
+    };
+    std::vector<ScannedFile> files;
+#ifdef _WIN32
+    // One FindFirstFileExW syscall gives both the name and the FileStamp (100ns mtime + size),
+    // replacing directory_iterator + GetFileMtimeWide + file_size (3 syscalls per file).
+    std::wstring pattern = dir_;
+    if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') pattern += L'\\';
+    pattern += L"*.json";
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hFind = FindFirstFileExW(
+        pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+        FIND_FIRST_EX_LARGE_FETCH);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;  // directory temporarily missing
+    } else {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            FileStamp stamp;
+            stamp.mtime = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                          static_cast<uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
+            stamp.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) |
+                         static_cast<uint64_t>(fd.nFileSizeLow);
+            stamp.valid = true;
+            files.push_back({PathJoinWide(dir_, fd.cFileName), stamp});
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+#else
     std::error_code ec;
     std::filesystem::directory_iterator it(std::filesystem::path(dir_), ec);
     if (ec) return false;  // directory temporarily missing: keep the loaded records
-    std::string activePref;
-    bool activePrefLoaded = false;
-    bool anyChanged = false;
-    std::set<std::string> seenIds;
     for (const auto& entry : it) {
         std::error_code entryEc;
         if (!entry.is_regular_file(entryEc)) continue;
         const std::filesystem::path p = entry.path();
         if (p.extension() != ".json") continue;
-        const std::wstring pathW = p.wstring();
         FileStamp stamp;
+        const bool stampOk = ReadFileStamp(p.wstring(), stamp);
+        files.push_back({p.wstring(), stampOk ? stamp : FileStamp{}});
+    }
+#endif
+
+    std::string activePref;
+    bool activePrefLoaded = false;
+    bool anyChanged = false;
+    std::set<std::string> seenIds;
+    for (const auto& scanned : files) {
+        const std::wstring& pathW = scanned.path;
+        const FileStamp& stamp = scanned.stamp;
         auto fileIdIt = fileToId_.find(pathW);
-        if (!ReadFileStamp(pathW, stamp)) {
+        if (!stamp.valid) {
             // Locked by an editor or vanished after enumeration: keep the last good record.
             if (fileIdIt != fileToId_.end() && records_.count(fileIdIt->second) > 0) {
                 seenIds.insert(fileIdIt->second);
@@ -474,7 +567,6 @@ bool DirectionStore::Remove(const std::string& id, std::string& outError) {
 
 bool DirectionStore::Get(const std::string& id, nlohmann::json& outRecord) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    ReloadExternalLocked();
     auto it = records_.find(id);
     if (it == records_.end()) return false;
     outRecord = it->second;
@@ -483,13 +575,11 @@ bool DirectionStore::Get(const std::string& id, nlohmann::json& outRecord) const
 
 bool DirectionStore::Exists(const std::string& id) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    ReloadExternalLocked();
     return records_.count(id) > 0;
 }
 
 std::vector<nlohmann::json> DirectionStore::All() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    ReloadExternalLocked();
     std::vector<nlohmann::json> out;
     out.reserve(records_.size());
     for (const auto& [id, record] : records_) {
@@ -501,13 +591,11 @@ std::vector<nlohmann::json> DirectionStore::All() const {
 
 int64_t DirectionStore::Version() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    ReloadExternalLocked();
     return version_;
 }
 
 uint64_t DirectionStore::MaxRev() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    ReloadExternalLocked();
     uint64_t maxRev = 0;
     for (const auto& [id, record] : records_) {
         (void)id;
@@ -521,7 +609,6 @@ uint64_t DirectionStore::MaxRev() const {
 
 std::vector<nlohmann::json> DirectionStore::SinceRev(uint64_t sinceRev, bool includeZero) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    ReloadExternalLocked();
     std::vector<nlohmann::json> out;
     for (const auto& [id, record] : records_) {
         (void)id;

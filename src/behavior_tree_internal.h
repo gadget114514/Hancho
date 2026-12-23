@@ -376,7 +376,8 @@ struct BehaviorTree::Impl {
     bool HoldForEngine(BehaviorTree& bt, BtNode& node, const std::string& engine,
                        const std::string& model, int64_t nowMs);
     void RunProbeLeaf(BehaviorTree& bt, BtNode& node, int64_t nowMs);
-    bool HasWaitingEscalation(const BtNode& node, bool* userOut = nullptr) const;
+    bool HasWaitingEscalation(const BtNode& node, bool* userOut = nullptr,
+                              bool* autoOut = nullptr) const;
     std::string WaitingTreeState() const;
     void CollectNextWakeMs(const BtNode& node, int64_t& minWakeMs) const;
     void CheckTimers(BehaviorTree& bt, BtNode& node, int64_t nowMs, bool& anyFired);

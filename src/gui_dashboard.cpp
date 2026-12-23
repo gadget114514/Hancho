@@ -10,6 +10,7 @@
 #include "llm_config.h"
 #include "permit_config.h"
 #include "engine_health.h"
+#include "bt_state.h"
 #include "event_schema.h"
 #include "activity_tree.h"
 #include "bt_debug_view.h"
@@ -86,13 +87,9 @@ constexpr UINT WM_PC_CREATE_TERMVIEW  = WM_APP + 102;
 constexpr UINT WM_PC_DESTROY_TERMVIEW = WM_APP + 103;
 constexpr UINT WM_PC_TRAYICON         = WM_APP + 104;
 constexpr UINT WM_PC_INITIAL_REFRESH    = WM_APP + 105;
-constexpr UINT WM_PC_INITIAL_TASK_USAGE = WM_APP + 106;
 constexpr UINT WM_PC_DASH_SNAPSHOT = WM_APP + 109;  // 102-4: background data-fetch snapshot
 constexpr UINT WM_PC_DATADIR_REFRESH_THEME = WM_APP + 110;
 constexpr UINT WM_PC_DATADIR_REFRESH_LANG  = WM_APP + 111;
-
-// 初回 usage ワーカースレッドのフェイルセーフタイムアウト (ms)
-constexpr uint64_t kInitialUsageTimeoutMs = 15000;
 
 constexpr UINT_PTR TIMER_REFRESH_ID   = 1;
 // Periodic dashboard / terminal-grid refresh interval (ms). User-configurable in the Settings dialog.
@@ -132,6 +129,8 @@ constexpr UINT_PTR TIMER_DASH_LAYOUT_ID = 8;   // coalesces expensive dashboard 
 constexpr UINT_PTR TIMER_TASK_SEARCH_ID = 9;   // 102-6: debounces the task-list search box
 constexpr UINT_PTR TIMER_CLOCK_ID = 10;        // clock and IPC traffic rate, independent of the data refresh period
 constexpr UINT_PTR TIMER_CORE_WATCHDOG_ID = 11; // periodic core ping & auto-restart on consecutive failures
+constexpr UINT_PTR TIMER_SAVE_CONFIG_ID = 12;   // debounces shell-config saves during resize/drag
+constexpr UINT kSaveConfigDebounceMs = 500;
 constexpr UINT kCoreWatchdogIntervalMs = 15000;
 constexpr int kCoreWatchdogPingTimeoutMs = 2000;
 constexpr int kCoreWatchdogFailThreshold = 3;
@@ -224,7 +223,7 @@ static bool IsDarkThemeActive() {
 // or per paint. Triage redraws its KPI strip and every list row, so the old per-paint
 // CreateSolidBrush/CreatePen churn dominated the window's CPU use.
 struct CachedBrushEntry { COLORREF color; HBRUSH brush; };
-struct CachedPenEntry { COLORREF color; int width; HPEN pen; };
+struct CachedPenEntry { COLORREF color; int width; int style; HPEN pen; };
 static std::vector<CachedBrushEntry> g_brushCache;
 static std::vector<CachedPenEntry> g_penCache;
 static int g_gdiCacheGeneration = -1;
@@ -246,11 +245,12 @@ static HBRUSH CachedSolidBrush(COLORREF color) {
     return brush;
 }
 
-static HPEN CachedPen(COLORREF color, int width = 1) {
+static HPEN CachedPen(COLORREF color, int width = 1, int style = PS_SOLID) {
     TrimGdiCache();
-    for (const auto& entry : g_penCache) if (entry.color == color && entry.width == width) return entry.pen;
-    HPEN pen = CreatePen(PS_SOLID, width, color);
-    if (pen) g_penCache.push_back({color, width, pen});
+    for (const auto& entry : g_penCache)
+        if (entry.color == color && entry.width == width && entry.style == style) return entry.pen;
+    HPEN pen = CreatePen(style, width, color);
+    if (pen) g_penCache.push_back({color, width, style, pen});
     return pen;
 }
 
@@ -399,29 +399,95 @@ static void PaintListScrollBarBuffered(HDC hdc, HWND hwnd, int which, const RECT
     if (memDc) DeleteDC(memDc);
 }
 
+struct ListScrollSubState {
+    bool redrawSuppressed = false;
+    DWORD lastStyle = 0;
+    int lastCw = -1;
+    int lastCh = -1;
+    int lastThemeGen = -1;
+    int vMin = 0, vMax = 0, vPos = 0;
+    UINT vPage = 0;
+    int hMin = 0, hMax = 0, hPos = 0;
+    UINT hPage = 0;
+    bool paintedOnce = false;
+};
+
+static bool ShouldRepaintThemedScrollBars(UINT msg, WPARAM wParam) {
+    switch (msg) {
+        case WM_NCPAINT:
+        case WM_PAINT:
+        case WM_VSCROLL:
+        case WM_HSCROLL:
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL:
+        case WM_SIZE:
+        case WM_ENABLE:
+        case WM_CAPTURECHANGED:
+        case WM_NCLBUTTONDOWN:
+        case WM_NCLBUTTONUP:
+        case LVM_SCROLL:
+        case LVM_SETITEMCOUNT:
+        case LVM_ENSUREVISIBLE:
+        case LVM_INSERTITEMW:
+        case LVM_DELETEITEM:
+        case LVM_DELETEALLITEMS:
+        case EM_SCROLL:
+        case EM_LINESCROLL:
+            return true;
+        case WM_SETREDRAW:
+            return wParam != FALSE;
+        default:
+            return false;
+    }
+}
+
 // The native list scrollbars are painted by the system in the theme's default colours. Repaint them
-// over with the active theme after each message, so the track and thumb follow the theme.
-static void PaintThemedListScrollBars(HWND hwnd) {
+// over with the active theme when something actually changes, so the track and thumb follow the theme.
+static void PaintThemedListScrollBars(HWND hwnd, ListScrollSubState* sub, bool forceRepaint) {
+    if (sub && sub->redrawSuppressed) return;
     DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
     bool vert = (style & WS_VSCROLL) != 0;
     bool horz = (style & WS_HSCROLL) != 0;
-    if (!vert && !horz) return;
+    if (!vert && !horz) {
+        if (sub) sub->paintedOnce = false;
+        return;
+    }
+
+    RECT cr = {};
+    GetClientRect(hwnd, &cr);
+    const int cw = cr.right - cr.left;
+    const int ch = cr.bottom - cr.top;
+    if (cw <= 0 || ch <= 0) return;
+
+    SCROLLINFO svi = {sizeof(SCROLLINFO), SIF_ALL};
+    SCROLLINFO shi = {sizeof(SCROLLINFO), SIF_ALL};
+    const bool hasV = vert && (GetScrollInfo(hwnd, SB_VERT, &svi) != FALSE);
+    const bool hasH = horz && (GetScrollInfo(hwnd, SB_HORZ, &shi) != FALSE);
+    const DWORD scrollStyle = style & (WS_VSCROLL | WS_HSCROLL);
+
+    if (sub && !forceRepaint && sub->paintedOnce &&
+        sub->lastStyle == scrollStyle &&
+        sub->lastCw == cw && sub->lastCh == ch &&
+        sub->lastThemeGen == g_themeGeneration &&
+        (!hasV || (sub->vMin == svi.nMin && sub->vMax == svi.nMax &&
+                   sub->vPage == svi.nPage && sub->vPos == svi.nPos)) &&
+        (!hasH || (sub->hMin == shi.nMin && sub->hMax == shi.nMax &&
+                   sub->hPage == shi.nPage && sub->hPos == shi.nPos))) {
+        return;
+    }
+
     HDC hdc = GetWindowDC(hwnd);
     if (!hdc) return;
     RECT wr = {};
     GetWindowRect(hwnd, &wr);
-    RECT cr = {};
-    GetClientRect(hwnd, &cr);
     POINT origin = {0, 0};
     ClientToScreen(hwnd, &origin);
     int offX = origin.x - wr.left;
     int offY = origin.y - wr.top;
-    int cw = cr.right - cr.left;
-    int ch = cr.bottom - cr.top;
     int sbw = GetSystemMetrics(SM_CXVSCROLL);
     int sbh = GetSystemMetrics(SM_CYHSCROLL);
-    HBRUSH trackBrush = CreateSolidBrush(g_theme.panel);
-    HBRUSH thumbBrush = CreateSolidBrush(g_theme.border);
+    HBRUSH trackBrush = CachedSolidBrush(g_theme.panel);
+    HBRUSH thumbBrush = CachedSolidBrush(g_theme.border);
     if (vert) {
         RECT bar = {offX + cw, offY, offX + cw + sbw, offY + ch - (horz ? sbh : 0)};
         PaintListScrollBarBuffered(hdc, hwnd, SB_VERT, bar, trackBrush, thumbBrush);
@@ -432,13 +498,23 @@ static void PaintThemedListScrollBars(HWND hwnd) {
     }
     if (vert && horz) {
         RECT corner = {offX + cw, offY + ch, offX + cw + sbw, offY + ch + sbh};
-        HBRUSH cornerBrush = CreateSolidBrush(g_theme.windowBg);
-        FillRect(hdc, &corner, cornerBrush);
-        DeleteObject(cornerBrush);
+        FillRect(hdc, &corner, CachedSolidBrush(g_theme.windowBg));
     }
-    DeleteObject(trackBrush);
-    DeleteObject(thumbBrush);
     ReleaseDC(hwnd, hdc);
+
+    if (sub) {
+        sub->paintedOnce = true;
+        sub->lastStyle = scrollStyle;
+        sub->lastCw = cw;
+        sub->lastCh = ch;
+        sub->lastThemeGen = g_themeGeneration;
+        if (hasV) {
+            sub->vMin = svi.nMin; sub->vMax = svi.nMax; sub->vPage = svi.nPage; sub->vPos = svi.nPos;
+        }
+        if (hasH) {
+            sub->hMin = shi.nMin; sub->hMax = shi.nMax; sub->hPage = shi.nPage; sub->hPos = shi.nPos;
+        }
+    }
 }
 
 // The control whose scrollbar is held with the mouse. Timers still fire inside the scrollbar's modal
@@ -453,7 +529,16 @@ static constexpr wchar_t kDashboardWindowClass[] = L"HanchoDashboardWnd";
 static void HandleListHeaderEndTrack(HWND list);
 
 static LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                             UINT_PTR, DWORD_PTR) {
+                                             UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    auto* sub = reinterpret_cast<ListScrollSubState*>(dwRefData);
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ListViewSubclassProc, uIdSubclass);
+        delete sub;
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_SETREDRAW && sub) {
+        sub->redrawSuppressed = (wParam == FALSE);
+    }
     if (msg == WM_DRAWITEM) {
         auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
         if (dis && dis->CtlType == ODT_HEADER) {
@@ -471,8 +556,21 @@ static LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam,
     if (scrollBarPress) g_scrollDragWnd = hwnd;
     LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
     if (scrollBarPress) g_scrollDragWnd = nullptr;
-    if (msg != WM_NCDESTROY && msg != WM_DESTROY) PaintThemedListScrollBars(hwnd);
+    if (ShouldRepaintThemedScrollBars(msg, wParam)) {
+        const bool forceRepaint = (msg == WM_NCPAINT || msg == WM_PAINT ||
+                                   msg == WM_VSCROLL || msg == WM_HSCROLL ||
+                                   msg == WM_SETREDRAW);
+        PaintThemedListScrollBars(hwnd, sub, forceRepaint);
+    }
     return res;
+}
+
+static void InstallListViewSubclass(HWND hwnd) {
+    if (!hwnd) return;
+    DWORD_PTR existing = 0;
+    if (GetWindowSubclass(hwnd, ListViewSubclassProc, 1, &existing)) return;
+    SetWindowSubclass(hwnd, ListViewSubclassProc, 1,
+                      reinterpret_cast<DWORD_PTR>(new ListScrollSubState()));
 }
 
 static LRESULT CALLBACK TabSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -498,15 +596,22 @@ static COLORREF BlendColor(COLORREF from, COLORREF to, float t) {
 
 // Thin row separator drawn in place of LVS_EX_GRIDLINES, softened toward the window background.
 static void DrawListRowSeparator(const NMLVCUSTOMDRAW* lvcd) {
-    RECT rc = {};
-    if (!ListView_GetItemRect(lvcd->nmcd.hdr.hwndFrom, lvcd->nmcd.dwItemSpec, &rc, LVIR_BOUNDS)) return;
+    if (!lvcd) return;
+    RECT rc = lvcd->nmcd.rc;
+    if (rc.bottom <= rc.top) return;
+    if (rc.right <= rc.left) {
+        RECT cr = {};
+        if (!GetClientRect(lvcd->nmcd.hdr.hwndFrom, &cr) || cr.right <= cr.left) return;
+        rc.left = cr.left;
+        rc.right = cr.right;
+    }
     HDC hdc = lvcd->nmcd.hdc;
-    HPEN pen = CreatePen(PS_SOLID, 1, BlendColor(g_theme.border, g_theme.windowBg, 0.5f));
+    HPEN pen = CachedPen(BlendColor(g_theme.border, g_theme.windowBg, 0.5f));
+    if (!pen) return;
     HGDIOBJ oldPen = SelectObject(hdc, pen);
     MoveToEx(hdc, rc.left, rc.bottom - 1, nullptr);
     LineTo(hdc, rc.right, rc.bottom - 1);
     SelectObject(hdc, oldPen);
-    DeleteObject(pen);
 }
 
 // 1px theme-blended grid for the triage lists: replaces LVS_EX_GRIDLINES, whose native
@@ -963,9 +1068,50 @@ struct TaskUsageFileCache {
     int64_t rateLimitResetsAtSec = 0;
 };
 
+// Owner engine and token usage summed over a job's attempts, from their .events.jsonl files.
+struct TaskOwnerUsage {
+    std::string engine;
+    std::string model;
+    uint64_t inputTokens = 0;
+    uint64_t outputTokens = 0;
+    uint64_t thinkingTokens = 0;
+    uint64_t cacheReadTokens = 0;
+    uint64_t cacheWriteTokens = 0;
+    uint64_t totalTokens = 0;
+    double costUsd = 0.0;
+    bool hasUsage = false;
+    bool hasRateLimit = false;
+    std::string rateLimitWindow;
+    std::string rateLimitStatus;
+    double rateLimitUtilization = -1.0;
+    int64_t rateLimitResetsAtSec = 0;
+};
+
+static bool TaskOwnerUsageEqual(const TaskOwnerUsage& a, const TaskOwnerUsage& b) {
+    return a.engine == b.engine && a.model == b.model &&
+           a.inputTokens == b.inputTokens && a.outputTokens == b.outputTokens &&
+           a.thinkingTokens == b.thinkingTokens && a.cacheReadTokens == b.cacheReadTokens &&
+           a.cacheWriteTokens == b.cacheWriteTokens && a.totalTokens == b.totalTokens &&
+           a.costUsd == b.costUsd && a.hasUsage == b.hasUsage &&
+           a.hasRateLimit == b.hasRateLimit && a.rateLimitWindow == b.rateLimitWindow &&
+           a.rateLimitStatus == b.rateLimitStatus &&
+           a.rateLimitUtilization == b.rateLimitUtilization &&
+           a.rateLimitResetsAtSec == b.rateLimitResetsAtSec;
+}
+
+// Single-pass index of logs\proc_<pid>_*.jsonl built on the data-fetch worker thread.
+struct ProcLogIndex {
+    std::unordered_map<int64_t, std::wstring> eventsByPid;
+    std::unordered_map<int64_t, std::wstring> streamByPid;
+    uint64_t lastScanTickMs = 0;
+};
+
 // Usage graph: each range (1h, 4h, 12h, 24h) is cut into buckets of usageBucketSec seconds,
 // so the bar count is range / size. Set in the settings dialog (表示 tab) and config.json.
 constexpr int kUsageBucketRanges = 4;
+// Index 0-3 (1h / 4h / 12h / 24h) use live per-call history (time buckets), 4-5 (7d / 30d) daily rollups.
+static const int kUsageRangeCount = 6;
+static const int64_t kUsageRangeSec[kUsageRangeCount] = {3600, 4 * 3600, 12 * 3600, 86400, 7 * 86400, 30 * 86400};
 static const int64_t kUsageBucketRangeSec[kUsageBucketRanges] = {3600, 4 * 3600, 12 * 3600, 86400};
 static const int kUsageBucketDefaultSec[kUsageBucketRanges] = {60, 600, 1800, 3600};
 static const int kUsageBucketChoicesSec[] = {60, 120, 180, 300, 600, 900, 1200, 1800, 3600};
@@ -982,10 +1128,29 @@ static std::wstring UsageBucketChoiceText(int sec) {
     return std::to_wstring(sec) + L" s";
 }
 
+struct TaskGanttSegment {
+    int64_t start = 0;
+    int64_t end = 0;
+    std::string reason;
+    bool running = false;
+};
+
+struct TaskGanttRow {
+    std::string id;
+    std::wstring label;
+    std::string state;
+    int64_t firstStart = 0;
+    int64_t lastEnd = 0;
+    bool planned = false;
+    std::vector<TaskGanttSegment> segments;
+};
+
 // 102-4: immutable data handed from the background fetch thread to the UI thread.
 struct DashboardFetchSnapshot {
     uint64_t seq = 0;
-    std::string taskListJson;
+    std::shared_ptr<const std::vector<nlohmann::json>> jobs;
+    bool jobsChanged = false;
+    bool hasLiveState = false;
     std::vector<nlohmann::json> tasks;
     int64_t tasksVersion = -1;
     bool tasksChanged = false;
@@ -993,6 +1158,34 @@ struct DashboardFetchSnapshot {
     int64_t directionsVersion = -1;
     bool directionsChanged = false;
     bool usedChanges = false;
+    // Task owner / token / cost usage computed off the UI thread, keyed by "jobId:attemptCount".
+    std::shared_ptr<const std::unordered_map<std::string, TaskOwnerUsage>> jobUsageByKey;
+    bool usageChanged = false;
+    // All remaining periodic dashboard state, fetched by the worker thread (C-3 step 4).
+    bool hasProcesses = false;
+    std::vector<ProcessSnapshot> allSnapshots;
+    bool hasCounts = false;
+    TaskQueueCounts taskQueueCounts;
+    bool hasTriage = false;
+    nlohmann::json triageResponse;
+    int64_t triageVersion = -1;
+    bool hasChatStatus = false;
+    int chatUnread = 0;
+    std::vector<nlohmann::json> newChatMessages;
+    uint64_t chatNotifiedMaxId = 0;
+    bool chatBaselineDone = false;
+    bool hasMemoryStats = false;
+    pc::memory::StorageStats memoryStats;
+    bool hasUsagePoints = false;
+    int usageRangeIndex = -1;
+    std::vector<LlmUsagePoint> usagePoints;
+    std::vector<LlmDailyUsageRecord> usageDaily;
+    bool hasEngineHealth = false;
+    std::string engineHealthSig;
+    std::string engineHealthSummary;
+    bool engineHealthAnyUnusable = false;
+    bool hasTranslationRev = false;
+    uint64_t translationRev = 0;
 };
 
 struct DashboardState {
@@ -1030,10 +1223,17 @@ struct DashboardState {
     HWND hwndHintWnd = nullptr;
     HWND hwndHintHistory = nullptr;
     bool showSupervisorHints = true;
+    std::atomic<bool> showSupervisorHintsAtomic{true};
     int hintAutoDismissSec = 7;
     std::string supervisorCommand;  // batch supervisor engine name (triage_supervisor_engine); "" = default
     std::string lastHintSignature;
     std::string lastEngineHealthHintSignature;
+    // Engine health parsed on the worker thread (C-3 step 4).
+    std::string engineHealthSig;
+    std::string engineHealthSummary;
+    bool engineHealthAnyUnusable = false;
+    bool hasEngineHealthData = false;
+    std::atomic<bool> hasWaitingTranslationsAtomic{false};
     int unreadHintCount = 0; // hints added since the hint history was last opened (badge on its button)
     int pendingTriageTask = 0;
     int pendingTriageProcess = 0;
@@ -1068,16 +1268,20 @@ struct DashboardState {
     HWND hwndUsagePanel = nullptr;
     HWND hwndUsageTip = nullptr;
     bool showUsagePanel = true;
+    std::atomic<bool> showUsagePanelAtomic{true};
     int usagePanelHeight = 170;
     int usageRangeIndex = 3; // 0: 1h, 1: 4h, 2: 12h, 3: 24h (default), 4: 7d, 5: 30d
+    std::atomic<int> usageRangeIndexAtomic{3};
     // Usage points fetched from the core (see FetchUsagePointsIpc); cached for a few seconds.
     int usageCacheRange = -1;
     uint64_t usageCacheMs = 0;
     std::vector<LlmUsagePoint> usageCachePoints;
+    std::vector<LlmDailyUsageRecord> usageDailyCache;
     int usageGraphMode = 0; // 0: token kinds (default), 1: by provider/model
     int ganttRangeIndex = 2; // Task Gantt job count: 0: 3, 1: 5, 2: 10 (default)
     bool restoreUsageGraph = true;
     int usageBucketSec[kUsageBucketRanges] = {60, 600, 1800, 3600};  // per range, see kUsageBucketDefaultSec
+    std::atomic<int> usageBucketSecAtomic[kUsageBucketRanges];
     int64_t llmMaxEvents = kDefaultLlmMaxEvents;  // events kept per stream tracker; -1 = unlimited
     bool resourceLocks = true; // task queue resource locks (doc/obsoleted/resource-locks.md)
     bool showHiddenTasks = false; // include internal (e.g. Chat handler) jobs in the task list
@@ -1116,21 +1320,31 @@ struct DashboardState {
     int lastToolbarUsageOffset = -1;
     int lastToolbarKpiRows = -1;
     int lastTotalListHeight = 0;
+    struct PrecomputedRowColor {
+        COLORREF bg = 0;
+        COLORREF text = 0;
+    };
     std::vector<std::string> taskJobIds;
     std::vector<std::string> taskJobStates;
+    // Precomputed base row colors for IDC_LIST_TASKS (rebuilt on data / theme / color changes).
+    std::vector<PrecomputedRowColor> taskRowColors;
+    // NM_CUSTOMDRAW ITEMPREPAINT -> SUBITEM cache for the row currently being painted.
+    int customDrawTaskRowIdx = -1;
+    COLORREF customDrawTaskBg = 0;
+    COLORREF customDrawTaskText = 0;
+    int customDrawProcRowIdx = -1;
+    COLORREF customDrawProcBg = 0;
+    COLORREF customDrawProcText = 0;
+    bool customDrawProcRunning = false;
+    bool customDrawProcHasCustom = false;
     // Per-row color inputs from the row model (kind | faded | saturation group). A change here
     // must repaint the list even when the visible cell text did not change.
     std::vector<std::string> taskRowPaintKeys;
     std::vector<std::wstring> taskOriginTips;  // per task row: full origin details for the hover tip
     std::vector<int> taskJobProcIds;     // latest attempt's process per task row (0 = none)
     std::vector<std::wstring> taskUsageTips;  // per task row: full engine / token details for the hover tip
-    std::map<std::wstring, TaskUsageFileCache> taskUsageFileCache; // attempt events file -> parsed usage
-    std::map<std::wstring, std::wstring> taskAttemptEventsPath;    // jobId:attempt -> resolved events file
-    bool initialTaskUsagePending = false;
-    bool initialUsageThreadStarted = false;
-    uint64_t initialUsageStartTickMs = 0;
-    std::atomic<bool> cancelInitialUsage{false};
-    std::thread initialUsageThread;
+    // Usage published by the background fetch thread; the UI thread only reads this map.
+    std::shared_ptr<const std::unordered_map<std::string, TaskOwnerUsage>> cachedJobUsage;
     // 102-4: one background fetch thread; all IPC polling for the task lists happens here.
     std::atomic<bool> cancelDataFetch{false};
     std::thread dataFetchThread;
@@ -1146,6 +1360,21 @@ struct DashboardState {
     std::deque<std::pair<int64_t, unsigned long long>> clockSamples;
     bool changesSupported = true;
     std::vector<nlohmann::json> fetchedJobs;
+    // Parsed job rows (real + virtual) published by the fetch thread; read directly by the UI.
+    std::shared_ptr<const std::vector<nlohmann::json>> cachedParsedJobs;
+    uint64_t cachedParsedJobsSeq = 0;
+    bool taskListHasLiveState = false;
+    // Visible rows whose cell 6 shows a live countdown / elapsed timer. Updated locally when
+    // nothing but time has changed, so the whole list does not need to be rebuilt every second.
+    struct LiveTaskCountdownRow {
+        int rowIndex = -1;
+        bool isHeading = false;
+        int64_t startEpochSec = 0;
+        int estimateSec = 0;
+        int timeoutSec = 0;
+        std::string attemptStart;
+    };
+    std::vector<LiveTaskCountdownRow> liveTaskCountdownRows;
     // Virtual rows (planned, group, direction) delivered by taskqueue_changes, keyed by id, and the
     // virtual revision they are current as of (sent back as virtual_since).
     std::map<std::string, nlohmann::json> virtualRows;
@@ -1156,17 +1385,21 @@ struct DashboardState {
     std::unordered_map<std::string, size_t> fetchedTasksIndex;
     std::unordered_map<std::string, size_t> fetchedDirectionsIndex;
     DashboardFetchSnapshot fetchedSnapshot;
-    std::mutex initialUsageMutex;
-    std::map<std::wstring, TaskUsageFileCache> pendingUsageFileCache;
-    std::map<std::wstring, std::wstring> pendingAttemptEventsPath;
-    ULONGLONG taskUsagePollUntilMs = 0;  // keep polling a task's events file briefly after it ends
+    std::unordered_map<std::string, ULONGLONG> taskUsageSettleUntil; // jobId -> GetTickCount64() deadline
     int lastFollowedProcId = -1;         // process the monitor pane last auto-followed
     // What the lists and KPI cards showed last time, so an idle refresh tick can skip redrawing them.
-    std::vector<std::vector<std::wstring>> procListCells;  // per row: lParam id, then 14 column texts
-    std::vector<COLORREF> procListRowBg;
+    // Flat virtual-list (LVS_OWNERDATA) arrays for IDC_LIST_PROCS.
+    static constexpr int kProcListColumns = 14;
+    std::vector<int> procDisplayIds;
+    std::vector<std::wstring> procDisplayRows;  // targetCount * kProcListColumns
+    std::vector<PrecomputedRowColor> procRowColors;
+    std::vector<bool> procRowHasCustom;
+    std::vector<bool> procRowIsRunning;
     std::string lastTaskListJson;
     int lastTaskListLang = -1;
     std::vector<std::wstring> lastTaskRows;
+    std::vector<TaskGanttRow> cachedGanttRows;
+    uint64_t cachedGanttJobsSeq = 0;
     std::wstring lastKpiSignature;
     int lastUsagePanelProcId = -2;
     // JSON stream bottom pane below the process / task lists
@@ -1234,6 +1467,12 @@ struct DashboardState {
     bool showJobKpiRow = true;
     RECT kpiCardRects[kNumKpiCards] = {};
     std::wstring kpiTipText[kNumKpiCards];
+    bool inSizeMove = false;
+    bool pendingRefreshAfterSizeMove = false;
+    bool pendingSnapshotAfterSizeMove = false;
+    bool kpiAnimTimerActive = false;
+    RECT lastKpiTipRects[kNumKpiCards] = {};
+    std::wstring lastKpiTipText[kNumKpiCards];
     int activeRunningCount = 0;
 
     bool hideProcessList = false;
@@ -1279,6 +1518,13 @@ struct DashboardState {
     HGDIOBJ canvasOldBmp = nullptr;
     int canvasW = 0;
     int canvasH = 0;
+    // Reused GDI backbuffer for the usage panel; rebuilt only when its size changes.
+    HDC usageDc = nullptr;
+    HBITMAP usageBmp = nullptr;
+    HGDIOBJ usageOldBmp = nullptr;
+    int usageW = 0;
+    int usageH = 0;
+    bool saveConfigPending = false;
 
     int selectedProcId = -1;
     std::string selectedJobKey;
@@ -1324,6 +1570,15 @@ struct DashboardState {
     std::vector<TermSlotBanner> termBanners;
 };
 
+static bool PruneAndHasSettlingJobs(DashboardState* st, ULONGLONG now) {
+    if (!st) return false;
+    for (auto it = st->taskUsageSettleUntil.begin(); it != st->taskUsageSettleUntil.end();) {
+        if (now >= it->second) it = st->taskUsageSettleUntil.erase(it);
+        else ++it;
+    }
+    return !st->taskUsageSettleUntil.empty();
+}
+
 // Number of KPI rows that are currently enabled. Rows are packed from the top,
 // so this also determines where the toolbar and everything below it begins.
 static int ActiveKpiRowCount(const DashboardState* st) {
@@ -1366,7 +1621,7 @@ static TerminalView* GetTerminalViewForProcess(DashboardState* st, int id) {
 // The dashboard must never freeze on a core that stops answering. A request
 // that is not answered in time is reported as an error instead of blocking the
 // UI thread forever.
-static const int kGuiIpcTimeoutMs = 30000;
+static const int kGuiIpcTimeoutMs = 5000;
 
 // 102-9: optional timing log. The path is read once on first use. With
 // HANCHO_PERF_OUT unset no clock is read and no file is opened.
@@ -1417,8 +1672,8 @@ static bool GuiIpcCall(DashboardState* st, const nlohmann::json& req, nlohmann::
 // 102-4: callers in the settings/config code run before the worker definition below.
 static void WakeDashboardDataFetch(DashboardState* st);
 static void ResetDashboardIncrementalFetch(DashboardState* st);
-static bool TaskListHasLiveState(const std::string& json);
 static void ShowIpcLogDialog(DashboardState* st);
+static bool DashboardIpcJson(const nlohmann::json& req, nlohmann::json& out, bool* isUnsupported = nullptr);
 
 // 106-3: translated display text. The dashboard is a separate process, so translations come from the
 // core over IPC (translate_get / translate_status). Drawing reads only the table in
@@ -1516,16 +1771,6 @@ static void DashFlushTranslations(DashboardState* st) {
     }
 }
 
-// While a translation waits for the core, checks the core's revision (a cheap call). A change drops
-// the table, so the next list build asks again and the lists are redrawn.
-static void DashPollTranslationRevision(DashboardState* st) {
-    if (!st || !st->translations.HasWaiting()) return;
-    nlohmann::json resp;
-    if (!GuiIpcCall(st, {{"action", "translate_status"}}, resp) || !resp.is_object() || !resp.value("ok", false)) return;
-    if (!resp.contains("revision") || !resp["revision"].is_number_unsigned()) return;
-    if (st->translations.SetRevision(resp["revision"].get<uint64_t>())) st->translationsChanged = true;
-}
-
 // The text for a detail pane that is open now: a miss is fetched right away.
 static std::string DashDisplayNow(DashboardState* st, const std::string& text, const char* field) {
     std::string shown = DisplayText(st, text, field);
@@ -1550,17 +1795,8 @@ static void FillTranslateCardsCombo(HWND combo, const std::string& value) {
 
 
 // Chat has no tray icon of its own, so new incoming messages are announced by a
-// balloon on this dashboard's tray icon.
-static void SetChatNotifyBaseline(DashboardState* st) {
-    nlohmann::json resp;
-    if (GuiIpcCall(st, {{"action", "chat_inbox"}, {"since_id", 0}, {"unread_only", false},
-                        {"include_outgoing", false}, {"limit", 1}}, resp) &&
-        resp.value("ok", false)) {
-        st->chatNotifiedMaxId = resp.value("last_id", uint64_t(0));
-        st->chatBaselineDone = true;
-    }
-}
-
+// balloon on this dashboard's tray icon. The worker thread fetches the messages;
+// the UI thread only shows the balloons.
 static std::wstring ChatBalloonLine(const std::string& text, size_t maxChars) {
     std::string line;
     for (char c : text) {
@@ -1577,16 +1813,11 @@ static std::wstring ChatBalloonLine(const std::string& text, size_t maxChars) {
     return out;
 }
 
-static void NotifyNewChatMessages(DashboardState* st) {
-    nlohmann::json resp;
-    if (!GuiIpcCall(st, {{"action", "chat_inbox"}, {"since_id", st->chatNotifiedMaxId},
-                         {"unread_only", true}, {"include_outgoing", false}, {"limit", 0}}, resp) ||
-        !resp.value("ok", false) || !resp.contains("messages") || !resp["messages"].is_array()) {
-        return;
-    }
-    for (const auto& m : resp["messages"]) {
+static void ShowChatMessageBalloons(DashboardState* st, const std::vector<nlohmann::json>& messages) {
+    if (!st) return;
+    for (const auto& m : messages) {
+        if (!m.is_object()) continue;
         const uint64_t id = m.value("id", uint64_t(0));
-        if (id > st->chatNotifiedMaxId) st->chatNotifiedMaxId = id;
         std::string flow = m.value("flow", std::string());
         if (flow.empty()) flow = m.value("direction", std::string());
         if (flow != "in") continue;
@@ -1941,10 +2172,11 @@ static void StartCoreWatchdogTick(DashboardState* st, HWND hwnd) {
 // Usage points recorded by the core (HanchoCore keeps the live history; this dashboard process
 // only has its own). Returns false when the core cannot be reached, so the caller can fall back.
 static bool FetchUsagePointsIpc(DashboardState* st, int64_t sinceSec, std::vector<LlmUsagePoint>& out) {
+    (void)st;
     nlohmann::json req = {{"action", "get_usage_history"}, {"since_sec", sinceSec}};
     nlohmann::json resp;
-    if (!GuiIpcCall(st, req, resp, nullptr)) return false;
-    if (!resp.is_object() || !resp.value("ok", false) || !resp.contains("points") || !resp["points"].is_array()) return false;
+    if (!DashboardIpcJson(req, resp)) return false;
+    if (!resp.contains("points") || !resp["points"].is_array()) return false;
     out.clear();
     for (const auto& j : resp["points"]) {
         if (!j.is_object()) continue;
@@ -2008,25 +2240,33 @@ static ProcessSnapshot ProcessSnapshotFromJson(const nlohmann::json& j) {
 
 // Process list as last received from the core, keyed by process id. The core answers with only
 // the changed values (since_revision) while the set of processes is unchanged; the dashboard
-// merges them here and formats the display text itself.
+// merges them here and only re-parses the snapshots whose raw JSON changed.
 static std::mutex g_procCacheMutex;
-static std::map<int, nlohmann::json> g_procCache;
+struct CachedProc {
+    nlohmann::json raw;
+    ProcessSnapshot snap;
+};
+static std::map<int, CachedProc> g_procCache;
 static uint64_t g_procRevSeen = 0;
 
-static std::vector<ProcessSnapshot> FetchProcessSnapshotsIpc(DashboardState* st) {
+static std::vector<ProcessSnapshot> FetchProcessSnapshotsIpc(DashboardState* st, bool* outChanged = nullptr) {
+    if (outChanged) *outChanged = false;
     // The cache lock covers only cache access; the pipe call runs without it.
     for (int attempt = 0; attempt < 2; ++attempt) {
         nlohmann::json req = {{"action", "list"}, {"full", true}};
+        uint64_t prevRev = 0;
         {
             std::lock_guard<std::mutex> lock(g_procCacheMutex);
             if (attempt == 0 && g_procRevSeen > 0 && !g_procCache.empty()) req["since_revision"] = g_procRevSeen;
             else { g_procRevSeen = 0; g_procCache.clear(); }
+            prevRev = g_procRevSeen;
         }
         nlohmann::json resp;
-        if (!GuiIpcCall(st, req, resp) || !resp.value("ok", false)) break;
+        if (!DashboardIpcJson(req, resp)) break;
 
         std::lock_guard<std::mutex> lock(g_procCacheMutex);
         bool applied = false;
+        bool listChanged = false;
         if (resp.value("delta", false) && resp.contains("changed") && resp["changed"].is_array()) {
             bool complete = true;
             for (const auto& c : resp["changed"]) {
@@ -2037,27 +2277,35 @@ static std::vector<ProcessSnapshot> FetchProcessSnapshotsIpc(DashboardState* st)
                     break;
                 }
                 for (auto f = c["fields"].begin(); f != c["fields"].end(); ++f) {
-                    it->second[f.key()] = f.value();
+                    it->second.raw[f.key()] = f.value();
                 }
+                it->second.snap = ProcessSnapshotFromJson(it->second.raw);
             }
             if (complete) {
-                g_procRevSeen = resp.value("revision", uint64_t(0));
+                const uint64_t newRev = resp.value("revision", uint64_t(0));
+                listChanged = !resp["changed"].empty() || newRev != prevRev;
+                g_procRevSeen = newRev;
                 applied = true;
             }
         } else if (resp.contains("processes") && resp["processes"].is_array()) {
             g_procCache.clear();
             for (const auto& item : resp["processes"]) {
-                g_procCache[item.value("id", 0)] = item;
+                CachedProc cp;
+                cp.raw = item;
+                cp.snap = ProcessSnapshotFromJson(cp.raw);
+                g_procCache[item.value("id", 0)] = std::move(cp);
             }
             g_procRevSeen = resp.value("revision", uint64_t(0));
             applied = true;
+            listChanged = true;
         }
         if (applied) {
             std::vector<ProcessSnapshot> list;
             list.reserve(g_procCache.size());
             for (const auto& entry : g_procCache) {
-                list.push_back(ProcessSnapshotFromJson(entry.second));
+                list.push_back(entry.second.snap);
             }
+            if (outChanged) *outChanged = listChanged;
             return list;
         }
         // A delta that does not match the cache: forget it and retry once with the full list.
@@ -2065,6 +2313,7 @@ static std::vector<ProcessSnapshot> FetchProcessSnapshotsIpc(DashboardState* st)
         g_procCache.clear();
     }
     if (st && st->pm) {
+        if (outChanged) *outChanged = true;
         return st->pm->GetAllSnapshots();
     }
     return {};
@@ -2204,15 +2453,9 @@ static bool GetAgentStateIpc(DashboardState* st, int procId, LlmAgentState& outS
 }
 
 static TaskQueueCounts FetchTaskQueueCountsIpc(DashboardState* st) {
-    if (st && st->taskQueueCountsCacheTickMs != 0) {
-        const uint64_t now = GetNowTickMs();
-        if (now >= st->taskQueueCountsCacheTickMs && now - st->taskQueueCountsCacheTickMs < 1000) {
-            return st->taskQueueCountsCache;
-        }
-    }
     nlohmann::json req = {{"action", "taskqueue_counts"}};
     nlohmann::json resp;
-    if (GuiIpcCall(st, req, resp) && resp.value("ok", false)) {
+    if (DashboardIpcJson(req, resp)) {
         TaskQueueCounts c;
         if (resp.contains("counts") && resp["counts"].is_object()) {
             const auto& cnt = resp["counts"];
@@ -2240,17 +2483,10 @@ static TaskQueueCounts FetchTaskQueueCountsIpc(DashboardState* st) {
             c.minRemainingSec = resp.value("min_remaining_sec", static_cast<int64_t>(-1));
             c.sumRemainingSec = resp.value("sum_remaining_sec", static_cast<int64_t>(-1));
         }
-        if (st) {
-            st->taskQueueCountsCache = c;
-            st->taskQueueCountsCacheTickMs = GetNowTickMs();
-        }
         return c;
     }
     if (st && st->tqm) {
-        TaskQueueCounts c = st->tqm->GetJobCounts();
-        st->taskQueueCountsCache = c;
-        st->taskQueueCountsCacheTickMs = GetNowTickMs();
-        return c;
+        return st->tqm->GetJobCounts();
     }
     return TaskQueueCounts{};
 }
@@ -2347,7 +2583,7 @@ static void ResetDashboardIncrementalFetch(DashboardState* st) {
     WakeDashboardDataFetch(st);
 }
 
-static bool DashboardIpcJson(const nlohmann::json& req, nlohmann::json& out, bool* isUnsupported = nullptr) {
+static bool DashboardIpcJson(const nlohmann::json& req, nlohmann::json& out, bool* isUnsupported) {
     if (isUnsupported) *isUnsupported = false;
     std::string response;
     std::string error;
@@ -2403,42 +2639,45 @@ static void DashboardSetTable(std::vector<nlohmann::json>& table,
     for (const auto& item : values) DashboardUpsertJson(table, index, item, idField);
 }
 
-static std::string DashboardTableJson(const std::vector<nlohmann::json>& table,
-                                      const char* key,
-                                      int64_t version) {
-    nlohmann::json out = {{"ok", true}, {"version", version}, {key, nlohmann::json::array()}};
-    for (const auto& item : table) {
-        if (item.is_object()) out[key].push_back(item);
+static bool DashboardApplyVirtualChanges(DashboardState* st, const nlohmann::json& virt) {
+    if (!virt.is_object()) return false;
+    bool changed = false;
+    if (virt.value("reset", false)) {
+        if (!st->virtualRows.empty()) changed = true;
+        st->virtualRows.clear();
     }
-    return out.dump();
-}
-
-static void DashboardApplyVirtualChanges(DashboardState* st, const nlohmann::json& virt) {
-    if (!virt.is_object()) return;
-    if (virt.value("reset", false)) st->virtualRows.clear();
     if (virt.contains("removed") && virt["removed"].is_array()) {
         for (const auto& id : virt["removed"]) {
-            if (id.is_string()) st->virtualRows.erase(id.get<std::string>());
+            if (id.is_string() && st->virtualRows.erase(id.get<std::string>()) > 0) changed = true;
         }
     }
     if (virt.contains("rows") && virt["rows"].is_array()) {
         for (const auto& row : virt["rows"]) {
             const std::string id = row.is_object() ? row.value("id", std::string()) : std::string();
-            if (!id.empty()) st->virtualRows[id] = row;
+            if (id.empty()) continue;
+            auto it = st->virtualRows.find(id);
+            if (it == st->virtualRows.end() || it->second != row) {
+                st->virtualRows[id] = row;
+                changed = true;
+            }
         }
     }
     st->virtualRevSeen = virt.value("rev", st->virtualRevSeen);
+    return changed;
 }
 
-static void DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp) {
-    if (resp.contains("virtual")) DashboardApplyVirtualChanges(st, resp["virtual"]);
+static bool DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp) {
+    bool changed = false;
+    if (resp.contains("virtual")) changed |= DashboardApplyVirtualChanges(st, resp["virtual"]);
     if (resp.value("reset", false)) {
         std::vector<nlohmann::json> realJobs;
         if (resp.contains("jobs") && resp["jobs"].is_array()) {
             for (const auto& job : resp["jobs"]) {
-                if (!IsVirtualRow(job)) realJobs.push_back(job);
+                if (IsVirtualRow(job)) continue;
+                realJobs.push_back(job);
             }
         }
+        if (realJobs != st->fetchedJobs) changed = true;
         DashboardSetTable(st->fetchedJobs, st->fetchedJobIndex, realJobs, "id");
     } else {
         if (resp.contains("removed") && resp["removed"].is_array()) {
@@ -2446,11 +2685,16 @@ static void DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp
             for (const auto& id : resp["removed"]) {
                 if (id.is_string()) removed.insert(id.get<std::string>());
             }
+            bool removedAny = false;
             for (auto& job : st->fetchedJobs) {
                 if (!job.is_object()) continue;
-                if (removed.count(job.value("id", std::string())) > 0) job = nullptr;
+                if (removed.count(job.value("id", std::string())) > 0) {
+                    job = nullptr;
+                    removedAny = true;
+                }
             }
-            if (!removed.empty()) {
+            if (removedAny) {
+                changed = true;
                 st->fetchedJobs.erase(
                     std::remove_if(st->fetchedJobs.begin(), st->fetchedJobs.end(),
                                    [](const nlohmann::json& j) { return !j.is_object(); }),
@@ -2463,13 +2707,21 @@ static void DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp
         }
         if (resp.contains("jobs") && resp["jobs"].is_array()) {
             for (const auto& job : resp["jobs"]) {
-                if (!IsVirtualRow(job)) {
-                    DashboardUpsertJson(st->fetchedJobs, st->fetchedJobIndex, job, "id");
+                if (IsVirtualRow(job) || !job.is_object()) continue;
+                const std::string id = job.value("id", std::string());
+                if (id.empty()) continue;
+                auto it = st->fetchedJobIndex.find(id);
+                if (it != st->fetchedJobIndex.end() && it->second < st->fetchedJobs.size() &&
+                    st->fetchedJobs[it->second] == job) {
+                    continue;
                 }
+                DashboardUpsertJson(st->fetchedJobs, st->fetchedJobIndex, job, "id");
+                changed = true;
             }
         }
     }
     st->changesRev = resp.value("rev", st->changesRev);
+    return changed;
 }
 
 constexpr int kIdleRefreshMultiplier = 4;
@@ -2482,7 +2734,8 @@ constexpr int kIdleRefreshMultiplier = 4;
 // the cursors and the tables built from them so the next pass asks for everything.
 static bool NoteDashboardCoreBoot(const nlohmann::json& resp, std::string& coreBoot,
                                   DashboardState* st, int64_t& workerTasksVersion,
-                                  int64_t& workerDirectionsVersion) {
+                                  int64_t& workerDirectionsVersion,
+                                  int64_t& workerTriageVersion) {
     if (!resp.is_object() || !st) return false;
     const std::string boot = resp.value("boot", std::string());
     if (boot.empty() || boot == coreBoot) return false;  // unchanged, or an older core
@@ -2491,6 +2744,12 @@ static bool NoteDashboardCoreBoot(const nlohmann::json& resp, std::string& coreB
     if (!restarted) return false;  // the first response just records the run
     workerTasksVersion = -1;
     workerDirectionsVersion = -1;
+    workerTriageVersion = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_procCacheMutex);
+        g_procRevSeen = 0;
+        g_procCache.clear();
+    }
     st->changesRev = 0;
     st->virtualRevSeen = 0;
     st->fetchedJobs.clear();
@@ -2504,17 +2763,58 @@ static bool NoteDashboardCoreBoot(const nlohmann::json& resp, std::string& coreB
     return true;
 }
 
-static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
+static std::string JsonStr(const nlohmann::json& obj, const char* key, const char* def);
+static int64_t JsonInt64(const nlohmann::json& obj, const char* key, int64_t def);
+static void RefreshProcLogIndex(ProcLogIndex& idx, const std::wstring& logsDir, bool force);
+static TaskOwnerUsage TaskOwnerUsageForJobJson(
+    const nlohmann::json& jobObj,
+    const ProcLogIndex& logIndex,
+    std::unordered_map<std::wstring, TaskUsageFileCache>& usageCache,
+    std::unordered_map<std::wstring, std::wstring>& eventsPathCache,
+    std::unordered_map<std::wstring, std::wstring>& streamPathCache,
+    bool jobFinished);
+
+static pc::memory::StorageStats GetMemoryStorageStatsIpc(DashboardState* st); static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
     if (!st) return;
 
     int64_t workerTasksVersion = -1;
     int64_t workerDirectionsVersion = -1;
+    int64_t workerTriageVersion = -1;
     std::string coreBoot;  // the core run the cursors above belong to
-    std::string lastPublishedTaskListJson;
-    int64_t lastPublishedTasksVer = -1;
-    int64_t lastPublishedDirsVer = -1;
+    std::shared_ptr<const std::vector<nlohmann::json>> lastPublishedJobs;
     uint64_t lastPublishedSeq = 0;
     bool lastWasLive = false;
+    bool lastProcLive = false;
+    bool republishJobs = false;
+    // H-2: all usage disk I/O and caches belong to this worker thread.
+    std::unordered_map<std::wstring, TaskUsageFileCache> workerUsageFileCache;
+    std::unordered_map<std::wstring, std::wstring> workerEventsPathCache;
+    std::unordered_map<std::wstring, std::wstring> workerStreamPathCache;
+    std::unordered_map<std::string, TaskOwnerUsage> workerFinishedUsage;
+    ProcLogIndex workerProcLogIndex;
+    std::unordered_map<std::string, ULONGLONG> workerSettleUntil;  // jobId -> deadline
+    std::unordered_set<std::string> workerRunningJobs;
+    std::unordered_map<std::string, TaskOwnerUsage> workerUsageByKey;
+    std::shared_ptr<const std::unordered_map<std::string, TaskOwnerUsage>> lastPublishedUsage;
+    // C-3 step 4: periodic dashboard state fetched on this worker thread.
+    uint64_t workerLastChatTickMs = 0;
+    int workerChatUnread = 0;
+    uint64_t workerChatNotifiedMaxId = 0;
+    bool workerChatBaselineDone = false;
+    uint64_t workerLastMemoryTickMs = 0;
+    int workerUsageRange = -1;
+    uint64_t workerUsageFetchedMs = 0;
+    bool workerEngineStampValid = false;
+    uint64_t workerEngineStampTime = 0;
+    uint64_t workerEngineStampSize = 0;
+    bool workerEngineReady = false;
+    std::string workerEngineSig;
+    std::string workerEngineSummary;
+    bool workerEngineAnyUnusable = false;
+    bool workerHasTranslationRev = false;
+    uint64_t workerLastTranslationRev = 0;
+    bool workerHasLastCounts = false;
+    TaskQueueCounts workerLastCounts;
 
     while (!st->cancelDataFetch.load(std::memory_order_relaxed)) {
         // Dynamic wait interval: read effective refresh interval each iteration
@@ -2527,7 +2827,9 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
         // poll on the normal refresh interval so state and row colours change at a predictable
         // time even when nothing is running yet (for example a queued or externally started card).
         const bool windowVisible = hwnd && IsWindow(hwnd) && IsWindowVisible(hwnd) && !IsIconic(hwnd);
-        const int waitMs = (windowVisible || lastWasLive) ? baseMs : idleMs;
+        // Hidden in the tray, a running process still needs the active poll rate so completion
+        // sound and end blink fire promptly.
+        const int waitMs = (windowVisible || lastWasLive || lastProcLive) ? baseMs : idleMs;
 
         bool showHidden = false;
         {
@@ -2547,14 +2849,49 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
                 // to) describe the old core's data, so start over instead of trusting them.
                 workerTasksVersion = -1;
                 workerDirectionsVersion = -1;
+                workerTriageVersion = -1;
+                {
+                    std::lock_guard<std::mutex> plock(g_procCacheMutex);
+                    g_procRevSeen = 0;
+                    g_procCache.clear();
+                }
+                workerLastChatTickMs = 0;
+                workerChatUnread = 0;
+                workerChatNotifiedMaxId = 0;
+                workerChatBaselineDone = false;
+                workerLastMemoryTickMs = 0;
+                workerUsageRange = -1;
+                workerUsageFetchedMs = 0;
+                workerEngineStampValid = false;
+                workerEngineStampTime = 0;
+                workerEngineStampSize = 0;
+                workerEngineReady = false;
+                workerEngineSig.clear();
+                workerEngineSummary.clear();
+                workerEngineAnyUnusable = false;
+                workerHasTranslationRev = false;
+                workerLastTranslationRev = 0;
+                workerHasLastCounts = false;
+                workerLastCounts = TaskQueueCounts{};
                 coreBoot.clear();
                 st->fetchedTasks.clear();
                 st->fetchedTasksIndex.clear();
                 st->fetchedDirections.clear();
                 st->fetchedDirectionsIndex.clear();
-                lastPublishedTaskListJson.clear();
-                lastPublishedTasksVer = -1;
-                lastPublishedDirsVer = -1;
+                lastPublishedJobs.reset();
+                lastPublishedSeq = 0;
+                lastWasLive = false;
+                lastProcLive = false;
+                republishJobs = true;
+                workerUsageFileCache.clear();
+                workerEventsPathCache.clear();
+                workerStreamPathCache.clear();
+                workerFinishedUsage.clear();
+                workerProcLogIndex = ProcLogIndex();
+                workerSettleUntil.clear();
+                workerRunningJobs.clear();
+                workerUsageByKey.clear();
+                lastPublishedUsage.reset();
             }
             showHidden = st->showHiddenTasks;
         }
@@ -2563,6 +2900,7 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
         bool usedChanges = false;
         bool changesUnsupported = false;
         bool coreRestarted = false;
+        bool jobsChanged = false;
         if (kUseIncrementalTaskChanges && st->changesSupported) {
             nlohmann::json req = {
                 {"action", "taskqueue_changes"},
@@ -2573,15 +2911,16 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp, &changesUnsupported)) {
                 coreRestarted = NoteDashboardCoreBoot(resp, coreBoot, st, workerTasksVersion,
-                                                      workerDirectionsVersion);
+                                                      workerDirectionsVersion, workerTriageVersion);
                 // A changes answer built against another core's rev would apply the wrong rows.
-                if (!coreRestarted) DashboardApplyChanges(st, resp);
+                if (!coreRestarted) jobsChanged = DashboardApplyChanges(st, resp);
                 usedChanges = true;
             } else if (changesUnsupported) {
                 st->changesSupported = false;  // older core explicitly reported unknown action
             }
         }
         if (coreRestarted) {
+            republishJobs = true;
             WakeDashboardDataFetch(st);  // fetch everything again right away
             continue;
         }
@@ -2606,6 +2945,7 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
                     }
                 }
                 DashboardSetTable(st->fetchedJobs, st->fetchedJobIndex, realJobs, "id");
+                jobsChanged = true;
             }
         }
 
@@ -2622,16 +2962,18 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
             // counted as running in the KPI strip until some unrelated task edit bumps it.
             bool liveNow = false;
             for (const auto& job : st->fetchedJobs) {
+                if (!job.is_object()) continue;
                 const std::string s = job.value("state", std::string());
-                if (s == "running" || s == "waitingForLlm" || s == "waitingForUser" || s == "paused") {
+                if (s == "running" || IsWaitDecisionState(s) || s == "paused") {
                     liveNow = true;
                     break;
                 }
             }
             if (!liveNow) {
                 for (const auto& kv : st->virtualRows) {
+                    if (!kv.second.is_object()) continue;
                     const std::string s = kv.second.value("state", std::string());
-                    if (s == "running" || s == "waitingForLlm" || s == "waitingForUser" || s == "paused") {
+                    if (s == "running" || IsWaitDecisionState(s) || s == "paused") {
                         liveNow = true;
                         break;
                     }
@@ -2642,7 +2984,7 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
                 coreRestarted = NoteDashboardCoreBoot(resp, coreBoot, st, workerTasksVersion,
-                                                      workerDirectionsVersion);
+                                                      workerDirectionsVersion, workerTriageVersion);
                 if (!coreRestarted && !resp.value("unchanged", false) &&
                     resp.contains("tasks") && resp["tasks"].is_array()) {
                     DashboardSetTable(st->fetchedTasks, st->fetchedTasksIndex,
@@ -2653,6 +2995,7 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
             }
         }
         if (coreRestarted) {
+            republishJobs = true;
             WakeDashboardDataFetch(st);
             continue;
         }
@@ -2662,7 +3005,7 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
             nlohmann::json resp;
             if (DashboardIpcJson(req, resp)) {
                 coreRestarted = NoteDashboardCoreBoot(resp, coreBoot, st, workerTasksVersion,
-                                                      workerDirectionsVersion);
+                                                      workerDirectionsVersion, workerTriageVersion);
                 if (!coreRestarted && !resp.value("unchanged", false) &&
                     resp.contains("directions") && resp["directions"].is_array()) {
                     DashboardSetTable(st->fetchedDirections, st->fetchedDirectionsIndex,
@@ -2673,20 +3016,426 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
             }
         }
         if (coreRestarted) {
+            republishJobs = true;
             WakeDashboardDataFetch(st);
             continue;
         }
 
-        DashboardFetchSnapshot snapshot;
-        {
-            std::vector<nlohmann::json> merged;
-            merged.reserve(st->fetchedJobs.size() + st->virtualRows.size());
-            merged.insert(merged.end(), st->fetchedJobs.begin(), st->fetchedJobs.end());
-            for (const auto& kv : st->virtualRows) {
-                merged.push_back(kv.second);
-            }
-            snapshot.taskListJson = DashboardTableJson(merged, "jobs", 0);
+        std::vector<const nlohmann::json*> allJobObjs;
+        allJobObjs.reserve(st->fetchedJobs.size() + st->virtualRows.size());
+        for (const auto& job : st->fetchedJobs) {
+            if (job.is_object()) allJobObjs.push_back(&job);
         }
+        for (const auto& kv : st->virtualRows) {
+            if (kv.second.is_object()) allJobObjs.push_back(&kv.second);
+        }
+
+        bool isLive = false;
+        for (const nlohmann::json* jp : allJobObjs) {
+            const std::string s = JsonStr(*jp, "state", "");
+            if (s == "running" || IsWaitDecisionState(s) || s == "paused") {
+                isLive = true;
+                break;
+            }
+        }
+
+        // ---- C-3 step 4: all remaining periodic dashboard state is fetched here ----
+        bool pendingHasProcesses = false;
+        std::vector<ProcessSnapshot> pendingProcs;
+        bool pendingHasCounts = false;
+        TaskQueueCounts pendingCounts;
+        bool countsChanged = false;
+        bool pendingHasTriage = false;
+        nlohmann::json pendingTriageResponse;
+        int64_t pendingTriageVersion = -1;
+        bool triageChangedByWorker = false;
+        bool pendingHasChat = false;
+        int pendingChatUnread = 0;
+        std::vector<nlohmann::json> pendingNewChat;
+        uint64_t pendingChatNotifiedMaxId = 0;
+        bool pendingChatBaselineDone = false;
+        bool chatUpdated = false;
+        bool pendingHasMemory = false;
+        pc::memory::StorageStats pendingMemory;
+        bool memoryUpdated = false;
+        bool pendingHasUsage = false;
+        int pendingUsageRange = -1;
+        std::vector<LlmUsagePoint> pendingUsagePoints;
+        std::vector<LlmDailyUsageRecord> pendingUsageDaily;
+        bool pendingEngineChanged = false;
+        bool pendingTranslation = false;
+        uint64_t pendingTranslationRev = 0;
+
+        // 1. Processes (list delta).
+        bool procChanged = false;
+        std::vector<ProcessSnapshot> procList = FetchProcessSnapshotsIpc(st, &procChanged);
+        bool anyProcRunning = false;
+        for (const auto& ps : procList) {
+            if (ps.state == ProcState::Running) { anyProcRunning = true; break; }
+        }
+        lastProcLive = anyProcRunning;
+        if (procChanged) {
+            pendingHasProcesses = true;
+            pendingProcs = std::move(procList);
+        }
+
+        // 2. taskqueue_counts.
+        pendingHasCounts = true;
+        pendingCounts = FetchTaskQueueCountsIpc(st);
+        {
+            const TaskQueueCounts& c = pendingCounts;
+            const TaskQueueCounts& p = workerLastCounts;
+            const bool same = workerHasLastCounts &&
+                c.running == p.running && c.waiting == p.waiting && c.pending == p.pending &&
+                c.blocked == p.blocked && c.succeeded == p.succeeded && c.failed == p.failed &&
+                c.cancelled == p.cancelled && c.closed == p.closed && c.total == p.total &&
+                c.minRemainingSec == p.minRemainingSec && c.sumRemainingSec == p.sumRemainingSec;
+            if (!same) {
+                countsChanged = true;
+                workerLastCounts = c;
+                workerHasLastCounts = true;
+            }
+        }
+
+        // 3. triage_list.
+        {
+            nlohmann::json triageReq = {{"action", "triage_list"}, {"state", "all"},
+                                        {"since_version", workerTriageVersion}};
+            nlohmann::json triageResp;
+            if (DashboardIpcJson(triageReq, triageResp)) {
+                if (NoteDashboardCoreBoot(triageResp, coreBoot, st, workerTasksVersion,
+                                          workerDirectionsVersion, workerTriageVersion)) {
+                    republishJobs = true;
+                    WakeDashboardDataFetch(st);
+                    continue;
+                }
+                if (triageResp.value("unchanged", false)) {
+                    if (triageResp.contains("version") && triageResp["version"].is_number_integer()) {
+                        workerTriageVersion = triageResp["version"].get<int64_t>();
+                    }
+                } else {
+                    workerTriageVersion = triageResp.value("version", int64_t(-1));
+                    pendingHasTriage = true;
+                    pendingTriageResponse = std::move(triageResp);
+                    pendingTriageVersion = workerTriageVersion;
+                    triageChangedByWorker = true;
+                }
+            }
+        }
+
+        // 4. chat_status / chat_inbox (every 3000 ms).
+        {
+            const uint64_t periodicNow = GetNowTickMs();
+            if (workerLastChatTickMs == 0 || periodicNow - workerLastChatTickMs >= 3000) {
+                workerLastChatTickMs = periodicNow;
+                nlohmann::json chatReq = {{"action", "chat_status"}};
+                nlohmann::json chatResp;
+                if (DashboardIpcJson(chatReq, chatResp)) {
+                    const int unread = chatResp.value("unread", 0);
+                    pendingHasChat = true;
+                    pendingChatUnread = unread;
+                    if (!workerChatBaselineDone) {
+                        nlohmann::json inboxReq = {{"action", "chat_inbox"}, {"since_id", 0},
+                                                   {"unread_only", false}, {"include_outgoing", false},
+                                                   {"limit", 1}};
+                        nlohmann::json inboxResp;
+                        if (DashboardIpcJson(inboxReq, inboxResp)) {
+                            workerChatNotifiedMaxId = inboxResp.value("last_id", uint64_t(0));
+                            workerChatBaselineDone = true;
+                            chatUpdated = true;
+                        }
+                    } else if (unread > workerChatUnread) {
+                        nlohmann::json inboxReq = {{"action", "chat_inbox"},
+                                                   {"since_id", workerChatNotifiedMaxId},
+                                                   {"unread_only", true}, {"include_outgoing", false},
+                                                   {"limit", 0}};
+                        nlohmann::json inboxResp;
+                        if (DashboardIpcJson(inboxReq, inboxResp) &&
+                            inboxResp.contains("messages") && inboxResp["messages"].is_array()) {
+                            for (const auto& m : inboxResp["messages"]) {
+                                if (!m.is_object()) continue;
+                                const uint64_t id = m.value("id", uint64_t(0));
+                                if (id > workerChatNotifiedMaxId) workerChatNotifiedMaxId = id;
+                                std::string flow = m.value("flow", std::string());
+                                if (flow.empty()) flow = m.value("direction", std::string());
+                                if (flow != "in") continue;
+                                const std::string aud = m.value("audience", std::string());
+                                if (aud == "agent" || aud == "peer") continue;
+                                pendingNewChat.push_back(m);
+                            }
+                            chatUpdated = true;
+                        }
+                    }
+                    if (unread != workerChatUnread) {
+                        workerChatUnread = unread;
+                        chatUpdated = true;
+                    }
+                    pendingChatNotifiedMaxId = workerChatNotifiedMaxId;
+                    pendingChatBaselineDone = workerChatBaselineDone;
+                }
+            }
+        }
+
+        // 5. memory_storage_stats (every 10000 ms).
+        {
+            const uint64_t periodicNow = GetNowTickMs();
+            if (workerLastMemoryTickMs == 0 || periodicNow - workerLastMemoryTickMs >= 10000) {
+                workerLastMemoryTickMs = periodicNow;
+                pendingHasMemory = true;
+                pendingMemory = GetMemoryStorageStatsIpc(st);
+                memoryUpdated = true;
+            }
+        }
+
+        // 6. usage history / daily summary (only while the usage panel is shown).
+        if (st->showUsagePanelAtomic.load()) {
+            int rangeIdx = st->usageRangeIndexAtomic.load();
+            if (rangeIdx < 0) rangeIdx = 0;
+            if (rangeIdx >= kUsageRangeCount) rangeIdx = kUsageRangeCount - 1;
+            int bucketSec = (rangeIdx < kUsageBucketRanges)
+                ? st->usageBucketSecAtomic[rangeIdx].load()
+                : kUsageBucketDefaultSec[rangeIdx < kUsageBucketRanges ? rangeIdx : 0];
+            if (rangeIdx < kUsageBucketRanges && !UsageBucketValid(rangeIdx, bucketSec)) {
+                bucketSec = kUsageBucketDefaultSec[rangeIdx];
+            }
+            const int64_t bucketMs = static_cast<int64_t>(bucketSec) * 1000;
+            const bool anyRunning = isLive || st->runningTotalCount.load() > 0;
+            const int64_t cacheMs = anyRunning ? 2000 : (bucketMs > 0 ? bucketMs : 60000);
+            const uint64_t nowMs = GetNowEpochMs();
+            const bool need = (workerUsageRange != rangeIdx) || workerUsageFetchedMs == 0 ||
+                              nowMs < workerUsageFetchedMs ||
+                              nowMs - workerUsageFetchedMs >= static_cast<uint64_t>(cacheMs);
+            if (need) {
+                const int64_t nowSec = GetNowEpochSec();
+                const int64_t sinceSec = nowSec - kUsageRangeSec[rangeIdx];
+                std::vector<LlmUsagePoint> points;
+                std::vector<LlmDailyUsageRecord> daily;
+                if (rangeIdx <= 3) {
+                    if (!FetchUsagePointsIpc(st, kUsageRangeSec[rangeIdx], points)) {
+                        constexpr int64_t kUsageMemoryWindowSec = 12 * 3600;
+                        if (kUsageRangeSec[rangeIdx] > kUsageMemoryWindowSec) {
+                            const int64_t memSince = nowSec - kUsageMemoryWindowSec;
+                            points = ReadUsageHistoryFile(sinceSec, memSince);
+                            std::vector<LlmUsagePoint> recent = GetLlmUsageHistory(memSince);
+                            points.insert(points.end(), recent.begin(), recent.end());
+                        } else {
+                            points = GetLlmUsageHistory(sinceSec);
+                        }
+                    }
+                    if (points.empty()) {
+                        auto daily24 = ReadDailyUsageSummary("24h", "");
+                        for (const auto& d : daily24) {
+                            if (d.firstEpochSec <= 0) continue;
+                            if (d.firstEpochSec < sinceSec || d.firstEpochSec > nowSec) continue;
+                            LlmUsagePoint pt;
+                            pt.epochSec = d.firstEpochSec;
+                            pt.inputTokens = d.inputTokens;
+                            pt.outputTokens = d.outputTokens;
+                            pt.thinkingTokens = d.thinkingTokens;
+                            pt.cacheReadTokens = d.cacheReadTokens;
+                            pt.cacheWriteTokens = d.cacheWriteTokens;
+                            pt.totalTokens = d.totalTokens;
+                            pt.costUsd = d.costUsd;
+                            pt.agentType = d.engine;
+                            pt.model = d.model;
+                            points.push_back(pt);
+                        }
+                    }
+                } else {
+                    const int nDays = (rangeIdx == 4) ? 7 : 30;
+                    std::string sinceStr;
+                    for (int i = nDays - 1; i >= 0; --i) {
+                        time_t t = static_cast<time_t>(nowSec - i * 86400);
+                        std::tm tm = {};
+                        LocalTimeFromSec(&t, &tm);
+                        char buf[32];
+                        snprintf(buf, sizeof(buf), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+                        if (i == nDays - 1) sinceStr = buf;
+                    }
+                    daily = ReadDailyUsageSummary(sinceStr, "");
+                }
+                workerUsageRange = rangeIdx;
+                workerUsageFetchedMs = nowMs;
+                pendingHasUsage = true;
+                pendingUsageRange = rangeIdx;
+                pendingUsagePoints = std::move(points);
+                pendingUsageDaily = std::move(daily);
+            }
+        }
+
+        // 7. engine_health::Load (only when supervisor hints are shown), gated by file stamp.
+        if (st->showSupervisorHintsAtomic.load()) {
+            const std::wstring healthPath = engine_health::DefaultPath();
+            WIN32_FILE_ATTRIBUTE_DATA fad = {};
+            const bool haveAttrs = GetFileAttributesExW(healthPath.c_str(), GetFileExInfoStandard, &fad) != FALSE;
+            if (haveAttrs) {
+                const uint64_t stampTime =
+                    (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                    static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+                const uint64_t stampSize =
+                    (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+                    static_cast<uint64_t>(fad.nFileSizeLow);
+                const bool stampChanged =
+                    !workerEngineStampValid || stampTime != workerEngineStampTime || stampSize != workerEngineStampSize;
+                if (stampChanged || !workerEngineReady) {
+                    engine_health::Store health;
+                    std::string healthErr;
+                    if (engine_health::Load(healthPath, health, healthErr)) {
+                        std::string signature;
+                        std::string summary;
+                        bool anyUnusable = false;
+                        for (const auto& kv : health.entries) {
+                            if (kv.second.status != "down" && kv.second.status != "unusable") continue;
+                            if (kv.second.status == "unusable") anyUnusable = true;
+                            signature += kv.first + ":" + kv.second.status + ";";
+                            if (!summary.empty()) summary += "\n";
+                            summary += kv.second.HoldReason();
+                        }
+                        if (!workerEngineReady || signature != workerEngineSig ||
+                            summary != workerEngineSummary || anyUnusable != workerEngineAnyUnusable) {
+                            pendingEngineChanged = true;
+                        }
+                        workerEngineSig = std::move(signature);
+                        workerEngineSummary = std::move(summary);
+                        workerEngineAnyUnusable = anyUnusable;
+                        workerEngineReady = true;
+                        workerEngineStampValid = true;
+                        workerEngineStampTime = stampTime;
+                        workerEngineStampSize = stampSize;
+                    } else {
+                        workerEngineStampValid = true;
+                        workerEngineStampTime = stampTime;
+                        workerEngineStampSize = stampSize;
+                    }
+                }
+            }
+        }
+
+        // 8. translate_status (only while a translation is waiting).
+        if (st->hasWaitingTranslationsAtomic.load()) {
+            nlohmann::json trReq = {{"action", "translate_status"}};
+            nlohmann::json trResp;
+            if (DashboardIpcJson(trReq, trResp) && trResp.contains("revision") &&
+                trResp["revision"].is_number_unsigned()) {
+                const uint64_t rev = trResp["revision"].get<uint64_t>();
+                if (!workerHasTranslationRev || rev != workerLastTranslationRev) {
+                    pendingTranslation = true;
+                    pendingTranslationRev = rev;
+                }
+                workerHasTranslationRev = true;
+                workerLastTranslationRev = rev;
+            }
+        }
+
+        // ---- H-2: task owner usage, computed entirely on this worker thread ----
+        const ULONGLONG usageNow = GetTickCount64();
+        for (auto it = workerSettleUntil.begin(); it != workerSettleUntil.end();) {
+            if (usageNow >= it->second) it = workerSettleUntil.erase(it);
+            else ++it;
+        }
+        std::unordered_set<std::string> currentRunningJobs;
+        for (const nlohmann::json* jp : allJobObjs) {
+            const std::string id = JsonStr(*jp, "id", "");
+            if (id.empty()) continue;
+            const std::string s = JsonStr(*jp, "state", "");
+            if (s == "running") {
+                currentRunningJobs.insert(id);
+            } else if (workerRunningJobs.count(id) > 0) {
+                workerSettleUntil[id] = usageNow + 15000;
+            }
+        }
+        workerRunningJobs = std::move(currentRunningJobs);
+
+        bool usageChanged = false;
+        bool procIndexPrepared = false;
+        auto ensureProcIndex = [&]() {
+            if (procIndexPrepared) return;
+            RefreshProcLogIndex(workerProcLogIndex, GetLogsDirectoryWide(), /*force=*/false);
+            procIndexPrepared = true;
+        };
+        auto jobNeedsProcIndex = [&](const nlohmann::json& job, bool jobFinished) -> bool {
+            auto attemptsIt = job.find("attempts");
+            if (attemptsIt == job.end() || !attemptsIt->is_array() || attemptsIt->empty()) return false;
+            const std::string jobId = JsonStr(job, "id", "");
+            for (const auto& att : *attemptsIt) {
+                if (!att.is_object()) continue;
+                if (!JsonStr(att, "remote_host", "").empty()) continue;
+                const int64_t pid = JsonInt64(att, "process_id", 0);
+                if (pid <= 0) continue;
+                const int n = static_cast<int>(JsonInt64(att, "n", 1));
+                const std::wstring cacheKey = Utf8ToWide(jobId) + L":" + std::to_wstring(n);
+                auto ec = workerEventsPathCache.find(cacheKey);
+                if (ec == workerEventsPathCache.end()) return true;
+                if (ec->second.empty() && !jobFinished) return true;
+                auto sc = workerStreamPathCache.find(cacheKey);
+                if (sc == workerStreamPathCache.end()) return true;
+                if (sc->second.empty() && !jobFinished) return true;
+            }
+            return false;
+        };
+        std::unordered_set<std::string> currentUsageKeys;
+        for (const nlohmann::json* jp : allJobObjs) {
+            const nlohmann::json& job = *jp;
+            const std::string jobId = JsonStr(job, "id", "");
+            if (jobId.empty()) continue;
+            const std::string state = JsonStr(job, "state", "");
+            const bool hasAttempts = job.contains("attempts") && job["attempts"].is_array() &&
+                                     !job["attempts"].empty();
+            const size_t attemptCount = (job.contains("attempts") && job["attempts"].is_array())
+                                            ? job["attempts"].size() : 0;
+            const std::string usageKey = jobId + ":" + std::to_string(attemptCount);
+            currentUsageKeys.insert(usageKey);
+            const bool terminal = (state == "succeeded" || state == "failed" ||
+                                   state == "cancelled" || state == "takenOver" ||
+                                   state == "closed");
+            const bool settling = workerSettleUntil.count(jobId) > 0;
+            TaskOwnerUsage usage;
+            if (terminal && !settling) {
+                auto fit = workerFinishedUsage.find(usageKey);
+                if (fit != workerFinishedUsage.end()) {
+                    usage = fit->second;
+                } else {
+                    if (jobNeedsProcIndex(job, true)) ensureProcIndex();
+                    usage = TaskOwnerUsageForJobJson(job, workerProcLogIndex, workerUsageFileCache,
+                                                     workerEventsPathCache, workerStreamPathCache,
+                                                     /*jobFinished=*/true);
+                    workerFinishedUsage[usageKey] = usage;
+                }
+            } else {
+                if (hasAttempts && jobNeedsProcIndex(job, terminal)) ensureProcIndex();
+                usage = TaskOwnerUsageForJobJson(job, workerProcLogIndex, workerUsageFileCache,
+                                                 workerEventsPathCache, workerStreamPathCache,
+                                                 /*jobFinished=*/terminal);
+            }
+            auto uit = workerUsageByKey.find(usageKey);
+            if (uit == workerUsageByKey.end()) {
+                workerUsageByKey.emplace(usageKey, usage);
+                usageChanged = true;
+            } else if (!TaskOwnerUsageEqual(uit->second, usage)) {
+                uit->second = usage;
+                usageChanged = true;
+            }
+        }
+        for (auto it = workerUsageByKey.begin(); it != workerUsageByKey.end();) {
+            if (currentUsageKeys.count(it->first) == 0) {
+                it = workerUsageByKey.erase(it);
+                usageChanged = true;
+            } else {
+                ++it;
+            }
+        }
+
+        const bool jobsChangedNow = jobsChanged || republishJobs;
+        const bool isFirst = (lastPublishedSeq == 0);
+        const bool periodicChanged = procChanged || countsChanged || triageChangedByWorker ||
+            chatUpdated || memoryUpdated || pendingHasUsage || pendingEngineChanged || pendingTranslation;
+        if (!isFirst && !jobsChangedNow && !tasksChanged && !dirsChanged && !isLive && !anyProcRunning &&
+            !usageChanged && !periodicChanged) {
+            // Nothing changed and nothing is live: avoid posting redundant redraws
+            continue;
+        }
+
+        DashboardFetchSnapshot snapshot;
         snapshot.tasks = st->fetchedTasks;
         snapshot.tasksVersion = workerTasksVersion;
         snapshot.tasksChanged = tasksChanged;
@@ -2694,30 +3443,140 @@ static void DashboardDataFetchThread(DashboardState* st, HWND hwnd) {
         snapshot.directionsVersion = workerDirectionsVersion;
         snapshot.directionsChanged = dirsChanged;
         snapshot.usedChanges = usedChanges;
-
-        const bool isLive = (st->runningTotalCount > 0) || TaskListHasLiveState(snapshot.taskListJson);
-        lastWasLive = isLive;
-
-        const bool listChanged = (snapshot.taskListJson != lastPublishedTaskListJson);
-        const bool tasksVerChanged = tasksChanged || (snapshot.tasksVersion != lastPublishedTasksVer);
-        const bool dirsVerChanged = dirsChanged || (snapshot.directionsVersion != lastPublishedDirsVer);
-        const bool hasChanges = listChanged || tasksVerChanged || dirsVerChanged;
-        const bool isFirst = (lastPublishedSeq == 0);
-
-        if (!isFirst && !hasChanges && !isLive) {
-            // Nothing changed and nothing is live: avoid posting redundant redraws
-            continue;
+        snapshot.hasLiveState = isLive;
+        if (pendingHasProcesses) {
+            snapshot.hasProcesses = true;
+            snapshot.allSnapshots = std::move(pendingProcs);
         }
+        if (pendingHasCounts) {
+            snapshot.hasCounts = true;
+            snapshot.taskQueueCounts = pendingCounts;
+        }
+        if (pendingHasTriage) {
+            snapshot.hasTriage = true;
+            snapshot.triageResponse = std::move(pendingTriageResponse);
+            snapshot.triageVersion = pendingTriageVersion;
+        }
+        if (pendingHasChat) {
+            snapshot.hasChatStatus = true;
+            snapshot.chatUnread = pendingChatUnread;
+            snapshot.newChatMessages = std::move(pendingNewChat);
+            snapshot.chatNotifiedMaxId = pendingChatNotifiedMaxId;
+            snapshot.chatBaselineDone = pendingChatBaselineDone;
+        }
+        if (pendingHasMemory) {
+            snapshot.hasMemoryStats = true;
+            snapshot.memoryStats = pendingMemory;
+        }
+        if (pendingHasUsage) {
+            snapshot.hasUsagePoints = true;
+            snapshot.usageRangeIndex = pendingUsageRange;
+            snapshot.usagePoints = std::move(pendingUsagePoints);
+            snapshot.usageDaily = std::move(pendingUsageDaily);
+        }
+        if (workerEngineReady) {
+            snapshot.hasEngineHealth = true;
+            snapshot.engineHealthSig = workerEngineSig;
+            snapshot.engineHealthSummary = workerEngineSummary;
+            snapshot.engineHealthAnyUnusable = workerEngineAnyUnusable;
+        }
+        if (pendingTranslation) {
+            snapshot.hasTranslationRev = true;
+            snapshot.translationRev = pendingTranslationRev;
+        }
+        if (usageChanged || !lastPublishedUsage) {
+            auto usageMap = std::make_shared<std::unordered_map<std::string, TaskOwnerUsage>>(workerUsageByKey);
+            snapshot.jobUsageByKey = usageMap;
+            snapshot.usageChanged = true;
+            lastPublishedUsage = usageMap;
+        } else {
+            snapshot.jobUsageByKey = lastPublishedUsage;
+            snapshot.usageChanged = false;
+        }
+        if (jobsChangedNow || isFirst || !lastPublishedJobs) {
+            auto merged = std::make_shared<std::vector<nlohmann::json>>();
+            merged->reserve(st->fetchedJobs.size() + st->virtualRows.size());
+            for (const auto& job : st->fetchedJobs) {
+                if (job.is_object()) merged->push_back(job);
+            }
+            for (const auto& kv : st->virtualRows) {
+                if (kv.second.is_object()) merged->push_back(kv.second);
+            }
+            snapshot.jobs = merged;
+            snapshot.jobsChanged = true;
+            lastPublishedJobs = merged;
+        } else {
+            snapshot.jobs = lastPublishedJobs;
+            snapshot.jobsChanged = false;
+        }
+        lastWasLive = isLive;
 
         {
             std::lock_guard<std::mutex> lock(st->dataFetchMutex);
+            // Carry forward periodic fields from an unconsumed previous snapshot so a newer
+            // snapshot cannot make an older update disappear before the UI thread sees it.
+            if (st->fetchedSnapshot.seq != 0 &&
+                st->fetchedSnapshot.seq != st->dataFetchConsumedSeq) {
+                const DashboardFetchSnapshot& prev = st->fetchedSnapshot;
+                if (!snapshot.hasProcesses && prev.hasProcesses) {
+                    snapshot.hasProcesses = true;
+                    snapshot.allSnapshots = prev.allSnapshots;
+                }
+                if (!snapshot.hasCounts && prev.hasCounts) {
+                    snapshot.hasCounts = true;
+                    snapshot.taskQueueCounts = prev.taskQueueCounts;
+                }
+                if (!snapshot.hasTriage && prev.hasTriage) {
+                    snapshot.hasTriage = true;
+                    snapshot.triageResponse = prev.triageResponse;
+                    snapshot.triageVersion = prev.triageVersion;
+                }
+                if (prev.hasChatStatus) {
+                    if (!snapshot.hasChatStatus) {
+                        snapshot.hasChatStatus = true;
+                        snapshot.chatUnread = prev.chatUnread;
+                        snapshot.chatNotifiedMaxId = prev.chatNotifiedMaxId;
+                        snapshot.chatBaselineDone = prev.chatBaselineDone;
+                        snapshot.newChatMessages = prev.newChatMessages;
+                    } else {
+                        if (!prev.newChatMessages.empty()) {
+                            std::vector<nlohmann::json> merged;
+                            merged.reserve(prev.newChatMessages.size() + snapshot.newChatMessages.size());
+                            merged.insert(merged.end(), prev.newChatMessages.begin(), prev.newChatMessages.end());
+                            merged.insert(merged.end(), snapshot.newChatMessages.begin(), snapshot.newChatMessages.end());
+                            snapshot.newChatMessages = std::move(merged);
+                        }
+                        if (prev.chatNotifiedMaxId > snapshot.chatNotifiedMaxId) {
+                            snapshot.chatNotifiedMaxId = prev.chatNotifiedMaxId;
+                        }
+                    }
+                }
+                if (!snapshot.hasMemoryStats && prev.hasMemoryStats) {
+                    snapshot.hasMemoryStats = true;
+                    snapshot.memoryStats = prev.memoryStats;
+                }
+                if (!snapshot.hasUsagePoints && prev.hasUsagePoints) {
+                    snapshot.hasUsagePoints = true;
+                    snapshot.usageRangeIndex = prev.usageRangeIndex;
+                    snapshot.usagePoints = prev.usagePoints;
+                    snapshot.usageDaily = prev.usageDaily;
+                }
+                if (!snapshot.hasEngineHealth && prev.hasEngineHealth) {
+                    snapshot.hasEngineHealth = true;
+                    snapshot.engineHealthSig = prev.engineHealthSig;
+                    snapshot.engineHealthSummary = prev.engineHealthSummary;
+                    snapshot.engineHealthAnyUnusable = prev.engineHealthAnyUnusable;
+                }
+                if (!snapshot.hasTranslationRev && prev.hasTranslationRev) {
+                    snapshot.hasTranslationRev = true;
+                    snapshot.translationRev = prev.translationRev;
+                }
+            }
             snapshot.seq = ++st->dataFetchSeq;
             st->fetchedSnapshot = snapshot;
         }
-        lastPublishedTaskListJson = snapshot.taskListJson;
-        lastPublishedTasksVer = snapshot.tasksVersion;
-        lastPublishedDirsVer = snapshot.directionsVersion;
         lastPublishedSeq = snapshot.seq;
+        republishJobs = false;
 
         PostMessageW(hwnd, WM_PC_DASH_SNAPSHOT, 0, 0);
     }
@@ -2956,9 +3815,10 @@ static void SetResourceLocksEnabledIpc(DashboardState* st, bool enabled) {
 }
 
 static pc::memory::StorageStats GetMemoryStorageStatsIpc(DashboardState* st) {
+    (void)st;
     nlohmann::json req = {{"action", "memory_storage_stats"}};
     nlohmann::json resp;
-    if (GuiIpcCall(st, req, resp) && resp.value("ok", false)) {
+    if (DashboardIpcJson(req, resp)) {
         pc::memory::StorageStats s;
         s.totalBytes = resp.value("total_bytes", 0ULL);
         s.limitBytes = resp.value("limit_bytes", 0ULL);
@@ -3770,15 +4630,96 @@ static void UpdateKpiTooltips(DashboardState* st, uint32_t totalTreeProcs,
     }
 
     for (int i = 0; i < kNumKpiCards; ++i) {
-        TOOLINFOW ti = {};
-        ti.cbSize = sizeof(ti);
-        ti.hwnd = st->hwndMain;
-        ti.uId = static_cast<UINT_PTR>(i + 1);
-        ti.rect = st->kpiCardRects[i];
-        ti.lpszText = const_cast<wchar_t*>(st->kpiTipText[i].c_str());
-        SendMessageW(st->hwndKpiTip, TTM_NEWTOOLRECTW, ti.uId, reinterpret_cast<LPARAM>(&ti.rect));
-        SendMessageW(st->hwndKpiTip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+        if (!EqualRect(&st->lastKpiTipRects[i], &st->kpiCardRects[i])) {
+            st->lastKpiTipRects[i] = st->kpiCardRects[i];
+            SendMessageW(st->hwndKpiTip, TTM_NEWTOOLRECTW,
+                         static_cast<WPARAM>(i + 1), reinterpret_cast<LPARAM>(&st->kpiCardRects[i]));
+        }
+        if (st->lastKpiTipText[i] != st->kpiTipText[i]) {
+            st->lastKpiTipText[i] = st->kpiTipText[i];
+            TOOLINFOW ti = {};
+            ti.cbSize = sizeof(ti);
+            ti.hwnd = st->hwndMain;
+            ti.uId = static_cast<UINT_PTR>(i + 1);
+            ti.lpszText = const_cast<wchar_t*>(st->kpiTipText[i].c_str());
+            SendMessageW(st->hwndKpiTip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
     }
+}
+
+static void RefreshKpiTooltips(DashboardState* st) {
+    if (!st) return;
+    const auto& kpiSnaps = st->allSnapshots.empty() ? st->cachedSnapshots : st->allSnapshots;
+    uint32_t totalTreeProcs = 0;
+    int activeRunning = 0;
+    int idleWaiting = 0;
+    int completedOk = 0;
+    int failedOrKilled = 0;
+    for (const auto& s : kpiSnaps) {
+        if (s.state == ProcState::Running) {
+            if (s.idleMs >= 10000) idleWaiting++;
+            else activeRunning++;
+            totalTreeProcs += s.treeProcessCount;
+        } else if (s.state == ProcState::Completed) {
+            completedOk++;
+        } else {
+            failedOrKilled++;
+        }
+    }
+    int64_t minRemainingSec = -1;
+    for (const auto& s : kpiSnaps) {
+        if (s.state == ProcState::Running && s.timeoutSec > 0) {
+            int64_t remainingMs = static_cast<int64_t>(s.timeoutSec) * 1000 - static_cast<int64_t>(s.elapsedMs);
+            int64_t remSec = (remainingMs + 999) / 1000;
+            if (remSec < 0) remSec = 0;
+            if (minRemainingSec < 0 || remSec < minRemainingSec) {
+                minRemainingSec = remSec;
+            }
+        }
+    }
+    const TaskQueueCounts& tqCounts = st->taskQueueCountsCache;
+    UpdateKpiTooltips(st, totalTreeProcs, activeRunning, idleWaiting, completedOk, failedOrKilled,
+                      tqCounts, minRemainingSec, tqCounts.minRemainingSec);
+}
+
+static void ComputeKpiCardRects(DashboardState* st, int width) {
+    if (!st) return;
+    int kpiMargin = S(10);
+    int kpiGap = S(7);
+    int numCols = 8;
+    int availW = width - kpiMargin * 2 - kpiGap * (numCols - 1);
+    int cardW = (std::max)(S(90), availW / numCols);
+    const bool rowVisible[3] = {st->showProcessKpiRow, st->showTaskKpiRow, st->showJobKpiRow};
+    int packedRow = 0;
+    for (int cat = 0; cat < 3; ++cat) {
+        const int base = cat * numCols;
+        if (!rowVisible[cat]) {
+            for (int col = 0; col < numCols; ++col) st->kpiCardRects[base + col] = {};
+            continue;
+        }
+        int cardTop = S(kHeaderKpiTop + packedRow * kKpiRowPitch);
+        int cardBottom = cardTop + S(kKpiRowH);
+        ++packedRow;
+        for (int col = 0; col < numCols; ++col) {
+            int i = base + col;
+            RECT rcCard;
+            rcCard.left = kpiMargin + col * (cardW + kpiGap);
+            rcCard.right = (col == numCols - 1) ? (width - kpiMargin) : (rcCard.left + cardW);
+            rcCard.top = cardTop;
+            rcCard.bottom = cardBottom;
+            st->kpiCardRects[i] = rcCard;
+        }
+    }
+}
+
+static void SyncKpiAnimTimer(DashboardState* st) {
+    if (!st || !st->hwndMain) return;
+    const bool want = (st->activeRunningCount > 0) &&
+                      IsWindowVisible(st->hwndMain) && !IsIconic(st->hwndMain);
+    if (want == st->kpiAnimTimerActive) return;
+    st->kpiAnimTimerActive = want;
+    if (want) SetTimer(st->hwndMain, TIMER_KPI_ANIM_ID, 100, nullptr);
+    else KillTimer(st->hwndMain, TIMER_KPI_ANIM_ID);
 }
 
 // Position the active tab's TerminalView Direct2D child window inside rcTerminalArea
@@ -4034,7 +4975,7 @@ static void DrawDashboardCanvas(DashboardState* st, HDC hdcWindow, const RECT* u
             failedOrKilled++;
         }
     }
-    TaskQueueCounts tqCounts = FetchTaskQueueCountsIpc(st);
+    const TaskQueueCounts tqCounts = st->taskQueueCountsCache;
     st->activeRunningCount = activeRunning + tqCounts.running;
     // Any process still in the Running state (including idle-waiting ones) or any running queue job.
     st->runningTotalCount = activeRunning + idleWaiting + tqCounts.running;
@@ -4055,14 +4996,11 @@ static void DrawDashboardCanvas(DashboardState* st, HDC hdcWindow, const RECT* u
 
     // 1. Top KPI cards. Enabled rows are packed from the top; hidden rows are
     //    skipped and their tooltip rects cleared so nothing lingers there.
-    int kpiMargin = S(10);
-    int kpiGap = S(7);
+    ComputeKpiCardRects(st, width);
     int numCols = 8;
-    int availW = width - kpiMargin * 2 - kpiGap * (numCols - 1);
-    int cardW = (std::max)(S(90), availW / numCols);
 
     // Partial repaints (the 60ms KPI bar animation) only touch the KPI strip; skip
-    // the card drawing and tooltip refresh when it is outside the dirty region.
+    // the card drawing when it is outside the dirty region.
     const bool kpiVisible = st->rcKpiArea.bottom <= st->rcKpiArea.top ||
                             RectsOverlap(rcBlit, st->rcKpiArea);
 
@@ -4070,25 +5008,13 @@ static void DrawDashboardCanvas(DashboardState* st, HDC hdcWindow, const RECT* u
     // triage click targets keep working even when other rows are hidden.
     enum { KpiProcesses = 0, KpiTasks = 1, KpiJobs = 2 };
     const bool rowVisible[3] = {st->showProcessKpiRow, st->showTaskKpiRow, st->showJobKpiRow};
-    int packedRow = 0;
     for (int cat = 0; cat < 3; ++cat) {
         const int base = cat * numCols;
-        if (!rowVisible[cat]) {
-            for (int col = 0; col < numCols; ++col) st->kpiCardRects[base + col] = {};
-            continue;
-        }
-        int cardTop = S(kHeaderKpiTop + packedRow * kKpiRowPitch);
-        int cardBottom = cardTop + S(kKpiRowH);
-        ++packedRow;
+        if (!rowVisible[cat]) continue;
 
         for (int col = 0; col < numCols; ++col) {
             int i = base + col;
-            RECT rcCard;
-            rcCard.left = kpiMargin + col * (cardW + kpiGap);
-            rcCard.right = (col == numCols - 1) ? (width - kpiMargin) : (rcCard.left + cardW);
-            rcCard.top = cardTop;
-            rcCard.bottom = cardBottom;
-            st->kpiCardRects[i] = rcCard;
+            const RECT& rcCard = st->kpiCardRects[i];
             // The animation repaints only its two cards; leave the other cards alone.
             if (!kpiVisible || !RectsOverlap(rcBlit, rcCard)) continue;
 
@@ -4232,11 +5158,6 @@ static void DrawDashboardCanvas(DashboardState* st, HDC hdcWindow, const RECT* u
             }
         }
     }
-    if (kpiVisible) {
-        UpdateKpiTooltips(st, totalTreeProcs, activeRunning, idleWaiting, completedOk, failedOrKilled,
-                          tqCounts, minRemainingSec, tqCounts.minRemainingSec);
-    }
-
     // Draggable splitter between process list and task list (when 2 rows)
     if (st->rcRowsSplitter.bottom > st->rcRowsSplitter.top && st->listDisplayMode == ListDisplayMode::TwoRows &&
         RectsOverlap(rcBlit, st->rcRowsSplitter)) {
@@ -4985,6 +5906,11 @@ static void ShowRoutinesDialog(DashboardState* st);
 static void SyncStreamPane(DashboardState* st);
 static void EnsureStreamPane(DashboardState* st);
 static void SaveShellConfig(const DashboardState* st);
+static void ScheduleSaveShellConfig(DashboardState* st) {
+    if (!st || !st->hwndMain) return;
+    st->saveConfigPending = true;
+    SetTimer(st->hwndMain, TIMER_SAVE_CONFIG_ID, kSaveConfigDebounceMs, nullptr);
+}
 static void UpdateUsageViewTipText(HWND panel, DashboardState* st);
 static void EvaluateSupervisorHint(DashboardState* st, bool forceShow);
 
@@ -4998,7 +5924,7 @@ static void CaptureListColumnWidths(DashboardState* st, HWND list) {
             const int width = ListView_GetColumnWidth(list, i);
             if (width > 0) st->processListColumnWidths[i] = width;
         }
-        SaveShellConfig(st);
+        ScheduleSaveShellConfig(st);
     } else if (list == st->hwndTaskList) {
         for (int i = 0; i < kTaskListColumns; ++i) {
             const int width = ListView_GetColumnWidth(list, i);
@@ -5008,7 +5934,7 @@ static void CaptureListColumnWidths(DashboardState* st, HWND list) {
             }
         }
         st->taskListWidthsCustomized = true;
-        SaveShellConfig(st);
+        ScheduleSaveShellConfig(st);
     }
 }
 
@@ -5081,6 +6007,161 @@ static std::string ExtractJsonArrayText(const std::string& json, const std::stri
         else if (ch == ']') { depth--; if (depth == 0) return json.substr(arr, i - arr + 1); }
     }
     return "";
+}
+
+static std::string JsonStr(const nlohmann::json& obj, const char* key, const char* def = "") {
+    if (!obj.is_object()) return std::string(def);
+    auto it = obj.find(key);
+    if (it == obj.end()) return std::string(def);
+    if (it->is_string()) return it->get<std::string>();
+    if (it->is_null()) return std::string(def);
+    if (it->is_boolean()) return it->get<bool>() ? "true" : "false";
+    if (it->is_number_integer()) return std::to_string(it->get<int64_t>());
+    if (it->is_number_unsigned()) return std::to_string(it->get<uint64_t>());
+    if (it->is_number_float()) return std::to_string(it->get<double>());
+    return std::string(def);
+}
+
+static int64_t JsonInt64(const nlohmann::json& obj, const char* key, int64_t def = 0) {
+    if (!obj.is_object()) return def;
+    auto it = obj.find(key);
+    if (it == obj.end()) return def;
+    if (it->is_number_integer()) return it->get<int64_t>();
+    if (it->is_number_unsigned()) return static_cast<int64_t>(it->get<uint64_t>());
+    if (it->is_string()) {
+        try {
+            return std::stoll(it->get<std::string>());
+        } catch (...) {
+            return def;
+        }
+    }
+    return def;
+}
+
+static bool JsonBool(const nlohmann::json& obj, const char* key, bool def = false) {
+    if (!obj.is_object()) return def;
+    auto it = obj.find(key);
+    if (it == obj.end()) return def;
+    if (it->is_boolean()) return it->get<bool>();
+    if (it->is_number_integer()) return it->get<int64_t>() != 0;
+    if (it->is_number_unsigned()) return it->get<uint64_t>() != 0;
+    if (it->is_string()) {
+        const std::string s = it->get<std::string>();
+        if (s == "true" || s == "1") return true;
+        if (s == "false" || s == "0") return false;
+    }
+    return def;
+}
+
+static const nlohmann::json* LastAttemptObj(const nlohmann::json& job) {
+    if (!job.is_object()) return nullptr;
+    auto it = job.find("attempts");
+    if (it == job.end() || !it->is_array() || it->empty()) return nullptr;
+    const auto& last = it->back();
+    return last.is_object() ? &last : nullptr;
+}
+
+static const nlohmann::json* LastFailureOfJobJson(const nlohmann::json& job) {
+    const nlohmann::json* attempt = LastAttemptObj(job);
+    if (!attempt) return nullptr;
+    auto failure = attempt->find("failure");
+    if (failure == attempt->end() || !failure->is_object() || failure->empty()) return nullptr;
+    return &*failure;
+}
+
+static std::wstring TaskQueueDepsDisplayJson(const nlohmann::json& job) {
+    if (!job.is_object()) return L"";
+    auto it = job.find("depends_on");
+    if (it == job.end() || !it->is_array()) return L"";
+    std::wstring out;
+    for (const auto& dep : *it) {
+        std::string id = dep.is_object() ? JsonStr(dep, "id")
+                        : (dep.is_string() ? dep.get<std::string>() : std::string());
+        if (id.empty()) continue;
+        if (!out.empty()) out += L", ";
+        out += Utf8ToWide(id);
+    }
+    return out;
+}
+
+static std::wstring TaskQueueResourcesDisplayJson(const nlohmann::json& job) {
+    if (!job.is_object()) return L"";
+    auto it = job.find("resources");
+    if (it == job.end() || !it->is_object()) return L"";
+    auto joinArr = [&](const char* k) -> std::wstring {
+        auto ait = it->find(k);
+        if (ait == it->end() || !ait->is_array()) return L"";
+        std::wstring s;
+        for (const auto& v : *ait) {
+            if (!v.is_string()) continue;
+            if (!s.empty()) s += L", ";
+            s += Utf8ToWide(v.get<std::string>());
+        }
+        return s;
+    };
+    std::wstring w = joinArr("write");
+    std::wstring r = joinArr("read");
+    std::wstring out;
+    if (!w.empty()) out += std::wstring(Tr(L"書込: ", L"Write: ", L"Escritura: ")) + w;
+    if (!r.empty()) {
+        if (!out.empty()) out += L" / ";
+        out += std::wstring(Tr(L"読取: ", L"Read: ", L"Lectura: ")) + r;
+    }
+    return out;
+}
+
+static std::wstring TaskQueueOriginDisplayJson(const nlohmann::json& job, std::wstring& outTip) {
+    outTip.clear();
+    if (!job.is_object()) return L"";
+    std::string btId;
+    auto btIt = job.find("bt");
+    if (btIt != job.end() && btIt->is_object()) btId = JsonStr(*btIt, "id", "");
+    auto oIt = job.find("origin");
+    if (oIt == job.end() || !oIt->is_object()) {
+        if (btId.empty()) return L"";
+        outTip = L"BT: " + Utf8ToWide(btId);
+        return outTip;
+    }
+    const nlohmann::json& o = *oIt;
+    std::string label = JsonStr(o, "label", "");
+    std::string client = JsonStr(o, "client", "");
+    std::string session = JsonStr(o, "session", "");
+    std::string hostSession = JsonStr(o, "host_session", "");
+    std::string cwd = JsonStr(o, "cwd", "");
+    int64_t pid = JsonInt64(o, "pid", 0);
+
+    std::string folder = cwd;
+    while (!folder.empty() && (folder.back() == '\\' || folder.back() == '/')) folder.pop_back();
+    size_t slash = folder.find_last_of("\\/");
+    if (slash != std::string::npos) folder = folder.substr(slash + 1);
+    std::string shortSession = session.substr(0, 8);
+
+    std::wstring text;
+    if (!label.empty()) {
+        text = Utf8ToWide(label);
+        if (!folder.empty()) text += L" (" + Utf8ToWide(folder) + L")";
+    } else {
+        text = Utf8ToWide(folder);
+        if (!shortSession.empty()) text += (text.empty() ? L"" : L" · ") + Utf8ToWide(shortSession);
+        else if (text.empty() && pid > 0) text = L"pid " + std::to_wstring(pid);
+        else if (text.empty()) text = Utf8ToWide(client);
+    }
+    if (!btId.empty()) text += L" [BT " + Utf8ToWide(btId) + L"]";
+
+    auto addLine = [&outTip](const wchar_t* name, const std::string& value) {
+        if (value.empty()) return;
+        if (!outTip.empty()) outTip += L"\n";
+        outTip += name;
+        outTip += Utf8ToWide(value);
+    };
+    addLine(Tr(L"ラベル: ", L"Label: ", L"Etiqueta: "), label);
+    addLine(Tr(L"セッション: ", L"Session: ", L"Sesión: "), session);
+    addLine(Tr(L"ホストセッション: ", L"Host session: ", L"Sesión del host: "), hostSession);
+    addLine(Tr(L"フォルダ: ", L"Folder: ", L"Carpeta: "), cwd);
+    addLine(Tr(L"クライアント: ", L"Client: ", L"Cliente: "), client);
+    if (pid > 0) addLine(L"PID: ", std::to_string(pid));
+    addLine(L"BT: ", btId);
+    return text;
 }
 
 static std::wstring TaskQueueDepsDisplay(const std::string& jobJson) {
@@ -5562,13 +6643,84 @@ static std::vector<std::pair<std::string, std::string>> TaskQueueDepList(const s
     return deps;
 }
 
+static std::vector<std::pair<std::string, std::string>> TaskQueueDepListJson(const nlohmann::json& job) {
+    std::vector<std::pair<std::string, std::string>> deps;
+    if (!job.is_object()) return deps;
+    auto it = job.find("depends_on");
+    if (it == job.end() || !it->is_array()) return deps;
+    for (const auto& d : *it) {
+        std::string id = d.is_object() ? JsonStr(d, "id", "")
+                        : (d.is_string() ? d.get<std::string>() : std::string());
+        std::string on = d.is_object() ? JsonStr(d, "on", "success") : std::string("success");
+        if (!id.empty()) deps.emplace_back(id, on.empty() ? std::string("success") : on);
+    }
+    return deps;
+}
+
+static std::wstring TaskQueueStateLabelJson(const std::string& state, const nlohmann::json& job,
+                                            const std::unordered_map<std::string, std::string>& stateById,
+                                            bool jobPaused = false) {
+    if (state == "planned") return Tr(L"予定 (未登録)", L"planned", L"previsto");
+    if (state == kBtWaitLlmAuto) {
+        return Tr(L"LLM 応答待ち (Auto: 委任先が回答中)", L"Waiting for LLM (Auto)",
+                  L"Esperando LLM (Auto)");
+    }
+    if (state == kBtWaitLlmSupervisor) {
+        return Tr(L"LLM 応答待ち (SV: 右クリックで回答)", L"Waiting for LLM (SV, right-click to answer)",
+                  L"Esperando LLM (SV, clic derecho para responder)");
+    }
+    if (state == "waitingForLlm" || state == "waitingForUser") {
+        return Tr(L"LLM 応答待ち (右クリックで回答)", L"Waiting for LLM (right-click to answer)",
+                  L"Esperando LLM (clic derecho para responder)");
+    }
+    if (state == "paused") return Tr(L"一時停止", L"Paused", L"En pausa");
+    if (state == "closed") return Tr(L"クローズ (無効)", L"closed", L"cerrado");
+    if (state == "takenOver") return Tr(L"引き取り済み", L"Taken over", L"Tomado");
+    if (jobPaused) {
+        return state == "running"
+            ? Tr(L"一時停止 (実行中)", L"Paused (running)", L"En pausa (en ejecución)")
+            : Tr(L"一時停止 (待機)", L"Paused (queued)", L"En pausa (en espera)");
+    }
+    if (state == "running") return Tr(L"実行中", L"Running", L"En curso");
+    if (state == "succeeded") return Tr(L"成功", L"Succeeded", L"Exitosa");
+    if (state == "failed") return Tr(L"失敗", L"Failed", L"Fallida");
+    if (state == "cancelled") return Tr(L"中断", L"Cancelled", L"Cancelada");
+    if (state == "blocked") return Tr(L"ブロック", L"Blocked", L"Bloqueada");
+    if (state == "waitingForPermit") return Tr(L"許可待ち", L"Waiting for permit", L"Esperando permiso");
+    if (state == "waiting") return Tr(L"実行待ち", L"Queued", L"En cola");
+    if (state != "pending") return Utf8ToWide(state);
+    bool waitingForDeps = false;
+    for (const auto& dep : TaskQueueDepListJson(job)) {
+        auto it = stateById.find(dep.first);
+        std::string depState = (it == stateById.end()) ? "" : it->second;
+        bool satisfied = (dep.second == "done")
+            ? (depState == "succeeded" || depState == "failed" || depState == "cancelled" ||
+               depState == "closed")
+            : (depState == "succeeded");
+        if (!satisfied) {
+            waitingForDeps = true;
+            break;
+        }
+    }
+    return waitingForDeps ? Tr(L"依存待ち", L"Waiting (deps)", L"En espera (deps)")
+                          : Tr(L"実行待ち", L"Queued", L"En cola");
+}
+
 static std::wstring TaskQueueStateLabel(const std::string& state, const std::string& jobJson,
                                         const std::unordered_map<std::string, std::string>& stateById,
                                         bool jobPaused = false) {
     if (state == "planned") {
         return Tr(L"予定 (未登録)", L"planned", L"previsto");
     }
-    if ((state == "waitingForLlm" || state == "waitingForUser")) {
+    if (state == kBtWaitLlmAuto) {
+        return Tr(L"LLM 応答待ち (Auto: 委任先が回答中)", L"Waiting for LLM (Auto)",
+                  L"Esperando LLM (Auto)");
+    }
+    if (state == kBtWaitLlmSupervisor) {
+        return Tr(L"LLM 応答待ち (SV: 右クリックで回答)", L"Waiting for LLM (SV, right-click to answer)",
+                  L"Esperando LLM (SV, clic derecho para responder)");
+    }
+    if (state == "waitingForLlm" || state == "waitingForUser") {
         return Tr(L"LLM 応答待ち (右クリックで回答)", L"Waiting for LLM (right-click to answer)",
                   L"Esperando LLM (clic derecho para responder)");
     }
@@ -7508,7 +8660,7 @@ static BtWaitDetails FetchBtWaitDetails(DashboardState* st, const std::string& g
         }
     }
 
-    if ((d.state == "waitingForLlm" || d.state == "waitingForUser")) {
+    if (IsWaitDecisionState(d.state)) {
         out << L"\r\n"
             << Tr(L"LLM が LLM 側の都合（利用上限・残高不足・認証切れ・提供元の障害・モデルの不調・"
                   L"応答停止・コンテキスト上限など）で進まないことがあります。\r\n"
@@ -7890,10 +9042,8 @@ static std::vector<SelectedTaskRow> SelectedTaskRows(DashboardState* st) {
 // Resolves the owning behavior-tree id of a virtual task-list row (direction, group or planned).
 static std::string TaskRowBtId(DashboardState* st, const std::string& jobId) {
     if (jobId.rfind("group:", 0) == 0) return jobId.substr(6);
-    if (!st || st->lastTaskListJson.empty()) return "";
-    nlohmann::json doc = nlohmann::json::parse(st->lastTaskListJson, nullptr, false);
-    if (!doc.is_object() || !doc.contains("jobs") || !doc["jobs"].is_array()) return "";
-    for (const auto& j : doc["jobs"]) {
+    if (!st || !st->cachedParsedJobs) return "";
+    for (const auto& j : *st->cachedParsedJobs) {
         if (!j.is_object() || j.value("id", std::string()) != jobId) continue;
         if (j.contains("direction") && j["direction"].is_object()) {
             const std::string bt = j["direction"].value("bt_id", std::string());
@@ -7905,7 +9055,7 @@ static std::string TaskRowBtId(DashboardState* st, const std::string& jobId) {
     return "";
 }
 
-static void RefreshTaskQueueData(DashboardState* st, bool force, bool useCachedList);
+static void RefreshTaskQueueData(DashboardState* st, bool force, bool useCachedList, const DashboardFetchSnapshot* preConsumed = nullptr);
 
 // Show the clock cursor while a synchronous, user-initiated refresh runs (opening/expanding a
 // task can take a moment), then restore the cursor that was active before. A later WM_SETCURSOR
@@ -8934,28 +10084,9 @@ static std::wstring TriageCardStatusLabel(const nlohmann::json& card);
 
 static std::wstring FormatCompactTokens(uint64_t v);  // defined with the usage panel
 
-// Owner engine and token usage summed over a job's attempts, from their .events.jsonl files.
-struct TaskOwnerUsage {
-    std::string engine;
-    std::string model;
-    uint64_t inputTokens = 0;
-    uint64_t outputTokens = 0;
-    uint64_t thinkingTokens = 0;
-    uint64_t cacheReadTokens = 0;
-    uint64_t cacheWriteTokens = 0;
-    uint64_t totalTokens = 0;
-    double costUsd = 0.0;
-    bool hasUsage = false;
-    bool hasRateLimit = false;
-    std::string rateLimitWindow;
-    std::string rateLimitStatus;
-    double rateLimitUtilization = -1.0;
-    int64_t rateLimitResetsAtSec = 0;
-};
-
 // Reads the lines appended to one events file since the last refresh and folds the usage
 // events into its cache entry. A missing or shortened file resets the entry.
-static void TaskUsageAccumulateFile(std::map<std::wstring, TaskUsageFileCache>& usageCache,
+static void TaskUsageAccumulateFile(std::unordered_map<std::wstring, TaskUsageFileCache>& usageCache,
                                     const std::wstring& path, TaskOwnerUsage& out) {
     TaskUsageFileCache& entry = usageCache[path];
     WIN32_FILE_ATTRIBUTE_DATA fad = {};
@@ -9100,7 +10231,7 @@ static std::string ExtractOwnerStreamModel(const nlohmann::json& j) {
 }
 
 // Fallback: if .events.jsonl had no usage events (e.g. older agy runs), scan _stream.jsonl
-static void TaskUsageAccumulateStreamFile(std::map<std::wstring, TaskUsageFileCache>& usageCache,
+static void TaskUsageAccumulateStreamFile(std::unordered_map<std::wstring, TaskUsageFileCache>& usageCache,
                                           const std::wstring& path, TaskOwnerUsage& out) {
     TaskUsageFileCache& entry = usageCache[path];
     WIN32_FILE_ATTRIBUTE_DATA fad = {};
@@ -9168,65 +10299,125 @@ static void TaskUsageAccumulateStreamFile(std::map<std::wstring, TaskUsageFileCa
     if (entry.hasUsage) out.hasUsage = true;
 }
 
-static TaskOwnerUsage TaskOwnerUsageForJob(
-    std::map<std::wstring, TaskUsageFileCache>& usageCache,
-    std::map<std::wstring, std::wstring>& eventsPathCache,
-    const std::string& jobId, const std::string& jobJson,
-    const std::string& command, bool deferUsage = false) {
+// One directory scan (FindFirstFileExW) indexes logs\proc_*.jsonl instead of one wildcard scan
+// per attempt. Called on the data-fetch worker thread, at most once per poll when needed.
+static void RefreshProcLogIndex(ProcLogIndex& idx, const std::wstring& logsDir, bool force) {
+    const ULONGLONG now = GetTickCount64();
+    if (!force && idx.lastScanTickMs != 0 &&
+        static_cast<uint64_t>(now) - idx.lastScanTickMs < 1000) {
+        return;
+    }
+    idx.lastScanTickMs = static_cast<uint64_t>(now);
+    idx.eventsByPid.clear();
+    idx.streamByPid.clear();
+    if (logsDir.empty()) return;
+
+    WIN32_FIND_DATAW fd = {};
+    const std::wstring pattern = PathJoinWide(logsDir, L"proc_*.jsonl");
+    HANDLE hFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
+                                    FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const std::wstring name = fd.cFileName;
+        if (name.rfind(L"proc_", 0) != 0) continue;
+        size_t pos = 5;
+        int64_t pid = 0;
+        bool hasDigits = false;
+        while (pos < name.size() && name[pos] >= L'0' && name[pos] <= L'9') {
+            if (pid > 100000000000000LL) {
+                hasDigits = false;
+                break;
+            }
+            pid = pid * 10 + (name[pos] - L'0');
+            hasDigits = true;
+            ++pos;
+        }
+        if (!hasDigits || pos >= name.size() || name[pos] != L'_') continue;
+        const std::wstring fullPath = PathJoinWide(logsDir, name);
+        const bool isEvents = name.size() >= 13 &&
+            name.compare(name.size() - 13, 13, L".events.jsonl") == 0;
+        const bool isStream = name.size() >= 13 &&
+            name.compare(name.size() - 13, 13, L"_stream.jsonl") == 0;
+        if (isEvents) {
+            auto it = idx.eventsByPid.find(pid);
+            if (it == idx.eventsByPid.end() || fullPath < it->second) idx.eventsByPid[pid] = fullPath;
+        } else if (isStream) {
+            auto it = idx.streamByPid.find(pid);
+            if (it == idx.streamByPid.end() || fullPath < it->second) idx.streamByPid[pid] = fullPath;
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+}
+
+static TaskOwnerUsage TaskOwnerUsageForJobJson(
+    const nlohmann::json& jobObj,
+    const ProcLogIndex& logIndex,
+    std::unordered_map<std::wstring, TaskUsageFileCache>& usageCache,
+    std::unordered_map<std::wstring, std::wstring>& eventsPathCache,
+    std::unordered_map<std::wstring, std::wstring>& streamPathCache,
+    bool jobFinished) {
     TaskOwnerUsage out;
+    const std::string command = JsonStr(jobObj, "command", "");
+    const std::string jobId = JsonStr(jobObj, "id", "");
     // Shows the worker engine/model before the first usage event arrives, and for plain commands
     // (empty when the command is not one of the known agent CLIs).
     out.engine = DetectAgentType(command, "");
     const std::string commandModel = ExtractOwnerCommandModel(command);
-    if (deferUsage) {
-        out.model = commandModel;
-        return out;
-    }
 
     const std::wstring logsDir = GetLogsDirectoryWide();
     const std::wstring tqDir = PathJoinWide(logsDir, L"taskqueue");
-    for (const auto& attemptJson : SplitJsonObjectArray(jobJson, "attempts")) {
-        const int n = static_cast<int>(JsonGetInt(attemptJson, "n", 1));
-        const std::wstring cacheKey = Utf8ToWide(jobId) + L":" + std::to_wstring(n);
-        std::wstring eventsPath;
-        auto cached = eventsPathCache.find(cacheKey);
-        if (cached != eventsPathCache.end()) eventsPath = cached->second;
-        const bool remote = !JsonGetString(attemptJson, "remote_host", "").empty();
-        const int64_t pid = JsonGetInt(attemptJson, "process_id", 0);
-        if (eventsPath.empty()) {
-            const std::wstring jobEvents = PathJoinWide(
-                tqDir, Utf8ToWide(SanitizeFileNameComponent(jobId)) + L"." + std::to_wstring(n) + L".events.jsonl");
-            // Remote attempts keep their events in the job's own file; local ones are written by
-            // the worker process as logs/proc_<pid>_<name>.events.jsonl (same source memory uses).
-            if (!remote && pid > 0) {
-                auto procFiles = ListDirectoryWide(
-                    logsDir, L"proc_" + std::to_wstring(pid) + L"_*.events.jsonl");
-                if (!procFiles.empty()) eventsPath = procFiles.front();
+    auto attemptsIt = jobObj.is_object() ? jobObj.find("attempts") : jobObj.end();
+    if (attemptsIt != jobObj.end() && attemptsIt->is_array()) {
+        for (const auto& attemptJson : *attemptsIt) {
+            if (!attemptJson.is_object()) continue;
+            const int n = static_cast<int>(JsonInt64(attemptJson, "n", 1));
+            const std::wstring cacheKey = Utf8ToWide(jobId) + L":" + std::to_wstring(n);
+            const bool remote = !JsonStr(attemptJson, "remote_host", "").empty();
+            const int64_t pid = JsonInt64(attemptJson, "process_id", 0);
+            std::wstring eventsPath;
+            auto cached = eventsPathCache.find(cacheKey);
+            if (cached != eventsPathCache.end()) {
+                eventsPath = cached->second;  // may be L"" for a settled job with no events file
+            } else {
+                const std::wstring jobEvents = PathJoinWide(
+                    tqDir, Utf8ToWide(SanitizeFileNameComponent(jobId)) + L"." + std::to_wstring(n) + L".events.jsonl");
+                // Remote attempts keep their events in the job's own file; local ones are written by
+                // the worker process as logs/proc_<pid>_<name>.events.jsonl (same source memory uses).
+                if (!remote && pid > 0) {
+                    auto pit = logIndex.eventsByPid.find(pid);
+                    if (pit != logIndex.eventsByPid.end()) eventsPath = pit->second;
+                }
+                if (eventsPath.empty()) {
+                    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+                    if (GetFileAttributesExW(jobEvents.c_str(), GetFileExInfoStandard, &fad)) eventsPath = jobEvents;
+                }
+                if (!eventsPath.empty()) eventsPathCache[cacheKey] = eventsPath;
+                else if (jobFinished) eventsPathCache[cacheKey] = L"";
             }
-            if (eventsPath.empty()) {
-                WIN32_FILE_ATTRIBUTE_DATA fad = {};
-                if (GetFileAttributesExW(jobEvents.c_str(), GetFileExInfoStandard, &fad)) eventsPath = jobEvents;
-            }
-            if (!eventsPath.empty()) eventsPathCache[cacheKey] = eventsPath;
-        }
-        if (!eventsPath.empty()) TaskUsageAccumulateFile(usageCache, eventsPath, out);
-        // Fallback: if .events.jsonl yielded no usage (e.g. agy runs before usage was normalized),
-        // read the raw stream file to recover tokens and cost.
-        if (!out.hasUsage && !remote && pid > 0) {
-            auto streamFiles = ListDirectoryWide(
-                logsDir, L"proc_" + std::to_wstring(pid) + L"_*_stream.jsonl");
-            if (!streamFiles.empty()) {
-                TaskUsageAccumulateStreamFile(usageCache, streamFiles.front(), out);
+            if (!eventsPath.empty()) TaskUsageAccumulateFile(usageCache, eventsPath, out);
+            // Fallback: if .events.jsonl yielded no usage (e.g. agy runs before usage was normalized),
+            // read the raw stream file to recover tokens and cost.
+            if (!out.hasUsage && !remote && pid > 0) {
+                std::wstring streamPath;
+                auto cachedStream = streamPathCache.find(cacheKey);
+                if (cachedStream != streamPathCache.end()) {
+                    streamPath = cachedStream->second;  // may be L"" (negative cache)
+                } else {
+                    auto pit = logIndex.streamByPid.find(pid);
+                    if (pit != logIndex.streamByPid.end()) streamPath = pit->second;
+                    if (!streamPath.empty()) streamPathCache[cacheKey] = streamPath;
+                    else if (jobFinished) streamPathCache[cacheKey] = L"";
+                }
+                if (!streamPath.empty()) {
+                    TaskUsageAccumulateStreamFile(usageCache, streamPath, out);
+                }
             }
         }
     }
     if (out.model.empty()) out.model = commandModel;
     return out;
 }
-
-// Usage of finished jobs, keyed by "<job id>:<attempt count>" (a retry adds an attempt, so it
-// gets a new key). Only the dashboard's UI thread reads and writes it.
-static std::unordered_map<std::string, TaskOwnerUsage> g_finishedTaskUsage;
 
 static std::wstring FormatTaskCost(double costUsd) {
     wchar_t buf[32] = {};
@@ -9264,73 +10455,14 @@ static void UpdateTaskOriginCombo(DashboardState* st, const std::map<std::wstrin
     }
 }
 
-// States whose rows can change without the JSON itself changing (countdowns, blink, escalation
-// hint). A waitingForLlm task group is exactly such a row, so it must keep the list refreshing
-// even when no real job is running.
-static bool TaskListHasLiveState(const std::string& json) {
-    // "planned" is deliberately not live: a planned row is a BT node that has not started, so it
-    // must not keep the fast refresh on. Only rows that can change without a JSON change count.
-    static const char* kLiveStates[] = {"running", "waitingForLlm", "waitingForUser", "paused"};
-    for (const char* state : kLiveStates) {
-        const std::string needle = std::string("\"state\":\"") + state + "\"";
-        if (json.find(needle) != std::string::npos) return true;
-    }
-    return false;
-}
-
-static void StartInitialTaskUsageWorker(DashboardState* st, const std::vector<std::string>& jobs) {
-    if (!st || !st->initialTaskUsagePending || st->initialUsageThreadStarted) return;
-
-    if (jobs.empty()) {
-        // ジョブが 0 件ならバックグラウンド集計は不要
-        st->initialTaskUsagePending = false;
-        st->initialUsageThreadStarted = true;
-        return;
-    }
-
-    st->initialUsageThreadStarted = true;
-    st->initialUsageStartTickMs = GetNowTickMs();
-    st->cancelInitialUsage.store(false, std::memory_order_relaxed);
-
-    HWND hwnd = st->hwndMain;
-    // スレッド内で安全に使えるようジョブ JSON 配列を値コピーして渡す
-    std::vector<std::string> jobsCopy = jobs;
-
-    st->initialUsageThread = std::thread([st, hwnd, jobsCopy = std::move(jobsCopy)]() {
-        std::map<std::wstring, TaskUsageFileCache> localUsageCache;
-        std::map<std::wstring, std::wstring> localEventsPath;
-        try {
-            for (const auto& j : jobsCopy) {
-                if (st->cancelInitialUsage.load(std::memory_order_relaxed)) return;
-                std::string jobId = JsonGetString(j, "id", "");
-                std::string cmd = JsonGetString(j, "command", "");
-                TaskOwnerUsageForJob(localUsageCache, localEventsPath, jobId, j, cmd, /*deferUsage=*/false);
-            }
-        } catch (...) {
-            // 例外発生時も完了通知を送って UI 側の pending 状態を必ず解除させる
-        }
-
-        if (st->cancelInitialUsage.load(std::memory_order_relaxed)) return;
-
-        {
-            std::lock_guard<std::mutex> lock(st->initialUsageMutex);
-            st->pendingUsageFileCache = std::move(localUsageCache);
-            st->pendingAttemptEventsPath = std::move(localEventsPath);
-        }
-
-        if (hwnd && IsWindow(hwnd)) {
-            PostMessageW(hwnd, WM_PC_INITIAL_TASK_USAGE, 0, 0);
-        }
-    });
-}
-
 static std::wstring TaskStateLabelWide(const std::string& state) {
     if (state == "planned") return Tr(L"予定", L"Planned", L"Planeada");
     if (state == "standby") return Tr(L"待機", L"Standby", L"En espera");
     if (state == "waiting") return Tr(L"依存待ち", L"Waiting", L"En espera");
     if (state == "open") return Tr(L"オープン", L"Open", L"Abierta");
     if (state == "running") return Tr(L"実行中", L"Running", L"En curso");
-    if (state == "waitingForLlm") return Tr(L"LLM待ち", L"Waiting for LLM", L"Esperando LLM");
+    if (state == kBtWaitLlmAuto) return Tr(L"LLM待ち(Auto)", L"Waiting for LLM (Auto)", L"Esperando LLM (Auto)");
+    if (state == kBtWaitLlmSupervisor || state == "waitingForLlm") return Tr(L"LLM待ち(SV)", L"Waiting for LLM (SV)", L"Esperando LLM (SV)");
     if (state == "waitingForUser") return Tr(L"ユーザー待ち", L"Waiting for you", L"Esperando usuario");
     if (state == "paused") return Tr(L"一時停止", L"Paused", L"Pausada");
     if (state == "failed") return Tr(L"失敗", L"Failed", L"Fallida");
@@ -9386,6 +10518,34 @@ static TaskRowPaint TaskRowPaintFor(const DashboardState* st, int idx, bool sele
 static COLORREF TaskRowTextFor(const TaskRowPaint& p) {
     if (p.faded) return FadedRowTextFor(p.bg);
     return p.isCustom ? ListRowTextFor(p.bg) : g_theme.listText;
+}
+
+// Precomputes the non-selected, non-blinking base background/text color of every task row so
+// NM_CUSTOMDRAW can look it up in O(1) instead of recomputing HSL conversions per cell.
+static void RebuildTaskRowColors(DashboardState* st) {
+    if (!st) return;
+    st->taskRowColors.resize(st->taskJobIds.size());
+    for (size_t idx = 0; idx < st->taskJobIds.size(); ++idx) {
+        TaskRowPaint p;
+        std::string kind;
+        if (idx < st->taskJobStates.size()) kind = st->taskJobStates[idx];
+        p.bg = JobKindBaseColor(kind, p.isCustom);
+        if (idx < st->taskDisplayRows.size()) {
+            const auto& dr = st->taskDisplayRows[idx];
+            int satKind = -1;
+            if (dr.kind == pc::TaskDisplayRowKind::TaskHeading) satKind = static_cast<int>(RowSatKind::Task);
+            else if (dr.kind == pc::TaskDisplayRowKind::DirectionHeading) satKind = static_cast<int>(RowSatKind::Direction);
+            else if (dr.kind == pc::TaskDisplayRowKind::Job) satKind = static_cast<int>(RowSatKind::Job);
+            if (satKind >= 0 && g_rowSatPercent[satKind] != 100) {
+                p.bg = ApplyRowSaturation(p.bg, g_rowSatPercent[satKind]);
+                p.isCustom = true;
+            }
+            p.faded = dr.isSuperseded ||
+                      (dr.kind == pc::TaskDisplayRowKind::DirectionHeading && dr.isCard &&
+                       dr.directionState == "planned");
+        }
+        st->taskRowColors[idx] = {p.bg, TaskRowTextFor(p)};
+    }
 }
 
 static std::wstring DirectionStateLabelWide(const std::string& state,
@@ -9462,24 +10622,175 @@ static int64_t DaysStartEpoch(int days) {
     return start == static_cast<std::time_t>(-1) ? 0 : static_cast<int64_t>(start);
 }
 
-static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool useCachedList = false) {
-    if (!st || !st->hwndTaskList) return;
-    if (st->listDisplayMode == ListDisplayMode::ProcessOnly) return;
+static std::wstring LiveTaskCountdownCellText(const DashboardState::LiveTaskCountdownRow& r,
+                                              int64_t nowSec) {
+    if (r.isHeading) {
+        if (r.startEpochSec <= 0) return L"-";
+        const int64_t elapsed = (std::max)(static_cast<int64_t>(0), nowSec - r.startEpochSec);
+        const int budget = r.estimateSec > 0 ? r.estimateSec : r.timeoutSec;
+        if (budget > 0) {
+            const int64_t rem = static_cast<int64_t>(budget) - elapsed;
+            if (rem >= 0) {
+                return Tr(L"残り ", L"", L"Quedan ") + FormatCompactDuration(rem) +
+                       Tr(L"", L" left", L"");
+            }
+            return Tr(L"見込み超過 ", L"over by ", L"Excedido ") + FormatCompactDuration(-rem);
+        }
+        return Tr(L"経過 ", L"", L"Lleva ") + FormatCompactDuration(elapsed) +
+               Tr(L" (終了未定)", L" elapsed (no end set)", L" (sin fin previsto)");
+    }
+    const int64_t elapsed = r.startEpochSec > 0
+        ? (std::max)(static_cast<int64_t>(0), nowSec - r.startEpochSec) : -1;
+    const int budgetSec = r.estimateSec > 0 ? r.estimateSec : r.timeoutSec;
+    const std::string est = budgetSec > 0 ? AddSecondsToTimestamp(r.attemptStart, budgetSec) : std::string();
+    std::wstring out = L"-";
+    if (budgetSec > 0 && elapsed >= 0) {
+        const int64_t rem = static_cast<int64_t>(budgetSec) - elapsed;
+        if (rem > 0) {
+            out = Tr(L"残り ", L"", L"Quedan ") + FormatCompactDuration(rem) +
+                  Tr(L"", L" left", L"");
+        } else {
+            out = (r.estimateSec > 0 ? Tr(L"見込み超過 ", L"over by ", L"Excedido ")
+                                     : Tr(L"時間切れ ", L"timed out +", L"Agotado +")) +
+                  FormatCompactDuration(-rem);
+        }
+        if (!est.empty()) out += L" (~" + Utf8ToWide(TimeOfDayText(est)) + L")";
+    } else if (!est.empty()) {
+        out = L"~" + Utf8ToWide(TimeOfDayText(est));
+    } else if (elapsed >= 0) {
+        out = Tr(L"経過 ", L"", L"Lleva ") + FormatCompactDuration(elapsed) +
+              Tr(L" (終了未定)", L" elapsed (no end set)", L" (sin fin previsto)");
+    }
+    return out;
+}
+
+static bool ApplyTriageSnapshot(DashboardState* st, const nlohmann::json& response);
+
+// C-3 step 4: hand periodic snapshot data to the UI state. All I/O was done by the worker.
+static void ApplyProcessStateTransitions(DashboardState* st) {
+    if (!st) return;
+    bool processFinished = false;
+    bool processFailed = false;
+    std::vector<int> endedProcIds;
+    std::unordered_map<int, ProcState> nextStates;
+    nextStates.reserve(st->allSnapshots.size());
+    for (const auto& s : st->allSnapshots) {
+        auto it = st->lastProcStates.find(s.id);
+        if (it != st->lastProcStates.end() && it->second == ProcState::Running &&
+            s.state != ProcState::Running) {
+            processFinished = true;
+            endedProcIds.push_back(s.id);
+            if (s.state != ProcState::Completed) processFailed = true;
+        }
+        nextStates.emplace(s.id, s.state);
+    }
+    st->lastProcStates.swap(nextStates);
+    if (processFinished) PlayProcessEndSound(*st, processFailed);
+    for (int id : endedProcIds) StartProcEndBlink(st, id);
+}
+
+static void ApplyDashboardSnapshotPeriodic(DashboardState* st, const DashboardFetchSnapshot& snapshot,
+                                           bool* outTriageChanged = nullptr) {
+    if (!st) return;
+    if (outTriageChanged) *outTriageChanged = false;
+    if (snapshot.hasProcesses) {
+        st->allSnapshots = snapshot.allSnapshots;
+        ApplyProcessStateTransitions(st);
+    }
+    if (snapshot.hasCounts) {
+        st->taskQueueCountsCache = snapshot.taskQueueCounts;
+        st->taskQueueCountsCacheTickMs = GetNowTickMs();
+    }
+    if (snapshot.hasTriage) {
+        if (ApplyTriageSnapshot(st, snapshot.triageResponse) && outTriageChanged) {
+            *outTriageChanged = true;
+        }
+    }
+    if (snapshot.hasChatStatus) {
+        if (snapshot.chatUnread != st->chatUnread) {
+            st->chatUnread = snapshot.chatUnread;
+            if (st->hwndBtnIpmsg) InvalidateRect(st->hwndBtnIpmsg, nullptr, FALSE);
+        }
+        st->chatNotifiedMaxId = snapshot.chatNotifiedMaxId;
+        st->chatBaselineDone = snapshot.chatBaselineDone;
+        if (!snapshot.newChatMessages.empty()) {
+            ShowChatMessageBalloons(st, snapshot.newChatMessages);
+        }
+    }
+    if (snapshot.hasMemoryStats) {
+        st->lastMemoryCheckTickMs = GetNowTickMs();
+        const auto& mStats = snapshot.memoryStats;
+        if (mStats.nearLimit || mStats.exceeded) {
+            st->memoryNearLimit = true;
+            st->memoryWarningText = Utf8ToWide(mStats.warning);
+            if (st->trayAdded && !st->memoryTrayWarned) {
+                st->lastBalloonWasChat = false;
+                gui_platform::GetGuiPlatform()->TrayShowBalloon(
+                    st->nid, L"Hancho Memory", st->memoryWarningText, true);
+                st->memoryTrayWarned = true;
+            }
+        } else {
+            st->memoryNearLimit = false;
+            st->memoryWarningText.clear();
+            st->memoryTrayWarned = false;
+        }
+    }
+    if (snapshot.hasUsagePoints) {
+        st->usageCacheRange = snapshot.usageRangeIndex;
+        st->usageCacheMs = static_cast<uint64_t>(GetNowEpochMs());
+        st->usageCachePoints = snapshot.usagePoints;
+        st->usageDailyCache = snapshot.usageDaily;
+        if (st->hwndUsagePanel) InvalidateRect(st->hwndUsagePanel, nullptr, FALSE);
+    }
+    if (snapshot.hasEngineHealth) {
+        st->engineHealthSig = snapshot.engineHealthSig;
+        st->engineHealthSummary = snapshot.engineHealthSummary;
+        st->engineHealthAnyUnusable = snapshot.engineHealthAnyUnusable;
+        st->hasEngineHealthData = true;
+    }
+    if (snapshot.hasTranslationRev) {
+        if (st->translations.SetRevision(snapshot.translationRev)) st->translationsChanged = true;
+        st->hasWaitingTranslationsAtomic.store(st->translations.HasWaiting());
+    }
+}
+
+static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool useCachedList = false,
+                                 const DashboardFetchSnapshot* preConsumed) {
+    if (!st) return;
     DashboardFetchSnapshot snapshot;
-    const bool haveSnapshot = !useCachedList && ConsumeDashboardSnapshot(st, snapshot);
-    if (!useCachedList && !haveSnapshot && !st->lastTaskListJson.empty()) {
+    bool haveSnapshot = false;
+    if (preConsumed) {
+        snapshot = *preConsumed;
+        haveSnapshot = true;
+    } else if (!useCachedList) {
+        haveSnapshot = ConsumeDashboardSnapshot(st, snapshot);
+    }
+    if (haveSnapshot && !preConsumed) {
+        bool snapshotTriageChanged = false;
+        ApplyDashboardSnapshotPeriodic(st, snapshot, &snapshotTriageChanged);
+        if (snapshotTriageChanged) force = true;
+    }
+    if (!st->hwndTaskList) return;
+    if (st->listDisplayMode == ListDisplayMode::ProcessOnly) return;
+    if (!useCachedList && !haveSnapshot && st->cachedParsedJobs) {
         WakeDashboardDataFetch(st);
     }
-    std::string resp = useCachedList ? st->lastTaskListJson
-                     : haveSnapshot ? snapshot.taskListJson
-                     : st->lastTaskListJson;
-    if (resp.empty()) {
-        WakeDashboardDataFetch(st);
-        return;
-    }
+    bool jobsChanged = false;
     bool tasksChanged = false;
     bool dirsChanged = false;
+    bool usageChanged = false;
     if (haveSnapshot) {
+        if (snapshot.jobs && (snapshot.jobsChanged || st->cachedParsedJobs != snapshot.jobs)) {
+            st->cachedParsedJobs = snapshot.jobs;
+            ++st->cachedParsedJobsSeq;
+            jobsChanged = true;
+        }
+        st->taskListHasLiveState = snapshot.hasLiveState;
+        if (snapshot.jobUsageByKey &&
+            (snapshot.usageChanged || st->cachedJobUsage != snapshot.jobUsageByKey)) {
+            st->cachedJobUsage = snapshot.jobUsageByKey;
+            usageChanged = true;
+        }
         if (snapshot.tasksChanged || snapshot.tasksVersion != st->lastTasksVersion) {
             st->cachedTasks = std::move(snapshot.tasks);
             st->lastTasksVersion = snapshot.tasksVersion;
@@ -9491,37 +10802,54 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             dirsChanged = true;
         }
     }
+    if (!st->cachedParsedJobs) {
+        if (!useCachedList) WakeDashboardDataFetch(st);
+        return;
+    }
     // Nothing to do when the queue is unchanged and no job is running (only running rows show a
     // countdown). Just after a job ends, keep polling its events file for a moment: the final
     // usage / cost line can land slightly after the job's state changes.
     int lang = static_cast<int>(g_uiLanguage);
-    const bool settling = GetTickCount64() < st->taskUsagePollUntilMs;
-    if (!force && !settling && !tasksChanged && !dirsChanged && resp == st->lastTaskListJson && lang == st->lastTaskListLang &&
-        !TaskListHasLiveState(resp) && !st->translationsChanged) {
+    const bool settling = PruneAndHasSettlingJobs(st, GetTickCount64());
+    if (!force && !settling && !jobsChanged && !tasksChanged && !dirsChanged && !usageChanged &&
+        !st->translationsChanged && lang == st->lastTaskListLang) {
+        if (!st->liveTaskCountdownRows.empty()) {
+            const int64_t nowSec = GetNowEpochSec();
+            for (const auto& r : st->liveTaskCountdownRows) {
+                if (r.rowIndex < 0) continue;
+                const size_t idx = static_cast<size_t>(r.rowIndex) * kTaskListColumns + 6;
+                if (idx >= st->lastTaskRows.size()) continue;
+                std::wstring cell = LiveTaskCountdownCellText(r, nowSec);
+                if (cell != st->lastTaskRows[idx]) {
+                    st->lastTaskRows[idx] = std::move(cell);
+                    ListView_RedrawItems(st->hwndTaskList, r.rowIndex, r.rowIndex);
+                }
+            }
+        }
         return;
     }
     st->translationsChanged = false;
-    const bool taskListChanged = (resp != st->lastTaskListJson);
-    st->lastTaskListJson = resp;
+    const bool langChanged = (lang != st->lastTaskListLang);
     st->lastTaskListLang = lang;
-    // The Gantt reads lastTaskListJson; repaint it as soon as the BT state or jobs change
+    if (langChanged) {
+        st->cachedGanttRows.clear();
+        st->cachedGanttJobsSeq = 0;
+    }
+    // The Gantt reads cachedParsedJobs; repaint it as soon as the BT state or jobs change
     // instead of waiting for the usage panel's one-second timer.
-    if (taskListChanged && st->showUsagePanel && st->hwndUsagePanel) {
+    if (jobsChanged && st->showUsagePanel && st->hwndUsagePanel) {
         InvalidateRect(st->hwndUsagePanel, nullptr, FALSE);
     }
-    auto jobs = SplitJsonObjectArray(resp, "jobs");
-    if (st->initialTaskUsagePending && !st->initialUsageThreadStarted) {
-        StartInitialTaskUsageWorker(st, jobs);
-    }
+    const std::vector<nlohmann::json>& sourceJobs = *st->cachedParsedJobs;
 
     std::unordered_map<std::string, std::string> stateById;
-    stateById.reserve(jobs.size());
-    for (const auto& j : jobs) {
-        stateById[JsonGetString(j, "id", "")] = JsonGetString(j, "state", "");
+    stateById.reserve(sourceJobs.size());
+    for (const auto& j : sourceJobs) {
+        stateById[JsonStr(j, "id", "")] = JsonStr(j, "state", "");
     }
 
-    auto depsSatisfied = [&](const std::string& jobJson) {
-        for (const auto& dep : TaskQueueDepList(jobJson)) {
+    auto depsSatisfied = [&](const nlohmann::json& job) {
+        for (const auto& dep : TaskQueueDepListJson(job)) {
             auto it = stateById.find(dep.first);
             std::string depState = (it == stateById.end()) ? "" : it->second;
             bool satisfied = (dep.second == "done")
@@ -9532,15 +10860,17 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         }
         return true;
     };
-    auto jobRank = [&](const std::string& jobJson) {
-        std::string st = JsonGetString(jobJson, "state", "");
-        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") return 0;
-        if (st == "planned") return 1;
-        if (st == "pending") return depsSatisfied(jobJson) ? 2 : 3;
+    auto jobRank = [&](const nlohmann::json& job) {
+        std::string s = JsonStr(job, "state", "");
+        if (s == "running" || IsWaitDecisionState(s) || s == "paused") return 0;
+        if (s == "planned") return 1;
+        if (s == "pending") return depsSatisfied(job) ? 2 : 3;
         return 4;
     };
-    // Work out each job's sort key once. Reading them inside the comparator re-scanned the job
-    // JSON about n log n times, which got slow with hundreds of jobs.
+    // Work out every row first; the list is rebuilt only when some row's text differs from last time.
+    // Jobs are collected in rank / newest-first order without re-serialising or re-parsing them.
+    std::vector<nlohmann::json> parsedJobs;
+    parsedJobs.reserve(sourceJobs.size());
     {
         struct JobSortKey {
             int rank;
@@ -9548,27 +10878,18 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             size_t index;
         };
         std::vector<JobSortKey> keys;
-        keys.reserve(jobs.size());
-        for (size_t i = 0; i < jobs.size(); ++i) {
-            keys.push_back({jobRank(jobs[i]), JsonGetString(jobs[i], "created_at", ""), i});
+        keys.reserve(sourceJobs.size());
+        for (size_t i = 0; i < sourceJobs.size(); ++i) {
+            keys.push_back({jobRank(sourceJobs[i]), JsonStr(sourceJobs[i], "created_at", ""), i});
         }
         std::stable_sort(keys.begin(), keys.end(), [](const JobSortKey& a, const JobSortKey& b) {
             if (a.rank != b.rank) return a.rank < b.rank;
             if (a.createdAt != b.createdAt) return a.createdAt > b.createdAt;
             return false;
         });
-        std::vector<std::string> sorted;
-        sorted.reserve(jobs.size());
-        for (const auto& k : keys) sorted.push_back(std::move(jobs[k.index]));
-        jobs = std::move(sorted);
-    }
-
-    // Work out every row first; the list is rebuilt only when some row's text differs from last time.
-    std::vector<nlohmann::json> parsedJobs;
-    parsedJobs.reserve(jobs.size());
-    for (const auto& j : jobs) {
-        nlohmann::json pj = nlohmann::json::parse(j, nullptr, false);
-        if (pj.is_object()) parsedJobs.push_back(std::move(pj));
+        for (const auto& k : keys) {
+            if (sourceJobs[k.index].is_object()) parsedJobs.push_back(sourceJobs[k.index]);
+        }
     }
 
     pc::InitializeTaskExpandedOverrides(
@@ -9629,6 +10950,10 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     std::vector<pc::TaskDisplayRow> keptDisplayRows;
     rows.reserve(displayRows.size());
     keptDisplayRows.reserve(displayRows.size());
+    const int64_t buildNowSec = GetNowEpochSec();
+    std::unordered_map<int, const ProcessSnapshot*> procSnapById;
+    procSnapById.reserve(st->allSnapshots.size());
+    for (const auto& ps : st->allSnapshots) procSnapById[ps.id] = &ps;
     const std::wstring taskKindTerm = LiveTermW(st, pc::UiTermSlot::Task, true);
     const std::wstring dirKindTerm = LiveTermW(st, pc::UiTermSlot::Direction, true);
     const std::wstring jobKindTerm = LiveTermW(st, pc::UiTermSlot::Job, true);
@@ -9639,7 +10964,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             row.indent = drow.indent;
             row.kind = (drow.taskState == "running") ? "running"
                      : (drow.taskState == "paused") ? "paused"
-                     : (drow.taskState == "waitingForLlm") ? "waitingForLlm"
+                     : IsWaitForLlmState(drow.taskState) ? "waitingForLlm"
                      : (drow.taskState == "waitingForUser") ? "waitingForUser"
                      : (drow.taskState == "failed") ? "failed"
                      : (drow.taskState == "open") ? "taskOpen"
@@ -9678,7 +11003,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             std::wstring originTip;
             std::wstring originStr;
             if (drow.jobJson.is_object()) {
-                originStr = TaskQueueOriginDisplay(drow.jobJson.dump(), originTip);
+                originStr = TaskQueueOriginDisplayJson(drow.jobJson, originTip);
             }
             row.cells[10] = std::move(originStr);
             row.originTip = std::move(originTip);
@@ -9709,7 +11034,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                                       drow.directionState == "planned" && drow.supersededBy.empty());
             row.kind = (drow.directionState == "running") ? "running"
                      : (drow.directionState == "paused") ? "paused"
-                     : (drow.directionState == "waitingForLlm") ? "waitingForLlm"
+                     : IsWaitForLlmState(drow.directionState) ? "waitingForLlm"
                      : (drow.directionState == "waitingForUser") ? "waitingForUser"
                      : (drow.directionState == "failed") ? "failed"
                      : isBtStandby ? "standby"
@@ -9789,7 +11114,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             std::wstring originTip;
             std::wstring originStr;
             if (drow.jobJson.is_object()) {
-                originStr = TaskQueueOriginDisplay(drow.jobJson.dump(), originTip);
+                originStr = TaskQueueOriginDisplayJson(drow.jobJson, originTip);
             }
             row.cells[10] = std::move(originStr);
             row.originTip = std::move(originTip);
@@ -9837,25 +11162,29 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             continue;
         }
 
-        const std::string j = drow.jobJson.dump();
+        const nlohmann::json& jobObj = drow.jobJson;
+        const nlohmann::json* lastAtt = LastAttemptObj(jobObj);
         TaskListRow row;
         row.indent = drow.indent;
         row.isSuperseded = drow.isSuperseded;
-        std::string jobId = JsonGetString(j, "id", "");
-        std::string state = JsonGetString(j, "state", "");
-        const bool jobPaused = JsonGetBool(j, "paused", false);
-        std::string lastReason = LastAttemptReason(j);
+        std::string jobId = JsonStr(jobObj, "id", "");
+        std::string state = JsonStr(jobObj, "state", "");
+        const bool jobPaused = JsonBool(jobObj, "paused", false);
+        std::string lastReason = lastAtt ? JsonStr(*lastAtt, "reason", "") : std::string();
         std::string failureClass;
         std::string reportStatus;
         if (state == "failed") {
-            failureClass = LastFailureClass(j);
-            reportStatus = DiagString(DiagDetail(LastFailureOfJob(j)), "reportStatus");
-            if (!failureClass.empty()) ++failureCounts[failureClass];
+            const nlohmann::json* failure = LastFailureOfJobJson(jobObj);
+            if (failure) {
+                failureClass = JsonStr(*failure, "class", "");
+                reportStatus = DiagString(DiagDetail(*failure), "reportStatus");
+                if (!failureClass.empty()) ++failureCounts[failureClass];
+            }
         }
         std::string kind = "other";
         if (jobPaused || state == "paused") {
             kind = "paused";
-        } else if (state == "waitingForLlm") {
+        } else if (IsWaitForLlmState(state)) {
             kind = "waitingForLlm";
         } else if (state == "running") {
             kind = "running";
@@ -9872,13 +11201,14 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         if (state == "running") nowRunning.insert(jobId);
         // The process of the latest attempt, so selecting this row can show it in the monitor pane.
         int64_t latestPid = 0;
-        auto attemptsOfRow = SplitJsonObjectArray(j, "attempts");
-        if (!attemptsOfRow.empty()) {
-            latestPid = JsonGetInt(attemptsOfRow.back(), "process_id", 0);
+        if (lastAtt) {
+            latestPid = JsonInt64(*lastAtt, "process_id", 0);
             if (latestPid <= 0) {
-                latestPid = JsonGetInt(attemptsOfRow.back(), "remote_process_id", 0);
+                latestPid = JsonInt64(*lastAtt, "remote_process_id", 0);
             }
         }
+        const size_t attemptCount = (jobObj.is_object() && jobObj.contains("attempts") &&
+                                     jobObj["attempts"].is_array()) ? jobObj["attempts"].size() : 0;
         row.procId = static_cast<int>(latestPid);
 
         std::wstring idStr = LiveUiIdW(st, jobId);
@@ -9886,8 +11216,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             idStr = L"    " + idStr;
         }
         // Card 106-5: a summary that was written in the display language shows its original text.
-        std::string summaryText = JsonGetString(j, "summary", "");
-        const nlohmann::json jobObj = nlohmann::json::parse(j, nullptr, false);
+        std::string summaryText = JsonStr(jobObj, "summary", "");
         if (jobObj.is_object() && jobObj.contains("summarySource")) {
             summaryText = pc::EnglishFieldForDisplay(jobObj, "summary", LanguageCode(g_uiLanguage));
         }
@@ -9902,31 +11231,29 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         } else {
             kindStr = jobKindTerm;
         }
-        std::string notes = JsonGetString(j, "notes", "");
+        std::string notes = JsonStr(jobObj, "notes", "");
         if (!notes.empty()) summaryStr += L"  [notes: " + Utf8ToWide(notes) + L"]";
         std::wstring taskDoingStr;
-        if (state == "running") {
-            auto attemptsDoing = SplitJsonObjectArray(j, "attempts");
-            if (!attemptsDoing.empty()) {
-                int64_t pidDoing = JsonGetInt(attemptsDoing.back(), "process_id", 0);
-                if (pidDoing > 0) {
-                    ProcessSnapshot taskSnap;
-                    if (FetchProcessSnapshotIpc(st, static_cast<int>(pidDoing), taskSnap) && taskSnap.state == ProcState::Running) {
-                        taskDoingStr = Utf8ToWide(taskSnap.activity);
-                        if (!taskSnap.activityTarget.empty()) taskDoingStr += L" " + Utf8ToWide(taskSnap.activityTarget);
-                    }
+        if (state == "running" && lastAtt) {
+            int64_t pidDoing = JsonInt64(*lastAtt, "process_id", 0);
+            if (pidDoing > 0) {
+                auto pit = procSnapById.find(static_cast<int>(pidDoing));
+                if (pit != procSnapById.end() && pit->second->state == ProcState::Running) {
+                    const ProcessSnapshot& taskSnap = *pit->second;
+                    taskDoingStr = Utf8ToWide(taskSnap.activity);
+                    if (!taskSnap.activityTarget.empty()) taskDoingStr += L" " + Utf8ToWide(taskSnap.activityTarget);
                 }
             }
         }
-        std::wstring stateStr = TaskQueueStateLabel(state, j, stateById, jobPaused);
+        std::wstring stateStr = TaskQueueStateLabelJson(state, jobObj, stateById, jobPaused);
         if (!failureClass.empty()) stateStr += L" \u00B7 " + Utf8ToWide(failureClass);
         if (!reportStatus.empty()) stateStr += L" [" + Utf8ToWide(reportStatus) + L"]";
         if (!notes.empty()) stateStr += L" \U0001F4DD";
-        std::string attemptStart = LastAttemptField(j, "start");
-        std::string attemptEnd = LastAttemptField(j, "end");
+        std::string attemptStart = lastAtt ? JsonStr(*lastAtt, "start", "") : std::string();
+        std::string attemptEnd = lastAtt ? JsonStr(*lastAtt, "end", "") : std::string();
         const bool groupRowForTime = jobId.rfind("group:", 0) == 0 || jobId.rfind("direction:", 0) == 0;
         const std::string groupStart = (groupRowForTime && attemptStart.empty())
-                                           ? JsonGetString(j, "start_time", "") : std::string();
+                                           ? JsonStr(jobObj, "start_time", "") : std::string();
         // The column shows the time of day only, but the sort uses the full date and time.
         const int64_t startEpochSec = attemptStart.empty() ? 0 : ParseTimestampStrToEpoch(attemptStart);
         int64_t endEpochSec = attemptEnd.empty() ? 0 : ParseTimestampStrToEpoch(attemptEnd);
@@ -9941,11 +11268,11 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                     endStr += L" (" + FormatCompactDuration(endEpochSec - startEpochSec) + L")";
                 }
             } else if (state == "running") {
-                int timeoutSec = static_cast<int>(JsonGetInt(j, "timeout_sec", 0));
-                int estimateSec = static_cast<int>(JsonGetInt(j, "estimate_sec", 0));
+                int timeoutSec = static_cast<int>(JsonInt64(jobObj, "timeout_sec", 0));
+                int estimateSec = static_cast<int>(JsonInt64(jobObj, "estimate_sec", 0));
                 int budgetSec = estimateSec > 0 ? estimateSec : timeoutSec;
                 const int64_t elapsed = startEpochSec > 0
-                    ? (std::max)(static_cast<int64_t>(0), (GetNowEpochSec() - startEpochSec)) : -1;
+                    ? (std::max)(static_cast<int64_t>(0), (buildNowSec - startEpochSec)) : -1;
                 const std::string est = budgetSec > 0 ? AddSecondsToTimestamp(attemptStart, budgetSec) : std::string();
                 // The remaining time comes first, so it stays visible even when the column is narrow.
                 if (budgetSec > 0 && elapsed >= 0) {
@@ -9973,15 +11300,15 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         } else if (!groupStart.empty()) {
             startStr = Utf8ToWide(TimeOfDayText(groupStart));
         } else if (state == "pending" || state == "planned") {
-            int timeoutSec = static_cast<int>(JsonGetInt(j, "timeout_sec", 0));
-            int estimateSec = static_cast<int>(JsonGetInt(j, "estimate_sec", 0));
+            int timeoutSec = static_cast<int>(JsonInt64(jobObj, "timeout_sec", 0));
+            int estimateSec = static_cast<int>(JsonInt64(jobObj, "estimate_sec", 0));
             int budgetSec = estimateSec > 0 ? estimateSec : timeoutSec;
             if (budgetSec > 0) {
                 // Not started yet, so this is how long it is expected to take, not a countdown.
                 endStr = (estimateSec > 0 ? Tr(L"見込み ", L"est. ", L"Estimado ")
                                           : Tr(L"上限 ", L"max ", L"Máx. ")) + FormatCompactDuration(budgetSec);
                 // A job that has not started yet ends this long after it was queued.
-                const int64_t createdEpoch = ParseTimestampStrToEpoch(JsonGetString(j, "created_at", ""));
+                const int64_t createdEpoch = ParseTimestampStrToEpoch(JsonStr(jobObj, "created_at", ""));
                 if (createdEpoch > 0) endEpochSec = createdEpoch + budgetSec;
             }
         }
@@ -9989,12 +11316,11 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         row.endKey = endEpochSec;
         // Follow a task only when its process has just started, so a selection made by hand is kept.
         if (state == "running") {
-            const std::string jobHost = JsonGetString(j, "host", "");
-            auto attemptsSel = SplitJsonObjectArray(j, "attempts");
-            if (!attemptsSel.empty()) {
-                int64_t pidSel = JsonGetInt(attemptsSel.back(), "process_id", 0);
+            const std::string jobHost = JsonStr(jobObj, "host", "");
+            if (lastAtt) {
+                int64_t pidSel = JsonInt64(*lastAtt, "process_id", 0);
                 if (!jobHost.empty() && pidSel <= 0) {
-                    pidSel = JsonGetInt(attemptsSel.back(), "remote_process_id", 0);
+                    pidSel = JsonInt64(*lastAtt, "remote_process_id", 0);
                 }
                 if (pidSel > 0 && static_cast<int>(pidSel) != st->lastFollowedProcId) {
                     st->selectedProcId = static_cast<int>(pidSel);
@@ -10004,39 +11330,38 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                 }
             }
         }
-        std::wstring depsStr = TaskQueueDepsDisplay(j);
-        std::string blockedBy = JsonGetString(j, "blocked_by", "");
+        std::wstring depsStr = TaskQueueDepsDisplayJson(jobObj);
+        std::string blockedBy = JsonStr(jobObj, "blocked_by", "");
         if (!blockedBy.empty()) {
             if (!depsStr.empty()) depsStr += L" ";
             depsStr += L"<- " + LiveUiIdW(st, blockedBy);
         }
-        std::wstring queueStr = LiveUiIdW(st, JsonGetString(j, "taskqueue", ""));
-        const std::string jobHost = JsonGetString(j, "host", "");
+        std::wstring queueStr = LiveUiIdW(st, JsonStr(jobObj, "taskqueue", ""));
+        const std::string jobHost = JsonStr(jobObj, "host", "");
         if (!jobHost.empty()) queueStr += L" @ " + Utf8ToWide(jobHost);
         std::wstring originTip;
-        std::wstring originStr = TaskQueueOriginDisplay(j, originTip);
+        std::wstring originStr = TaskQueueOriginDisplayJson(jobObj, originTip);
         row.originTip = std::move(originTip);
-        std::wstring resourcesStr = TaskQueueResourcesDisplay(j);
+        std::wstring resourcesStr = TaskQueueResourcesDisplayJson(jobObj);
 
         // Who runs the job (the worker CLI) and the tokens / cost its attempts used.
-        // A finished job's usage no longer changes, so it is worked out once and kept: looking it up
-        // searches the logs folder for every attempt, which made each refresh slow with many jobs.
-        // A job that was running on the last refresh is left out until the settle window ends,
-        // because its final usage line can land a little after it finishes.
-        const bool usageFinal = (state == "succeeded" || state == "failed" || state == "cancelled" ||
-                                 state == "takenOver" || state == "closed") &&
-                                !settling && !st->initialTaskUsagePending &&
-                                !st->runningTaskJobs.count(jobId);
-        const std::string usageKey = jobId + ":" + std::to_string(attemptsOfRow.size());
+        // All disk scanning / JSONL parsing happens on the background fetch thread; the UI thread
+        // only reads the published map and falls back to the in-memory command fields when a job
+        // has not been published yet.
+        const std::string usageKey = jobId + ":" + std::to_string(attemptCount);
         TaskOwnerUsage ownerUsage;
-        auto finishedUsage = usageFinal ? g_finishedTaskUsage.find(usageKey) : g_finishedTaskUsage.end();
-        if (finishedUsage != g_finishedTaskUsage.end()) {
-            ownerUsage = finishedUsage->second;
-        } else {
-            ownerUsage = TaskOwnerUsageForJob(
-                st->taskUsageFileCache, st->taskAttemptEventsPath,
-                jobId, j, JsonGetString(j, "command", ""), st->initialTaskUsagePending);
-            if (usageFinal) g_finishedTaskUsage[usageKey] = ownerUsage;
+        bool haveOwnerUsage = false;
+        if (st->cachedJobUsage) {
+            auto usageIt = st->cachedJobUsage->find(usageKey);
+            if (usageIt != st->cachedJobUsage->end()) {
+                ownerUsage = usageIt->second;
+                haveOwnerUsage = true;
+            }
+        }
+        if (!haveOwnerUsage) {
+            const std::string command = JsonStr(jobObj, "command", "");
+            ownerUsage.engine = DetectAgentType(command, "");
+            ownerUsage.model = ExtractOwnerCommandModel(command);
         }
         // Cost first: it is what the column is for, and it stays visible when the cell is narrow.
         // The provider (engine) and the model follow so the cell says who ran the job, and the
@@ -10193,7 +11518,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             }
             if (!matches && WideContainsCi(Utf8ToWide(jobId), st->taskSearchText)) matches = true;
             if (!matches && WideContainsCi(Utf8ToWide(drow.taskId), st->taskSearchText)) matches = true;
-            if (!matches && WideContainsCi(Utf8ToWide(JsonGetString(j, "summary", "")), st->taskSearchText)) matches = true;
+            if (!matches && WideContainsCi(Utf8ToWide(JsonStr(jobObj, "summary", "")), st->taskSearchText)) matches = true;
             if (!matches) continue;
         }
         if (!st->taskOriginFilter.empty()) originJobs.push_back({jobId, state, jobPaused});
@@ -10217,6 +11542,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     std::vector<std::wstring> newOriginTips;  // full origin details per row, for the Origin hover tip
     std::vector<std::wstring> newUsageTips;   // full engine / token details per row
     std::vector<std::wstring> newTitleTips;   // per row: the translated title with its original
+    std::vector<DashboardState::LiveTaskCountdownRow> newLiveRows;
     newJobIds.reserve(rows.size());
     newJobStates.reserve(rows.size());
     newRowPaintKeys.reserve(rows.size());
@@ -10225,6 +11551,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     newOriginTips.reserve(rows.size());
     newUsageTips.reserve(rows.size());
     newTitleTips.reserve(rows.size());
+    newLiveRows.reserve(rows.size());
     for (size_t rowIdx = 0; rowIdx < rows.size(); ++rowIdx) {
         const auto& r = rows[rowIdx];
         newJobIds.push_back(r.id);
@@ -10239,6 +11566,33 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
             if (dr.kind == pc::TaskDisplayRowKind::TaskHeading) satKind = 0;
             else if (dr.kind == pc::TaskDisplayRowKind::DirectionHeading) satKind = 1;
             else if (dr.kind == pc::TaskDisplayRowKind::Job) satKind = 2;
+            if ((dr.kind == pc::TaskDisplayRowKind::TaskHeading ||
+                 dr.kind == pc::TaskDisplayRowKind::DirectionHeading) &&
+                dr.hasTimeLeft && dr.endTime.empty()) {
+                DashboardState::LiveTaskCountdownRow lr;
+                lr.rowIndex = static_cast<int>(rowIdx);
+                lr.isHeading = true;
+                lr.startEpochSec = buildNowSec - dr.elapsedSec;
+                lr.estimateSec = dr.hasTimeBudget
+                    ? static_cast<int>(dr.remainingSec + dr.elapsedSec) : 0;
+                lr.timeoutSec = 0;
+                newLiveRows.push_back(std::move(lr));
+            } else if (dr.kind == pc::TaskDisplayRowKind::Job && r.kind == "running") {
+                const nlohmann::json& jobObj = dr.jobJson;
+                const nlohmann::json* att = LastAttemptObj(jobObj);
+                const std::string attemptStart = att ? JsonStr(*att, "start", "") : std::string();
+                const std::string attemptEnd = att ? JsonStr(*att, "end", "") : std::string();
+                if (!attemptStart.empty() && attemptEnd.empty()) {
+                    DashboardState::LiveTaskCountdownRow lr;
+                    lr.rowIndex = static_cast<int>(rowIdx);
+                    lr.isHeading = false;
+                    lr.startEpochSec = ParseTimestampStrToEpoch(attemptStart);
+                    lr.estimateSec = static_cast<int>(JsonInt64(jobObj, "estimate_sec", 0));
+                    lr.timeoutSec = static_cast<int>(JsonInt64(jobObj, "timeout_sec", 0));
+                    lr.attemptStart = attemptStart;
+                    newLiveRows.push_back(std::move(lr));
+                }
+            }
         }
         newRowPaintKeys.push_back(r.kind + "|" + (faded ? "1" : "0") + "|" + std::to_string(satKind));
         newJobProcIds.push_back(r.procId);
@@ -10251,15 +11605,14 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     }
 
     DashFlushTranslations(st);
-    bool justEnded = false;
+    const ULONGLONG settleNow = GetTickCount64();
     for (const auto& id : st->runningTaskJobs) {
         if (!nowRunning.count(id)) {
             StartTaskEndBlink(st, id);
-            justEnded = true;
+            // Only the job that just ended gets the 15-second usage settling window.
+            st->taskUsageSettleUntil[id] = settleNow + 15000;
         }
     }
-    // Poll a little longer so a final usage / cost event written after the end is picked up.
-    if (justEnded) st->taskUsagePollUntilMs = GetTickCount64() + 15000;
     st->runningTaskJobs = std::move(nowRunning);
     const bool jobStatesChanged = newJobStates != st->taskJobStates;
     const bool rowPaintChanged = newRowPaintKeys != st->taskRowPaintKeys;
@@ -10275,6 +11628,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         st->taskDisplayRows = std::move(keptDisplayRows);
         st->taskJobStates = std::move(newJobStates);
         st->taskRowPaintKeys = std::move(newRowPaintKeys);
+        st->liveTaskCountdownRows = std::move(newLiveRows);
         return;
     }
     // Remember the selected rows by id before the row arrays move. If the order or count changes,
@@ -10300,6 +11654,8 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
     st->taskRowPaintKeys = std::move(newRowPaintKeys);
     st->taskJobIds = std::move(newJobIds);
     st->lastTaskRows = std::move(newRows);
+    st->liveTaskCountdownRows = std::move(newLiveRows);
+    RebuildTaskRowColors(st);
     if (!sameCount) {
         // 102-5: virtual list — the control only needs the row count; text comes from
         // LVN_GETDISPINFO. Selection is restored by row id, so it survives data swaps.
@@ -10332,6 +11688,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
 static void RecolorDashboardLists(DashboardState* st) {
     if (!st) return;
     if (st->hwndTaskList) RefreshTaskQueueData(st, true, true);
+    RebuildTaskRowColors(st);
     if (st->hwndTaskList) {
         InvalidateRect(st->hwndTaskList, nullptr, FALSE);
         RedrawWindow(st->hwndTaskList, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
@@ -10464,7 +11821,9 @@ static std::wstring KpiSignature(DashboardState* st) {
             failed++;
         }
     }
-    TaskQueueCounts tq = FetchTaskQueueCountsIpc(st);
+    const TaskQueueCounts& tq = st->taskQueueCountsCache;
+    st->activeRunningCount = running + tq.running;
+    st->runningTotalCount = running + idle + tq.running;
     wchar_t buf[256] = {};
     swprintf_s(buf, L"%d|%zu|%d|%d|%d|%d|%u|%lld|%d|%d|%d|%d|%d|%d|%d|%d|%lld|%lld|",
                static_cast<int>(g_uiLanguage), snaps.size(), running, idle, ok, failed, treeProcs,
@@ -10484,121 +11843,9 @@ static std::wstring KpiSignature(DashboardState* st) {
         std::to_wstring(tc.closedTasks) + L"|" + std::to_wstring(tc.totalJobs);
 }
 
-static bool UpdateTriageFromCore(DashboardState* st);
-
-static void RefreshDashboardData(DashboardState* st) {
-    if (!st) return;
-    WakeDashboardDataFetch(st);
-    DashPollTranslationRevision(st);
-    if (st->initialTaskUsagePending && st->initialUsageThreadStarted &&
-        st->initialUsageStartTickMs > 0 &&
-        GetNowTickMs() - st->initialUsageStartTickMs > kInitialUsageTimeoutMs) {
-        st->initialTaskUsagePending = false;
-    }
-    // Hidden in the tray: no one sees the lists, so only watch for finished processes (completion sound).
-    if (!IsWindowVisible(st->hwndMain) || IsIconic(st->hwndMain)) {
-        st->allSnapshots = FetchProcessSnapshotsIpc(st);
-        bool finished = false;
-        bool failed = false;
-        std::vector<int> endedProcIds;
-        for (const auto& s : st->allSnapshots) {
-            auto it = st->lastProcStates.find(s.id);
-            if (it != st->lastProcStates.end() && it->second == ProcState::Running && s.state != ProcState::Running) {
-                finished = true;
-                endedProcIds.push_back(s.id);
-                if (s.state != ProcState::Completed) failed = true;
-            }
-            st->lastProcStates[s.id] = s.state;
-        }
-        if (finished) PlayProcessEndSound(*st, failed);
-        for (int id : endedProcIds) StartProcEndBlink(st, id);
-
-    uint64_t nowTick = GetNowTickMs();
-    if (nowTick - st->lastMemoryCheckTickMs >= 10000) {
-        st->lastMemoryCheckTickMs = nowTick;
-        auto mStats = GetMemoryStorageStatsIpc(st);
-        if (mStats.nearLimit || mStats.exceeded) {
-            st->memoryNearLimit = true;
-            st->memoryWarningText = Utf8ToWide(mStats.warning);
-            if (st->trayAdded && !st->memoryTrayWarned) {
-                st->lastBalloonWasChat = false;
-                gui_platform::GetGuiPlatform()->TrayShowBalloon(st->nid, L"Hancho Memory", st->memoryWarningText, true);
-                st->memoryTrayWarned = true;
-            }
-        } else {
-            st->memoryNearLimit = false;
-            st->memoryWarningText.clear();
-            st->memoryTrayWarned = false;
-        }
-    }
-        return;
-    }
-    // Hold every update while a list scrollbar is dragged; the next tick after release catches up.
-    if (g_scrollDragWnd && (g_scrollDragWnd == st->hwndList || g_scrollDragWnd == st->hwndTaskList)) return;
-    // Fetch counts once per refresh tick; the KPI signature and the paint below share the result.
-    st->taskQueueCountsCacheTickMs = 0;
-    {
-        const uint64_t chatNow = GetNowTickMs();
-        if (chatNow - st->lastChatPollTickMs >= 3000) {
-            st->lastChatPollTickMs = chatNow;
-            nlohmann::json chatResp;
-            int unread = 0;
-            if (GuiIpcCall(st, {{"action", "chat_status"}}, chatResp) && chatResp.value("ok", false)) {
-                unread = chatResp.value("unread", 0);
-                if (!st->chatBaselineDone) {
-                    SetChatNotifyBaseline(st);
-                } else if (unread > st->chatUnread) {
-                    NotifyNewChatMessages(st);
-                }
-            }
-            if (unread != st->chatUnread) {
-                st->chatUnread = unread;
-                if (st->hwndBtnIpmsg) InvalidateRect(st->hwndBtnIpmsg, nullptr, FALSE);
-            }
-        }
-    }
-    st->allSnapshots = FetchProcessSnapshotsIpc(st);
-
-    bool processFinished = false;
-    bool processFailed = false;
-    std::vector<int> endedProcIds;
-    std::unordered_map<int, ProcState> nextStates;
-    nextStates.reserve(st->allSnapshots.size());
-    for (const auto& s : st->allSnapshots) {
-        auto it = st->lastProcStates.find(s.id);
-        if (it != st->lastProcStates.end() && it->second == ProcState::Running &&
-            s.state != ProcState::Running) {
-            processFinished = true;
-            endedProcIds.push_back(s.id);
-            if (s.state != ProcState::Completed) processFailed = true;
-        }
-        nextStates.emplace(s.id, s.state);
-    }
-    st->lastProcStates.swap(nextStates);
-    if (processFinished) {
-        PlayProcessEndSound(*st, processFailed);
-    }
-    for (int id : endedProcIds) StartProcEndBlink(st, id);
-
-    uint64_t nowTick = GetNowTickMs();
-    if (nowTick - st->lastMemoryCheckTickMs >= 10000) {
-        st->lastMemoryCheckTickMs = nowTick;
-        auto mStats = GetMemoryStorageStatsIpc(st);
-        if (mStats.nearLimit || mStats.exceeded) {
-            st->memoryNearLimit = true;
-            st->memoryWarningText = Utf8ToWide(mStats.warning);
-            if (st->trayAdded && !st->memoryTrayWarned) {
-                st->lastBalloonWasChat = false;
-                gui_platform::GetGuiPlatform()->TrayShowBalloon(st->nid, L"Hancho Memory", st->memoryWarningText, true);
-                st->memoryTrayWarned = true;
-            }
-        } else {
-            st->memoryNearLimit = false;
-            st->memoryWarningText.clear();
-            st->memoryTrayWarned = false;
-        }
-    }
-
+// Rebuilds the process list controls from st->allSnapshots (no IPC / file I/O).
+static void RefreshProcessListUi(DashboardState* st) {
+    if (!st || !st->hwndList) return;
     st->cachedSnapshots.clear();
     for (const auto& s : st->allSnapshots) {
         if (st->hideEndedProcesses && s.state != ProcState::Running) {
@@ -10641,23 +11888,18 @@ static void RefreshDashboardData(DashboardState* st) {
 
     LayoutTerminalViews(st);
 
-    int currentCount = ListView_GetItemCount(st->hwndList);
-    int targetCount = static_cast<int>(visibleProcIdx.size());
-    if (static_cast<int>(st->procListCells.size()) != currentCount) {
-        st->procListCells.assign(static_cast<size_t>(currentCount), {});
-        st->procListRowBg.assign(static_cast<size_t>(currentCount), CLR_INVALID);
-    }
-    bool rowsAddedOrRemoved = (currentCount != targetCount);
-    std::vector<int> changedRows;
-
-    if (rowsAddedOrRemoved) SendMessageW(st->hwndList, WM_SETREDRAW, FALSE, 0);
-
-    while (currentCount > targetCount) {
-        ListView_DeleteItem(st->hwndList, currentCount - 1);
-        currentCount--;
-    }
-    st->procListCells.resize(static_cast<size_t>(targetCount));
-    st->procListRowBg.resize(static_cast<size_t>(targetCount), CLR_INVALID);
+    constexpr int kCols = DashboardState::kProcListColumns;
+    const int targetCount = static_cast<int>(visibleProcIdx.size());
+    std::vector<int> newProcIds;
+    std::vector<std::wstring> newProcRows;
+    std::vector<DashboardState::PrecomputedRowColor> newProcColors;
+    std::vector<bool> newProcHasCustom;
+    std::vector<bool> newProcIsRunning;
+    newProcIds.reserve(static_cast<size_t>(targetCount));
+    newProcRows.reserve(static_cast<size_t>(targetCount) * kCols);
+    newProcColors.reserve(static_cast<size_t>(targetCount));
+    newProcHasCustom.reserve(static_cast<size_t>(targetCount));
+    newProcIsRunning.reserve(static_cast<size_t>(targetCount));
 
     for (int i = 0; i < targetCount; ++i) {
         const auto& s = st->cachedSnapshots[visibleProcIdx[i]];
@@ -10723,78 +11965,145 @@ static void RefreshDashboardData(DashboardState* st) {
             jobStr = Utf8ToWide(s.jobKey) + L" #" + std::to_wstring(s.attemptN);
         }
 
-        std::vector<std::wstring> cells = {
-            std::to_wstring(s.id), idStr, winPidStr, nameStr, statusStr, startStr, endStr, uptimeStr,
-            treeProcsStr, memStr, cpuStr, idleStr, previewStr, cmdStr, jobStr};
-        COLORREF rowBg = GetStateRowBgColor(s);
-        std::vector<std::wstring>& prev = st->procListCells[static_cast<size_t>(i)];
+        newProcIds.push_back(s.id);
+        newProcRows.push_back(std::move(idStr));
+        newProcRows.push_back(std::move(winPidStr));
+        newProcRows.push_back(std::move(nameStr));
+        newProcRows.push_back(std::move(statusStr));
+        newProcRows.push_back(std::move(startStr));
+        newProcRows.push_back(std::move(endStr));
+        newProcRows.push_back(std::move(uptimeStr));
+        newProcRows.push_back(std::move(treeProcsStr));
+        newProcRows.push_back(std::move(memStr));
+        newProcRows.push_back(std::move(cpuStr));
+        newProcRows.push_back(std::move(idleStr));
+        newProcRows.push_back(std::move(previewStr));
+        newProcRows.push_back(std::move(cmdStr));
+        newProcRows.push_back(std::move(jobStr));
 
-        if (i >= currentCount) {
-            LVITEMW lvi = {};
-            lvi.mask = LVIF_TEXT | LVIF_PARAM;
-            lvi.iItem = i;
-            lvi.iSubItem = 0;
-            lvi.pszText = cells[1].data();
-            lvi.lParam = s.id;
-            ListView_InsertItem(st->hwndList, &lvi);
-            prev.assign(cells.size(), std::wstring());
-            prev[0] = cells[0];
-            prev[1] = cells[1];
-        } else if (prev.size() != cells.size() || prev[0] != cells[0]) {
-            LVITEMW lvi = {};
-            lvi.mask = LVIF_PARAM;
-            lvi.iItem = i;
-            lvi.lParam = s.id;
-            ListView_SetItem(st->hwndList, &lvi);
-            prev.assign(cells.size(), std::wstring(1, L'\x1'));  // force every column below to be written
-            prev[0] = cells[0];
-        }
+        COLORREF customBg = 0;
+        const bool hasCustom = ProcessRowCustomBg(s, customBg);
+        DashboardState::PrecomputedRowColor rc;
+        rc.bg = GetStateRowBgColor(s);
+        rc.text = hasCustom ? ListRowTextFor(customBg) : g_theme.listText;
+        newProcColors.push_back(rc);
+        newProcHasCustom.push_back(hasCustom);
+        newProcIsRunning.push_back(s.state == ProcState::Running);
+    }
 
-        bool rowChanged = (st->procListRowBg[static_cast<size_t>(i)] != rowBg);
-        for (int col = 0; col < 14; ++col) {
-            std::wstring& cell = cells[static_cast<size_t>(col) + 1];
-            if (prev[static_cast<size_t>(col) + 1] == cell) continue;
-            ListView_SetItemText(st->hwndList, i, col, cell.data());
-            prev[static_cast<size_t>(col) + 1] = cell;
-            rowChanged = true;
+    const bool sameCount = newProcIds.size() == st->procDisplayIds.size();
+    const bool sameOrder = sameCount && newProcIds == st->procDisplayIds;
+    std::vector<int> changedRows;
+    if (sameOrder) {
+        for (int i = 0; i < targetCount; ++i) {
+            bool changed = false;
+            const size_t base = static_cast<size_t>(i) * kCols;
+            for (int col = 0; col < kCols; ++col) {
+                if (newProcRows[base + static_cast<size_t>(col)] !=
+                    st->procDisplayRows[base + static_cast<size_t>(col)]) {
+                    changed = true;
+                    break;
+                }
+            }
+            if (!changed) {
+                const auto& nc = newProcColors[static_cast<size_t>(i)];
+                const auto& oc = st->procRowColors[static_cast<size_t>(i)];
+                if (nc.bg != oc.bg || nc.text != oc.text) changed = true;
+            }
+            if (!changed) {
+                if (newProcHasCustom[static_cast<size_t>(i)] != st->procRowHasCustom[static_cast<size_t>(i)] ||
+                    newProcIsRunning[static_cast<size_t>(i)] != st->procRowIsRunning[static_cast<size_t>(i)]) {
+                    changed = true;
+                }
+            }
+            if (changed) changedRows.push_back(i);
         }
-        st->procListRowBg[static_cast<size_t>(i)] = rowBg;
-        if (rowChanged) changedRows.push_back(i);
     }
 
     int selIdx = -1;
     for (int i = 0; i < targetCount; ++i) {
-        if (st->cachedSnapshots[visibleProcIdx[i]].id == st->selectedProcId) {
+        if (newProcIds[static_cast<size_t>(i)] == st->selectedProcId) {
             selIdx = i;
             break;
         }
     }
-    if (selIdx >= 0) {
-        UINT selState = ListView_GetItemState(st->hwndList, selIdx, LVIS_SELECTED);
-        if (!(selState & LVIS_SELECTED)) {
-            ListView_SetItemState(st->hwndList, selIdx, LVIS_SELECTED, LVIS_SELECTED);
-        }
-    }
 
-    if (rowsAddedOrRemoved) {
+    st->procDisplayIds = std::move(newProcIds);
+    st->procDisplayRows = std::move(newProcRows);
+    st->procRowColors = std::move(newProcColors);
+    st->procRowHasCustom = std::move(newProcHasCustom);
+    st->procRowIsRunning = std::move(newProcIsRunning);
+
+    if (!sameCount) {
+        SendMessageW(st->hwndList, WM_SETREDRAW, FALSE, 0);
+        ListView_SetItemCountEx(st->hwndList, targetCount, LVSICF_NOSCROLL);
+        ListView_SetItemState(st->hwndList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        if (selIdx >= 0) {
+            ListView_SetItemState(st->hwndList, selIdx, LVIS_SELECTED | LVIS_FOCUSED,
+                                  LVIS_SELECTED | LVIS_FOCUSED);
+        }
         SendMessageW(st->hwndList, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(st->hwndList, nullptr, FALSE);
+    } else if (!sameOrder) {
+        ListView_SetItemState(st->hwndList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        if (selIdx >= 0) {
+            ListView_SetItemState(st->hwndList, selIdx, LVIS_SELECTED | LVIS_FOCUSED,
+                                  LVIS_SELECTED | LVIS_FOCUSED);
+        }
+        InvalidateRect(st->hwndList, nullptr, FALSE);
     } else {
+        if (selIdx >= 0) {
+            UINT selState = ListView_GetItemState(st->hwndList, selIdx, LVIS_SELECTED);
+            if (!(selState & LVIS_SELECTED)) {
+                ListView_SetItemState(st->hwndList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                ListView_SetItemState(st->hwndList, selIdx, LVIS_SELECTED | LVIS_FOCUSED,
+                                      LVIS_SELECTED | LVIS_FOCUSED);
+            }
+        }
         // Repaint only the rows whose text or colour changed (an idle list repaints nothing).
         for (int row : changedRows) ListView_RedrawItems(st->hwndList, row, row);
     }
-    RefreshTaskQueueData(st);
-    if (UpdateTriageFromCore(st)) {
-        RefreshTaskQueueData(st, true, true);
-    }
+}
+
+// Repaint the KPI strip when its values changed and sync the animation timer.
+static void RefreshKpiStrip(DashboardState* st) {
+    if (!st) return;
     std::wstring kpiSig = KpiSignature(st);
     if (kpiSig != st->lastKpiSignature) {
         st->lastKpiSignature = std::move(kpiSig);
+        RefreshKpiTooltips(st);
         // The canvas now repaints only the dirty region, so ask for the whole
         // window here: the KPI strip, status bar and terminal banners all carry
         // values that change with the same refresh tick.
         InvalidateRect(st->hwndMain, nullptr, FALSE);
     }
+    SyncKpiAnimTimer(st);
+}
+
+static void RefreshDashboardData(DashboardState* st) {
+    if (!st) return;
+    // Publish UI preferences to the worker thread without racing with it.
+    st->showUsagePanelAtomic.store(st->showUsagePanel);
+    st->usageRangeIndexAtomic.store(st->usageRangeIndex);
+    for (int i = 0; i < kUsageBucketRanges; ++i) {
+        st->usageBucketSecAtomic[i].store(st->usageBucketSec[i]);
+    }
+    st->showSupervisorHintsAtomic.store(st->showSupervisorHints);
+    st->hasWaitingTranslationsAtomic.store(st->translations.HasWaiting());
+    WakeDashboardDataFetch(st);
+    // Hidden in the tray: the snapshot handler still watches finished processes
+    // (completion sound / end blink); no list rebuild is needed while hidden.
+    if (!IsWindowVisible(st->hwndMain) || IsIconic(st->hwndMain)) {
+        SyncKpiAnimTimer(st);
+        return;
+    }
+    // Hold every update while a list scrollbar is dragged; the next tick after release catches up.
+    if (g_scrollDragWnd && (g_scrollDragWnd == st->hwndList || g_scrollDragWnd == st->hwndTaskList)) return;
+    // Re-render from the caches filled by the background fetch thread. This path
+    // performs zero IPC and zero file I/O.
+    RefreshTaskQueueData(st, /*force=*/false);
+    RefreshProcessListUi(st);
+    RefreshKpiStrip(st);
     // The usage panel repaints itself every second; repaint it here only when the highlighted process changes.
     if (st->showUsagePanel && st->selectedProcId != st->lastUsagePanelProcId) {
         st->lastUsagePanelProcId = st->selectedProcId;
@@ -10811,16 +12120,25 @@ static void RefreshDashboardData(DashboardState* st) {
 // not wobble as the remaining time ticks down.
 static bool MeasureTaskFitColumns(DashboardState* st) {
     if (!st || !st->hwndTaskList) return false;
-    constexpr int kPad = 18;  // the list view's cell margins
-    const size_t rowCount = st->lastTaskRows.size() / kTaskListColumns;
+    HDC hdc = GetDC(st->hwndTaskList);
+    if (!hdc) return false;
+    HFONT font = st->hFontTaskList ? st->hFontTaskList : st->hFontUi;
+    HGDIOBJ oldFont = SelectObject(hdc, font ? static_cast<HGDIOBJ>(font) : GetStockObject(DEFAULT_GUI_FONT));
+    auto measureText = [&](const std::wstring& s) -> int {
+        if (s.empty()) return 0;
+        SIZE sz = {};
+        return GetTextExtentPoint32W(hdc, s.c_str(), static_cast<int>(s.size()), &sz) ? sz.cx : 0;
+    };
+    constexpr int kPad = 18;
+    constexpr size_t kMaxMeasureRows = 100;
+    const size_t rowCount = (std::min)(st->lastTaskRows.size() / kTaskListColumns, kMaxMeasureRows);
     bool changed = false;
     for (int k = 0; k < 4; ++k) {
         const int col = kTaskFitCols[k];
-        // The header can carry a sort mark, so leave room for it.
-        int need = ListView_GetStringWidth(st->hwndTaskList, (std::wstring(TaskColumnTitle(col)) + L" ▲").c_str());
+        int need = measureText(std::wstring(TaskColumnTitle(col)) + L" ▲");
         for (size_t r = 0; r < rowCount; ++r) {
             const std::wstring& cell = st->lastTaskRows[r * kTaskListColumns + col];
-            if (!cell.empty()) need = (std::max)(need, ListView_GetStringWidth(st->hwndTaskList, cell.c_str()));
+            if (!cell.empty()) need = (std::max)(need, measureText(cell));
         }
         need = (std::min)(need + kPad, kTaskFitColMax[k]);
         if (col == 0) need = (std::max)(need, kTaskFitIdMinWidth);
@@ -10830,6 +12148,8 @@ static bool MeasureTaskFitColumns(DashboardState* st) {
             changed = true;
         }
     }
+    SelectObject(hdc, oldFont);
+    ReleaseDC(st->hwndTaskList, hdc);
     return changed;
 }
 
@@ -10860,7 +12180,7 @@ static void UpdateTaskListColumnWidths(DashboardState* st) {
             }
         }
         st->taskListWidthsCustomized = true;
-        SaveShellConfig(st);
+        ScheduleSaveShellConfig(st);
     }
     if (st->taskListWidthsCustomized) {
         // Columns the user (or a saved config) sized are kept as-is when the window changes.
@@ -10922,37 +12242,20 @@ static void UpdateTaskListColumnWidths(DashboardState* st) {
 // one row per task-queue job. Provisional BT rows (state "planned") are included
 // because the dashboard's taskqueue_list request asks for include_planned.
 // ---------------------------------------------------------------------------
-struct TaskGanttSegment {
-    int64_t start = 0;
-    int64_t end = 0;
-    std::string reason;
-    bool running = false;
-};
-
-struct TaskGanttRow {
-    std::string id;
-    std::wstring label;
-    std::string state;
-    int64_t firstStart = 0;
-    int64_t lastEnd = 0;
-    bool planned = false;
-    std::vector<TaskGanttSegment> segments;
-};
-
-static std::vector<TaskGanttRow> BuildTaskGanttRows(const std::string& listJson, int64_t now) {
+static std::vector<TaskGanttRow> BuildTaskGanttRows(const std::vector<nlohmann::json>& jobs,
+                                                    int64_t now) {
     std::vector<TaskGanttRow> rows;
-    auto jobs = SplitJsonObjectArray(listJson, "jobs");
     rows.reserve(jobs.size());
 
     // Planned and pending rows have a stable forecast: chain them sequentially in the
     // order returned, starting from "now" (or when any currently running job is estimated to finish).
     int64_t plannedCursor = now;
     for (const auto& j : jobs) {
-        if (JsonGetString(j, "state", "") == "running") {
-            auto attempts = SplitJsonObjectArray(j, "attempts");
-            if (!attempts.empty()) {
-                int64_t aStart = ParseTimestampStrToEpoch(JsonGetString(attempts.back(), "start", ""));
-                int64_t est = JsonGetInt(j, "estimate_sec", 0);
+        if (JsonStr(j, "state", "") == "running") {
+            const nlohmann::json* att = LastAttemptObj(j);
+            if (att) {
+                int64_t aStart = ParseTimestampStrToEpoch(JsonStr(*att, "start", ""));
+                int64_t est = JsonInt64(j, "estimate_sec", 0);
                 if (aStart > 0 && est > 0 && aStart + est > plannedCursor) {
                     plannedCursor = aStart + est;
                 }
@@ -10961,10 +12264,11 @@ static std::vector<TaskGanttRow> BuildTaskGanttRows(const std::string& listJson,
     }
 
     for (const auto& j : jobs) {
+        if (!j.is_object()) continue;
         TaskGanttRow row;
-        row.id = JsonGetString(j, "id", "");
-        row.state = JsonGetString(j, "state", "");
-        std::string summary = JsonGetString(j, "summary", "");
+        row.id = JsonStr(j, "id", "");
+        row.state = JsonStr(j, "state", "");
+        std::string summary = JsonStr(j, "summary", "");
         if (summary.empty()) summary = row.id;
         row.label = Utf8ToWide(summary);
         if (row.state == "planned") {
@@ -10974,27 +12278,32 @@ static std::vector<TaskGanttRow> BuildTaskGanttRows(const std::string& listJson,
             row.planned = true;
         }
 
-        auto attempts = SplitJsonObjectArray(j, "attempts");
-        for (size_t ai = 0; ai < attempts.size(); ++ai) {
-            const auto& a = attempts[ai];
-            int64_t start = ParseTimestampStrToEpoch(JsonGetString(a, "start", ""));
-            if (start <= 0) continue;
-            int64_t end = ParseTimestampStrToEpoch(JsonGetString(a, "end", ""));
-            bool last = (ai + 1 == attempts.size());
-            bool running = last && end <= 0 && row.state == "running";
-            if (end <= 0) end = running ? now : start;
-            if (end < start) end = start;
-            TaskGanttSegment seg;
-            seg.start = start;
-            seg.end = end;
-            seg.reason = JsonGetString(a, "reason", "");
-            seg.running = running;
-            row.segments.push_back(seg);
+        auto attemptsIt = j.find("attempts");
+        if (attemptsIt != j.end() && attemptsIt->is_array()) {
+            const auto& attempts = *attemptsIt;
+            for (size_t ai = 0; ai < attempts.size(); ++ai) {
+                const auto& a = attempts[ai];
+                if (a.is_object()) {
+                    int64_t start = ParseTimestampStrToEpoch(JsonStr(a, "start", ""));
+                    if (start <= 0) continue;
+                    int64_t end = ParseTimestampStrToEpoch(JsonStr(a, "end", ""));
+                    bool last = (ai + 1 == attempts.size());
+                    bool running = last && end <= 0 && row.state == "running";
+                    if (end <= 0) end = running ? now : start;
+                    if (end < start) end = start;
+                    TaskGanttSegment seg;
+                    seg.start = start;
+                    seg.end = end;
+                    seg.reason = JsonStr(a, "reason", "");
+                    seg.running = running;
+                    row.segments.push_back(seg);
+                }
+            }
         }
         if (row.segments.empty()) {
             if (row.state == "planned" || row.state == "pending") {
-                int64_t estimate = JsonGetInt(j, "estimate_sec", 0);
-                if (estimate <= 0) estimate = JsonGetInt(j, "timeout_sec", 0);
+                int64_t estimate = JsonInt64(j, "estimate_sec", 0);
+                if (estimate <= 0) estimate = JsonInt64(j, "timeout_sec", 0);
                 if (estimate <= 0) estimate = 60;
                 TaskGanttSegment seg;
                 seg.start = plannedCursor;
@@ -11004,8 +12313,8 @@ static std::vector<TaskGanttRow> BuildTaskGanttRows(const std::string& listJson,
                 plannedCursor = seg.end;
                 row.planned = true;
             } else if (row.state == "cancelled" || row.state == "closed" || row.state == "takenOver") {
-                int64_t ts = ParseTimestampStrToEpoch(JsonGetString(j, "updated_at", ""));
-                if (ts <= 0) ts = ParseTimestampStrToEpoch(JsonGetString(j, "created_at", ""));
+                int64_t ts = ParseTimestampStrToEpoch(JsonStr(j, "updated_at", ""));
+                if (ts <= 0) ts = ParseTimestampStrToEpoch(JsonStr(j, "created_at", ""));
                 if (ts <= 0) ts = now;
                 TaskGanttSegment seg;
                 seg.start = ts;
@@ -11013,7 +12322,7 @@ static std::vector<TaskGanttRow> BuildTaskGanttRows(const std::string& listJson,
                 seg.reason = row.state;
                 row.segments.push_back(seg);
             } else {
-                int64_t ts = ParseTimestampStrToEpoch(JsonGetString(j, "created_at", ""));
+                int64_t ts = ParseTimestampStrToEpoch(JsonStr(j, "created_at", ""));
                 if (ts <= 0) ts = now;
                 TaskGanttSegment seg;
                 seg.start = ts;
@@ -11106,10 +12415,29 @@ static COLORREF GanttSegmentOutlineColor(COLORREF fill) {
 static void LayoutControls(DashboardState* st, int width, int height) {
     if (!st) return;
     int margin = S(10);
+    HDWP hdwp = BeginDeferWindowPos(36);
+    auto deferMoveShow = [&](HWND w, int x, int y, int cw, int ch) {
+        if (!w) return;
+        hdwp = DeferWindowPos(hdwp, w, nullptr, x, y, cw, ch,
+                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    };
+    auto deferMove = [&](HWND w, int x, int y, int cw, int ch) {
+        if (!w) return;
+        hdwp = DeferWindowPos(hdwp, w, nullptr, x, y, cw, ch,
+                              SWP_NOZORDER | SWP_NOACTIVATE);
+    };
+    auto deferHide = [&](HWND w) {
+        if (!w) return;
+        hdwp = DeferWindowPos(hdwp, w, nullptr, 0, 0, 0, 0,
+                              SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW);
+    };
+    bool needSyncStreamPane = false;
 
     const int activeKpiRows = ActiveKpiRowCount(st);
     const int kpiBottomPx = KpiRowsBottomPx(activeKpiRows);
     st->rcKpiArea = {margin, S(kHeaderKpiTop), width - margin, S(kpiBottomPx)};
+    ComputeKpiCardRects(st, width);
+    RefreshKpiTooltips(st);
 
     int usageOffset = 0;
     if (st->showUsagePanel) {
@@ -11119,13 +12447,13 @@ static void LayoutControls(DashboardState* st, int width, int height) {
         st->rcUsageSplitter = {margin, usageTop + st->usagePanelHeight, width - margin, usageTop + st->usagePanelHeight + S(12)};
         usageOffset = st->usagePanelHeight + S(12);
         if (st->hwndUsagePanel) {
-            MoveWindow(st->hwndUsagePanel, margin, usageTop, (std::max)(S(200), width - margin * 2), st->usagePanelHeight, TRUE);
-            ShowWindow(st->hwndUsagePanel, SW_SHOW);
+            deferMoveShow(st->hwndUsagePanel, margin, usageTop,
+                          (std::max)(S(200), width - margin * 2), st->usagePanelHeight);
         }
     } else {
         st->rcUsagePanel = {};
         st->rcUsageSplitter = {};
-        if (st->hwndUsagePanel) ShowWindow(st->hwndUsagePanel, SW_HIDE);
+        if (st->hwndUsagePanel) deferHide(st->hwndUsagePanel);
     }
 
     // Toolbar buttons flow into multiple rows when the window is too narrow.
@@ -11162,7 +12490,7 @@ static void LayoutControls(DashboardState* st, int width, int height) {
             yBar += S(kToolbarH + 4);
         }
         if (toolbarMoved) {
-            MoveWindow(b.hwnd, xCur, yBar, b.w, S(kToolbarH), TRUE);
+            deferMove(b.hwnd, xCur, yBar, b.w, S(kToolbarH));
         }
         xCur += b.w + gap;
     }
@@ -11179,9 +12507,9 @@ static void LayoutControls(DashboardState* st, int width, int height) {
     st->rcProcCaption = {};
     st->rcTaskCaption = {};
     if (st->hideProcessList) {
-        ShowWindow(st->hwndList, SW_HIDE);
-        if (st->hwndTaskList) ShowWindow(st->hwndTaskList, SW_HIDE);
-        if (st->hwndStreamPane) ShowWindow(st->hwndStreamPane, SW_HIDE);
+        deferHide(st->hwndList);
+        if (st->hwndTaskList) deferHide(st->hwndTaskList);
+        if (st->hwndStreamPane) deferHide(st->hwndStreamPane);
         st->rcSplitter = {};
         st->rcRowsSplitter = {};
         st->rcProcCaption = {};
@@ -11214,14 +12542,12 @@ static void LayoutControls(DashboardState* st, int width, int height) {
             st->rcStreamSplitter = {margin, splitTop, width - margin, splitTop + kRowSplitterH};
             st->streamPaneBottom = topList + areaH;
             if (st->hwndStreamPane) {
-                MoveWindow(st->hwndStreamPane, margin, splitTop + kRowSplitterH, width - margin * 2, paneH, TRUE);
-                if (!IsWindowVisible(st->hwndStreamPane)) {
-                    ShowWindow(st->hwndStreamPane, SW_SHOW);
-                    SyncStreamPane(st);
-                }
+                if (!IsWindowVisible(st->hwndStreamPane)) needSyncStreamPane = true;
+                deferMoveShow(st->hwndStreamPane, margin, splitTop + kRowSplitterH,
+                              width - margin * 2, paneH);
             }
         } else if (st->hwndStreamPane) {
-            ShowWindow(st->hwndStreamPane, SW_HIDE);
+            deferHide(st->hwndStreamPane);
         }
         st->lastTotalListHeight = listH;
 
@@ -11230,13 +12556,12 @@ static void LayoutControls(DashboardState* st, int width, int height) {
             if (availForRows < kMinRowListH * 2) {
                 st->rcRowsSplitter = {};
                 st->rcTaskCaption = {};
-                if (st->hwndTaskList) ShowWindow(st->hwndTaskList, SW_HIDE);
+                if (st->hwndTaskList) deferHide(st->hwndTaskList);
                 int captionH = (std::min)(kListCaptionH, listH);
                 st->rcProcCaption = {margin, topList, width - margin, topList + captionH};
                 if (st->hwndList) {
-                    ShowWindow(st->hwndList, SW_SHOW);
-                    MoveWindow(st->hwndList, margin, topList + captionH, width - margin * 2,
-                               (std::max)(0, listH - captionH), TRUE);
+                    deferMoveShow(st->hwndList, margin, topList + captionH, width - margin * 2,
+                                  (std::max)(0, listH - captionH));
                 }
             } else {
                 st->lastTotalListHeight = availForRows;
@@ -11256,35 +12581,31 @@ static void LayoutControls(DashboardState* st, int width, int height) {
                 st->rcTaskCaption = {margin, taskTop, width - margin, taskTop + kListCaptionH};
 
                 if (st->hwndList) {
-                    ShowWindow(st->hwndList, SW_SHOW);
-                    MoveWindow(st->hwndList, margin, topList + kListCaptionH, width - margin * 2,
-                               (std::max)(0, procH - kListCaptionH), TRUE);
+                    deferMoveShow(st->hwndList, margin, topList + kListCaptionH, width - margin * 2,
+                                  (std::max)(0, procH - kListCaptionH));
                 }
                 if (st->hwndTaskList) {
-                    ShowWindow(st->hwndTaskList, SW_SHOW);
-                    MoveWindow(st->hwndTaskList, margin, taskTop + kListCaptionH, width - margin * 2,
-                               (std::max)(0, taskH - kListCaptionH), TRUE);
+                    deferMoveShow(st->hwndTaskList, margin, taskTop + kListCaptionH, width - margin * 2,
+                                  (std::max)(0, taskH - kListCaptionH));
                 }
             }
         } else if (st->listDisplayMode == ListDisplayMode::ProcessOnly) {
             st->rcRowsSplitter = {};
             st->rcTaskCaption = {};
             st->rcProcCaption = {margin, topList, width - margin, topList + kListCaptionH};
-            if (st->hwndTaskList) ShowWindow(st->hwndTaskList, SW_HIDE);
+            if (st->hwndTaskList) deferHide(st->hwndTaskList);
             if (st->hwndList) {
-                ShowWindow(st->hwndList, SW_SHOW);
-                MoveWindow(st->hwndList, margin, topList + kListCaptionH, width - margin * 2,
-                           (std::max)(0, listH - kListCaptionH), TRUE);
+                deferMoveShow(st->hwndList, margin, topList + kListCaptionH, width - margin * 2,
+                              (std::max)(0, listH - kListCaptionH));
             }
         } else { // ListDisplayMode::TaskOnly
             st->rcRowsSplitter = {};
             st->rcProcCaption = {};
             st->rcTaskCaption = {margin, topList, width - margin, topList + kListCaptionH};
-            if (st->hwndList) ShowWindow(st->hwndList, SW_HIDE);
+            if (st->hwndList) deferHide(st->hwndList);
             if (st->hwndTaskList) {
-                ShowWindow(st->hwndTaskList, SW_SHOW);
-                MoveWindow(st->hwndTaskList, margin, topList + kListCaptionH, width - margin * 2,
-                           (std::max)(0, listH - kListCaptionH), TRUE);
+                deferMoveShow(st->hwndTaskList, margin, topList + kListCaptionH, width - margin * 2,
+                              (std::max)(0, listH - kListCaptionH));
             }
         }
 
@@ -11295,10 +12616,9 @@ static void LayoutControls(DashboardState* st, int width, int height) {
     int tabTop = st->rcSplitter.bottom > 0 ? st->rcSplitter.bottom + 1 : topList;
     if (st->hwndTab) {
         if (st->hideTerminalGrid) {
-            ShowWindow(st->hwndTab, SW_HIDE);
+            deferHide(st->hwndTab);
         } else {
-            ShowWindow(st->hwndTab, SW_SHOW);
-            MoveWindow(st->hwndTab, margin, tabTop, width - margin * 2, kTabH, TRUE);
+            deferMoveShow(st->hwndTab, margin, tabTop, width - margin * 2, kTabH);
         }
     }
 
@@ -11320,8 +12640,8 @@ static void LayoutControls(DashboardState* st, int width, int height) {
         if (!btn || !edit) return cap.left + 12;
         const int capH = cap.bottom - cap.top;
         if (capH <= 0) {
-            ShowWindow(btn, SW_HIDE);
-            ShowWindow(edit, SW_HIDE);
+            deferHide(btn);
+            deferHide(edit);
             return cap.left + 12;
         }
         int labelW = 0;
@@ -11358,18 +12678,16 @@ static void LayoutControls(DashboardState* st, int width, int height) {
         const int bw = 24;
         int bx = static_cast<int>(cap.left) + 12 + labelW + 8;
         if (bx > cap.right - 8 - bw) bx = cap.right - 8 - bw;
-        ShowWindow(btn, SW_SHOW);
-        MoveWindow(btn, bx, y, bw, h, TRUE);
+        deferMoveShow(btn, bx, y, bw, h);
         int end = bx + bw;
         if (open) {
             const int ex = bx + bw + 4;
             int ew = (std::min)(220, static_cast<int>(cap.right) - 8 - ex);
             if (ew < 60) ew = 60;
-            MoveWindow(edit, ex, y, ew, h, TRUE);
-            ShowWindow(edit, SW_SHOW);
+            deferMoveShow(edit, ex, y, ew, h);
             end = ex + ew;
         } else {
-            ShowWindow(edit, SW_HIDE);
+            deferHide(edit);
         }
         return end + 12;
     };
@@ -11377,19 +12695,24 @@ static void LayoutControls(DashboardState* st, int width, int height) {
                         st->hwndSearchProcEdit, st->showProcSearch);
     st->taskCaptionExtraLeft = layoutCaptionSearch(st->rcTaskCaption, TaskListCaptionText(), st->hwndSearchTaskBtn,
                                                    st->hwndSearchTaskEdit, st->showTaskSearch);
+    auto setWindowTextIfChanged = [](HWND w, const wchar_t* text) {
+        if (!w || !text) return;
+        wchar_t buf[128] = {};
+        GetWindowTextW(w, buf, 128);
+        if (wcscmp(buf, text) != 0) SetWindowTextW(w, text);
+    };
     if (st->hwndBtnTaskViewMode) {
         const int capH = st->rcTaskCaption.bottom - st->rcTaskCaption.top;
         const int bw = 84;
         const int bh = (std::max)(18, capH - 4);
         if (capH > 0 && st->taskCaptionExtraLeft + bw + 8 <= st->rcTaskCaption.right) {
-            SetWindowTextW(st->hwndBtnTaskViewMode,
+            setWindowTextIfChanged(st->hwndBtnTaskViewMode,
                 st->taskViewMode ? Tr(L"タスク表示", L"Tasks", L"Tareas")
                                  : Tr(L"ジョブ表示", L"Jobs", L"Trabajos"));
-            MoveWindow(st->hwndBtnTaskViewMode, st->taskCaptionExtraLeft, st->rcTaskCaption.top + 2, bw, bh, TRUE);
-            ShowWindow(st->hwndBtnTaskViewMode, SW_SHOW);
+            deferMoveShow(st->hwndBtnTaskViewMode, st->taskCaptionExtraLeft, st->rcTaskCaption.top + 2, bw, bh);
             st->taskCaptionExtraLeft += bw + 8;
         } else {
-            ShowWindow(st->hwndBtnTaskViewMode, SW_HIDE);
+            deferHide(st->hwndBtnTaskViewMode);
         }
     }
     if (st->hwndBtnCollapseAllTasks) {
@@ -11397,13 +12720,12 @@ static void LayoutControls(DashboardState* st, int width, int height) {
         const int bw = 84;
         const int bh = (std::max)(18, capH - 4);
         if (capH > 0 && st->taskCaptionExtraLeft + bw + 8 <= st->rcTaskCaption.right) {
-            SetWindowTextW(st->hwndBtnCollapseAllTasks,
+            setWindowTextIfChanged(st->hwndBtnCollapseAllTasks,
                 Tr(L"全部閉じる", L"Collapse All", L"Contraer todo"));
-            MoveWindow(st->hwndBtnCollapseAllTasks, st->taskCaptionExtraLeft, st->rcTaskCaption.top + 2, bw, bh, TRUE);
-            ShowWindow(st->hwndBtnCollapseAllTasks, SW_SHOW);
+            deferMoveShow(st->hwndBtnCollapseAllTasks, st->taskCaptionExtraLeft, st->rcTaskCaption.top + 2, bw, bh);
             st->taskCaptionExtraLeft += bw + 8;
         } else {
-            ShowWindow(st->hwndBtnCollapseAllTasks, SW_HIDE);
+            deferHide(st->hwndBtnCollapseAllTasks);
         }
     }
     // The origin combo follows the task search edit while the search bar is open.
@@ -11413,14 +12735,15 @@ static void LayoutControls(DashboardState* st, int width, int height) {
         const int ch = (std::max)(18, capH - 4);
         int cw = (std::min)(180, static_cast<int>(st->rcTaskCaption.right) - 8 - cx);
         if (st->showTaskSearch && capH > 0 && cw >= 80) {
-            MoveWindow(st->hwndTaskOriginCombo, cx, st->rcTaskCaption.top + 2, cw, ch, TRUE);
-            ShowWindow(st->hwndTaskOriginCombo, SW_SHOW);
+            deferMoveShow(st->hwndTaskOriginCombo, cx, st->rcTaskCaption.top + 2, cw, ch);
             st->taskCaptionExtraLeft = cx + cw + 12;
         } else {
-            ShowWindow(st->hwndTaskOriginCombo, SW_HIDE);
+            deferHide(st->hwndTaskOriginCombo);
         }
     }
 
+    if (hdwp) EndDeferWindowPos(hdwp);
+    if (needSyncStreamPane) SyncStreamPane(st);
     UpdateTaskListColumnWidths(st);
     LayoutTerminalViews(st);
 }
@@ -12670,7 +13993,7 @@ static COLORREF BtDebugStateColor(const std::string& state, bool& has) {
     if (state == "failed" || state == "cancelled") return g_theme.rowFailed;
     if (state == "succeeded") return g_theme.rowCompleted;
     if (state == "takenOver") return BlendColor(g_theme.rowIdle, g_theme.accent, 0.30f);
-    if ((state == "waitingForLlm" || state == "waitingForUser") || state == "paused") return g_theme.rowIdle;
+    if (IsWaitDecisionState(state) || state == "paused") return g_theme.rowIdle;
     has = false;
     return g_theme.panel;
 }
@@ -13210,7 +14533,7 @@ struct MonitorEvent {
 // call goes through; while idle, a dialog asks the core at most once per idle refresh interval.
 static bool IdleFetchDue(DashboardState* st, uint64_t& lastMs) {
     const uint64_t now = GetNowTickMs();
-    if (!st || st->runningTotalCount > 0 || TaskListHasLiveState(st->lastTaskListJson)) {
+    if (!st || st->runningTotalCount > 0 || st->taskListHasLiveState) {
         lastMs = now;
         return true;
     }
@@ -15089,7 +16412,7 @@ static LRESULT CALLBACK LlmStreamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             ds->hwndHeader = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                 40, 12, 792, 75, hwnd, (HMENU)2100, nullptr, nullptr);
-            SetWindowSubclass(ds->hwndHeader, ListViewSubclassProc, 1, 0);
+            InstallListViewSubclass(ds->hwndHeader);
             ds->hwndAgentIcon = CreateWindowExW(0, L"STATIC", L"🤖",
                 WS_CHILD | WS_VISIBLE | SS_CENTER,
                 12, 12, 24, 24, hwnd, (HMENU)2105, nullptr, nullptr);
@@ -15155,12 +16478,12 @@ static LRESULT CALLBACK LlmStreamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
                 SetWindowSubclass(hMonHeader, HeaderSubclassProc, 1, 0);
             }
-            SetWindowSubclass(ds->hwndList, ListViewSubclassProc, 1, 0);
+            InstallListViewSubclass(ds->hwndList);
 
             ds->hwndEditPreview = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
                 12, 365, 820, 180, hwnd, (HMENU)2102, nullptr, nullptr);
-            SetWindowSubclass(ds->hwndEditPreview, ListViewSubclassProc, 1, 0);
+            InstallListViewSubclass(ds->hwndEditPreview);
             ds->btnCardOriginal = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | BS_PUSHBUTTON,
                 12, 552, 260, 26, hwnd, (HMENU)2106, nullptr, nullptr);
             if (ds->hFontUi) SendMessageW(ds->btnCardOriginal, WM_SETFONT, (WPARAM)ds->hFontUi, TRUE);
@@ -15204,7 +16527,8 @@ static LRESULT CALLBACK LlmStreamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         case WM_TIMER: {
             if (ds && wParam == 1 && !IsIconic(hwnd) &&
-                !(ds->embedded && !IsWindowVisible(hwnd))) {
+                !(ds->embedded && !IsWindowVisible(hwnd)) &&
+                !(ds->dash && ds->dash->inSizeMove)) {
                 ReloadStreamDialogData(hwnd, ds);
                 if (ds->hwndTooltip && ds->hwndAgentIcon) {
                     std::string modelTooltip = ds->agentState.model;
@@ -15837,9 +17161,9 @@ static void ApplyDashboardRefreshTimer(DashboardState* st) {
     if (!st || !st->hwndMain) return;
     // A waitingForLlm task group is interactive even with no running process: keep the full
     // refresh rate so its row (and the answer prompt) appears without a doubled delay.
-    const bool settling = GetTickCount64() < st->taskUsagePollUntilMs;
+    const bool settling = PruneAndHasSettlingJobs(st, GetTickCount64());
     const bool needFast = st->runningTotalCount > 0 || settling ||
-                          TaskListHasLiveState(st->lastTaskListJson);
+                          st->taskListHasLiveState;
     const int ms = needFast ? st->refreshIntervalMs : st->idleRefreshIntervalMs;
     if (ms == st->appliedRefreshMs) return;
     st->appliedRefreshMs = ms;
@@ -16019,6 +17343,7 @@ static void LoadShellConfig(DashboardState* st) {
     for (int i = 0; i < kUsageBucketRanges; ++i) {
         const int sec = static_cast<int>(JsonGetInt(content, kUsageBucketConfigKeys[i], kUsageBucketDefaultSec[i]));
         st->usageBucketSec[i] = UsageBucketValid(i, sec) ? sec : kUsageBucketDefaultSec[i];
+        st->usageBucketSecAtomic[i].store(st->usageBucketSec[i]);
     }
     st->llmMaxEvents = ClampLlmMaxEvents(JsonGetInt(content, "llm_max_events", kDefaultLlmMaxEvents));
     SetLlmMaxEvents(st->llmMaxEvents);
@@ -16075,6 +17400,7 @@ static void LoadShellConfig(DashboardState* st) {
     st->taskListDisplayDays = ClampTaskListDisplayDays(static_cast<int>(
         JsonGetInt(content, "task_list_display_days", kDefaultTaskListDisplayDays)));
     st->showSupervisorHints = JsonGetBool(content, "show_supervisor_hints", true);
+    st->showSupervisorHintsAtomic.store(st->showSupervisorHints);
     st->hintAutoDismissSec = static_cast<int>(JsonGetInt(content, "hint_auto_dismiss_sec", 7));
     // The supervisor runs only in batch; this is the engine name ("" = the default engine).
     // The old interactive "supervisor_command" key is no longer used.
@@ -16347,6 +17673,7 @@ static void ApplyListTheme(DashboardState* st) {
         ListView_SetBkColor(st->hwndTaskList, g_theme.panel);
         ListView_SetTextBkColor(st->hwndTaskList, g_theme.panel);
         ListView_SetTextColor(st->hwndTaskList, g_theme.listText);
+        RebuildTaskRowColors(st);
         InvalidateRect(st->hwndTaskList, nullptr, TRUE);
         RedrawWindow(st->hwndTaskList, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
         HWND hTaskHeader = ListView_GetHeader(st->hwndTaskList);
@@ -16797,12 +18124,14 @@ static void HideToTray(DashboardState* st) {
     // Without a tray icon, hiding the window would leave no way back to it: fall back to a normal minimize.
     if (!st->trayAdded) {
         ShowWindow(st->hwndMain, SW_MINIMIZE);
+        SyncKpiAnimTimer(st);
         return;
     }
     if (st->gridView && st->gridView->IsVisible()) {
         st->gridView->Hide();
     }
     ShowWindow(st->hwndMain, SW_HIDE);
+    SyncKpiAnimTimer(st);
 }
 
 static void RestoreFromTray(DashboardState* st) {
@@ -16819,6 +18148,7 @@ static void RestoreFromTray(DashboardState* st) {
             SetFocus(tv->Hwnd());
         }
     }
+    SyncKpiAnimTimer(st);
 }
 
 // Captures the dashboard window to <logs>\screenshots.
@@ -17340,7 +18670,7 @@ LRESULT CALLBACK DataDirDlgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             SetWindowSubclass(hHdr, HeaderSubclassProc, 1, 0);
         }
-        SetWindowSubclass(ds->list, ListViewSubclassProc, 1, 0);
+        InstallListViewSubclass(ds->list);
 
         ds->btnBrowse = CreateWindowExW(
             0, L"BUTTON", Tr(L"別のフォルダを参照...", L"Browse Folder...", L"Elegir carpeta..."),
@@ -17591,6 +18921,7 @@ static void ShowTrayContextMenu(DashboardState* st) {
     } else if (cmd == IDM_TRAY_USAGE) {
         RestoreFromTray(st);
         st->showUsagePanel = true;
+        st->showUsagePanelAtomic.store(true);
         RECT rcClient = {};
         GetClientRect(st->hwndMain, &rcClient);
         LayoutControls(st, rcClient.right, rcClient.bottom);
@@ -18156,7 +19487,7 @@ static const wchar_t* const kSampleJobNames[kJobStateKindCount][3] = {
     { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
     { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
     { L"一時停止 (paused)", L"Paused", L"En pausa" },
-    { L"LLM待ち (waitingForLlm)", L"Waiting for LLM", L"Esperando LLM" },
+    { L"LLM待ち(SV/Auto)", L"Waiting for LLM (SV/Auto)", L"Esperando LLM (SV/Auto)" },
 };
 
 // Sample grid on the 色詳細 tab: each job state (rows) under each saturation setting (columns).
@@ -18372,6 +19703,7 @@ static void CommitSupervisorSettings(SettingsDlgState* ds, bool persist = true) 
     if (!ds || !ds->dash) return;
     if (ds->chkSupervisorHints) {
         ds->dash->showSupervisorHints = (SendMessageW(ds->chkSupervisorHints, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        ds->dash->showSupervisorHintsAtomic.store(ds->dash->showSupervisorHints);
     }
     if (ds->editHintAutoDismissSec) {
         wchar_t text[64] = {};
@@ -20249,7 +21581,7 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
         { L"権限待ち", L"Waiting for permit", L"Esperando permiso" },
         { L"ユーザー待ち", L"Waiting for user", L"Esperando usuario" },
         { L"一時停止 (paused)", L"Paused", L"En pausa" },
-        { L"LLM待ち (waitingForLlm)", L"Waiting for LLM", L"Esperando LLM" },
+        { L"LLM待ち(SV/Auto)", L"Waiting for LLM (SV/Auto)", L"Esperando LLM (SV/Auto)" },
         { L"タスク見出し", L"Task heading", L"Encabezado de tarea" },
         { L"タスク: オープン", L"Task: open", L"Tarea: abierta" },
         { L"ハング", L"Hang", L"Bloqueo" },
@@ -22016,6 +23348,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         const int sec = static_cast<int>(SendMessageW(ds->cmbUsageBucket[i], CB_GETITEMDATA, sel, 0));
                         if (UsageBucketValid(i, sec)) {
                             ds->dash->usageBucketSec[i] = sec;
+                            ds->dash->usageBucketSecAtomic[i].store(sec);
+                            WakeDashboardDataFetch(ds->dash);
                             SaveShellConfig(ds->dash);
                             InvalidateRect(ds->dash->hwndUsagePanel, nullptr, FALSE);
                         }
@@ -22598,9 +23932,6 @@ static void ShowSettingsDialog(DashboardState* st) {
 // ---------------------------------------------------------------------------
 // Token usage panel (docked below the KPI cards)
 // ---------------------------------------------------------------------------
-// Index 0-3 (1h / 4h / 12h / 24h) use live per-call history (time buckets), 4-5 (7d / 30d) daily rollups.
-static const int kUsageRangeCount = 6;
-static const int64_t kUsageRangeSec[kUsageRangeCount] = {3600, 4 * 3600, 12 * 3600, 86400, 7 * 86400, 30 * 86400};
 static const wchar_t* const kUsageRangeLabels[kUsageRangeCount] = {L"1h", L"4h", L"12h", L"24h", L"7d", L"30d"};
 static const RECT kUsageViewToggleRc = {292, 7, 324, 24};
 static const COLORREF kUsagePalette[] = {
@@ -22713,8 +24044,27 @@ static void DrawTaskGanttPane(HDC hdc, DashboardState* st, const RECT& plot,
     if (maxRows < 1) maxRows = 1;
 
     // The title and count buttons are drawn in the panel header (DrawUsagePanel).
-    std::vector<TaskGanttRow> rows;
-    if (!st->lastTaskListJson.empty()) rows = BuildTaskGanttRows(st->lastTaskListJson, now);
+    // Rows are cached from the parsed job list and rebuilt only when the jobs changed;
+    // on a plain repaint only the running segments advance to "now".
+    if (st->cachedGanttJobsSeq != st->cachedParsedJobsSeq) {
+        if (st->cachedParsedJobs) {
+            st->cachedGanttRows = BuildTaskGanttRows(*st->cachedParsedJobs, now);
+        } else {
+            st->cachedGanttRows.clear();
+        }
+        st->cachedGanttJobsSeq = st->cachedParsedJobsSeq;
+    } else {
+        for (auto& row : st->cachedGanttRows) {
+            for (auto& seg : row.segments) {
+                if (!seg.running) continue;
+                if (now > seg.end) {
+                    seg.end = now;
+                    if (seg.end > row.lastEnd) row.lastEnd = seg.end;
+                }
+            }
+        }
+    }
+    std::vector<TaskGanttRow>& rows = st->cachedGanttRows;
     std::vector<const TaskGanttRow*> visible;
     visible.reserve(rows.size());
     for (const auto& row : rows) {
@@ -22814,7 +24164,7 @@ static void DrawTaskGanttPane(HDC hdc, DashboardState* st, const RECT& plot,
 
     // A dotted border alone gets lost on both white and near-black panels; nudging it
     // toward the muted text colour keeps the grid readable in every theme.
-    HPEN grid = CreatePen(PS_DOT, 1, BlendColor(g_theme.border, g_theme.muted, 0.35f));
+    HPEN grid = CachedPen(BlendColor(g_theme.border, g_theme.muted, 0.35f), 1, PS_DOT);
     HGDIOBJ oldPen = SelectObject(hdc, grid);
     SetTextColor(hdc, g_theme.muted);
     int lastLabelRight = laneX0 - 1000;
@@ -22843,7 +24193,6 @@ static void DrawTaskGanttPane(HDC hdc, DashboardState* st, const RECT& plot,
         ++labelled;
     }
     SelectObject(hdc, oldPen);
-    DeleteObject(grid);
 
     if (labelled == 0) {
         // No tick inside the window (very short span): label both ends instead.
@@ -22858,12 +24207,11 @@ static void DrawTaskGanttPane(HDC hdc, DashboardState* st, const RECT& plot,
     // Current time (NOW) marker line and label
     if (now >= winStart && now <= winEnd) {
         int nx = timeToX(now);
-        HPEN nowPen = CreatePen(PS_SOLID, 1, g_theme.accent);
+        HPEN nowPen = CachedPen(g_theme.accent);
         HGDIOBJ oldNowPen = SelectObject(hdc, nowPen);
         MoveToEx(hdc, nx, top, nullptr);
         LineTo(hdc, nx, bottom);
         SelectObject(hdc, oldNowPen);
-        DeleteObject(nowPen);
 
         RECT nowRc = {nx - 18, bottom + 1, nx + 18, bottom + 14};
         SetTextColor(hdc, g_theme.accent);
@@ -22914,19 +24262,17 @@ static void DrawTaskGanttPane(HDC hdc, DashboardState* st, const RECT& plot,
             const COLORREF fill = GanttSegmentColor(seg, row.state);
             const COLORREF outline = GanttSegmentOutlineColor(fill);
             if (!row.planned) {
-                HBRUSH brush = CreateSolidBrush(fill);
+                HBRUSH brush = CachedSolidBrush(fill);
                 FillRect(hdc, &segRc, brush);
-                DeleteObject(brush);
             }
             // Hollow forecast bars keep their outline-only look; real bars get the same
             // 1px border so neighbouring segments never blend into one another.
-            HPEN pen = CreatePen(PS_SOLID, 1, outline);
+            HPEN pen = CachedPen(outline);
             HGDIOBJ oldBarPen = SelectObject(hdc, pen);
             HGDIOBJ oldBarBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             Rectangle(hdc, segRc.left, segRc.top, segRc.right, segRc.bottom);
             SelectObject(hdc, oldBarBrush);
             SelectObject(hdc, oldBarPen);
-            DeleteObject(pen);
         }
     }
 }
@@ -22956,23 +24302,20 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
     }
     if (selStart > 0 && selEnd == 0) selEnd = GetNowEpochSec();
 
-    HBRUSH bg = CreateSolidBrush(g_theme.panel);
+    HBRUSH bg = CachedSolidBrush(g_theme.panel);
     FillRect(hdc, &rc, bg);
-    DeleteObject(bg);
-    HPEN border = CreatePen(PS_SOLID, 1, g_theme.border);
+    HPEN border = CachedPen(g_theme.border);
     HGDIOBJ oldPen = SelectObject(hdc, border);
     HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
     Rectangle(hdc, 0, 0, w, h);
     SelectObject(hdc, oldBrush);
     SelectObject(hdc, oldPen);
-    DeleteObject(border);
 
     SetBkMode(hdc, TRANSPARENT);
     HFONT oldFont = static_cast<HFONT>(SelectObject(hdc, st->hFontUiBold ? st->hFontUiBold : GetStockObject(DEFAULT_GUI_FONT)));
-    HBRUSH accent = CreateSolidBrush(DesaturateColor(g_theme.accent, 0.45f));
+    HBRUSH accent = CachedSolidBrush(DesaturateColor(g_theme.accent, 0.45f));
     RECT accentRc = {10, 8, 13, 22};
     FillRect(hdc, &accentRc, accent);
-    DeleteObject(accent);
     SetTextColor(hdc, g_theme.text);
     RECT titleRc = {18, 6, 62, 24};
     DrawTextW(hdc, Tr(L"使用量", L"Usage", L"Uso"), -1, &titleRc,
@@ -22988,15 +24331,13 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
     GetUsagePillRects(w, pills, closeRc);
     for (int i = 0; i < kUsageRangeCount; ++i) {
         bool active = (i == rangeIdx);
-        HBRUSH pb = CreateSolidBrush(active ? DesaturateColor(g_theme.accent, 0.45f) : g_theme.panel);
-        HPEN pp = CreatePen(PS_SOLID, 1, active ? g_theme.accent : g_theme.border);
+        HBRUSH pb = CachedSolidBrush(active ? DesaturateColor(g_theme.accent, 0.45f) : g_theme.panel);
+        HPEN pp = CachedPen(active ? g_theme.accent : g_theme.border);
         HGDIOBJ ob = SelectObject(hdc, pb);
         HGDIOBJ op = SelectObject(hdc, pp);
         RoundRect(hdc, pills[i].left, pills[i].top, pills[i].right, pills[i].bottom, 10, 10);
         SelectObject(hdc, op);
         SelectObject(hdc, ob);
-        DeleteObject(pp);
-        DeleteObject(pb);
         SetTextColor(hdc, active ? g_theme.windowBg : g_theme.muted);
         DrawTextW(hdc, kUsageRangeLabels[i], -1, &pills[i],
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -23007,15 +24348,13 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
     // View toggle button: token kinds (T) vs by provider/model (M).
     {
         RECT viewRc = kUsageViewToggleRc;
-        HBRUSH vb = CreateSolidBrush(g_theme.panel);
-        HPEN vp = CreatePen(PS_SOLID, 1, g_theme.border);
+        HBRUSH vb = CachedSolidBrush(g_theme.panel);
+        HPEN vp = CachedPen(g_theme.border);
         HGDIOBJ ob = SelectObject(hdc, vb);
         HGDIOBJ op = SelectObject(hdc, vp);
         RoundRect(hdc, viewRc.left, viewRc.top, viewRc.right, viewRc.bottom, 8, 8);
         SelectObject(hdc, op);
         SelectObject(hdc, ob);
-        DeleteObject(vp);
-        DeleteObject(vb);
         SetTextColor(hdc, g_theme.text);
         const wchar_t* lbl = (st->usageGraphMode == 0) ? L"M" : L"T";
         DrawTextW(hdc, lbl, -1, &viewRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -23066,55 +24405,9 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
         nBuckets = static_cast<int>(kUsageRangeSec[rangeIdx] / st->usageBucketSec[rangeIdx]);
         if (nBuckets < 1) nBuckets = 1;
 
-        // Ranges longer than the memory window: the newest part comes from memory, the older part from the file.
-        constexpr int64_t kUsageMemoryWindowSec = 12 * 3600;
-        // While nothing runs, ask for the history no more often than one graph bucket (the 表示
-        // setting, e.g. 1 minute for the 1h range); while a process runs, every 2 seconds.
-        const bool anyRunning = st->runningTotalCount > 0;
-        const int64_t bucketMs = static_cast<int64_t>(st->usageBucketSec[rangeIdx]) * 1000;
-        const int64_t cacheMs = anyRunning ? 2000 : (bucketMs > 0 ? bucketMs : 60000);
+        // Render only the cache filled by the background fetch thread; no IPC or disk I/O here.
         std::vector<LlmUsagePoint> points;
-        // Prefer the core's live history, refreshed at most every 2 seconds per range.
-        const uint64_t nowMs = GetNowEpochMs();
-        const bool cacheFresh = st->usageCacheRange == rangeIdx && st->usageCacheMs != 0 &&
-                                nowMs - st->usageCacheMs < static_cast<uint64_t>(cacheMs);
-        if (cacheFresh) {
-            points = st->usageCachePoints;
-        } else if (FetchUsagePointsIpc(st, kUsageRangeSec[rangeIdx], points)) {
-            st->usageCacheRange = rangeIdx;
-            st->usageCacheMs = nowMs;
-            st->usageCachePoints = points;
-        } else if (kUsageRangeSec[rangeIdx] > kUsageMemoryWindowSec) {
-            // Core unreachable: this process's own memory for the newest 12 hours, the file for the rest.
-            const int64_t memSince = now - kUsageMemoryWindowSec;
-            points = ReadUsageHistoryFile(since, memSince);
-            std::vector<LlmUsagePoint> recent = GetLlmUsageHistory(memSince);
-            points.insert(points.end(), recent.begin(), recent.end());
-        } else {
-            points = GetLlmUsageHistory(since);
-        }
-        if (points.empty()) {
-            // Daily rollups carry no intra-day timestamps except the real first event time.
-            // Place each record once at its own first event time (never spread it over
-            // synthetic times). Records whose first event is outside the window are skipped.
-            auto daily = ReadDailyUsageSummary("24h", "");
-            for (const auto& d : daily) {
-                if (d.firstEpochSec <= 0) continue;
-                if (d.firstEpochSec < since || d.firstEpochSec > now) continue;
-                LlmUsagePoint pt;
-                pt.epochSec = d.firstEpochSec;
-                pt.inputTokens = d.inputTokens;
-                pt.outputTokens = d.outputTokens;
-                pt.thinkingTokens = d.thinkingTokens;
-                pt.cacheReadTokens = d.cacheReadTokens;
-                pt.cacheWriteTokens = d.cacheWriteTokens;
-                pt.totalTokens = d.totalTokens;
-                pt.costUsd = d.costUsd;
-                pt.agentType = d.engine;
-                pt.model = d.model;
-                points.push_back(pt);
-            }
-        }
+        if (st->usageCacheRange == rangeIdx) points = st->usageCachePoints;
         for (const auto& p : points) {
             std::string name = p.agentType.empty() ? "unknown" : p.agentType;
             if (!p.model.empty()) name += " / " + p.model;
@@ -23172,8 +24465,8 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
             snprintf(buf, sizeof(buf), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
             dayKeys.push_back(buf);
         }
-        std::string sinceStr = dayKeys.front();
-        auto daily = ReadDailyUsageSummary(sinceStr, "");
+        std::vector<LlmDailyUsageRecord> daily;
+        if (st->usageCacheRange == rangeIdx) daily = st->usageDailyCache;
 
         for (const auto& d : daily) {
             std::string name = d.engine.empty() ? "unknown" : d.engine;
@@ -23259,15 +24552,13 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
         for (int i = 0; i < kGanttRangeCount; ++i) {
             if (gpills[i].right > closeRc.left - 4) break;
             bool active = (i == ganttIdx);
-            HBRUSH pb = CreateSolidBrush(active ? DesaturateColor(g_theme.accent, 0.45f) : g_theme.panel);
-            HPEN pp = CreatePen(PS_SOLID, 1, active ? g_theme.accent : g_theme.border);
+            HBRUSH pb = CachedSolidBrush(active ? DesaturateColor(g_theme.accent, 0.45f) : g_theme.panel);
+            HPEN pp = CachedPen(active ? g_theme.accent : g_theme.border);
             HGDIOBJ ob = SelectObject(hdc, pb);
             HGDIOBJ op = SelectObject(hdc, pp);
             RoundRect(hdc, gpills[i].left, gpills[i].top, gpills[i].right, gpills[i].bottom, 10, 10);
             SelectObject(hdc, op);
             SelectObject(hdc, ob);
-            DeleteObject(pp);
-            DeleteObject(pb);
             SetTextColor(hdc, active ? g_theme.windowBg : g_theme.muted);
             DrawTextW(hdc, kGanttRangeLabels[i], -1, &gpills[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
@@ -23311,16 +24602,15 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
             if (x1 < x0 + 1) x1 = x0 + 1;
             if (x0 < gx0) x0 = gx0;
             if (x1 > gx1) x1 = gx1;
-            HBRUSH gb = CreateSolidBrush(g_theme.border);
+            HBRUSH gb = CachedSolidBrush(g_theme.border);
             RECT grc = {x0, gy0, x1, gy1};
             FillRect(hdc, &grc, gb);
-            DeleteObject(gb);
         }
     }
 
     // Grid + Y-axis labels
     {
-        HPEN grid = CreatePen(PS_DOT, 1, g_theme.border);
+        HPEN grid = CachedPen(g_theme.border, 1, PS_DOT);
         HGDIOBJ op = SelectObject(hdc, grid);
         SelectObject(hdc, st->hFontUi ? st->hFontUi : GetStockObject(DEFAULT_GUI_FONT));
         SetTextColor(hdc, g_theme.muted);
@@ -23336,7 +24626,6 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
             DrawTextW(hdc, lbl.c_str(), -1, &lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
         SelectObject(hdc, op);
-        DeleteObject(grid);
     }
 
     int slot = graphW / nBuckets;
@@ -23359,9 +24648,8 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
             if (sh <= 0) break;
             if (st->usageGraphMode == 1) {
                 RECT segRc = {x0, gy1 - used - sh, x1, gy1 - used};
-                HBRUSH sb = CreateSolidBrush(keys[k].color);
+                HBRUSH sb = CachedSolidBrush(keys[k].color);
                 FillRect(hdc, &segRc, sb);
-                DeleteObject(sb);
             } else {
                 // Draw sub-segments by token kind (input / output / thinking / cache).
                 struct Seg { uint64_t v; COLORREF c; };
@@ -23382,9 +24670,8 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
                     if (ssh > subRemain) ssh = subRemain;
                     if (ssh <= 0) break;
                     RECT segRc = {x0, gy1 - used - subUsed - ssh, x1, gy1 - used - subUsed};
-                    HBRUSH sb = CreateSolidBrush(segs[s].c);
+                    HBRUSH sb = CachedSolidBrush(segs[s].c);
                     FillRect(hdc, &segRc, sb);
-                    DeleteObject(sb);
                     subUsed += ssh;
                     if (subUsed >= sh) break;
                 }
@@ -23441,16 +24728,14 @@ static void DrawUsagePanel(HWND hwnd, HDC hdc, DashboardState* st) {
                 if (rx + sw > barX0 + barW) sw = barX0 + barW - rx;
                 if (sw <= 0) break;
                 RECT segRc = {rx, barTop, rx + sw, barTop + barH};
-                HBRUSH sb = CreateSolidBrush(rsegs[s].c);
+                HBRUSH sb = CachedSolidBrush(rsegs[s].c);
                 FillRect(hdc, &segRc, sb);
-                DeleteObject(sb);
                 rx += sw;
             }
             if (rx < barX0 + barW) {
                 RECT rem = {rx, barTop, barX0 + barW, barTop + barH};
-                HBRUSH rb = CreateSolidBrush(keys[i].color);
+                HBRUSH rb = CachedSolidBrush(keys[i].color);
                 FillRect(hdc, &rem, rb);
-                DeleteObject(rb);
             }
 
             // Build overlay string: "total remaining [i.. o.. t.. c.. dur]"
@@ -23564,7 +24849,7 @@ static LRESULT CALLBACK UsagePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             return 0;
         }
         case WM_TIMER:
-            if (wParam == 1 && IsWindowVisible(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+            if (wParam == 1 && IsWindowVisible(hwnd) && !(st && st->inSizeMove)) InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_ERASEBKGND:
             return 1;
@@ -23576,14 +24861,26 @@ static LRESULT CALLBACK UsagePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             int w = rc.right - rc.left;
             int h = rc.bottom - rc.top;
             if (w > 0 && h > 0 && st) {
-                HDC memDc = CreateCompatibleDC(hdc);
-                HBITMAP memBm = CreateCompatibleBitmap(hdc, w, h);
-                HGDIOBJ oldBm = SelectObject(memDc, memBm);
-                DrawUsagePanel(hwnd, memDc, st);
-                BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
-                SelectObject(memDc, oldBm);
-                DeleteObject(memBm);
-                DeleteDC(memDc);
+                if (!st->usageDc) st->usageDc = CreateCompatibleDC(hdc);
+                if (st->usageDc) {
+                    if (!st->usageBmp || st->usageW != w || st->usageH != h) {
+                        if (st->usageBmp) {
+                            SelectObject(st->usageDc, st->usageOldBmp);
+                            DeleteObject(st->usageBmp);
+                            st->usageBmp = nullptr;
+                        }
+                        st->usageBmp = CreateCompatibleBitmap(hdc, w, h);
+                        if (st->usageBmp) {
+                            st->usageOldBmp = SelectObject(st->usageDc, st->usageBmp);
+                            st->usageW = w;
+                            st->usageH = h;
+                        }
+                    }
+                    if (st->usageBmp) {
+                        DrawUsagePanel(hwnd, st->usageDc, st);
+                        BitBlt(hdc, 0, 0, w, h, st->usageDc, 0, 0, SRCCOPY);
+                    }
+                }
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -23605,6 +24902,7 @@ static LRESULT CALLBACK UsagePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             }
             if (PtInRect(&closeRc, pt)) {
                 st->showUsagePanel = false;
+                st->showUsagePanelAtomic.store(false);
                 RECT mainRc = {};
                 GetClientRect(st->hwndMain, &mainRc);
                 LayoutControls(st, mainRc.right - mainRc.left, mainRc.bottom - mainRc.top);
@@ -23614,6 +24912,8 @@ static LRESULT CALLBACK UsagePanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             for (int i = 0; i < kUsageRangeCount; ++i) {
                 if (PtInRect(&pills[i], pt)) {
                     st->usageRangeIndex = i;
+                    st->usageRangeIndexAtomic.store(i);
+                    WakeDashboardDataFetch(st);
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -25917,17 +27217,16 @@ static SupervisorHintInfo AnalyzeStateForHint(DashboardState* st, bool skipShown
     };
 
     // 1. Timing divergence: one hint for the whole diverged set, not one per job.
-    if (!st->lastTaskListJson.empty()) {
+    if (st->cachedParsedJobs && !st->cachedParsedJobs->empty()) {
         std::vector<std::string> ids;
         std::vector<std::wstring> lines;
-        auto jobs = SplitJsonObjectArray(st->lastTaskListJson, "jobs");
-        for (const auto& j : jobs) {
-            if (j.find("\"timing_feedback\"") == std::string::npos) continue;
-            std::string acc = JsonGetString(j, "accuracy", "");
+        for (const auto& j : *st->cachedParsedJobs) {
+            if (!j.is_object() || !j.contains("timing_feedback")) continue;
+            std::string acc = JsonStr(j, "accuracy", "");
             if (acc != "diverged_over" && acc != "diverged_under") continue;
-            std::string jid = JsonGetString(j, "id", "");
-            int64_t dur = JsonGetInt(j, "duration_sec", 0);
-            int64_t est = JsonGetInt(j, "estimate_sec", 0);
+            std::string jid = JsonStr(j, "id", "");
+            int64_t dur = JsonInt64(j, "duration_sec", 0);
+            int64_t est = JsonInt64(j, "estimate_sec", 0);
             ids.push_back(jid);
             lines.push_back(Utf8ToWide(jid) + L" (" + std::to_wstring(dur) + L"s / " +
                             std::to_wstring(est) + L"s)");
@@ -26050,11 +27349,11 @@ static SupervisorHintInfo AnalyzeStateForHint(DashboardState* st, bool skipShown
     // 3. Failed jobs: aggregate every real failure into one hint so the supervisor can
     // handle them together. Failures a behavior tree absorbed (fallback/retry succeeded, or
     // the tree is still running) and provisional "planned" rows are not real failures.
-    if (!st->lastTaskListJson.empty()) {
-        auto jobBtId = [](const std::string& jobJson) {
-            size_t pos = jobJson.find("\"bt\":{");
-            if (pos == std::string::npos) return std::string();
-            return JsonGetString(jobJson.substr(pos), "id", "");
+    if (st->cachedParsedJobs && !st->cachedParsedJobs->empty()) {
+        auto jobBtId = [](const nlohmann::json& job) {
+            auto it = job.find("bt");
+            if (it == job.end() || !it->is_object()) return std::string();
+            return JsonStr(*it, "id", "");
         };
         struct FailedJob {
             std::string id;
@@ -26062,16 +27361,14 @@ static SupervisorHintInfo AnalyzeStateForHint(DashboardState* st, bool skipShown
             std::wstring reason;
         };
         // Use the diagnosis written by the task queue (last attempt) when it is available.
-        auto failureReason = [](const std::string& jobJson) -> std::wstring {
-            size_t pos = jobJson.rfind("\"failure\":{");
-            if (pos != std::string::npos) {
-                std::string f = jobJson.substr(pos);
-                std::string summary = JsonGetString(f, "summary", "");
+        auto failureReason = [](const nlohmann::json& job) -> std::wstring {
+            if (const nlohmann::json* failure = LastFailureOfJobJson(job)) {
+                std::string summary = JsonStr(*failure, "summary", "");
                 if (!summary.empty()) return Utf8ToWide(summary);
-                std::string cls = JsonGetString(f, "class", "");
+                std::string cls = JsonStr(*failure, "class", "");
                 if (!cls.empty()) return Utf8ToWide(cls);
             }
-            std::string check = JsonGetString(jobJson, "check_detail", "");
+            std::string check = JsonStr(job, "check_detail", "");
             if (!check.empty()) return Utf8ToWide(check);
             return std::wstring();
         };
@@ -26082,18 +27379,18 @@ static SupervisorHintInfo AnalyzeStateForHint(DashboardState* st, bool skipShown
             return text;
         };
         std::vector<FailedJob> failed;
-        auto jobs = SplitJsonObjectArray(st->lastTaskListJson, "jobs");
-        for (const auto& j : jobs) {
-            if (JsonGetString(j, "state", "") != "failed") continue;
-            if (JsonGetBool(j, "virtual", false)) continue;
-            const std::string btId = jobBtId(j);
+        for (const auto& job : *st->cachedParsedJobs) {
+            if (!job.is_object()) continue;
+            if (JsonStr(job, "state", "") != "failed") continue;
+            if (JsonBool(job, "virtual", false)) continue;
+            const std::string btId = jobBtId(job);
             if (!btId.empty()) {
                 auto it = btStates.find(btId);
                 if (it != btStates.end() && it->second != "failed") continue;
             }
-            std::string jid = JsonGetString(j, "id", "");
+            std::string jid = JsonStr(job, "id", "");
             if (escalationJobIds.count(jid)) continue; // escalation failures are not hinted
-            failed.push_back({jid, JsonGetString(j, "name", jid), failureReason(j)});
+            failed.push_back({jid, JsonStr(job, "name", jid.c_str()), failureReason(job)});
         }
         if (!failed.empty()) {
             std::sort(failed.begin(), failed.end(), [](const FailedJob& a, const FailedJob& b) {
@@ -26138,13 +27435,13 @@ static SupervisorHintInfo AnalyzeStateForHint(DashboardState* st, bool skipShown
     }
 
     // 4. Resource contention: one hint for every waiting job and its holder.
-    if (!st->lastTaskListJson.empty()) {
+    if (st->cachedParsedJobs && !st->cachedParsedJobs->empty()) {
         std::vector<std::pair<std::string, std::string>> waits; // job id, "holder: resource"
-        auto jobs = SplitJsonObjectArray(st->lastTaskListJson, "jobs");
-        for (const auto& j : jobs) {
-            std::string resWait = JsonGetString(j, "resource_wait", "");
+        for (const auto& j : *st->cachedParsedJobs) {
+            if (!j.is_object()) continue;
+            std::string resWait = JsonStr(j, "resource_wait", "");
             if (resWait.empty() || resWait == "null") continue;
-            waits.emplace_back(JsonGetString(j, "id", ""), resWait);
+            waits.emplace_back(JsonStr(j, "id", ""), resWait);
         }
         if (!waits.empty()) {
             std::sort(waits.begin(), waits.end());
@@ -26177,27 +27474,19 @@ static SupervisorHintInfo AnalyzeStateForHint(DashboardState* st, bool skipShown
     if (!info.signature.empty()) return info;
 
     // 5. Check if all tasks succeeded
-    if (!st->lastTaskListJson.empty()) {
-        auto jobs = SplitJsonObjectArray(st->lastTaskListJson, "jobs");
-        if (!jobs.empty()) {
-            bool allSucceeded = true;
-            for (const auto& j : jobs) {
-                std::string s = JsonGetString(j, "state", "");
-                if (s != "succeeded") { allSucceeded = false; break; }
-            }
-            if (allSucceeded) {
-                info.signature = "all_succeeded:" + std::to_string(jobs.size());
-                info.category = Tr(L"✅ 全タスク完了", L"✅ All Tasks Completed", L"✅ Tareas completadas");
-                info.summary = makePrompt(L"タスクキュー内のすべてのジョブ (" + std::to_wstring(jobs.size()) + L"件) が正常完了しました。",
-                                          L"All " + std::to_wstring(jobs.size()) + L" jobs in task queue succeeded.",
-                                          L"Todos los " + std::to_wstring(jobs.size()) + L" trabajos se completaron con éxito.");
-                info.prompt = makePrompt(
-                    L"全タスクが完了しました。git diff やテスト結果を検証し、コミットまたは次のフェーズ指示を投入してください。",
-                    L"All tasks completed. Verify git diff and test results, then commit or proceed to next phase instructions.",
-                    L"Tareas completadas. Verifique git diff y pruebas, luego confirme o proceda a la siguiente fase.");
-                return info;
-            }
-        }
+    if (st->taskViewCounts.totalJobs > 0 &&
+        st->taskViewCounts.succeededJobs == st->taskViewCounts.totalJobs) {
+        const int jobCount = st->taskViewCounts.totalJobs;
+        info.signature = "all_succeeded:" + std::to_string(jobCount);
+        info.category = Tr(L"✅ 全タスク完了", L"✅ All Tasks Completed", L"✅ Tareas completadas");
+        info.summary = makePrompt(L"タスクキュー内のすべてのジョブ (" + std::to_wstring(jobCount) + L"件) が正常完了しました。",
+                                  L"All " + std::to_wstring(jobCount) + L" jobs in task queue succeeded.",
+                                  L"Todos los " + std::to_wstring(jobCount) + L" trabajos se completaron con éxito.");
+        info.prompt = makePrompt(
+            L"全タスクが完了しました。git diff やテスト結果を検証し、コミットまたは次のフェーズ指示を投入してください。",
+            L"All tasks completed. Verify git diff and test results, then commit or proceed to next phase instructions.",
+            L"Tareas completadas. Verifique git diff y pruebas, luego confirme o proceda a la siguiente fase.");
+        return info;
     }
 
     // 6. Idle
@@ -26493,17 +27782,9 @@ static std::wstring TriageToastSummary(const nlohmann::json& card) {
     return summary;
 }
 
-static bool UpdateTriageFromCore(DashboardState* st) {
-    if (!st) return false;
-    nlohmann::json response;
-    if (!GuiIpcCall(st, {{"action", "triage_list"}, {"state", "all"}, {"since_version", st->triageVersionSeen}}, response) ||
-        !response.is_object() || !response.value("ok", false)) return false;
-    if (response.value("unchanged", false)) {
-        if (response.contains("version") && response["version"].is_number_integer()) {
-            st->triageVersionSeen = response["version"].get<int64_t>();
-        }
-        return false;
-    }
+static bool ApplyTriageSnapshot(DashboardState* st, const nlohmann::json& response) {
+    if (!st || !response.is_object() || !response.value("ok", false)) return false;
+    if (response.value("unchanged", false)) return false;
     st->triageVersionSeen = response.value("version", int64_t(-1));
     st->triageResponse = response;
     const auto counts = response.value("counts", nlohmann::json::object());
@@ -26586,27 +27867,18 @@ static void EvaluateSupervisorHint(DashboardState* st, bool forceShow) {
     if (!st || !st->hwndMain || !st->showSupervisorHints) return;
 
     // 091-6: surface engine-down state through the existing supervisor-hint notification.
-    {
-        engine_health::Store health;
-        std::string healthErr;
-        if (engine_health::Load(engine_health::DefaultPath(), health, healthErr)) {
-            std::string signature;
-            std::string summary;
-            for (const auto& kv : health.entries) {
-                if (kv.second.status != "down") continue;
-                signature += kv.first + ";";
-                if (!summary.empty()) summary += "\n";
-                summary += kv.second.HoldReason();
-            }
-            if (!signature.empty() && signature != st->lastEngineHealthHintSignature) {
-                st->lastEngineHealthHintSignature = signature;
-                st->currentTriageCardId.clear();
-                DisplaySupervisorHint(st, L"Engine health", Utf8ToWide(summary),
-                    L"Hancho is probing for recovery. Held jobs resume automatically.",
-                    st->hintAutoDismissSec);
-                return;
-            }
-        }
+    // The worker thread already parsed engine-health.json and supplied the fields in the snapshot.
+    if (st->hasEngineHealthData && !st->engineHealthSig.empty() &&
+        st->engineHealthSig != st->lastEngineHealthHintSignature) {
+        st->lastEngineHealthHintSignature = st->engineHealthSig;
+        st->currentTriageCardId.clear();
+        DisplaySupervisorHint(st, L"Engine health", Utf8ToWide(st->engineHealthSummary),
+            st->engineHealthAnyUnusable
+                ? L"Probing stopped for UNUSABLE entries. Fix the configuration and run "
+                  L"'hancho-cli agent health --reset <engine/model>' to recover."
+                : L"Hancho is probing for recovery. Held jobs resume automatically.",
+            st->hintAutoDismissSec);
+        return;
     }
 
     if (forceShow && st->triageResponse.contains("cards") && st->triageResponse["cards"].is_array()) {
@@ -26807,7 +28079,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             SetWindowTextW(hwnd, MainWindowTitle().c_str());
 
             st->hwndList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA,
                 0, 0, 600, 160, hwnd, (HMENU)IDC_LIST_PROCS, nullptr, nullptr);
             ListView_SetExtendedListViewStyle(st->hwndList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
             ApplyListTheme(st);
@@ -26835,7 +28107,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
                 SetWindowSubclass(hHeader, HeaderSubclassProc, 1, 0);
             }
-            SetWindowSubclass(st->hwndList, ListViewSubclassProc, 1, 0);
+            InstallListViewSubclass(st->hwndList);
 
             st->hwndTaskList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                 WS_CHILD | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_OWNERDATA,
@@ -26867,7 +28139,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
                 SetWindowSubclass(hTaskHeader, HeaderSubclassProc, 1, 0);
             }
-            SetWindowSubclass(st->hwndTaskList, ListViewSubclassProc, 1, 0);
+            InstallListViewSubclass(st->hwndTaskList);
 
             st->hwndTab = CreateWindowExW(0, WC_TABCONTROLW, L"",
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_TABS | TCS_SINGLELINE | TCS_OWNERDRAWFIXED,
@@ -26915,11 +28187,9 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             ApplyNativeThemeToWindow(hwnd);
 
             SetTimer(hwnd, TIMER_CLOCK_ID, kClockTimerMs, nullptr);
-            SetTimer(hwnd, TIMER_KPI_ANIM_ID, 60, nullptr);
             if (st && !st->ipc) {
                 SetTimer(hwnd, TIMER_CORE_WATCHDOG_ID, kCoreWatchdogIntervalMs, nullptr);
             }
-            st->initialTaskUsagePending = true;
             StartDashboardDataFetch(st, hwnd);
             PostMessageW(hwnd, WM_PC_INITIAL_REFRESH, 0, 0);
             ApplyDashboardRefreshTimer(st);
@@ -26935,6 +28205,26 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             HWND hTarget = reinterpret_cast<HWND>(wParam);
             if (hTarget && IsWindow(hTarget)) {
                 SetFocus(hTarget);
+            }
+            return 0;
+        }
+
+        case WM_ENTERSIZEMOVE: {
+            if (st) st->inSizeMove = true;
+            return 0;
+        }
+
+        case WM_EXITSIZEMOVE: {
+            if (st) {
+                st->inSizeMove = false;
+                if (st->pendingSnapshotAfterSizeMove) {
+                    st->pendingSnapshotAfterSizeMove = false;
+                    PostMessageW(hwnd, WM_PC_DASH_SNAPSHOT, 0, 0);
+                }
+                if (st->pendingRefreshAfterSizeMove) {
+                    st->pendingRefreshAfterSizeMove = false;
+                    PostMessageW(hwnd, WM_PC_INITIAL_REFRESH, 0, 0);
+                }
             }
             return 0;
         }
@@ -26979,7 +28269,12 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
 
         case WM_TIMER: {
-            if (wParam == TIMER_DASH_LAYOUT_ID && st) {
+            if (wParam == TIMER_SAVE_CONFIG_ID && st) {
+                KillTimer(hwnd, TIMER_SAVE_CONFIG_ID);
+                st->saveConfigPending = false;
+                SaveShellConfig(st);
+                return 0;
+            } else if (wParam == TIMER_DASH_LAYOUT_ID && st) {
                 KillTimer(hwnd, TIMER_DASH_LAYOUT_ID);
                 st->splitterLayoutPending = false;
                 st->lastSplitterLayoutTickMs = GetTickCount64();
@@ -26992,6 +28287,10 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 StartCoreWatchdogTick(st, hwnd);
                 return 0;
             } else if (wParam == TIMER_REFRESH_ID && st) {
+                if (st->inSizeMove) {
+                    st->pendingRefreshAfterSizeMove = true;
+                    return 0;
+                }
                 PerfOutScope perf("tick", "refresh");
                 // The core is shutting down after "Quit Hancho"; polling it
                 // now would only produce failed IPC calls.
@@ -27005,11 +28304,12 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 RefreshTaskQueueData(st, true);
                 InvalidateRect(st->hwndTaskList, nullptr, FALSE);
             } else if (wParam == TIMER_END_BLINK_ID && st) {
+                if (st->inSizeMove) return 0;
                 if (!TickEndBlink(st)) KillTimer(hwnd, TIMER_END_BLINK_ID);
             } else if (wParam == TIMER_KPI_ANIM_ID && st) {
                 const bool isDragging = st->rowsSplitterDragging || st->streamSplitterDragging ||
                                         st->splitterDragging || st->usageSplitterDragging;
-                if (!isDragging && st->activeRunningCount > 0) {
+                if (!st->inSizeMove && !isDragging && st->activeRunningCount > 0) {
                     g_kpiBarPhase += 0.05f;
                     if (g_kpiBarPhase >= 1.0f) g_kpiBarPhase -= 1.0f;
                     InvalidateRect(hwnd, &st->kpiCardRects[1], FALSE);
@@ -27079,31 +28379,24 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 
         case WM_PC_DASH_SNAPSHOT: {
             if (st) {
-                // Only the UI thread touches the controls; the worker picked up the data.
-                RefreshTaskQueueData(st, /*force=*/false);
-            }
-            return 0;
-        }
-
-        case WM_PC_INITIAL_TASK_USAGE: {
-            if (st) {
-                {
-                    std::lock_guard<std::mutex> lock(st->initialUsageMutex);
-                    for (auto& kv : st->pendingUsageFileCache) {
-                        st->taskUsageFileCache[kv.first] = std::move(kv.second);
-                    }
-                    st->pendingUsageFileCache.clear();
-                    for (auto& kv : st->pendingAttemptEventsPath) {
-                        st->taskAttemptEventsPath[kv.first] = std::move(kv.second);
-                    }
-                    st->pendingAttemptEventsPath.clear();
+                if (st->inSizeMove) {
+                    st->pendingSnapshotAfterSizeMove = true;
+                    return 0;
                 }
-                st->initialTaskUsagePending = false;
-                if (st->initialUsageThread.joinable()) {
-                    st->initialUsageThread.join();
+                // Only the UI thread touches the controls; the worker picked up all data.
+                DashboardFetchSnapshot snapshot;
+                if (!ConsumeDashboardSnapshot(st, snapshot)) return 0;
+                bool triageChanged = false;
+                ApplyDashboardSnapshotPeriodic(st, snapshot, &triageChanged);
+                const bool windowVisible = st->hwndMain && IsWindowVisible(st->hwndMain) && !IsIconic(st->hwndMain);
+                if (windowVisible && snapshot.hasProcesses) {
+                    RefreshProcessListUi(st);
                 }
-                // キャッシュ済みの JSON リストを使って即座に usage 列を再構築・再描画する
-                RefreshTaskQueueData(st, /*force=*/true, /*useCachedList=*/!st->lastTaskListJson.empty());
+                RefreshTaskQueueData(st, triageChanged, /*useCachedList=*/false, &snapshot);
+                RefreshKpiStrip(st);
+                if (windowVisible && st->showSupervisorHints) {
+                    EvaluateSupervisorHint(st, false);
+                }
             }
             return 0;
         }
@@ -27223,7 +28516,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 RECT rcClient = {};
                 GetClientRect(hwnd, &rcClient);
                 LayoutControls(st, rcClient.right, rcClient.bottom);
-                SaveShellConfig(st);
+                ScheduleSaveShellConfig(st);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -27246,7 +28539,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     RECT rcClient = {};
                     GetClientRect(hwnd, &rcClient);
                     LayoutControls(st, rcClient.right, rcClient.bottom);
-                    SaveShellConfig(st);
+                    ScheduleSaveShellConfig(st);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
             }
@@ -27514,6 +28807,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (id == IDC_BTN_USAGE) {
                 st->showUsagePanel = !st->showUsagePanel;
+                st->showUsagePanelAtomic.store(st->showUsagePanel);
                 RECT rcClient = {};
                 GetClientRect(hwnd, &rcClient);
                 LayoutControls(st, rcClient.right, rcClient.bottom);
@@ -27817,20 +29111,45 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     if (lvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                         const int idx = static_cast<int>(lvcd->nmcd.dwItemSpec);
                         const bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
-                        const TaskRowPaint p = TaskRowPaintFor(st, idx, selected);
-                        lvcd->clrTextBk = p.bg;
-                        lvcd->clrText = TaskRowTextFor(p);
+                        COLORREF bg = g_theme.panel;
+                        COLORREF fg = g_theme.listText;
+                        if (selected) {
+                            bg = g_theme.rowSelected;
+                        } else if (idx >= 0 && idx < static_cast<int>(st->taskRowColors.size())) {
+                            bg = st->taskRowColors[idx].bg;
+                            fg = st->taskRowColors[idx].text;
+                            if (!st->taskEndBlinkUntil.empty() &&
+                                idx < static_cast<int>(st->taskJobIds.size()) &&
+                                IsEndBlinkOn(st, st->taskEndBlinkUntil, st->taskJobIds[idx])) {
+                                bg = BlendColor(bg, g_theme.accent, 0.6f);
+                                fg = ListRowTextFor(bg);
+                            }
+                        }
+                        st->customDrawTaskRowIdx = idx;
+                        st->customDrawTaskBg = bg;
+                        st->customDrawTaskText = fg;
+                        lvcd->clrTextBk = bg;
+                        lvcd->clrText = fg;
                         return CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
                     }
                     if (lvcd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
-                        // Repeat the colors for every cell. Without this the control draws a
-                        // selected row's text in its own selection color, which can be black on
+                        // Repeat the cached colors for every cell. Without this the control draws
+                        // a selected row's text in its own selection color, which can be black on
                         // a dark custom row color (the reported black-on-black row).
                         const int idx = static_cast<int>(lvcd->nmcd.dwItemSpec);
+                        if (idx == st->customDrawTaskRowIdx) {
+                            lvcd->clrTextBk = st->customDrawTaskBg;
+                            lvcd->clrText = st->customDrawTaskText;
+                            return CDRF_NEWFONT;
+                        }
                         const bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
-                        const TaskRowPaint p = TaskRowPaintFor(st, idx, selected);
-                        lvcd->clrTextBk = p.bg;
-                        lvcd->clrText = TaskRowTextFor(p);
+                        if (selected) {
+                            lvcd->clrTextBk = g_theme.rowSelected;
+                            lvcd->clrText = g_theme.listText;
+                        } else if (idx >= 0 && idx < static_cast<int>(st->taskRowColors.size())) {
+                            lvcd->clrTextBk = st->taskRowColors[idx].bg;
+                            lvcd->clrText = st->taskRowColors[idx].text;
+                        }
                         return CDRF_NEWFONT;
                     }
                 }
@@ -27842,19 +29161,39 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     CaptureListColumnWidths(st, st->hwndList);
                     return 0;
                 }
+                if (nmhdr->code == LVN_GETDISPINFOW) {
+                    auto* disp = reinterpret_cast<NMLVDISPINFOW*>(lParam);
+                    LVITEMW& item = disp->item;
+                    const int row = item.iItem;
+                    if (row >= 0 && row < static_cast<int>(st->procDisplayIds.size())) {
+                        if (item.mask & LVIF_TEXT) {
+                            const int col = item.iSubItem;
+                            if (col >= 0 && col < DashboardState::kProcListColumns) {
+                                const size_t idx = static_cast<size_t>(row) *
+                                                       DashboardState::kProcListColumns +
+                                                   static_cast<size_t>(col);
+                                if (idx < st->procDisplayRows.size()) {
+                                    const std::wstring& text = st->procDisplayRows[idx];
+                                    wcsncpy_s(item.pszText, item.cchTextMax, text.c_str(), _TRUNCATE);
+                                }
+                            }
+                        }
+                    }
+                    return 0;
+                }
                 if (nmhdr->code == LVN_GETINFOTIPW) {
                     // The preview cell shortens the agent activity; rebuild it in full for the tip.
                     auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(lParam);
-                    if (tip->iItem >= 0) {
-                        std::wstring text = ListViewFullCellText(st->hwndList, tip->iItem, tip->iSubItem);
+                    const int idx = tip->iItem;
+                    if (idx >= 0 && idx < static_cast<int>(st->procDisplayIds.size())) {
+                        std::wstring text;
+                        const size_t base = static_cast<size_t>(idx) * DashboardState::kProcListColumns;
+                        if (tip->iSubItem >= 0 && tip->iSubItem < DashboardState::kProcListColumns &&
+                            base + static_cast<size_t>(tip->iSubItem) < st->procDisplayRows.size()) {
+                            text = st->procDisplayRows[base + static_cast<size_t>(tip->iSubItem)];
+                        }
                         if (tip->iSubItem == 11) {
-                            LVITEMW lvi = {};
-                            lvi.mask = LVIF_PARAM;
-                            lvi.iItem = tip->iItem;
-                            int procId = 0;
-                            if (ListView_GetItem(st->hwndList, &lvi)) {
-                                procId = static_cast<int>(lvi.lParam);
-                            }
+                            const int procId = st->procDisplayIds[static_cast<size_t>(idx)];
                             for (const auto& s : st->cachedSnapshots) {
                                 if (s.id != procId) continue;
                                 if ((s.jsonStream || s.streamEventCount > 0) && !s.activity.empty()) {
@@ -27888,7 +29227,9 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 } else if (nmhdr->code == LVN_ITEMCHANGED) {
                     auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lParam);
                     if ((nmlv->uChanged & LVIF_STATE) && (nmlv->uNewState & LVIS_SELECTED)) {
-                        int procId = static_cast<int>(nmlv->lParam);
+                        int idx = nmlv->iItem;
+                        int procId = (idx >= 0 && idx < static_cast<int>(st->procDisplayIds.size()))
+                                         ? st->procDisplayIds[idx] : 0;
                         if (procId > 0 && procId != st->selectedProcId) {
                             st->selectedProcId = procId;
                             st->selectedJobKey.clear();
@@ -27902,8 +29243,8 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 } else if (nmhdr->code == NM_RCLICK) {
                     auto* nmia = reinterpret_cast<NMITEMACTIVATE*>(lParam);
                     int procId = st->selectedProcId;
-                    if (nmia->iItem >= 0 && nmia->iItem < static_cast<int>(st->cachedSnapshots.size())) {
-                        procId = st->cachedSnapshots[nmia->iItem].id;
+                    if (nmia->iItem >= 0 && nmia->iItem < static_cast<int>(st->procDisplayIds.size())) {
+                        procId = st->procDisplayIds[nmia->iItem];
                         st->selectedProcId = procId;
                         RefreshDashboardData(st);
                     }
@@ -27915,8 +29256,8 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 } else if (nmhdr->code == NM_DBLCLK) {
                     auto* nmia = reinterpret_cast<NMITEMACTIVATE*>(lParam);
                     int procId = st->selectedProcId;
-                    if (nmia->iItem >= 0 && nmia->iItem < static_cast<int>(st->cachedSnapshots.size())) {
-                        procId = st->cachedSnapshots[nmia->iItem].id;
+                    if (nmia->iItem >= 0 && nmia->iItem < static_cast<int>(st->procDisplayIds.size())) {
+                        procId = st->procDisplayIds[nmia->iItem];
                         st->selectedProcId = procId;
                     }
                     if (procId > 0) {
@@ -27932,37 +29273,55 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         return CDRF_DODEFAULT;
                     }
                     if (lvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                        int itemIdx = static_cast<int>(lvcd->nmcd.dwItemSpec);
-                        if (itemIdx >= 0 && itemIdx < static_cast<int>(st->cachedSnapshots.size())) {
-                            const auto& snap = st->cachedSnapshots[itemIdx];
-                            bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
-                            COLORREF custom = 0;
-                            const bool hasCustom = !selected && ProcessRowCustomBg(snap, custom);
-                            lvcd->clrTextBk = selected ? g_theme.rowSelected : GetStateRowBgColor(snap);
-                            lvcd->clrText = hasCustom ? ListRowTextFor(custom) : g_theme.listText;
-                            if (!selected && IsEndBlinkOn(st, st->procEndBlinkUntil, snap.id)) {
-                                const COLORREF blink = BlendColor(GetStateRowBgColor(snap), g_theme.accent, 0.6f);
-                                lvcd->clrTextBk = blink;
-                                lvcd->clrText = ListRowTextFor(blink);
+                        const int itemIdx = static_cast<int>(lvcd->nmcd.dwItemSpec);
+                        const bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
+                        COLORREF bg = g_theme.panel;
+                        COLORREF fg = g_theme.listText;
+                        bool hasCustom = false;
+                        bool running = false;
+                        if (itemIdx >= 0 && itemIdx < static_cast<int>(st->procRowColors.size())) {
+                            const bool rowHasCustom =
+                                itemIdx < static_cast<int>(st->procRowHasCustom.size()) &&
+                                st->procRowHasCustom[static_cast<size_t>(itemIdx)];
+                            running = itemIdx < static_cast<int>(st->procRowIsRunning.size()) &&
+                                      st->procRowIsRunning[static_cast<size_t>(itemIdx)];
+                            if (selected) {
+                                bg = g_theme.rowSelected;
+                                fg = g_theme.listText;
+                            } else {
+                                bg = st->procRowColors[static_cast<size_t>(itemIdx)].bg;
+                                fg = st->procRowColors[static_cast<size_t>(itemIdx)].text;
+                                hasCustom = rowHasCustom;
+                            }
+                            if (!selected && itemIdx < static_cast<int>(st->procDisplayIds.size()) &&
+                                IsEndBlinkOn(st, st->procEndBlinkUntil,
+                                             st->procDisplayIds[static_cast<size_t>(itemIdx)])) {
+                                bg = BlendColor(bg, g_theme.accent, 0.6f);
+                                fg = ListRowTextFor(bg);
+                                running = false;
+                                hasCustom = false;
                             }
                         }
+                        st->customDrawProcRowIdx = itemIdx;
+                        st->customDrawProcBg = bg;
+                        st->customDrawProcText = fg;
+                        st->customDrawProcRunning = running;
+                        st->customDrawProcHasCustom = hasCustom;
+                        lvcd->clrTextBk = bg;
+                        lvcd->clrText = fg;
                         return CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
                     }
                     if (lvcd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
-                        int itemIdx = static_cast<int>(lvcd->nmcd.dwItemSpec);
-                        if (itemIdx >= 0 && itemIdx < static_cast<int>(st->cachedSnapshots.size())) {
-                            const auto& snap = st->cachedSnapshots[itemIdx];
-                            COLORREF custom = 0;
+                        const int itemIdx = static_cast<int>(lvcd->nmcd.dwItemSpec);
+                        if (itemIdx == st->customDrawProcRowIdx) {
+                            lvcd->clrTextBk = st->customDrawProcBg;
+                            lvcd->clrText = st->customDrawProcText;
                             const bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
-                            if (!selected && ProcessRowCustomBg(snap, custom)) {
-                                lvcd->clrText = ListRowTextFor(custom);
-                            } else {
-                                lvcd->clrText = (lvcd->iSubItem == 5 && snap.state == ProcState::Running)
-                                                    ? g_theme.muted : g_theme.listText;
+                            if (lvcd->iSubItem == 5 && st->customDrawProcRunning &&
+                                !st->customDrawProcHasCustom && !selected) {
+                                lvcd->clrText = g_theme.muted;
                             }
-                            if (!selected && IsEndBlinkOn(st, st->procEndBlinkUntil, snap.id)) {
-                                lvcd->clrText = ListRowTextFor(BlendColor(GetStateRowBgColor(snap), g_theme.accent, 0.6f));
-                            }
+                            return CDRF_NEWFONT;
                         }
                         return CDRF_NEWFONT;
                     }
@@ -28019,7 +29378,13 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 HideToTray(st);
                 return 0;
             }
-            if (st) SaveShellConfig(st);
+            if (st) {
+                if (st->saveConfigPending) {
+                    KillTimer(hwnd, TIMER_SAVE_CONFIG_ID);
+                    st->saveConfigPending = false;
+                }
+                SaveShellConfig(st);
+            }
             DestroyWindow(hwnd);
             return 0;
         }
@@ -28060,6 +29425,12 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             KillTimer(hwnd, TIMER_KPI_ANIM_ID);
             KillTimer(hwnd, TIMER_QUIT_WAIT_ID);
     if (st) {
+        if (st->saveConfigPending) {
+            KillTimer(hwnd, TIMER_SAVE_CONFIG_ID);
+            st->saveConfigPending = false;
+            SaveShellConfig(st);
+        }
+        st->kpiAnimTimerActive = false;
         KillTimer(hwnd, TIMER_TASK_SEARCH_ID);
         st->coreWatchdogStop.store(true, std::memory_order_release);
         if (st->coreWatchdogThread.joinable()) {
@@ -28070,10 +29441,6 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             st->coreWatchdogProcessHandle = nullptr;
         }
         StopDashboardDataFetch(st);
-        st->cancelInitialUsage.store(true, std::memory_order_relaxed);
-        if (st->initialUsageThread.joinable()) {
-            st->initialUsageThread.join();
-        }
                 if (st->coreProcessHandle) {
                     CloseHandle(st->coreProcessHandle);
                     st->coreProcessHandle = nullptr;
@@ -28100,6 +29467,15 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     DeleteDC(st->canvasDc);
                     st->canvasDc = nullptr;
                 }
+                if (st->usageBmp) {
+                    if (st->usageDc) SelectObject(st->usageDc, st->usageOldBmp);
+                    DeleteObject(st->usageBmp);
+                    st->usageBmp = nullptr;
+                }
+                if (st->usageDc) {
+                    DeleteDC(st->usageDc);
+                    st->usageDc = nullptr;
+                }
             }
             PostQuitMessage(0);
             return 0;
@@ -28124,6 +29500,9 @@ int RunGuiDashboard(ProcessManager* pm, IpcServer* ipc, TaskQueueManager* tqm) {
     ApplyTheme();
 
     DashboardState state;
+    for (int i = 0; i < kUsageBucketRanges; ++i) {
+        state.usageBucketSecAtomic[i].store(kUsageBucketDefaultSec[i]);
+    }
     state.pm = pm;
     state.ipc = ipc;
     state.tqm = tqm;

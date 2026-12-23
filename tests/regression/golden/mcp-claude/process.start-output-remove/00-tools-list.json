@@ -605,7 +605,7 @@
       "name": "quickfix"
     },
     {
-      "description": "List task queue jobs with state, attempts, last reason and blockedBy. Failed jobs carry the same top-level failure record (class, summary, suggestedAction, evidence) as taskqueue_get. Provisional 'planned' rows for idle exec/agent leaves of running behavior trees are included by default; set includePlanned=false to omit them and the direction row. The active BT direction appears as a virtual row with id 'direction:<id>' and state running, waitingForLlm or paused (legacy 'group:<btId>' is accepted as an alias on operations). Neither row is a stored job; read a direction with direction_show/bt_get and answer a waiting BT with bt_resume.",
+      "description": "List task queue jobs with state, attempts, last reason and blockedBy. Failed jobs carry the same top-level failure record (class, summary, suggestedAction, evidence) as taskqueue_get. Provisional 'planned' rows for idle exec/agent leaves of running behavior trees are included by default; set includePlanned=false to omit them and the direction row. The active BT direction appears as a virtual row with id 'direction:<id>' and state running, waitForLLM(SV), waitForLLM(Auto), waitingForUser or paused (legacy 'group:<btId>' is accepted as an alias on operations). Neither row is a stored job; read a direction with direction_show/bt_get and answer a waiting BT with bt_resume.",
       "inputSchema": {
         "properties": {
           "before": {
@@ -2209,7 +2209,7 @@
       "name": "bt_list"
     },
     {
-      "description": "Wait (long poll) until a behavior tree finishes or reaches waitingForLlm/paused. Set compact=true to omit the heavy tree JSON and save tokens.",
+      "description": "Wait (long poll) until a behavior tree finishes or reaches waitForLLM(SV), waitForLLM(Auto), waitingForUser or paused. Set compact=true to omit the heavy tree JSON and save tokens.",
       "inputSchema": {
         "properties": {
           "compact": {

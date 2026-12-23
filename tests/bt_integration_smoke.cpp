@@ -308,8 +308,8 @@ int main() {
 
             h.btm->Start(btDef.dump());
             json waitEsc = json::parse(h.btm->Wait("bt-esc-roundtrip", 0, 5000), nullptr, false);
-            Check(waitEsc.value("state", "") == "waitingForLlm",
-                  "Wait returned immediately with state waitingForLlm");
+            Check(waitEsc.value("state", "") == "waitForLLM(SV)",
+                  "Wait returned immediately with state waitForLLM(SV)");
             Check(waitEsc.contains("escalation") &&
                   waitEsc["escalation"].value("question", "") == "Proceed with deployment?",
                   "Wait response includes escalation packet");
@@ -364,7 +364,7 @@ int main() {
             Check(r1.value("ok", false) && r1["ready"].size() == 2,
                   "WaitMany lists both escalated trees in ready");
             Check(r1["ready"].size() == 2 && r1["ready"][0].contains("escalation") &&
-                  r1["ready"][0].value("reason", "") == "waitingForLlm",
+                  r1["ready"][0].value("reason", "") == "waitForLLM(SV)",
                   "WaitMany ready entries carry reason and escalation packet");
             Check(r1["missing"].size() == 1 && r1["missing"][0] == "bt-wm-missing",
                   "WaitMany reports unknown ids in missing");

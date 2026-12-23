@@ -3,7 +3,7 @@
   "summary": "Build, test, and fix feature X",
   "intent": "Make feature X build and pass tests without changing public APIs.",
   "taskqueue": "bt-feature-x",
-  "state": "waitingForLlm",
+  "state": "waitForLLM(SV)",
   "nodeRuns": 5,
   "limits": { "maxNodeRuns": 200, "maxWallSec": 21600 },
   "vars": { "target": "Release", "errFile": "src/a.cpp" },

@@ -260,6 +260,14 @@ BtProbeResult BtManager::ProbeUncached(const std::string& engine, const std::str
         std::string err;
         if (engine_health::Load(engine_health::DefaultPath(), store, err)) {
             const engine_health::Entry* e = engine_health::Find(store, engine, model);
+            if (e && e->status == "unusable") {
+                BtProbeResult result;
+                result.ok = false;
+                result.failureClass = "engine_unusable";
+                result.detail = "engine is unusable (probe limit reached); reset with 'hancho-cli agent health --reset " +
+                                engine_health::Key(engine, model) + "'";
+                return result;
+            }
             if (!e || e->status != "down") {
                 BtProbeResult result;
                 result.ok = true;
@@ -538,7 +546,7 @@ BtRemainingInfo BtManager::GetRemainingInfo() const {
         // A failed tree is not over yet: it waits for bt_retry or for the user to close it
         // (bt_cancel / bt_remove), so its group row stays reachable from the task list.
         // Only succeeded and cancelled (closed) trees drop out.
-        const bool active = state == "running" || (state == "waitingForLlm" || state == "waitingForUser") || state == "paused";
+        const bool active = state == "running" || IsWaitDecisionState(state) || state == "paused";
         if (!active && state != "failed") continue;
         TaskGroupInfo group;
         group.id = entry->tree->Id();
@@ -858,7 +866,7 @@ void BtManager::LoadPersistedTrees() {
 
         const std::string st = entryPtr->tree->State();
         if (entryPtr->tree->DirectionId().empty() &&
-            (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused")) {
+            (st == "running" || IsWaitDecisionState(st) || st == "paused")) {
             std::string dirId;
             std::string dirErr;
             const std::string btTitle =
@@ -874,7 +882,7 @@ void BtManager::LoadPersistedTrees() {
             tqm_.SetDirectionBtState(btId, st, entryPtr->tree->Detail(),
                                      entryPtr->tree->DirectionId());
         }
-        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser")) {
+        if (st == "running" || IsWaitDecisionState(st)) {
             auto runningIds = entryPtr->tree->RunningJobIds();
             for (const auto& jobId : runningIds) {
                 TaskQueueJob snap;

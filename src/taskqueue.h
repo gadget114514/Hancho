@@ -12,6 +12,7 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
@@ -1347,6 +1348,8 @@ private:
     void InitRevLocked();
     uint64_t BumpRevLocked();
     void PersistLastRevLocked();
+    // Writes the revision file only when dirty, throttled unless forced.
+    void FlushLastRevLocked(bool force = false);
     // Picks up direction records edited/added/deleted outside the core and assigns a fresh rev
     // to changed ones so incremental clients see them without a core restart.
     bool SyncExternalDirectionChangesLocked();
@@ -1402,12 +1405,36 @@ private:
     // Task records. Callers hold mutex_ (lock order: mutex_ -> the store's own lock).
     // Before jobs leave a queue, their ids, states and lineage are kept on the task record.
     void RecordRemovedJobsLocked(const std::vector<TaskQueueJob>& gone);
+    // Bulk state evaluation index: one pass over jobs, directions and tasks replaces repeated
+    // full-store scans inside DirectionList / TaskList / TaskQueueChanges (O(J + D + T)).
+    struct StateEvalIndex {
+        std::unordered_map<std::string, nlohmann::json> dirById;
+        std::unordered_map<std::string, nlohmann::json> taskById;
+        std::unordered_map<std::string, std::vector<const TaskQueueJob*>> jobsByDir;
+        std::unordered_map<std::string, const TaskQueueJob*> implicitJobById; // "job:" + id -> job
+        std::unordered_map<std::string, std::vector<const TaskQueueJob*>> jobsByTask;
+        std::unordered_map<std::string, std::vector<std::string>> dirsByTask;
+        std::unordered_map<std::string, std::vector<std::string>> childDirsBySupersedes;
+        std::unordered_set<std::string> liveOrRemovedJobIds;
+        std::unordered_map<std::string, nlohmann::json> dirStateCache;
+        std::unordered_map<std::string, nlohmann::json> taskStateCache;
+        std::unordered_map<std::string, std::string> btStateFileCache;
+        uint64_t cycleCount = 0;
+    };
+    StateEvalIndex BuildStateEvalIndexLocked() const;
     nlohmann::json TaskStateLocked(const std::string& taskId) const;
     nlohmann::json TaskStateLocked(const std::string& taskId, const std::string& excludeDirectionId,
                                    std::set<std::string>& visiting) const;
+    nlohmann::json TaskStateIndexedLocked(StateEvalIndex& idx, const std::string& taskId) const;
+    nlohmann::json TaskStateIndexedLocked(StateEvalIndex& idx, const std::string& taskId,
+                                          const std::string& excludeDirectionId,
+                                          std::set<std::string>& visiting) const;
     nlohmann::json TaskOpenWhyLocked(const std::string& taskId) const;
     nlohmann::json DirectionStateLocked(const std::string& id) const;
     nlohmann::json DirectionStateLocked(const std::string& id, std::set<std::string>& visiting) const;
+    nlohmann::json DirectionStateIndexedLocked(StateEvalIndex& idx, const std::string& id) const;
+    nlohmann::json DirectionStateIndexedLocked(StateEvalIndex& idx, const std::string& id,
+                                               std::set<std::string>& visiting) const;
     // Caller holds mutex_. Creates a record for an implicit "job:<id>" direction when needed.
     std::string DirectionCloseUnlocked(const std::string& id, const std::string& result,
                                        const std::string& reason, const nlohmann::json& decision,
@@ -1479,6 +1506,8 @@ private:
     std::map<std::string, std::string> lastNotice_; // taskqueue -> last emitted notice type
     int nextJobNum_ = 1;
     uint64_t currentRev_ = 0;
+    bool revDirty_ = false;
+    uint64_t lastRevPersistTickMs_ = 0;
     std::string bootId_;  // identifies this manager's run (see BootId())
     struct JobTombstone {
         std::string id;

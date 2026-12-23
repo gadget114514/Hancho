@@ -126,7 +126,7 @@ HANCHO_TEST("bt.escalate.takeover_persisted", [](htest::TestContext& ctx) {
     bt.SetJobRunner(&runner);
     bt.Start(1000);
     bt.OnJobFinished("rgw-takeover-prep-1", true, 0, "", "ok", 1100);
-    HT_CHECK(ctx, bt.State() == "waitingForLlm", "tree waits at the escalation gate");
+    HT_CHECK(ctx, bt.State() == "waitForLLM(SV)", "tree waits at the escalation gate");
     HT_CHECK(ctx, bt.Resume("ask", "takeover", "operator handles it", {}, 2000, err),
              std::string("takeover accepted outside expect: ") + err);
     const std::string state = bt.ToStateJson();

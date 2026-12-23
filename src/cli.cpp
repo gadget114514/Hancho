@@ -2844,7 +2844,7 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
       work a running tree may start; --no-planned hides them and the direction
       row. The active BT direction is also a virtual row with id
       "direction:<id>" (legacy "group:<btId>" accepted as an alias) and state
-      running, waitingForLlm, paused or failed. Neither row is a stored job.
+      running, waitForLLM(SV), waitForLLM(Auto), waitingForUser, paused or failed. Neither row is a stored job.
       Planned rows disappear when the tree moves on; the direction row stays
       until the tree succeeds or is closed (a failed tree waits for bt retry,
       bt cancel or bt remove).
@@ -3381,7 +3381,7 @@ void PrintCliUsageJson() {
       "usage": "hancho-cli taskqueue <add|list|get|why|retry|supersede|move|cancel|takeover|complete|pause|resume|pause-job|resume-job|link|unlink|graph|wait|purge|update> ...",
       "subcommands": [
         {"name": "add", "usage": "hancho-cli taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>] [--origin-label <text>] [--task <id>] [--dry-run]", "description": "Register jobs. Each job needs id, command (or batch: [{\"id\":\"a\",\"command\":\"...\"}, ...] with optional maxConcurrency (default 4) and failFast (default false)), summary and timeoutSec; dependsOn replaces shell chaining. Batch jobs run all commands inside one job/attempt in parallel (each command still obeys ChainGuard), write separate labelled log sections, and record per-command id/exitCode/elapsedMs/tail in batch_results. --dry-run validates the jobs and returns the normalized jobs, errors (code/job/detail/fix), warnings and estimateSec without registering anything, creating a direction or writing events. The caller's session id, working folder and --origin-label are recorded as the job's origin. --task attaches the jobs to an open task record. suspendWhenDone/suspendDelaySec/suspendHibernate arm the PC to suspend, and shutdownWhenDone/shutdownDelaySec arm it to shut down, after that job and all other work is idle. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on."},
-        {"name": "list", "usage": "hancho-cli taskqueue list [<name>] [--state <state>] [--since <period>] [--origin <self|label|session>] [--bt <id>] [--task <id>] [--no-planned] [--limit <n>] [--all] [--before <cursor>] [--query <text>]", "description": "List jobs with state, queue, summary and blockedBy. --since keeps only jobs updated within the period (e.g. 30m, 6h, 2d). --origin self keeps only the jobs this session added. --bt <id> lists every job of a behavior tree across its parallel branch queues. --task <id> keeps only jobs belonging to that task. --limit <n> caps finished jobs (default from config.json task_list_recent_count, 30); --all shows all; --before <cursor> paginates older finished jobs; --query <text> searches case-insensitively. Provisional 'planned' rows for idle BT leaves are included by default; --no-planned hides them and the direction row. The active BT direction is a virtual row with id 'direction:<id>' (legacy 'group:<btId>' accepted as an alias) and state running, waitingForLlm or paused. Neither row is a stored job. Each job also carries resource_wait and, once succeeded with estimateSec, timing_feedback (see audit)."},
+        {"name": "list", "usage": "hancho-cli taskqueue list [<name>] [--state <state>] [--since <period>] [--origin <self|label|session>] [--bt <id>] [--task <id>] [--no-planned] [--limit <n>] [--all] [--before <cursor>] [--query <text>]", "description": "List jobs with state, queue, summary and blockedBy. --since keeps only jobs updated within the period (e.g. 30m, 6h, 2d). --origin self keeps only the jobs this session added. --bt <id> lists every job of a behavior tree across its parallel branch queues. --task <id> keeps only jobs belonging to that task. --limit <n> caps finished jobs (default from config.json task_list_recent_count, 30); --all shows all; --before <cursor> paginates older finished jobs; --query <text> searches case-insensitively. Provisional 'planned' rows for idle BT leaves are included by default; --no-planned hides them and the direction row. The active BT direction is a virtual row with id 'direction:<id>' (legacy 'group:<btId>' accepted as an alias) and state running, waitForLLM(SV), waitForLLM(Auto), waitingForUser or paused. Neither row is a stored job. Each job also carries resource_wait and, once succeeded with estimateSec, timing_feedback (see audit)."},
         {"name": "record-plain", "usage": "hancho-cli taskqueue record-plain --cmd <cmd> [--name <name>] [--exit-code <n>] [--log <path>] [--summary <text>]", "description": "Record a plain execution outside a queue into logs/taskqueues/plain.json."},
         {"name": "get", "usage": "hancho-cli taskqueue get <id> [--rev <n>] [--no-instructions] [--digest [--budget <bytes>]]", "description": "Show one job with attempts and instructions. With --digest, attach a mechanical output_digest of the latest attempt log."},
         {"name": "why", "usage": "hancho-cli taskqueue why <id>", "description": "Explain why the last attempt failed: failure class, confidence, summary, suggested action, last activity and evidence (event seq / log line), plus the class of every attempt. Reads the job without instructions."},
@@ -3502,7 +3502,7 @@ void PrintCliUsageJson() {
         {"name": "template", "usage": "hancho-cli bt template [<name>] [--json]", "description": "Show a hang-safe BT template; omit the name to list them."},
         {"name": "start", "usage": "hancho-cli bt start --file <bt.json> | --bt <json> [--paused true|false] [--task <id>]", "description": "Register and start a tree. --paused true registers it paused without creating any jobs. --task attaches the tree and its jobs to an open task."},
         {"name": "register", "usage": "hancho-cli bt register --file <bt.json> | --bt <json> --task <id>", "description": "Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction."},
-        {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitingForLlm, with the decision packet). The reply also carries eventSeq and changes (recent tree events); pass eventSeq back as sinceEventSeq to continue."},
+        {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitForLLM(SV), waitForLLM(Auto) or waitingForUser, with the decision packet). The reply also carries eventSeq and changes (recent tree events); pass eventSeq back as sinceEventSeq to continue."},
         {"name": "wait --all", "usage": "hancho-cli bt wait --all | --ids <a,b> | --taskqueue <q> [--since-map <json>] [--timeout-ms <ms>] [--follow]", "description": "Wait on several trees at once (MCP/IPC: bt_wait_many). Returns ready (every tree that finished or waits for a decision) and others (id/state/version). Build the next --since-map {\"<id>\": <version>} from both; a finished tree already in it does not return again. --follow keeps waiting and prints one JSON line per change until every tree has finished."},
         {"name": "resume", "usage": "hancho-cli bt resume --id <id> --node <node> --answer <answer> --rationale <text> [--vars <json>]", "description": "Answer an escalate node; rationale is required. 'stop' fails the tree; 'takeover' is always allowed. Without fallback, an approved healthy supervisor LLM answers after escalate_fallback_after_sec (default 60s)."},
         {"name": "get", "usage": "hancho-cli bt get --id <id> [--compact]", "description": "Node states, runs, variables and jobs; --compact prints one line per node."},
@@ -3911,7 +3911,7 @@ void PrintCliUsageJson() {
       "when": "Use instead of taskqueue_add when the next step depends on results: if/else, build -> fix -> rebuild, test -> fix -> retest, file/JSON/log checks, worker LLM steps, or a decision you must make mid-way.",
       "flow": [
         "Optionally bt_validate, then bt_start with {bt: {...}} or {file: \"plan.json\"}.",
-        "Loop on bt_wait {id, sinceVersion, timeoutMs, compact}; it returns on finish or when state is waitingForLlm with a decision packet. With several trees, call bt_wait_many {ids?, since: {id: version}} once instead of one bt_wait per tree; it lists every ready tree in ready and the rest in others. Pass compact=true to omit the heavy tree JSON and save tokens. It returns at once on those events, so long timeouts are fine: timeoutMs defaults to 600000 for the MCP tool (a client cancel stops it) and 60000 for hancho-cli bt wait; on timeout it returns only {state, version, nodeRuns, timedOut: true}.",
+        "Loop on bt_wait {id, sinceVersion, timeoutMs, compact}; it returns on finish or when state is waitForLLM(SV), waitForLLM(Auto) or waitingForUser with a decision packet. With several trees, call bt_wait_many {ids?, since: {id: version}} once instead of one bt_wait per tree; it lists every ready tree in ready and the rest in others. Pass compact=true to omit the heavy tree JSON and save tokens. It returns at once on those events, so long timeouts are fine: timeoutMs defaults to 600000 for the MCP tool (a client cancel stops it) and 60000 for hancho-cli bt wait; on timeout it returns only {state, version, nodeRuns, timedOut: true}.",
         "Answer with bt_resume {id, node, answer, rationale}. The packet contains the intent, question, guidance, allowed answers, path, and the logs/vars/files you listed in include, so you can decide without earlier context.",
         "On failure read bt_get {id, compact: true}; fix the cause (bt_update changes a non-running node's definition) and call bt_retry {id, from}."
       ],
@@ -3944,7 +3944,7 @@ void PrintCliUsageJson() {
       "pending": "Not in the run queue yet; dependencies are not satisfied.",
       "blocked": "A success-dependency failed/cancelled; fix and retry the dependency.",
       "planned": "Provisional row for an idle exec/agent leaf of a running behavior tree. It is not a stored queue job and disappears when the tree changes branch or finishes. taskqueue_list includes it by default; set include_planned: false (CLI --no-planned) to omit it and the direction row.",
-      "taskGroup": "The BT direction is a virtual row with id 'direction:<id>' (legacy 'group:<btId>' accepted as an alias) and state running, waitingForLlm, paused or failed. It is re-derived on every query and stays until the tree succeeds or is closed; a failed tree waits for bt_retry, bt_cancel or bt_remove. It is not a queue job; read it with direction_show/bt_get and answer a waitingForLlm tree with bt_resume. include_planned: false (CLI --no-planned) hides it too.",
+      "taskGroup": "The BT direction is a virtual row with id 'direction:<id>' (legacy 'group:<btId>' accepted as an alias) and state running, waitForLLM(SV), waitForLLM(Auto), waitingForUser, paused or failed. It is re-derived on every query and stays until the tree succeeds or is closed; a failed tree waits for bt_retry, bt_cancel or bt_remove. It is not a queue job; read it with direction_show/bt_get and answer a waiting tree with bt_resume. include_planned: false (CLI --no-planned) hides it too.",
       "running": "An attempt is executing.",
       "succeeded": "Success conditions met.",
        "failed": "Attempts exhausted or launch failed.",
@@ -8512,7 +8512,7 @@ static void PrintWorkerHealthHelp(const std::string& cmd) {
 "USAGE:\n"
 "  hancho-cli " << cmd << " health [--reset <engine/model>] [--json]\n\n"
 "OPTIONS:\n"
-"  --reset <engine/model>   Clear DOWN state and mark the engine healthy\n"
+"  --reset <engine/model>   Clear DOWN/UNUSABLE state and mark the engine healthy\n"
 "  --json, -j               Output JSON\n";
 }
 
@@ -8659,11 +8659,15 @@ static int RunWorkerHealthCommand(const std::vector<std::string>& args, bool jso
         {"engines", nlohmann::json::object()},
     };
     int down = 0;
+    int unusable = 0;
+    const int probeLimit = eh::LoadSettings().maxProbeFailures;
     for (const auto& kv : store.entries) {
         out["engines"][kv.first] = kv.second.ToJson();
         if (kv.second.status == "down") down++;
+        else if (kv.second.status == "unusable") unusable++;
     }
     out["downCount"] = down;
+    out["unusableCount"] = unusable;
     if (jsonOutput) {
         std::cout << out.dump(2) << "\n";
     } else {
@@ -8700,6 +8704,17 @@ static int RunWorkerHealthCommand(const std::vector<std::string>& args, bool jso
             const int64_t nowMs = eh::NowEpochMs();
             for (const auto& kv : store.entries) {
                 const auto& e = kv.second;
+                if (e.status == "unusable") {
+                    std::cout << "UNUSABLE " << kv.first
+                              << " since=" << formatEpochLocal(e.sinceMs)
+                              << " reason=" << e.reason
+                              << " probeCount=" << e.probeCount
+                              << " probeLimit=" << probeLimit
+                              << " lastProbe=" << (e.lastProbeFailure.empty() ? "-" : e.lastProbeFailure)
+                              << " (probing stopped; reset with '" << cmdName << " health --reset "
+                              << kv.first << "')\n";
+                    continue;
+                }
                 std::cout << (e.status == "down" ? "DOWN " : "OK   ") << kv.first;
                 if (e.status == "down") {
                     std::cout << " since=" << formatEpochLocal(e.sinceMs)

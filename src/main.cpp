@@ -243,7 +243,7 @@ MCP SERVER SETUP:
     Flow:
       1. bt_validate (optional), then bt_start {bt: {...}} or {file: "plan.json"}.
       2. Loop on bt_wait {id, sinceVersion, timeoutMs}. It returns when the tree
-         finishes or waits for you (state "waitingForLlm" + a decision packet).
+         finishes or waits for you (state waitForLLM(SV), waitForLLM(Auto) or waitingForUser + a decision packet).
          Running several trees? Use one bt_wait_many {ids?, since: {id: version}}
          instead of one bt_wait per tree; it lists every ready tree at once.
       3. Answer with bt_resume {id, node, answer, rationale}. The packet holds the

@@ -21,18 +21,20 @@ using nlohmann::json;
 constexpr int kDefaultProbeInitialSec = 300;
 constexpr int kDefaultProbeMaxSec = 3600;
 constexpr int kDefaultRecentSuccessSec = 21600;
+constexpr int kDefaultMaxProbeFailures = 5;
 
 struct Settings {
     int probeInitialSec = kDefaultProbeInitialSec;
     int probeMaxSec = kDefaultProbeMaxSec;
     int recentSuccessSec = kDefaultRecentSuccessSec;
     int probeTimeoutSec = 60;
+    int maxProbeFailures = kDefaultMaxProbeFailures;
 };
 
 struct Entry {
     std::string engine;
     std::string model;
-    std::string status = "healthy";   // "healthy" | "down"
+    std::string status = "healthy";   // "healthy" | "down" | "unusable"
     int64_t sinceMs = 0;
     std::string reason;               // failureClass that tripped the breaker
     int64_t nextProbeAtMs = 0;

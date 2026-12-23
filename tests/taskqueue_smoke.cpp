@@ -4170,6 +4170,159 @@ int main() {
         SetDataDirectoryOverride(dir);
     }
 
+    // ------------------------------------------------------------------
+    // 2026-12-23: failure classification, terminal unusable state, accurate hold reasons
+    // ------------------------------------------------------------------
+    {
+        namespace eh = engine_health;
+        const std::wstring dataDir = PathJoinWide(GetCurrentDirectoryWide(), L".hancho\\20261223-smoke");
+        EnsureDirectoryWide(dataDir);
+        SetDataDirectoryOverride(dataDir);
+        WriteFileAtomicWide(PathJoinWide(dataDir, L"config.json"),
+            R"({"engine_health":{"probe_initial_sec":1,"probe_max_sec":2,"probe_timeout_sec":3,"probe_max_failures":2}})");
+        WriteFileAtomicWide(PathJoinWide(dataDir, L"engines.json"),
+            R"({"engines":{"okdummy":{"command":"cmd /c echo OK","stream":"dummy","models":["m1","m2"]},)"
+            R"("hangdummy":{"command":"cmd /c ping -n 5 127.0.0.1 >nul","stream":"dummy","models":["m1"]}},)"
+            R"("default":"okdummy"})");
+        const std::wstring healthPath = eh::DefaultPath();
+        const std::wstring eventsPath = eh::EventsPath();
+        RemoveFileWide(healthPath);
+        RemoveFileWide(eventsPath);
+        RemoveFileWide(PathJoinWide(PathJoinWide(dataDir, L"taskqueues"), L"eh23.json"));
+        const eh::Settings settings = eh::LoadSettings();
+        Check(settings.maxProbeFailures == 2, "1223: probe_max_failures config is read");
+        const int64_t t0 = eh::NowEpochMs();
+
+        // (1) idle_stall is job-local: not down-worthy, no engineDown event.
+        Check(!eh::IsDownWorthyFailure("idle_stall"), "1223: idle_stall is not down-worthy");
+        Check(eh::IsDownWorthyFailure("startup_hang") && eh::IsDownWorthyFailure("probe_failed") &&
+              eh::IsDownWorthyFailure("rate_limited") && eh::IsDownWorthyFailure("quota"),
+              "1223: startup_hang, probe_failed and rate-limit/quota stay down-worthy");
+        {
+            TaskQueueFailureInput in;
+            in.engine = "okdummy";
+            in.model = "m1";
+            in.endKind = "idle_timed_out";
+            in.idleOutputSec = 60;
+            in.idleCpuSec = 30;
+            in.events.push_back(nlohmann::json::parse(
+                R"({"schema":"hancho.event/1","seq":1,"ts":"2026-12-23T10:00:00Z","kind":"tool.call",)"
+                R"("data":{"activity":"build","target":"app"}})"));
+            in.lastActivity = "build";
+            in.lastActivitySinceSec = 5;
+            const TaskQueueFailureDiagnostic d = ClassifyTaskQueueFailure(in);
+            Check(d.failureClass == "idle_stall", "1223: classifier reports idle_stall");
+            Check(!eh::MarkDown(healthPath, in.engine, in.model, d.failureClass, "no output",
+                                t0, 0, settings),
+                  "1223: idle_stall does not mark the engine down");
+            eh::Store idleStore;
+            std::string errIdle;
+            Check(eh::Load(healthPath, idleStore, errIdle) &&
+                  !eh::IsDown(idleStore, in.engine, in.model),
+                  "1223: engine stays available after idle_stall");
+            Check(ReadFileUtf8Wide(eventsPath).find("\"engineDown\"") == std::string::npos,
+                  "1223: idle_stall does not write engineDown");
+        }
+
+        // (3) HoldReason() formats sinceMs as stable local time, not the current clock.
+        {
+            const int64_t knownSinceMs = ParseTimestampStrToEpoch("2026-12-23 10:11:12") * 1000;
+            eh::Entry e;
+            e.engine = "okdummy";
+            e.model = "m2";
+            e.status = "down";
+            e.sinceMs = knownSinceMs;
+            e.reason = "startup_hang";
+            const std::string reason1 = e.HoldReason();
+            Sleep(1100);
+            const std::string reason2 = e.HoldReason();
+            Check(reason1.find("2026-12-23 10:11:12") != std::string::npos &&
+                  reason1.find("engine down: okdummy/m2") != std::string::npos,
+                  "1223: HoldReason formats since from sinceMs: " + reason1);
+            Check(reason1 == reason2, "1223: HoldReason since stays stable across reads");
+        }
+
+        // (2) Probe limit reaches terminal unusable; probing stops; reset recovers.
+        Check(eh::MarkDown(healthPath, "hangdummy", "m1", "startup_hang", "no events",
+                           t0, 0, settings), "1223: startup_hang marks engine down");
+        Check(eh::RecordFailedProbe(healthPath, "hangdummy", "m1", "probe_failed", "still silent",
+                                    t0 + 1100, settings), "1223: first failed probe recorded");
+        eh::Store store;
+        std::string errH;
+        Check(eh::Load(healthPath, store, errH) && eh::IsDown(store, "hangdummy", "m1") &&
+              eh::Find(store, "hangdummy", "m1")->status == "down" &&
+              !eh::ProbeDue(*eh::Find(store, "hangdummy", "m1"), t0 + 2600),
+              "1223: first failed probe keeps status down");
+        Check(eh::RecordFailedProbe(healthPath, "hangdummy", "m1", "probe_failed", "model missing",
+                                    t0 + 3100, settings), "1223: second failed probe reaches the limit");
+        Check(eh::Load(healthPath, store, errH), "1223: state reloads after probe limit");
+        const eh::Entry* unusable = eh::Find(store, "hangdummy", "m1");
+        Check(unusable && unusable->status == "unusable" && unusable->probeCount == 2 &&
+              unusable->nextProbeAtMs == 0 && unusable->retryAtMs == 0,
+              "1223: probe limit sets unusable and clears nextProbeAt");
+        Check(eh::IsDown(store, "hangdummy", "m1") && eh::IsEngineDown(healthPath, "hangdummy", "m1"),
+              "1223: unusable is unavailable everywhere");
+        Check(!eh::ProbeDue(*unusable, t0 + 86400000), "1223: unusable is never probe-due");
+        Check(ReadFileUtf8Wide(eventsPath).find("\"engineUnusable\"") != std::string::npos,
+              "1223: engineUnusable event is written");
+        Check(!eh::MarkDown(healthPath, "hangdummy", "m1", "startup_hang", "later failure",
+                            t0 + 4000, 0, settings),
+              "1223: later MarkDown does not silently revive unusable");
+        Check(eh::Load(healthPath, store, errH) &&
+              eh::Find(store, "hangdummy", "m1")->status == "unusable",
+              "1223: unusable survives a fresh load and MarkDown");
+        Check(eh::ProbeEngineIfDue(healthPath, "hangdummy", "m1", t0 + 86400000, settings),
+              "1223: ProbeEngineIfDue does not auto-probe unusable");
+        const eh::ProbeRunResult noProbes =
+            eh::RunDueHealthProbes(healthPath, t0 + 86400000, settings);
+        Check(noProbes.probed == 0, "1223: RunDueHealthProbes skips unusable entries");
+        Check(eh::Load(healthPath, store, errH) &&
+              eh::Find(store, "hangdummy", "m1")->status == "unusable",
+              "1223: unusable still terminal after auto-probe passes");
+
+        // (3) HoldReason() on unusable explains probing stopped, last failure and initial reason.
+        const std::string unusableReason = eh::Find(store, "hangdummy", "m1")->HoldReason();
+        Check(unusableReason.find("engine unusable: hangdummy/m1") != std::string::npos &&
+              unusableReason.find("probing stopped") != std::string::npos &&
+              unusableReason.find("probe limit") != std::string::npos &&
+              unusableReason.find("2 failed probes") != std::string::npos &&
+              unusableReason.find("last probe failure: probe_failed") != std::string::npos &&
+              unusableReason.find("initial reason: startup_hang") != std::string::npos,
+              "1223: unusable HoldReason is accurate: " + unusableReason);
+
+        // Held job stays held; manual reset recovers it.
+        TaskQueueManager uTqm;
+        ProcessManager uPm;
+        uTqm.SetProcessManager(&uPm);
+        uPm.SetProcessFinishedCallback([&uTqm](int pid, int ec, const std::string& kind) {
+            uTqm.OnProcessFinished(pid, ec, kind);
+        });
+        std::string errAdd;
+        const std::string addUnusable = uTqm.TaskQueueAdd("eh23",
+            R"([{"id":"EH23-UNUSABLE","summary":"unusable","command":"cmd /c echo OK -Engine hangdummy -Model m1",)"
+            R"("timeout_sec":10,"max_attempts":1,"engine_switch":false}])",
+            1, "", errAdd);
+        Check(JsonGetBool(addUnusable, "ok", false),
+              "1223: unusable job added: " + errAdd + " " + addUnusable);
+        Sleep(700);
+        Check(GetState(uTqm, "EH23-UNUSABLE") == "pending",
+              "1223: job on unusable engine stays held");
+        const std::string unusableJson = uTqm.TaskQueueGet("EH23-UNUSABLE", false, 0, errAdd);
+        Check(unusableJson.find("engine unusable: hangdummy/m1") != std::string::npos &&
+              unusableJson.find("probing stopped") != std::string::npos,
+              "1223: job hold_reason reports unusable and stopped probing");
+        Check(eh::Reset(healthPath, "hangdummy", "m1", eh::NowEpochMs()),
+              "1223: manual reset recovers unusable engine");
+        Check(eh::Load(healthPath, store, errH) && !eh::IsDown(store, "hangdummy", "m1"),
+              "1223: status is healthy after manual reset");
+        Check(WaitForState(uTqm, "EH23-UNUSABLE", "succeeded", 8000),
+              "1223: held job starts after manual reset");
+        uPm.SetProcessFinishedCallback(nullptr);
+        uTqm.ShutdownTaskQueueManager();
+        uTqm.SetProcessManager(nullptr);
+        SetDataDirectoryOverride(dir);
+    }
+
     // Task lineage data layer (100-1): `supersedes` links a redo to the failed job it replaces.
     {
         const std::string lineageState =
@@ -6000,6 +6153,128 @@ int main() {
             nlohmann::json goneTask;
             Check(!tm.TaskGet("task_900", goneTask),
                   "external reload: a task file deleted outside the core disappears");
+
+            tm.ShutdownTaskQueueManager();
+        }
+        SetDataDirectoryOverride(dir);
+    }
+
+    // Phase 1A (C-2): repeated list/changes calls must stay fast with 100+ directions while
+    // external additions, edits and deletions are still detected immediately on the next call.
+    {
+        auto parse = [](const std::string& s) {
+            return nlohmann::json::parse(s, nullptr, false);
+        };
+        const std::wstring perfDir = PathJoinWide(dir, L"dir_store_watch_perf");
+        std::filesystem::remove_all(perfDir);
+        std::filesystem::create_directories(perfDir);
+        const std::wstring dirsDir = PathJoinWide(perfDir, L"directions");
+        std::filesystem::create_directories(dirsDir);
+        const std::wstring tasksDir = PathJoinWide(perfDir, L"tasks");
+        std::filesystem::create_directories(tasksDir);
+        SetDataDirectoryOverride(perfDir);
+
+        nlohmann::json templateRec;
+        std::string taskId;
+        {
+            TaskQueueManager seed;
+            std::string err;
+            const nlohmann::json task = parse(seed.TaskCreate(
+                "Store watch perf task", "100+ directions", "", "{}", err, kFallbackParams));
+            taskId = task.value("id", std::string());
+            const nlohmann::json added = parse(seed.CardAdd(
+                taskId, "1-1", "Seed card", "seed body", {}, "", kFallbackParams, "{}", err));
+            const std::string seedDirId = added.value("directionId", std::string());
+            Check(added.value("ok", false) && !seedDirId.empty(), "store watch perf: seed card added");
+            templateRec = parse(ReadFileUtf8Wide(
+                PathJoinWide(dirsDir, Utf8ToWide(seedDirId + ".json"))));
+            seed.ShutdownTaskQueueManager();
+        }
+        Check(templateRec.is_object(), "store watch perf: seed direction record read");
+
+        const int kExtraDirs = 120;
+        for (int i = 0; i < kExtraDirs; ++i) {
+            nlohmann::json rec = templateRec;
+            const std::string id = "dir_10" + std::to_string(100 + i);
+            rec["id"] = id;
+            rec["title"] = "Perf direction " + std::to_string(i);
+            rec["card"]["number"] = std::to_string(i + 2) + "-1";
+            rec["card"]["title"] = "Perf card " + std::to_string(i);
+            rec["rev"] = 1;
+            WriteFileAtomicWide(PathJoinWide(dirsDir, Utf8ToWide(id + ".json")), rec.dump() + "\n");
+        }
+
+        {
+            TaskQueueManager tm;
+            std::string err;
+            const uint64_t t0 = GetNowTickMs();
+            for (int i = 0; i < 5; ++i) {
+                const nlohmann::json dl = parse(tm.DirectionList("", "", 0, err));
+                const nlohmann::json tl = parse(tm.TaskList("", 0, err));
+                const nlohmann::json ch = parse(tm.TaskQueueChanges(0, false, err));
+                if (!dl.value("ok", false) || !tl.value("ok", false) || !ch.value("ok", false)) break;
+            }
+            const uint64_t elapsed = GetNowTickMs() - t0;
+            Check(elapsed < 4000,
+                  "store watch perf: 20 repeated DirectionList/TaskList/TaskQueueChanges calls stay fast (" +
+                      std::to_string(elapsed) + "ms)");
+            const nlohmann::json dl0 = parse(tm.DirectionList("", "", 0, err));
+            Check(dl0.value("directions", nlohmann::json::array()).size() >= 121,
+                  "store watch perf: 100+ directions loaded");
+
+            // External add is picked up on the next read/list call.
+            const std::string addedId = "dir_19999";
+            const std::wstring addedPath = PathJoinWide(dirsDir, L"dir_19999.json");
+            nlohmann::json addedRec = templateRec;
+            addedRec["id"] = addedId;
+            addedRec["title"] = "Externally added perf direction";
+            addedRec["card"]["number"] = "999-1";
+            addedRec["card"]["title"] = "Externally added perf card";
+            WriteFileAtomicWide(addedPath, addedRec.dump() + "\n");
+            nlohmann::json addedGet;
+            Check(tm.DirectionGet(addedId, addedGet) &&
+                      addedGet.value("title", std::string()) == "Externally added perf direction",
+                  "store watch perf: external direction add detected on next read");
+
+            // External edit is picked up on the next list call.
+            const std::string editId = "dir_10100";
+            const std::wstring editPath = PathJoinWide(dirsDir, Utf8ToWide(editId + ".json"));
+            nlohmann::json editedRec = parse(ReadFileUtf8Wide(editPath));
+            editedRec["title"] = "Externally edited perf direction";
+            WriteFileAtomicWide(editPath, editedRec.dump() + "\n");
+            bool editedSeen = false;
+            const nlohmann::json dl1 = parse(tm.DirectionList("", "", 0, err));
+            for (const auto& d : dl1.value("directions", nlohmann::json::array())) {
+                if (d.value("id", std::string()) == editId &&
+                    d.value("title", std::string()) == "Externally edited perf direction") {
+                    editedSeen = true;
+                }
+            }
+            Check(editedSeen, "store watch perf: external direction edit detected on next list call");
+
+            // External delete is picked up on the next list call.
+            std::filesystem::remove(std::filesystem::path(addedPath));
+            bool deletedGone = true;
+            const nlohmann::json dl2 = parse(tm.DirectionList("", "", 0, err));
+            for (const auto& d : dl2.value("directions", nlohmann::json::array())) {
+                if (d.value("id", std::string()) == addedId) deletedGone = false;
+            }
+            Check(deletedGone, "store watch perf: external direction delete detected on next list call");
+
+            // The task store watcher detects external edits immediately too.
+            const std::wstring taskPath = PathJoinWide(tasksDir, Utf8ToWide(taskId + ".json"));
+            nlohmann::json taskRec = parse(ReadFileUtf8Wide(taskPath));
+            taskRec["title"] = "Externally edited perf task";
+            WriteFileAtomicWide(taskPath, taskRec.dump() + "\n");
+            bool taskEditSeen = false;
+            const nlohmann::json tl1 = parse(tm.TaskList("", 0, err));
+            for (const auto& t : tl1.value("tasks", nlohmann::json::array())) {
+                if (t.value("id", std::string()) == taskId &&
+                    t.value("title", std::string()) == "Externally edited perf task") {
+                    taskEditSeen = true;
+                }
+            }
+            Check(taskEditSeen, "store watch perf: external task edit detected on next task_list call");
 
             tm.ShutdownTaskQueueManager();
         }
@@ -8123,6 +8398,248 @@ int main() {
             depTm.ShutdownTaskQueueManager();
         }
 
+        SetDataDirectoryOverride(dir);
+    }
+
+    // --- 2026-12-23 perf C-2 (state eval index) and M-5 (batched rev persistence) ---
+    {
+        auto parse = [](const std::string& s) {
+            return nlohmann::json::parse(s, nullptr, false);
+        };
+        const std::wstring perfDir = dir + L"_perf_c2m5";
+        std::filesystem::remove_all(perfDir);
+        std::filesystem::create_directories(perfDir);
+        SetDataDirectoryOverride(perfDir);
+
+        std::string t1, tOther, tClosed;
+        std::string dir1, dir2, dir3, dir4, dir5, dir7, dir8, dirOther;
+        {
+            TaskQueueManager tm;
+            std::string err;
+            auto createTask = [&](const char* title) {
+                const nlohmann::json r = parse(tm.TaskCreate(title, "perf index intent", "", "{}", err, kFallbackParams));
+                Check(r.value("ok", false), std::string("perf index: task created ") + title);
+                return r.value("id", std::string());
+            };
+            t1 = createTask("perf index t1");
+            tOther = createTask("perf index other");
+            tClosed = createTask("perf index closed");
+            auto addCard = [&](const std::string& taskId, const char* number, const char* title,
+                               const std::vector<std::string>& after) {
+                const nlohmann::json r = parse(tm.CardAdd(taskId, number, title, "## body\n", after, "",
+                                                         kFallbackParams, "{}", err));
+                Check(r.value("ok", false), std::string("perf index: card added ") + number);
+                return r.value("directionId", std::string());
+            };
+            dir1 = addCard(t1, "1-1", "Card 1-1", {});
+            dir2 = addCard(t1, "1-2", "Card 1-2", {"1-1"});
+            dir3 = addCard(t1, "1-3", "Card 1-3", {"1-2"});
+            Check(parse(tm.DirectionForceState(dir3, "succeeded", "", "forced", false, err)).value("ok", false),
+                  "perf index: forcedState set");
+            dir4 = addCard(t1, "1-4", "Card 1-4", {});
+            dir5 = addCard(t1, "1-5", "Card 1-5", {});
+            Check(tm.DirectionSetRedo(dir1, dir4, "rescue1", err) &&
+                      tm.DirectionSetRedo(dir4, dir5, "rescue2", err),
+                  "perf index: supersededBy chain created");
+            addCard(t1, "1-6", "Card 1-6", {"1-3"});
+            dir7 = addCard(t1, "1-7", "Card 1-7", {});
+            dir8 = addCard(t1, "1-8", "Card 1-8", {});
+            dirOther = addCard(tOther, "2-1", "Other card", {});
+            Check(parse(tm.DirectionClose(dirOther, "failed", "closed dir", err)).value("ok", false),
+                  "perf index: closed direction created");
+            Check(parse(tm.TaskClose(tClosed, "succeeded", "done", err)).value("ok", false),
+                  "perf index: closed task created");
+            tm.ShutdownTaskQueueManager();
+        }
+
+        const std::wstring dirsDir = PathJoinWide(perfDir, L"directions");
+        const std::wstring tasksDir = PathJoinWide(perfDir, L"tasks");
+        auto patchRemovedJobs = [&](const std::wstring& folder, const std::string& id,
+                                    const nlohmann::json& removed) {
+            const std::wstring path = PathJoinWide(folder, Utf8ToWide(id + ".json"));
+            nlohmann::json rec = parse(ReadFileUtf8Wide(path));
+            rec["removedJobs"] = removed;
+            WriteFileAtomicWide(path, rec.dump(2) + "\n");
+        };
+        patchRemovedJobs(dirsDir, dir5,
+                         nlohmann::json::array({{{"id", "gone_dir_job"}, {"state", "succeeded"}, {"supersededBy", ""}}}));
+        patchRemovedJobs(dirsDir, dir7,
+                         nlohmann::json::array({{{"id", "gone_ext_old"}, {"state", "failed"},
+                                                 {"supersededBy", "gone_ext_new"}}}));
+        patchRemovedJobs(dirsDir, dir8,
+                         nlohmann::json::array({{{"id", "gone_ext_new"}, {"state", "succeeded"}, {"supersededBy", ""}}}));
+        patchRemovedJobs(tasksDir, t1,
+                         nlohmann::json::array({{{"id", "gone_task_job"}, {"state", "failed"}, {"supersededBy", ""}}}));
+
+        const nlohmann::json queueDoc = {
+            {"name", "default"},
+            {"concurrency", 1},
+            {"paused", false},
+            {"version", 1},
+            {"notify_file", ""},
+            {"max_timeout_sec", 7200},
+            {"default_max_attempts", 2},
+            {"jobs", nlohmann::json::array({
+                {{"id", "imp_job"}, {"name", "imp_job"}, {"summary", "Implicit job"},
+                 {"command", "cmd /c exit 0"}, {"state", "cancelled"}, {"task_id", t1},
+                 {"created_at", "2026-12-23T10:00:00Z"}, {"updated_at", "2026-12-23T10:01:00Z"}, {"rev", 1}},
+                {{"id", "job_dir_match"}, {"name", "job_dir_match"}, {"summary", "Job matching dir"},
+                 {"command", "cmd /c exit 0"}, {"state", "cancelled"}, {"task_id", t1},
+                 {"direction_id", dirOther}, {"created_at", "2026-12-23T10:02:00Z"},
+                 {"updated_at", "2026-12-23T10:03:00Z"}, {"rev", 1}}
+            })}
+        };
+        WriteFileAtomicWide(TaskQueueManager::GetTaskQueueFileWide("default"), queueDoc.dump(2) + "\n");
+
+        {
+            TaskQueueManager tm;
+            std::string err;
+            const nlohmann::json dirsAll = tm.DirectionAll();
+            std::unordered_map<std::string, nlohmann::json> recById;
+            std::unordered_map<std::string, std::unordered_map<std::string, std::string>> numberToDir;
+            for (const auto& rec : dirsAll) recById[rec.value("id", std::string())] = rec;
+            for (const auto& rec : dirsAll) {
+                if (!rec.contains("card") || !rec["card"].is_object()) continue;
+                const std::string tid = rec.value("taskId", std::string());
+                const std::string num = rec["card"].value("number", std::string());
+                if (tid.empty() || num.empty()) continue;
+                nlohmann::json cur = rec;
+                std::unordered_set<std::string> seen;
+                seen.insert(cur.value("id", std::string()));
+                for (int step = 0; step < 1000; ++step) {
+                    const std::string nextId = cur.value("supersededBy", std::string());
+                    if (nextId.empty() || !seen.insert(nextId).second) break;
+                    auto it = recById.find(nextId);
+                    if (it == recById.end() || !it->second.is_object()) break;
+                    cur = it->second;
+                }
+                const std::string headId = cur.value("id", std::string());
+                if (!headId.empty()) numberToDir[tid][num] = headId;
+            }
+            auto expectedWaitingFor = [&](const nlohmann::json& item) {
+                nlohmann::json waiting = nlohmann::json::array();
+                if (!item.contains("after") || !item["after"].is_array() ||
+                    !item.contains("card") || !item["card"].is_object()) {
+                    return waiting;
+                }
+                const std::string tid = item.value("taskId", std::string());
+                auto taskIt = numberToDir.find(tid);
+                for (const auto& dep : item["after"]) {
+                    if (!dep.is_string()) continue;
+                    const std::string depNum = dep.get<std::string>();
+                    if (taskIt == numberToDir.end() || taskIt->second.find(depNum) == taskIt->second.end()) {
+                        waiting.push_back(depNum);
+                        continue;
+                    }
+                    const nlohmann::json ds = tm.DirectionState(taskIt->second.at(depNum));
+                    const std::string s = ds.value("state", std::string());
+                    const bool satisfied = s == "succeeded" ||
+                                           (s == "closed" && ds.value("result", std::string()) == "succeeded");
+                    if (!satisfied) waiting.push_back(depNum);
+                }
+                return waiting;
+            };
+
+            const nlohmann::json listAll = parse(tm.DirectionList("", "", 0, err));
+            bool dirStateParity = true;
+            bool waitingParity = true;
+            bool hasImplicit = false;
+            for (const auto& item : listAll.value("directions", nlohmann::json::array())) {
+                const std::string id = item.value("id", std::string());
+                const nlohmann::json ds = tm.DirectionState(id);
+                if (item.value("state", std::string()) != ds.value("state", std::string())) dirStateParity = false;
+                if (item.contains("waitingFor") && item["waitingFor"] != expectedWaitingFor(item)) {
+                    waitingParity = false;
+                }
+                if (id == "job:imp_job") hasImplicit = true;
+            }
+            Check(listAll.value("ok", false) && dirStateParity,
+                  "perf index: direction_list states match direction_state");
+            Check(waitingParity, "perf index: direction_list waitingFor matches individual states");
+            Check(hasImplicit, "perf index: implicit job: direction is listed");
+
+            const nlohmann::json listT1 = parse(tm.DirectionList(t1, "", 0, err));
+            bool filteredStateParity = true;
+            bool includesOtherViaJob = false;
+            bool includesImplicitT1 = false;
+            for (const auto& item : listT1.value("directions", nlohmann::json::array())) {
+                const std::string id = item.value("id", std::string());
+                if (item.value("state", std::string()) != tm.DirectionState(id).value("state", std::string())) {
+                    filteredStateParity = false;
+                }
+                if (id == dirOther) includesOtherViaJob = true;
+                if (id == "job:imp_job") includesImplicitT1 = true;
+            }
+            Check(listT1.value("ok", false) && filteredStateParity,
+                  "perf index: task-filtered direction_list states match direction_state");
+            Check(includesOtherViaJob, "perf index: task filter matches a job's direction via jobsByDir");
+            Check(includesImplicitT1, "perf index: task-filtered list includes implicit job direction");
+
+            const nlohmann::json listSucceeded = parse(tm.DirectionList("", "succeeded", 0, err));
+            bool stateFilterOk = listSucceeded.value("ok", false);
+            for (const auto& item : listSucceeded.value("directions", nlohmann::json::array())) {
+                if (item.value("state", std::string()) != "succeeded") stateFilterOk = false;
+            }
+            Check(stateFilterOk, "perf index: state-filtered direction_list is consistent");
+
+            const nlohmann::json taskList = parse(tm.TaskList("", 0, err));
+            bool taskStateParity = taskList.value("ok", false);
+            bool sawClosedTask = false;
+            int listedTasks = 0;
+            for (const auto& item : taskList.value("tasks", nlohmann::json::array())) {
+                ++listedTasks;
+                const std::string id = item.value("id", std::string());
+                const nlohmann::json ts = tm.TaskState(id);
+                if (item.value("state", std::string()) != ts.value("state", std::string())) taskStateParity = false;
+                if (id == tClosed && item.value("state", std::string()) == "closed") sawClosedTask = true;
+            }
+            Check(taskStateParity && listedTasks >= 3,
+                  "perf index: task_list states match task_state");
+            Check(sawClosedTask, "perf index: task_list includes closed task state");
+
+            const nlohmann::json changes = parse(tm.TaskQueueChanges(0, false, err));
+            bool changesTaskParity = changes.value("ok", false);
+            bool changesDirParity = changes.value("ok", false);
+            for (const auto& item : changes.value("tasks", nlohmann::json::array())) {
+                const std::string id = item.value("id", std::string());
+                if (item.value("state", std::string()) != tm.TaskState(id).value("state", std::string())) {
+                    changesTaskParity = false;
+                }
+            }
+            for (const auto& item : changes.value("directions", nlohmann::json::array())) {
+                const std::string id = item.value("id", std::string());
+                if (item.value("state", std::string()) != tm.DirectionState(id).value("state", std::string())) {
+                    changesDirParity = false;
+                }
+            }
+            Check(changesTaskParity, "perf index: taskqueue_changes task states match task_state");
+            Check(changesDirParity, "perf index: taskqueue_changes direction states match direction_state");
+            tm.ShutdownTaskQueueManager();
+        }
+
+        // M-5: batched rev writes are flushed on stop and survive reload.
+        const std::wstring revDir = dir + L"_perf_rev_batch";
+        std::filesystem::remove_all(revDir);
+        std::filesystem::create_directories(revDir);
+        SetDataDirectoryOverride(revDir);
+        uint64_t revBeforeStop = 0;
+        {
+            TaskQueueManager tm;
+            std::string err;
+            Check(parse(tm.TaskCreate("rev batch", "intent", "", "{}", err, kFallbackParams)).value("ok", false),
+                  "perf M-5: task created");
+            revBeforeStop = tm.GetCurrentRev();
+            Check(revBeforeStop > 0, "perf M-5: rev advanced");
+            tm.ShutdownTaskQueueManager();
+            const nlohmann::json revDoc = parse(ReadFileUtf8Wide(PathJoinWide(revDir, L"taskqueue_rev.json")));
+            Check(revDoc.value("last_rev", uint64_t(0)) == revBeforeStop,
+                  "perf M-5: taskqueue_rev.json flushed on stop");
+        }
+        {
+            TaskQueueManager tm;
+            Check(tm.GetCurrentRev() == revBeforeStop,
+                  "perf M-5: currentRev persists across reload after stop");
+        }
         SetDataDirectoryOverride(dir);
     }
 

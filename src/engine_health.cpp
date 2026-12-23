@@ -20,7 +20,14 @@ std::set<std::string> g_inFlightProbes;
 
 std::string Timestamp(int64_t epochMs) {
     if (epochMs <= 0) return "";
-    return GetCurrentTimestampStr();  // events use the process clock; deadlines use epoch ms
+    const time_t sec = static_cast<time_t>(epochMs / 1000);
+    std::tm local = {};
+    if (!LocalTimeFromSec(&sec, &local)) return "";
+    char buf[64] = {};
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+                  local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                  local.tm_hour, local.tm_min, local.tm_sec);
+    return buf;
 }
 
 std::string ToLowerAscii(const std::string& s) {
@@ -125,6 +132,8 @@ Settings LoadSettings() {
     if (s.recentSuccessSec < 1) s.recentSuccessSec = 1;
     s.probeTimeoutSec = getInt("probe_timeout_sec", 60);
     if (s.probeTimeoutSec < 1) s.probeTimeoutSec = 60;
+    s.maxProbeFailures = getInt("probe_max_failures", kDefaultMaxProbeFailures);
+    if (s.maxProbeFailures < 1) s.maxProbeFailures = 1;
     return s;
 }
 
@@ -161,7 +170,7 @@ Entry Entry::FromJson(const json& j, const std::string& engine, const std::strin
     e.model = model;
     if (!j.is_object()) return e;
     e.status = j.value("status", std::string("healthy"));
-    if (e.status != "down") e.status = "healthy";
+    if (e.status != "down" && e.status != "unusable") e.status = "healthy";
     e.sinceMs = j.value("since", static_cast<int64_t>(0));
     e.reason = j.value("reason", std::string());
     e.nextProbeAtMs = j.value("nextProbeAt", static_cast<int64_t>(0));
@@ -177,6 +186,15 @@ Entry Entry::FromJson(const json& j, const std::string& engine, const std::strin
 
 std::string Entry::HoldReason() const {
     std::ostringstream oss;
+    if (status == "unusable") {
+        oss << "engine unusable: " << Key(engine, model) << " since " << Timestamp(sinceMs)
+            << " (probing stopped: reached the probe limit after " << probeCount
+            << " failed probes";
+        if (!lastProbeFailure.empty()) oss << "; last probe failure: " << lastProbeFailure;
+        if (!reason.empty()) oss << "; initial reason: " << reason;
+        oss << "; reset with 'hancho-cli agent health --reset " << Key(engine, model) << "')";
+        return oss.str();
+    }
     oss << "engine down: " << Key(engine, model) << " since " << Timestamp(sinceMs);
     if (!reason.empty()) oss << " (" << reason << ")";
     return oss.str();
@@ -210,7 +228,7 @@ const Entry* Find(const Store& store, const std::string& engine, const std::stri
 
 bool IsDown(const Store& store, const std::string& engine, const std::string& model) {
     const Entry* e = Find(store, engine, model);
-    return e && e->status == "down";
+    return e && (e->status == "down" || e->status == "unusable");
 }
 
 bool ProbeDue(const Entry& entry, int64_t nowMs) {
@@ -224,7 +242,7 @@ bool IsDownWorthyFailure(const std::string& failureClass) {
     const std::string l = ToLowerAscii(failureClass);
     if (l.empty()) return false;
     return l == "startup_hang" || l == "probe_failed" || l == "startup_timed_out" ||
-           l == "idle_stall" || IsRateLimitedClass(l) || l.find("quota") != std::string::npos;
+           IsRateLimitedClass(l) || l.find("quota") != std::string::npos;
 }
 
 void EmitEvent(const std::string& type, const std::string& engine, const std::string& model,
@@ -255,6 +273,8 @@ bool MarkDown(const std::wstring& path, const std::string& engine, const std::st
         std::string err;
         if (!LoadUnlocked(path, store, err)) return false;
         Entry& e = store.entries[Key(engine, model)];
+        // An unusable terminal state is not silently revived by later job failures.
+        if (e.status == "unusable") return false;
         e.engine = engine;
         e.model = model;
         wasDown = e.status == "down";
@@ -286,7 +306,7 @@ bool MarkHealthy(const std::wstring& path, const std::string& engine, const std:
         if (!LoadUnlocked(path, store, err)) return false;
         Entry* e = Find(store, engine, model);
         if (!e) return true;
-        wasDown = e->status == "down";
+        wasDown = e->status == "down" || e->status == "unusable";
         e->status = "healthy";
         e->sinceMs = 0;
         e->nextProbeAtMs = 0;
@@ -335,25 +355,43 @@ bool RecordZeroEventFailure(const std::wstring& path, const std::string& engine,
 bool RecordFailedProbe(const std::wstring& path, const std::string& engine,
                        const std::string& model, const std::string& failureClass,
                        const std::string& detail, int64_t nowMs, const Settings& settings) {
-    std::lock_guard<std::mutex> lock(g_fileMutex);
-    Store store;
-    std::string err;
-    if (!LoadUnlocked(path, store, err)) return false;
-    Entry* e = Find(store, engine, model);
-    if (!e || e->status != "down") return true;
-    e->probeCount++;
-    const std::string probeCls = failureClass.empty() ? "probe_failed" : failureClass;
-    if (e->reason.empty()) e->reason = probeCls;
-    e->lastProbeFailure = probeCls;
-    e->lastProbeAtMs = nowMs;
-    e->lastError = detail.empty() ? probeCls : detail;
-    int64_t delayMs = NextProbeDelayMs(settings, e->probeCount);
-    if (IsRateLimitedClass(e->reason) && e->retryAtMs > 0 && nowMs >= e->retryAtMs) {
-        delayMs = std::min<int64_t>(delayMs, 15 * 60 * 1000);
+    bool becameUnusable = false;
+    std::string lastProbeCls;
+    int64_t sinceMs = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_fileMutex);
+        Store store;
+        std::string err;
+        if (!LoadUnlocked(path, store, err)) return false;
+        Entry* e = Find(store, engine, model);
+        if (!e || e->status != "down") return true;
+        e->probeCount++;
+        lastProbeCls = failureClass.empty() ? "probe_failed" : failureClass;
+        if (e->reason.empty()) e->reason = lastProbeCls;
+        e->lastProbeFailure = lastProbeCls;
+        e->lastProbeAtMs = nowMs;
+        e->lastError = detail.empty() ? lastProbeCls : detail;
+        sinceMs = e->sinceMs;
+        if (e->probeCount >= std::max(1, settings.maxProbeFailures)) {
+            e->status = "unusable";
+            e->nextProbeAtMs = 0;
+            e->retryAtMs = 0;
+            becameUnusable = true;
+        } else {
+            int64_t delayMs = NextProbeDelayMs(settings, e->probeCount);
+            if (IsRateLimitedClass(e->reason) && e->retryAtMs > 0 && nowMs >= e->retryAtMs) {
+                delayMs = std::min<int64_t>(delayMs, 15 * 60 * 1000);
+            }
+            e->nextProbeAtMs = nowMs + delayMs;
+            if (e->retryAtMs > e->nextProbeAtMs) e->nextProbeAtMs = e->retryAtMs;
+        }
+        if (!SaveUnlocked(path, store, err)) return false;
     }
-    e->nextProbeAtMs = nowMs + delayMs;
-    if (e->retryAtMs > e->nextProbeAtMs) e->nextProbeAtMs = e->retryAtMs;
-    return SaveUnlocked(path, store, err);
+    if (becameUnusable) {
+        EmitEvent("engineUnusable", engine, model,
+                  "probe_limit_reached (" + lastProbeCls + ")", sinceMs, 0);
+    }
+    return true;
 }
 
 bool Reset(const std::wstring& path, const std::string& engine, const std::string& model,

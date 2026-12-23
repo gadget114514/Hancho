@@ -588,7 +588,7 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
                 node.fallbackCandidateIndex++;
                 node.fallbackLaunched = false;
                 node.fallbackDeadlineMs = nowMs + 1000;
-                EmitEvent(nowMs, "engineSwitched", node.nodeKey, "waitingForLlm",
+                EmitEvent(nowMs, "engineSwitched", node.nodeKey, kBtWaitLlmAuto,
                           "consult fallback: " + proxyClass + ", next candidate", node.runs);
                 return;  // escalation stays active while another proxy answer is tried
             }
@@ -597,7 +597,7 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
             node.escalateDeadlineMs = 0;
             EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
         }
-        if ((state_ == "waitingForLlm" || state_ == "waitingForUser")) state_ = "running";
+        if (IsWaitDecisionState(state_)) state_ = "running";
         Tick(nowMs);
         return;
     }
@@ -849,14 +849,14 @@ void BehaviorTree::OnTimer(int64_t nowMs) {
     bool anyFired = false;
     impl_->CheckTimers(*this, *impl_->root, nowMs, anyFired);
     if (anyFired) {
-        if ((state_ == "waitingForLlm" || state_ == "waitingForUser")) state_ = "running";
+        if (IsWaitDecisionState(state_)) state_ = "running";
         Tick(nowMs);
     }
 }
 
 int64_t BehaviorTree::NextWakeMs() const {
     if (!impl_ || !impl_->root) return 0;
-    if (state_ != "running" && state_ != "waitingForLlm" && state_ != "waitingForUser") return 0;
+    if (state_ != "running" && !IsWaitDecisionState(state_)) return 0;
     int64_t minWake = 0;
     impl_->CollectNextWakeMs(*impl_->root, minWake);
     if (limits_.maxWallSec > 0 && startMs_ > 0) {
@@ -973,17 +973,17 @@ void BehaviorTree::Impl::WakeWaitingNodes(BehaviorTree& bt, BtNode& node, int64_
 
 bool BehaviorTree::HasWaitingForEngine() const {
     if (!impl_ || !impl_->root) return false;
-    if (state_ != "running" && state_ != "waitingForLlm" && state_ != "waitingForUser") return false;
+    if (state_ != "running" && !IsWaitDecisionState(state_)) return false;
     return HasWaitingForEngineNode(*impl_->root);
 }
 
 int BehaviorTree::OnEngineRecovered(const std::string& engine, const std::string& model, int64_t nowMs) {
     if (!impl_ || !impl_->root) return 0;
-    if (state_ != "running" && state_ != "waitingForLlm" && state_ != "waitingForUser") return 0;
+    if (state_ != "running" && !IsWaitDecisionState(state_)) return 0;
     int woken = 0;
     impl_->WakeEngineNodes(*this, *impl_->root, engine, model, nowMs, woken);
     if (woken > 0) {
-        if (state_ == "waitingForLlm" || state_ == "waitingForUser") state_ = "running";
+        if (IsWaitDecisionState(state_)) state_ = "running";
         Tick(nowMs);
     }
     return woken;
@@ -1014,7 +1014,7 @@ bool BehaviorTree::Wake(const std::string& nodeKey, int64_t nowMs, int& outWoken
     }
     impl_->WakeWaitingNodes(*this, *target, nowMs, outWoken);
     if (outWoken > 0) {
-        if (state_ == "waitingForLlm" || state_ == "waitingForUser") state_ = "running";
+        if (IsWaitDecisionState(state_)) state_ = "running";
         Tick(nowMs);
     }
     return true;
@@ -1060,7 +1060,7 @@ bool BehaviorTree::Retry(const std::string& fromNodeKey,
         err = "behavior tree is not loaded";
         return false;
     }
-    if (state_ == "running" || (state_ == "waitingForLlm" || state_ == "waitingForUser")) {
+    if (state_ == "running" || IsWaitDecisionState(state_)) {
         err = "cannot retry while behavior tree is running";
         return false;
     }

@@ -4,6 +4,7 @@
 // Pure logic only: no GUI, no IPC, no process launching, no dependency on TaskQueueManager.
 
 #include "worker_engines.h"
+#include "bt_state.h"
 
 #include <cstdint>
 #include <map>
@@ -152,7 +153,7 @@ public:
     virtual int64_t RetryAtMs(const std::string& /*engine*/, const std::string& /*model*/) const { return 0; }
     virtual bool IsDownWorthy(const std::string& failureClass) const {
         return failureClass == "startup_hang" || failureClass == "probe_failed" ||
-               failureClass == "startup_timed_out" || failureClass == "idle_stall" ||
+               failureClass == "startup_timed_out" ||
                failureClass == "rate_limited" || failureClass == "quota";
     }
     // Approved candidates for a role, sorted by rank (consult / supervisor fallbacks).

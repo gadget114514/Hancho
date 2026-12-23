@@ -332,7 +332,7 @@ int main() {
 
             h.Call({{"action", "bt_start"}, {"bt", escBt}});
             json rWaitEsc = h.Call({{"action", "bt_wait"}, {"id", "ipc-escalate"}, {"sinceVersion", 0}, {"timeoutMs", 5000}});
-            Check(rWaitEsc.value("ok", false) && rWaitEsc.value("state", "") == "waitingForLlm" &&
+            Check(rWaitEsc.value("ok", false) && rWaitEsc.value("state", "") == "waitForLLM(SV)" &&
                   rWaitEsc.contains("escalation"),
                   "bt_wait returns waitingForLlm and escalation packet");
 
@@ -347,7 +347,7 @@ int main() {
                     if (job.value("id", "").rfind("direction:", 0) == 0 &&
                         job.contains("group") && job["group"].is_object() &&
                         job["group"].value("id", "") == "ipc-escalate" &&
-                        job.value("state", "") == "waitingForLlm" && job.value("virtual", false)) return true;
+                        job.value("state", "") == "waitForLLM(SV)" && job.value("virtual", false)) return true;
                 }
                 return false;
             };
@@ -1611,7 +1611,7 @@ int main() {
             Check(rBtEsc.value("ok", false), "100-3: bt_start escalate with task ok");
 
             json rWaitEsc = h.Call({{"action", "bt_wait"}, {"id", "ipc-task-esc-1003"}, {"timeout_ms", 5000}});
-            Check(rWaitEsc.value("state", "") == "waitingForLlm", "100-3: BT reached waitingForLlm");
+            Check(rWaitEsc.value("state", "") == "waitForLLM(SV)", "100-3: BT reached waitingForLlm");
 
             json rBeforeRes = h.Call({{"action", "task_show"}, {"id", taskId}, {"logLimit", 50}});
             Check(countKind(rBeforeRes, "escalate_answered") == 0, "100-3: no escalate_answered before bt_resume");

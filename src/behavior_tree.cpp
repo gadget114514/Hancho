@@ -485,31 +485,39 @@ void BehaviorTree::Impl::CancelSubtreeJobs(BehaviorTree& bt, BtNode& node, bool 
     }
 }
 
-bool BehaviorTree::Impl::HasWaitingEscalation(const BtNode& node, bool* userOut) const {
+bool BehaviorTree::Impl::HasWaitingEscalation(const BtNode& node, bool* userOut,
+                                              bool* autoOut) const {
     bool found = false;
     if (node.type == "escalate" && node.state == "running") {
         found = true;
-        if (userOut && node.responderUser) *userOut = true;
+        if (node.responderUser) {
+            if (userOut) *userOut = true;
+        } else if (!node.fallbackJobId.empty() || node.fallbackLaunched ||
+                   !node.fallbackCandidates.empty()) {
+            if (autoOut) *autoOut = true;
+        }
     }
     for (const auto& c : node.children) {
-        if (HasWaitingEscalation(*c, userOut)) found = true;
+        if (HasWaitingEscalation(*c, userOut, autoOut)) found = true;
     }
-    if (node.condChild && HasWaitingEscalation(*node.condChild, userOut)) found = true;
-    if (node.thenChild && HasWaitingEscalation(*node.thenChild, userOut)) found = true;
-    if (node.elseChild && HasWaitingEscalation(*node.elseChild, userOut)) found = true;
-    if (node.singleChild && HasWaitingEscalation(*node.singleChild, userOut)) found = true;
-    if (node.untilChild && HasWaitingEscalation(*node.untilChild, userOut)) found = true;
-    if (node.otherwiseChild && HasWaitingEscalation(*node.otherwiseChild, userOut)) found = true;
+    if (node.condChild && HasWaitingEscalation(*node.condChild, userOut, autoOut)) found = true;
+    if (node.thenChild && HasWaitingEscalation(*node.thenChild, userOut, autoOut)) found = true;
+    if (node.elseChild && HasWaitingEscalation(*node.elseChild, userOut, autoOut)) found = true;
+    if (node.singleChild && HasWaitingEscalation(*node.singleChild, userOut, autoOut)) found = true;
+    if (node.untilChild && HasWaitingEscalation(*node.untilChild, userOut, autoOut)) found = true;
+    if (node.otherwiseChild && HasWaitingEscalation(*node.otherwiseChild, userOut, autoOut)) found = true;
     for (const auto& h : node.catchHandlers) {
-        if (h.doNode && HasWaitingEscalation(*h.doNode, userOut)) found = true;
+        if (h.doNode && HasWaitingEscalation(*h.doNode, userOut, autoOut)) found = true;
     }
     return found;
 }
 
 std::string BehaviorTree::Impl::WaitingTreeState() const {
     bool user = false;
-    if (!HasWaitingEscalation(*root, &user)) return "running";
-    return user ? "waitingForUser" : "waitingForLlm";
+    bool autoWait = false;
+    if (!HasWaitingEscalation(*root, &user, &autoWait)) return "running";
+    if (user) return "waitingForUser";
+    return autoWait ? kBtWaitLlmAuto : kBtWaitLlmSupervisor;
 }
 
 namespace {

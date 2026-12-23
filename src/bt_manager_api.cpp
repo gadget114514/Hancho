@@ -306,7 +306,7 @@ json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view) {
     out["pendingEstimateSec"] = tree.PendingEstimateSec();
     out["compact"] = FormatCompactTreeText(stateDoc);
 
-    if ((tree.State() == "waitingForLlm" || tree.State() == "waitingForUser")) {
+    if (IsWaitDecisionState(tree.State())) {
         std::string escNode;
         const auto& events = tree.Events();
         for (auto it = events.rbegin(); it != events.rend(); ++it) {
@@ -432,7 +432,7 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
     auto existing = trees_.find(btId);
     if (existing != trees_.end() && existing->second && existing->second->tree) {
         const std::string st = existing->second->tree->State();
-        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") {
+        if (st == "running" || IsWaitDecisionState(st) || st == "paused") {
             return MakeErrorJson("behavior tree '" + btId + "' is already active");
         }
         if (st == "planned" && !existing->second->tree->DirectionId().empty()) {
@@ -522,7 +522,7 @@ std::string BtManager::Restart(const std::string& id, bool paused) {
         return MakeErrorJson("behavior tree not found: " + id);
     }
     const std::string st = it->second->tree->State();
-    if (st == "running" || st == "waitingForLlm" || st == "waitingForUser" || st == "paused") {
+    if (st == "running" || IsWaitDecisionState(st) || st == "paused") {
         return MakeErrorJson("behavior tree '" + id + "' is already active; cancel it before restarting");
     }
 
@@ -622,7 +622,7 @@ std::string BtManager::Register(const std::string& jsonTextIn, const std::string
     auto existing = trees_.find(btId);
     if (existing != trees_.end() && existing->second && existing->second->tree) {
         const std::string st = existing->second->tree->State();
-        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") {
+        if (st == "running" || IsWaitDecisionState(st) || st == "paused") {
             return MakeErrorJson("behavior tree '" + btId + "' is already active");
         }
     }
@@ -735,7 +735,7 @@ std::string BtManager::StatusDigest(bool brief, int maxItems) {
         if (state == "planned") ++planned;
         if (state == "succeeded" || state == "failed" || state == "cancelled") continue;
         ++active;
-        if (state == "waitingForLlm" || state == "waitingForUser") ++waiting;
+        if (IsWaitDecisionState(state)) ++waiting;
         if (state == "running") ++running;
 
         json item;
@@ -806,7 +806,7 @@ std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int ti
         const uint64_t ver = tree.Version();
 
         const bool isTerminal = (st == "succeeded" || st == "failed" || st == "cancelled");
-        const bool isWaiting = ((st == "waitingForLlm" || st == "waitingForUser") || st == "paused");
+        const bool isWaiting = (IsWaitDecisionState(st) || st == "paused");
         if (isTerminal) break;
         if (isWaiting && ver != sinceVersion) break;
 
@@ -864,7 +864,7 @@ std::string BtManager::WaitMany(const std::vector<std::string>& idsIn, const std
         return st == "succeeded" || st == "failed" || st == "cancelled";
     };
     auto isWaitingState = [](const std::string& st) {
-        return st == "waitingForLlm" || st == "waitingForUser" || st == "paused";
+        return IsWaitDecisionState(st) || st == "paused";
     };
     auto sinceOf = [&since](const std::string& id) -> std::pair<bool, uint64_t> {
         auto it = since.find(id);
@@ -1475,7 +1475,7 @@ std::string BtManager::CardRun(const std::string& taskId,
     int activeCount = 0;
     for (const auto& c : cards) {
         const std::string st = c.value("state", std::string());
-        if (st == "running" || (st == "waitingForLlm" || st == "waitingForUser") || st == "paused") {
+        if (st == "running" || IsWaitDecisionState(st) || st == "paused") {
             ++activeCount;
         }
     }

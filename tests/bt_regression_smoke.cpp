@@ -122,7 +122,7 @@ int main() {
         bt.SetJobRunner(&runner);
         bt.Start(1000);
         bt.OnJobFinished("rg-takeover-prep-1", true, 0, "", "ok", 1100);
-        Check(bt.State() == "waitingForLlm", "R4 waits at escalate");
+        Check(bt.State() == "waitForLLM(SV)", "R4 waits at escalate");
         Check(bt.Resume("ask", "takeover", "operator handles it", {}, 2000, err),
               "R4 takeover accepted despite expect list: " + err);
         Check(bt.GetVar("ask.answer") == "takeover", "R4 takeover recorded as the answer");
@@ -140,7 +140,7 @@ int main() {
         bt.OnJobFinished("rg-badans-prep-1", true, 0, "", "ok", 1100);
         Check(!bt.Resume("ask", "maybe", "unsure", {}, 2000, err) && !err.empty(),
               "R5 unlisted answer rejected: " + err);
-        Check(bt.State() == "waitingForLlm" && bt.NodeState("ask") == "running" &&
+        Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("ask") == "running" &&
               bt.GetVar("ask.answer").empty(),
               "R5 rejected answer leaves the gate waiting with no answer set");
     }
@@ -175,20 +175,28 @@ int main() {
         bt.SetEngineHealth(&health);
         bt.Start(1000);
         bt.OnJobFinished("rg-chain-prep-1", true, 0, "", "ok", 1100);
+        Check(bt.State() == "waitForLLM(SV)",
+              "R7 waits in waitForLLM(SV) before the fallback timer fires");
         bt.OnTimer(11100);
         Check(runner.startedWorkers.size() == 1 && runner.startedWorkers[0].engine == "claude",
               "R7 first candidate launched");
+        Check(bt.State() == "waitForLLM(Auto)",
+              "R7 enters waitForLLM(Auto) after launching the fallback LLM");
         bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, 1, "", "boom", 11200);
+        Check(bt.State() == "waitForLLM(Auto)",
+              "R7 stays waitForLLM(Auto) while switching to the next fallback candidate");
         bt.OnTimer(12200);
         Check(runner.startedWorkers.size() == 2 && runner.startedWorkers[1].engine == "codex",
               "R7 failed candidate advances to codex");
+        Check(bt.State() == "waitForLLM(Auto)",
+              "R7 remains waitForLLM(Auto) with the second fallback candidate running");
         bt.OnJobFinished(runner.startedWorkers[1].proposedJobId, false, 1, "", "boom", 12300);
         Check(bt.State() == "failed" && bt.NodeState("ask") == "failed",
               "R7 last candidate failing fails the escalation");
     }
 
     // R8. When every consult candidate is down and no fallback engine is authored, the gate
-    // launches no down proxy and stays waitingForLlm.
+    // launches no down proxy and stays waitForLLM(SV).
     {
         FakeHealth health;
         health.consult = {{"claude", "opus"}};
@@ -202,8 +210,8 @@ int main() {
         bt.Start(1000);
         bt.OnJobFinished("rg-alldown-prep-1", true, 0, "", "ok", 1100);
         bt.OnTimer(11100);
-        Check(runner.startedWorkers.empty() && bt.State() == "waitingForLlm",
-              "R8 all consult candidates down: no down proxy launched, stays waitingForLlm");
+        Check(runner.startedWorkers.empty() && bt.State() == "waitForLLM(SV)",
+              "R8 all consult candidates down: no down proxy launched, stays waitForLLM(SV)");
     }
 
     // R9. Retrying an exhausted escalation must start its proxy chain from the first candidate.
@@ -249,7 +257,7 @@ int main() {
         BehaviorTree restored;
         Check(restored.LoadFromStateJson(saved, &catalog, 1500, err), "R10 restore: " + err);
         restored.SetJobRunner(&runner2);
-        Check(restored.State() == "waitingForLlm" && restored.NodeState("ask") == "running",
+        Check(restored.State() == "waitForLLM(SV)" && restored.NodeState("ask") == "running",
               "R10 restored tree is still waiting on the escalate gate");
         Check(restored.Resume("ask", "approve", "checks green", {}, 2000, err),
               "R10 answer accepted after restore: " + err);
@@ -265,8 +273,8 @@ int main() {
         bt.SetJobRunner(&runner);
         bt.Start(1000);
         bt.OnJobFinished("rg-retrywait-prep-1", true, 0, "", "ok", 1100);
-        Check(!bt.Retry("", false, 2000, err) && !err.empty() && bt.State() == "waitingForLlm",
-              "R11 retry refused while waitingForLlm: " + err);
+        Check(!bt.Retry("", false, 2000, err) && !err.empty() && bt.State() == "waitForLLM(SV)",
+              "R11 retry refused while waitForLLM(SV): " + err);
     }
 
     // R12. Structural editing APIs (AppendNode, InsertNodeAfter, ReplaceNode, PruneNode):

@@ -387,7 +387,8 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
 
     node.currentPacket = std::move(pkt);
     bt.EmitEvent(nowMs, "nodeStarted", node.nodeKey, node.state, "", node.runs);
-    bt.EmitEvent(nowMs, "escalated", node.nodeKey, node.responderUser ? "waitingForUser" : "waitingForLlm", expandedQuestion, node.runs);
+    bt.EmitEvent(nowMs, "escalated", node.nodeKey,
+                 node.responderUser ? "waitingForUser" : kBtWaitLlmSupervisor, expandedQuestion, node.runs);
 
     // An auto-run card has no supervisor polling bt_wait, so an LLM escalation would only
     // sit until the timeout. Fail at once (the packet is still written for inspection)
@@ -487,13 +488,15 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
         addList(LoadAppConfig().escalateFallbackList);
         addList("consult");
         if (usable.empty()) {
-            // Nothing can answer: fail immediately if unattended, else stay waitingForLlm.
+            // Nothing can answer: fail immediately if unattended, else wait for the supervisor.
+            node.fallbackLaunched = false;
+            node.fallbackDeadlineMs = 0;
             if (FailIfUnattended(bt, node, nowMs,
                                  "escalationUnattended: all fallback LLM candidates are down")) {
                 return;
             }
             node.escalateDeadlineMs = 0;
-            bt.EmitEvent(nowMs, "escalationNoFallback", node.nodeKey, "waitingForLlm",
+            bt.EmitEvent(nowMs, "escalationNoFallback", node.nodeKey, kBtWaitLlmSupervisor,
                          "no proxy LLM available (card, task, system lists); waiting for an answer", node.runs);
             return;
         }
@@ -501,7 +504,9 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
         node.fallbackCandidateIndex = 0;
     }
     if (node.fallbackCandidateIndex >= node.fallbackCandidates.size()) {
-        // Every candidate was tried: fail immediately if unattended, else keep waiting.
+        // Every candidate was tried: fail immediately if unattended, else wait for the supervisor.
+        node.fallbackLaunched = false;
+        node.fallbackDeadlineMs = 0;
         if (FailIfUnattended(bt, node, nowMs,
                              "escalationUnattended: no fallback LLM candidate available")) {
             return;
@@ -526,6 +531,10 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
         node.jobs.push_back(jobId);
         runningJobs[jobId] = RunningJobInfo{&node, true, true};
         bt.BumpVersion(nowMs);
+    } else {
+        // The runner refused to launch the fallback worker: do not claim an Auto wait.
+        node.fallbackLaunched = false;
+        node.fallbackDeadlineMs = 0;
     }
 }
 
@@ -626,7 +635,7 @@ bool BehaviorTree::Resume(const std::string& nodeKey,
         return false;
     }
 
-    if ((state_ == "waitingForLlm" || state_ == "waitingForUser")) state_ = "running";
+    if (IsWaitDecisionState(state_)) state_ = "running";
     Tick(nowMs);
     return true;
 }

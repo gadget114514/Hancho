@@ -1397,7 +1397,7 @@ int main() {
                 if (ev.type == "engineSwitchStopped" && ev.detail == "max_candidates") hasMcEvent = true;
             }
             Check(hasMcEvent, "101-5: engineSwitchStopped event emitted with reason max_candidates");
-            Check(btMc.State() == "waitingForLlm",
+            Check(btMc.State() == "waitForLLM(SV)",
                   "101-5: maxCandidates stop falls through to catch '*' escalate");
             nlohmann::json mcStatus = nlohmann::json::parse(btMc.ToStateJson());
             Check(mcStatus["root"]["child"]["status"]["detail"].get<std::string>().find("max_candidates") != std::string::npos,
@@ -1439,7 +1439,7 @@ int main() {
                 if (ev.type == "engineSwitchStopped" && ev.detail == "max_sec") hasMsEvent = true;
             }
             Check(hasMsEvent, "101-5: engineSwitchStopped event emitted with reason max_sec");
-            Check(btMs.State() == "waitingForLlm",
+            Check(btMs.State() == "waitForLLM(SV)",
                   "101-5: maxSec stop falls through to catch '*' escalate");
 
             // 3) stopOnSameSymptom stops on matching failSignature and populates escalate packet.
@@ -1495,7 +1495,7 @@ int main() {
                 if (ev.type == "engineSwitchStopped" && ev.detail == "same_symptom") hasSymEvent = true;
             }
             Check(hasSymEvent, "101-5: engineSwitchStopped event emitted with reason same_symptom");
-            Check(btSym.State() == "waitingForLlm",
+            Check(btSym.State() == "waitForLLM(SV)",
                   "101-5: same_symptom stop falls through to catch '*' escalate");
 
             BtEscalationPacket pkt = btSym.GetCurrentEscalationPacket();
@@ -2269,7 +2269,7 @@ int main() {
         Check(bt.LoadDefinition(def, &catalog, err), "no-hang: load timeout BT: " + err);
         bt.SetJobRunner(&runner);
         bt.Start(1000);
-        Check(bt.State() == "waitingForLlm", "no-hang: escalation starts waiting");
+        Check(bt.State() == "waitForLLM(SV)", "no-hang: escalation starts waiting");
         bt.OnTimer(3000);
         // 20261208: "stop" ends the tree as failed (it used to succeed and advance dependent cards).
         Check(bt.NodeState("gate") == "failed" && bt.GetVar("gate.answer") == "stop",
@@ -2291,7 +2291,7 @@ int main() {
             Check(btL.LoadDefinition(llmDef, &catalog, respErr), "responder: load llm BT: " + respErr);
             btL.SetJobRunner(&runnerL);
             btL.Start(1000);
-            Check(btL.State() == "waitingForLlm", "responder: llm escalate waits for the LLM");
+            Check(btL.State() == "waitForLLM(SV)", "responder: llm escalate waits for the LLM");
             BehaviorTree btBad;
             std::string badErr;
             Check(!btBad.LoadDefinition(badDef, &catalog, badErr) && badErr.find("responder") != std::string::npos,

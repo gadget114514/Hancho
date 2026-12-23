@@ -129,7 +129,8 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 ### 4.3 escalate
 
 `escalate` だけが判断を待つ。待つ相手は `responder` で決まる。
-- `responder` 未指定、または `"llm"`: 状態は `waitingForLlm`。supervisor LLM が `bt resume` で回答する。
+- `responder` 未指定、または `"llm"`: 通常は状態 `waitForLLM(SV)`。supervisor LLM が `bt resume` で回答する（旧 `waitingForLlm` は互換エイリアス）。
+- 同じ `responder: "llm"` でも、Hancho が `escalateFallback` / consult リストの LLM を起動して回答を待っている間は状態 `waitForLLM(Auto)` になる。
 - `responder: "user"`: 状態は `waitingForUser`。LLM が人の判断が必要と指定した枝だけがこの状態になる。人が承認または回答して再開する。
 - どちらの状態でも、人はダッシュボードの「手動で回答」からいつでも割り込める。
 - 不明な値は読み込みエラーになる。
@@ -156,7 +157,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 ## 5. 実行と状態
 
 - `bt start --file <json> | --bt <json> [--paused true] [--task <id>]` で登録・開始。
-- `bt wait --id <id>` は完了、または `waitingForLlm` / `waitingForUser`（escalate）で返る。
+- `bt wait --id <id>` は完了、または `waitForLLM(SV)` / `waitForLLM(Auto)` / `waitingForUser`（escalate）で返る。
 - `bt get` は `pendingEstimateSec` と `plannedTasks` を返す。未開始ノードは provisional `planned` 行としてダッシュボード / CLI / Web UI に出る。
 - `bt retry --from <node>`、`bt resume`、`bt cancel`、`bt pause` で制御する。
 - 状態ファイル: `<data-dir>/behaviortrees/<btId>.json`。イベント: `<logs>/bt-<btId>.events.jsonl`。

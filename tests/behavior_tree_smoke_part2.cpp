@@ -109,7 +109,7 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
         bt.Start(1000);
         bt.OnJobFinished("esc-test-prep-1", true, 0, "", "prep log line 1", 1500);
 
-        Check(bt.State() == "waitingForLlm", "BT enters waitingForLlm at escalate");
+        Check(bt.State() == "waitForLLM(SV)", "BT enters waitForLLM(SV) at escalate");
         std::string pktJson = bt.GetEscalationPacketJson("ask");
         std::string pktMd = bt.GetEscalationPacketMarkdown("ask");
         Check(pktJson.find("Deploy to staging?") != std::string::npos &&
@@ -133,6 +133,8 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
         bt.OnTimer(21500);
         Check(runner.startedWorkers.size() == 1 && runner.startedWorkers[0].engine == "claude",
               "fallback worker started at afterSec via StartWorker");
+        Check(bt.State() == kBtWaitLlmAuto,
+              "BT shows waitForLLM(Auto) while the Hancho-launched fallback LLM is running");
 
         // Resume arrives before fallback finishes -> cancels fallback worker and continues
         bool okRes = bt.Resume("ask", "approve", "All checks green", {{"extra", "prod"}}, 22000, err);
@@ -190,7 +192,7 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
         Check(bt.LoadDefinition(takeoverBt, &catalog, err), "load takeover BT: " + err);
         bt.SetJobRunner(&runner);
         bt.Start(1000);
-        Check(bt.State() == "waitingForLlm", "takeover BT reaches waitingForLlm");
+        Check(bt.State() == "waitForLLM(SV)", "takeover BT reaches waitForLLM(SV)");
 
         bool okTakeover = bt.Resume("ask", "takeover", "I will implement this myself", {}, 2000, err);
         Check(okTakeover && err.empty(), "takeover answer accepted without being in expect: " + err);
@@ -383,7 +385,18 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
         std::string sampleJson = ReadFileUtf8Wide(samplePath);
         BehaviorTree sampleBt;
         bool loadedSample = sampleBt.LoadFromStateJson(sampleJson, &catalog, 5000, err);
-        Check(loadedSample && sampleBt.State() == "waitingForLlm", "loaded tests/data/bt/feature-x.json in waitingForLlm");
+        Check(loadedSample && sampleBt.State() == "waitForLLM(SV)", "loaded tests/data/bt/feature-x.json in waitForLLM(SV)");
+        {
+            // Old saved states used "waitingForLlm"; loading must migrate to the short SV/Auto state.
+            std::string legacyJson = sampleJson;
+            const size_t p = legacyJson.find("\"waitForLLM(SV)\"");
+            if (p != std::string::npos) legacyJson.replace(p, std::string("\"waitForLLM(SV)\"").size(), "\"waitingForLlm\"");
+            BehaviorTree legacyBt;
+            std::string legacyErr;
+            Check(legacyBt.LoadFromStateJson(legacyJson, &catalog, 5000, legacyErr) &&
+                  legacyBt.State() == kBtWaitLlmSupervisor,
+                  "legacy waitingForLlm state migrates to waitForLLM(SV)");
+        }
         bool resumedSample = sampleBt.Resume("review", "approve", "Approved in smoke test", {}, 6000, err);
         Check(resumedSample && sampleBt.State() == "succeeded", "resuming sample feature-x.json completes the tree");
         BtDebugNode sampleDbg;
@@ -854,7 +867,7 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
             bt.OnJobFinished("bt-retry-siblings-a-1", true, 0, "", "a ok", 1100);
             bt.OnJobFinished("bt-retry-siblings-b-1", true, 0, "", "b ok", 1200);
             bt.OnJobFinished("bt-retry-siblings-c-1", false, 1, "", "c failed", 1300);
-            Check(bt.State() == "waitingForLlm" && bt.NodeState("gate") == "running",
+            Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("gate") == "running",
                   "092: c failure escalates the gate");
             Check(bt.Resume("gate", "stop", "Stopped at 091-7", {}, 1400, e), "092: resume stop: " + e);
             Check(bt.State() == "failed" && bt.GetVar("gate.answer") == "stop",
@@ -922,7 +935,7 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
             bt.OnJobFinished("bt-retry-siblings-a-2", true, 0, "", "a ok", 7100);
             bt.OnJobFinished("bt-retry-siblings-b-2", true, 0, "", "b ok", 7200);
             bt.OnJobFinished("bt-retry-siblings-c-2", false, 1, "", "c failed again", 7300);
-            Check(bt.State() == "waitingForLlm" && bt.NodeState("gate") == "running",
+            Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("gate") == "running",
                   "092: gate re-escalates when c fails again");
             Check(bt.GetVar("gate.answer").empty(), "092: re-escalated gate has no stale answer");
             Check(bt.Resume("gate", "continue", "Try again", {}, 7400, err), "092: resume continue: " + err);

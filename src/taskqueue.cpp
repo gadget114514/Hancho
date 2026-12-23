@@ -1,4 +1,5 @@
 #include "taskqueue.h"
+#include "bt_state.h"
 #include "llm_stream.h"
 #include "parse_util.h"
 #include "common.h"
@@ -923,7 +924,7 @@ static void FillFailureInputBase(TaskQueueFailureInput& in, const TaskQueueJob& 
                 const int64_t windowMs = static_cast<int64_t>(LoadSettings().recentSuccessSec) * 1000;
                 in.recentSuccess = e->lastSuccessMs > 0 && now - e->lastSuccessMs <= windowMs;
                 in.otherZeroEventFailure = e->zeroEventFailures > 0;
-                in.engineDown = e->status == "down";
+                in.engineDown = IsDown(store, in.engine, in.model);
             }
         }
     }
@@ -1338,7 +1339,9 @@ static std::vector<TaskQueueFailureNextStep> BuildNextSteps(
     std::vector<TaskQueueFailureNextStep> steps;
     if (in.engineDown) {
         steps.push_back({"engine_down", nullptr, false,
-                         "Hancho is probing the engine for recovery. Wait and it will resume automatically."});
+                         "Engine health is holding jobs. Check 'hancho-cli agent health' for probe status; "
+                         "if UNUSABLE, fix the configuration and reset with "
+                         "'hancho-cli agent health --reset <engine/model>'."});
     }
     const int attempt = in.attempt > 0 ? in.attempt : 1;
     const std::string stall = failureClass == "startup_hang" ? "hung at startup"
@@ -2940,7 +2943,11 @@ TaskQueueManager::~TaskQueueManager() {
 }
 
 void TaskQueueManager::ShutdownTaskQueueManager() {
-    if (!schedulerRunning_.exchange(false)) return;
+    if (!schedulerRunning_.exchange(false)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        FlushLastRevLocked(true);
+        return;
+    }
     cv_.notify_all();
     if (schedulerThread_.joinable()) {
         schedulerThread_.join();
@@ -2955,6 +2962,7 @@ void TaskQueueManager::ShutdownTaskQueueManager() {
         }
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    FlushLastRevLocked(true);
     for (auto& w : clientWatches_) {
 #ifdef _WIN32
         if (w.handle) { CloseHandle(static_cast<HANDLE>(w.handle)); w.handle = nullptr; }
@@ -3740,9 +3748,21 @@ void TaskQueueManager::PersistLastRevLocked() {
     WriteFileAtomicWide(revPath, "{\"last_rev\":" + std::to_string(currentRev_) + "}\n");
 }
 
+void TaskQueueManager::FlushLastRevLocked(bool force) {
+    if (!revDirty_) return;
+    const uint64_t now = GetNowTickMs();
+    if (!force && lastRevPersistTickMs_ != 0 && now >= lastRevPersistTickMs_ &&
+        now - lastRevPersistTickMs_ < 1000) {
+        return;
+    }
+    PersistLastRevLocked();
+    revDirty_ = false;
+    lastRevPersistTickMs_ = now;
+}
+
 uint64_t TaskQueueManager::BumpRevLocked() {
     ++currentRev_;
-    PersistLastRevLocked();
+    revDirty_ = true;
     return currentRev_;
 }
 
@@ -3816,6 +3836,7 @@ void TaskQueueManager::SaveQueue(const TaskQueue& tq) {
     }
     oss << "\r\n  ]\r\n}\r\n";
     WriteFileAtomicWide(GetTaskQueueFileWide(tq.name), oss.str());
+    FlushLastRevLocked(true);
 }
 
 // Timing-divergence thresholds come from the data directory's config.json.
@@ -4651,7 +4672,7 @@ std::string TaskQueueManager::JobHoldReasonLocked(const TaskQueueJob& job, int64
     std::string err;
     if (!engine_health::Load(engine_health::DefaultPath(), store, err)) return "";
     const engine_health::Entry* e = engine_health::Find(store, engine, model);
-    if (!e || e->status != "down") return "";
+    if (!e || !engine_health::IsDown(store, engine, model)) return "";
     (void)nowMs;
     return e->HoldReason();
 }
@@ -6101,6 +6122,10 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
         }
     }
 
+    StateEvalIndex idx;
+    const bool useIndex = !changedJobs.empty() || includeAll;
+    if (useIndex) idx = BuildStateEvalIndexLocked();
+
     std::ostringstream oss;
     oss << "{\"ok\":true,\"rev\":" << currentRev_ << ",\"boot\":\"" << JsonEscape(bootId_) << "\"";
     if (isReset) oss << ",\"reset\":true";
@@ -6144,7 +6169,7 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
             ? record["rev"].get<uint64_t>() : 0;
         const std::string id = record.value("id", std::string());
         if (includeAll || r > since || changedTaskIds.count(id) > 0) {
-            const nlohmann::json status = TaskStateLocked(id);
+            const nlohmann::json status = useIndex ? TaskStateIndexedLocked(idx, id) : TaskStateLocked(id);
             tasksArr.push_back({
                 {"id", id},
                 {"title", record.value("title", std::string())},
@@ -6163,7 +6188,8 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
             ? record["rev"].get<uint64_t>() : 0;
         const std::string id = record.value("id", std::string());
         if (includeAll || r > since || changedDirIds.count(id) > 0) {
-            const nlohmann::json status = DirectionStateLocked(id);
+            const nlohmann::json status = useIndex ? DirectionStateIndexedLocked(idx, id)
+                                                   : DirectionStateLocked(id);
             nlohmann::json item = {
                 {"id", id},
                 {"kind", record.value("kind", std::string())},
@@ -8704,8 +8730,11 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
             if (!a.failure.retryAt.empty()) {
                 retryAtMs = ParseTimestampStrToEpoch(a.failure.retryAt) * 1000;
             }
-            MarkDown(DefaultPath(), eng, mod, a.failure.failureClass, checkDetail,
-                     nowEpoch, retryAtMs, LoadSettings());
+            // Job-local hangs (idle_stall) must not trip the shared circuit breaker.
+            if (IsDownWorthyFailure(a.failure.failureClass)) {
+                MarkDown(DefaultPath(), eng, mod, a.failure.failureClass, checkDetail,
+                         nowEpoch, retryAtMs, LoadSettings());
+            }
             if (!HasWorkerActivityEvents(failureInput->events)) {
                 RecordZeroEventFailure(DefaultPath(), eng, mod, nowEpoch);
             }
@@ -8818,10 +8847,10 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
             std::string healthErr;
             if (Load(DefaultPath(), health, healthErr)) {
                 const Entry* e = Find(health, waitEngine, waitModel);
-                if (e && e->status == "down" && countedAttempts < job.maxAttempts) {
+                if (e && IsDown(health, waitEngine, waitModel) && countedAttempts < job.maxAttempts) {
                     a.reason = "engineWaiting";
                     job.state = "pending";
-                    int64_t waitMs = e->nextProbeAtMs - NowEpochMs();
+                    int64_t waitMs = e->status == "unusable" ? 0 : e->nextProbeAtMs - NowEpochMs();
                     if (waitMs < 0) waitMs = 0;
                     job.retryAtMs = static_cast<int64_t>(GetNowTickMs()) + waitMs + 1000;
                     job.engineWaitRetry = true;
@@ -9151,6 +9180,10 @@ bool TaskQueueManager::BuildLaunchRequest(TaskQueue& tq, TaskQueueJob& job, int 
 namespace pc {
 
 void TaskQueueManager::ProcessSchedulerTick() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        FlushLastRevLocked(false);
+    }
     PollRemoteJobs();
 
     // Probe any due down engines OUTSIDE mutex_ so IPC and dashboard never freeze
@@ -10458,6 +10491,70 @@ nlohmann::json MakeTaskLogEntry(const std::string& kind, const std::string& jobI
 
 } // namespace
 
+TaskQueueManager::StateEvalIndex TaskQueueManager::BuildStateEvalIndexLocked() const {
+    StateEvalIndex idx;
+    auto addRemovedJobIds = [&idx](const nlohmann::json& rec) {
+        if (!rec.is_object() || !rec.contains("removedJobs") || !rec["removedJobs"].is_array()) return;
+        for (const auto& r : rec["removedJobs"]) {
+            if (!r.is_object()) continue;
+            const std::string rid = r.value("id", std::string());
+            if (!rid.empty()) idx.liveOrRemovedJobIds.insert(rid);
+        }
+    };
+    std::unordered_map<std::string, std::unordered_set<std::string>> seenDirsByTask;
+    auto addDirToTask = [&idx, &seenDirsByTask](const std::string& taskId, const std::string& dirId) {
+        if (dirId.empty()) return;
+        if (seenDirsByTask[taskId].insert(dirId).second) {
+            idx.dirsByTask[taskId].push_back(dirId);
+        }
+    };
+
+    const std::vector<nlohmann::json> dirRecords = directionStore_.All();
+    for (const auto& rec : dirRecords) {
+        if (!rec.is_object()) continue;
+        const std::string id = rec.value("id", std::string());
+        if (!id.empty()) idx.dirById.emplace(id, rec);
+        const std::string taskId = rec.value("taskId", std::string());
+        addDirToTask(taskId, id);
+        const std::string supersedes = rec.value("supersedes", std::string());
+        if (!supersedes.empty() && !id.empty()) idx.childDirsBySupersedes[supersedes].push_back(id);
+        addRemovedJobIds(rec);
+    }
+
+    const std::vector<nlohmann::json> taskRecords = taskStore_.All();
+    for (const auto& rec : taskRecords) {
+        if (!rec.is_object()) continue;
+        const std::string id = rec.value("id", std::string());
+        if (!id.empty()) idx.taskById.emplace(id, rec);
+        addRemovedJobIds(rec);
+    }
+
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& job : tq.jobs) {
+            if (!job.id.empty()) {
+                idx.liveOrRemovedJobIds.insert(job.id);
+                idx.implicitJobById["job:" + job.id] = &job;
+            }
+            if (!job.directionId.empty()) {
+                idx.jobsByDir[job.directionId].push_back(&job);
+            }
+            if (!job.taskId.empty()) {
+                idx.jobsByTask[job.taskId].push_back(&job);
+            } else if (!job.id.empty()) {
+                idx.jobsByTask[job.id].push_back(&job);
+            }
+            const std::string effTask = job.taskId.empty() ? job.id : job.taskId;
+            if (!job.directionId.empty()) {
+                addDirToTask(effTask, job.directionId);
+            } else if (!job.hidden && !job.id.empty()) {
+                addDirToTask(effTask, "job:" + job.id);
+            }
+        }
+    }
+    return idx;
+}
+
 void TaskQueueManager::RecordRemovedJobsLocked(const std::vector<TaskQueueJob>& gone) {
     const std::string now = GetCurrentTimestampStr();
     for (const auto& job : gone) {
@@ -10618,10 +10715,12 @@ bool TaskQueueManager::EnsureBtDirection(const std::string& btId,
 }
 
 bool TaskQueueManager::DirectionGet(const std::string& id, nlohmann::json& outRecord) const {
+    directionStore_.ReloadExternal();
     return directionStore_.Get(id, outRecord);
 }
 
 std::vector<nlohmann::json> TaskQueueManager::DirectionAll() const {
+    directionStore_.ReloadExternal();
     return directionStore_.All();
 }
 
@@ -10820,7 +10919,7 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
         for (const auto& childId : childIds) {
             const nlohmann::json cs = DirectionStateLocked(childId, visiting);
             const std::string s = cs.value("state", "open");
-            if (s == "running" || (s == "waitingForLlm" || s == "waitingForUser") || s == "paused" || s == "open") {
+            if (s == "running" || IsWaitDecisionState(s) || s == "paused" || s == "open") {
                 anyRunning = true;
                 const bool childPaused = s == "paused" || cs.value("paused", false);
                 if (childPaused) anyPaused = true;
@@ -10861,6 +10960,8 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
 
 nlohmann::json TaskQueueManager::DirectionState(const std::string& id) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    directionStore_.ReloadExternal();
+    taskStore_.ReloadExternal();
     return DirectionStateLocked(id);
 }
 
@@ -10931,6 +11032,8 @@ std::string TaskQueueManager::DirectionShow(const std::string& id, std::string& 
         return BuildError(outError);
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    SyncExternalDirectionChangesLocked();
+    SyncExternalTaskChangesLocked();
     if (id.rfind("job:", 0) == 0) {
         const std::string jobId = id.substr(4);
         const TaskQueueJob* job = FindJobConst(jobId);
@@ -11034,7 +11137,370 @@ nlohmann::json FollowCardHeadLocked(const DirectionStore& store, const nlohmann:
     return cur;
 }
 
+template <typename Index>
+nlohmann::json FollowCardHeadIndexedLocked(const Index& idx, const nlohmann::json& start) {
+    nlohmann::json cur = start;
+    std::unordered_set<std::string> seen;
+    seen.insert(cur.value("id", std::string()));
+    for (int step = 0; step < 1000; ++step) {
+        const std::string nextId = cur.value("supersededBy", std::string());
+        if (nextId.empty() || !seen.insert(nextId).second) break;
+        auto it = idx.dirById.find(nextId);
+        if (it == idx.dirById.end() || !it->second.is_object()) break;
+        cur = it->second;
+    }
+    return cur;
+}
+
 } // namespace
+
+nlohmann::json TaskQueueManager::DirectionStateIndexedLocked(StateEvalIndex& idx,
+                                                              const std::string& id) const {
+    std::set<std::string> visiting;
+    return DirectionStateIndexedLocked(idx, id, visiting);
+}
+
+nlohmann::json TaskQueueManager::DirectionStateIndexedLocked(StateEvalIndex& idx,
+                                                              const std::string& id,
+                                                              std::set<std::string>& visiting) const {
+    auto cacheIt = idx.dirStateCache.find(id);
+    if (cacheIt != idx.dirStateCache.end()) return cacheIt->second;
+    if (!visiting.insert(id).second) {
+        ++idx.cycleCount;
+        return nlohmann::json{{"state", "open"}};
+    }
+    const uint64_t cycleAtStart = idx.cycleCount;
+    auto finish = [&idx, &id, cycleAtStart](nlohmann::json out) -> nlohmann::json {
+        if (idx.cycleCount == cycleAtStart) idx.dirStateCache[id] = out;
+        return out;
+    };
+    auto externalHas = [&idx](const std::string& jobId) {
+        return !jobId.empty() && idx.liveOrRemovedJobIds.count(jobId) > 0;
+    };
+    auto appendRemovedNodes = [](std::vector<TaskNode>& nodes, const nlohmann::json* record) {
+        if (!record || !record->is_object() || !record->contains("removedJobs") ||
+            !(*record)["removedJobs"].is_array()) {
+            return;
+        }
+        for (const auto& r : (*record)["removedJobs"]) {
+            if (!r.is_object()) continue;
+            TaskNode node;
+            node.id = r.value("id", std::string());
+            node.state = r.value("state", std::string());
+            node.supersededBy = r.value("supersededBy", std::string());
+            nodes.push_back(std::move(node));
+        }
+    };
+    auto collectDirectionNodes = [&](const nlohmann::json* record) {
+        std::vector<TaskNode> nodes;
+        const bool isImplicit = id.rfind("job:", 0) == 0;
+        if (isImplicit) {
+            const std::string implicitJobId = id.substr(4);
+            auto jobIt = idx.implicitJobById.find("job:" + implicitJobId);
+            if (jobIt != idx.implicitJobById.end() && jobIt->second &&
+                jobIt->second->directionId.empty() && jobIt->second->id == implicitJobId) {
+                const TaskQueueJob& job = *jobIt->second;
+                TaskNode node;
+                node.id = job.id;
+                node.state = job.state;
+                node.supersededBy = job.supersededBy;
+                node.paused = job.paused;
+                node.takeoverResult = job.takeover.result;
+                nodes.push_back(std::move(node));
+            }
+            return nodes;
+        }
+        auto jobsIt = idx.jobsByDir.find(id);
+        if (jobsIt != idx.jobsByDir.end()) {
+            for (const TaskQueueJob* job : jobsIt->second) {
+                if (!job) continue;
+                TaskNode node;
+                node.id = job->id;
+                node.state = job->state;
+                node.supersededBy = job->supersededBy;
+                node.paused = job->paused;
+                node.takeoverResult = job->takeover.result;
+                nodes.push_back(std::move(node));
+            }
+        }
+        appendRemovedNodes(nodes, record);
+        return nodes;
+    };
+
+    const nlohmann::json* record = nullptr;
+    auto dirIt = idx.dirById.find(id);
+    if (dirIt != idx.dirById.end()) record = &dirIt->second;
+    const bool hasRecord = record && record->is_object();
+    // An explicit forced state wins over everything derived from jobs / the BT / closed.
+    if (hasRecord && record->contains("forcedState") && (*record)["forcedState"].is_object()) {
+        const auto& forced = (*record)["forcedState"];
+        nlohmann::json out = {{"state", forced.value("state", std::string("open"))}, {"forced", true}};
+        if (forced.contains("result") && forced["result"].is_string())
+            out["result"] = forced["result"];
+        if (forced.contains("reason") && forced["reason"].is_string())
+            out["reason"] = forced["reason"];
+        return finish(std::move(out));
+    }
+    if (hasRecord && record->contains("closed") && (*record)["closed"].is_object()) {
+        nlohmann::json closed = {
+            {"state", "closed"},
+            {"result", (*record)["closed"].value("result", std::string())},
+            {"reason", (*record)["closed"].value("reason", std::string())}
+        };
+        if ((*record)["closed"].contains("decision")) closed["decision"] = (*record)["closed"]["decision"];
+        return finish(std::move(closed));
+    }
+    if (id.rfind("job:", 0) == 0) {
+        const std::vector<TaskNode> nodes = collectDirectionNodes(record);
+        if (nodes.empty()) return finish(nlohmann::json{{"state", "open"}});
+        return finish(ComputeTaskState(nodes, externalHas));
+    }
+    // A replaced direction reports the state of the direction that took its place. The task's
+    // own state is then no longer dragged down by the cancelled run it superseded.
+    if (hasRecord) {
+        const std::string headId = record->value("supersededBy", std::string());
+        if (!headId.empty() && headId != id) {
+            auto headIt = idx.dirById.find(headId);
+            if (headIt != idx.dirById.end()) {
+                return finish(DirectionStateIndexedLocked(idx, headId, visiting));
+            }
+        }
+    }
+    // A card taken over by the supervisor reports running while it works on it by hand. The
+    // direction has no job of its own in that case, so without this it would stay "planned".
+    if (hasRecord && record->contains("takeover") && (*record)["takeover"].is_object()) {
+        const auto& takeover = (*record)["takeover"];
+        if (takeover.value("state", std::string()) == "working") {
+            nlohmann::json out = {{"state", "running"}, {"takeover", true}};
+            const std::string reason = takeover.value("reason", std::string());
+            if (!reason.empty()) out["detail"] = reason;
+            return finish(std::move(out));
+        }
+    }
+    // A BT direction is described by the tree, not by the jobs it happens to have linked at
+    // this instant. The cached state is written on every BT state save, so it still works
+    // after the live group row is gone or the state file has been removed.
+    const std::string boundBtId = hasRecord ? record->value("btId", std::string()) : std::string();
+    if (!boundBtId.empty()) {
+        const std::string cachedState = record->value("btState", std::string());
+        std::string btState;
+        if (!cachedState.empty()) {
+            btState = cachedState;
+        } else {
+            auto btIt = idx.btStateFileCache.find(boundBtId);
+            if (btIt != idx.btStateFileCache.end()) {
+                btState = btIt->second;
+            } else {
+                btState = ReadBtStateFromFile(boundBtId);
+                idx.btStateFileCache.emplace(boundBtId, btState);
+            }
+        }
+        if (!btState.empty()) {
+            nlohmann::json out = {{"state", btState}};
+            if (btState == "paused") out["paused"] = true;
+            const std::string detail = record->value("btDetail", std::string());
+            if (!detail.empty()) out["detail"] = detail;
+            return finish(std::move(out));
+        }
+    }
+    const std::vector<TaskNode> nodes = collectDirectionNodes(record);
+    if (!nodes.empty()) return finish(ComputeTaskState(nodes, externalHas));
+
+    // No jobs of its own: aggregate the directions that supersede this one (its retry lineage).
+    auto childIt = idx.childDirsBySupersedes.find(id);
+    if (childIt != idx.childDirsBySupersedes.end() && !childIt->second.empty()) {
+        bool anyRunning = false, anyPaused = false, anyFailed = false, anyCancelled = false;
+        bool anyUnpausedActive = false;
+        bool allSucceeded = true;
+        for (const auto& childId : childIt->second) {
+            const nlohmann::json cs = DirectionStateIndexedLocked(idx, childId, visiting);
+            const std::string s = cs.value("state", "open");
+            if (s == "running" || IsWaitDecisionState(s) || s == "paused" || s == "open") {
+                anyRunning = true;
+                const bool childPaused = s == "paused" || cs.value("paused", false);
+                if (childPaused) anyPaused = true;
+                else anyUnpausedActive = true;
+                allSucceeded = false;
+            } else if (s == "failed" || s == "blocked") {
+                anyFailed = true;
+                allSucceeded = false;
+            } else if (s == "cancelled") {
+                anyCancelled = true;
+                allSucceeded = false;
+            } else if (s != "succeeded" && s != "closed") {
+                allSucceeded = false;
+            }
+        }
+        nlohmann::json out;
+        if (anyRunning) out["state"] = anyUnpausedActive ? "running" : "paused";
+        else if (anyFailed) out["state"] = "failed";
+        else if (anyCancelled) out["state"] = "cancelled";
+        else if (allSucceeded) out["state"] = "succeeded";
+        else out["state"] = "open";
+        if (anyPaused) out["paused"] = true;
+        return finish(std::move(out));
+    }
+    // No state of its own: inherit the task's state (excluding this direction to avoid a
+    // cycle). This is how a task-level change propagates back to the direction that owns it.
+    const std::string ownerTaskId = hasRecord ? record->value("taskId", std::string()) : std::string();
+    if (!ownerTaskId.empty() && !boundBtId.empty()) {
+        const nlohmann::json ts = TaskStateIndexedLocked(idx, ownerTaskId, id, visiting);
+        const std::string s = ts.value("state", std::string());
+        if (!s.empty() && s != "open" && s != "planned") return finish(ts);
+    }
+    // "planned" is only for a card direction waiting for its first job. A BT-bound or empty
+    // jobs direction with no recorded state is merely unstarted ("open").
+    const bool isCardKind = hasRecord && record->value("kind", std::string()) == "card";
+    return finish(nlohmann::json{{"state", (boundBtId.empty() && isCardKind) ? "planned" : "open"}});
+}
+
+nlohmann::json TaskQueueManager::TaskStateIndexedLocked(StateEvalIndex& idx,
+                                                        const std::string& taskId) const {
+    std::set<std::string> visiting;
+    return TaskStateIndexedLocked(idx, taskId, "", visiting);
+}
+
+nlohmann::json TaskQueueManager::TaskStateIndexedLocked(StateEvalIndex& idx,
+                                                        const std::string& taskId,
+                                                        const std::string& excludeDirectionId,
+                                                        std::set<std::string>& visiting) const {
+    const bool useCache = excludeDirectionId.empty();
+    if (useCache) {
+        auto cacheIt = idx.taskStateCache.find(taskId);
+        if (cacheIt != idx.taskStateCache.end()) return cacheIt->second;
+    }
+    const uint64_t cycleAtStart = idx.cycleCount;
+    auto finish = [&idx, &taskId, useCache, cycleAtStart](nlohmann::json out) -> nlohmann::json {
+        if (useCache && idx.cycleCount == cycleAtStart) idx.taskStateCache[taskId] = out;
+        return out;
+    };
+    const nlohmann::json* record = nullptr;
+    auto taskIt = idx.taskById.find(taskId);
+    if (taskIt != idx.taskById.end()) record = &taskIt->second;
+    const bool hasRecord = record && record->is_object();
+    if (hasRecord && record->contains("closed") && (*record)["closed"].is_object()) {
+        return finish(nlohmann::json{
+            {"state", "closed"},
+            {"result", (*record)["closed"].value("result", std::string())},
+            {"reason", (*record)["closed"].value("reason", std::string())}
+        });
+    }
+    auto collectTaskNodes = [&]() {
+        std::vector<TaskNode> nodes;
+        auto jobsIt = idx.jobsByTask.find(taskId);
+        if (jobsIt != idx.jobsByTask.end()) {
+            for (const TaskQueueJob* job : jobsIt->second) {
+                if (!job) continue;
+                TaskNode node;
+                node.id = job->id;
+                node.state = job->state;
+                node.supersededBy = job->supersededBy;
+                node.paused = job->paused;
+                node.takeoverResult = job->takeover.result;
+                nodes.push_back(std::move(node));
+            }
+        }
+        if (hasRecord && record->contains("removedJobs") && (*record)["removedJobs"].is_array()) {
+            for (const auto& r : (*record)["removedJobs"]) {
+                if (!r.is_object()) continue;
+                TaskNode node;
+                node.id = r.value("id", std::string());
+                node.state = r.value("state", std::string());
+                node.supersededBy = r.value("supersededBy", std::string());
+                nodes.push_back(std::move(node));
+            }
+        }
+        return nodes;
+    };
+    std::vector<std::string> dirIds;
+    auto dirsIt = idx.dirsByTask.find(taskId);
+    if (dirsIt != idx.dirsByTask.end()) dirIds = dirsIt->second;
+    if (dirIds.empty()) {
+        return finish(ComputeTaskState(collectTaskNodes()));
+    }
+    struct ActiveDirection {
+        std::string id;
+        std::string state;
+        std::string createdAt;
+        bool paused = false;
+    };
+    std::vector<ActiveDirection> active;
+    bool anyRunning = false;
+    bool anyPaused = false;
+    bool anyUnpausedActive = false;
+    bool anyPlanned = false;
+    int64_t closedDirections = 0;
+    for (const std::string& dirId : dirIds) {
+        if (dirId == excludeDirectionId) continue;
+        const nlohmann::json* dirRecord = nullptr;
+        auto dirIt = idx.dirById.find(dirId);
+        if (dirIt != idx.dirById.end()) dirRecord = &dirIt->second;
+        const bool hasDirRecord = dirRecord && dirRecord->is_object();
+        if (hasDirRecord) {
+            if (dirRecord->contains("closed") && (*dirRecord)["closed"].is_object()) {
+                ++closedDirections;
+                continue;
+            }
+            if (!dirRecord->value("supersededBy", std::string()).empty()) {
+                continue;
+            }
+        }
+        const nlohmann::json ds = DirectionStateIndexedLocked(idx, dirId, visiting);
+        const std::string s = ds.value("state", std::string("open"));
+        const bool paused = ds.value("paused", false) || s == "paused";
+        if (paused) anyPaused = true;
+        if (s == "running" || s == "paused" || s == "idle" || IsWaitDecisionState(s)) {
+            anyRunning = true;
+            if (s != "paused") anyUnpausedActive = true;
+        } else if (s == "planned" || s == "open") {
+            anyPlanned = true;
+        }
+        std::string createdAt;
+        if (hasDirRecord) {
+            createdAt = dirRecord->value("createdAt", dirRecord->value("created_at", std::string()));
+            if (createdAt.empty()) {
+                createdAt = dirRecord->value("startedAt", dirRecord->value("started_at", std::string()));
+            }
+        }
+        if (createdAt.empty() && dirId.rfind("job:", 0) == 0) {
+            const std::string jobId = dirId.substr(4);
+            auto jobIt = idx.implicitJobById.find("job:" + jobId);
+            if (jobIt != idx.implicitJobById.end() && jobIt->second) {
+                createdAt = jobIt->second->createdAt;
+            }
+        }
+        active.push_back({dirId, s, createdAt, paused});
+    }
+    nlohmann::json out = nlohmann::json::object();
+    if (anyRunning) {
+        // Every active direction paused and none running -> the task itself is paused.
+        out["state"] = anyUnpausedActive ? "running" : "paused";
+        if (anyPaused) out["paused"] = true;
+    } else if (anyPlanned) {
+        out["state"] = "open";
+    } else if (!active.empty()) {
+        // A failed direction is history once a newer direction exists. Among finished/
+        // cancelled directions, the newest one decides the task's state.
+        const ActiveDirection* latest = &active.front();
+        for (const auto& d : active) {
+            if (d.createdAt != latest->createdAt) {
+                if (d.createdAt > latest->createdAt) latest = &d;
+            } else if (CompareCardNumberNatural(latest->id, d.id)) {
+                latest = &d;
+            }
+        }
+        const std::string& s = latest->state;
+        if (s == "failed" || s == "blocked" || s == "closed") out["state"] = "failed";
+        else if (s == "cancelled") out["state"] = "cancelled";
+        else if (s == "succeeded") out["state"] = "succeeded";
+        else out["state"] = "open";
+        if (latest->paused) out["paused"] = true;
+    } else {
+        out["state"] = "succeeded";
+    }
+    if (closedDirections > 0) out["closedDirections"] = closedDirections;
+    return finish(std::move(out));
+}
 
 std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, const std::string& stateFilter,
                                             int64_t limit, std::string& outError, int64_t sinceVersion) {
@@ -11054,35 +11520,36 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
         return nlohmann::json{{"ok", true}, {"version", version}, {"unchanged", true},
                               {"boot", bootId_}}.dump();
     }
+    StateEvalIndex idx = BuildStateEvalIndexLocked();
+    const std::vector<nlohmann::json> allDirs = directionStore_.All();
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> numberToDirIdByTask;
-    for (const auto& rec : directionStore_.All()) {
+    for (const auto& rec : allDirs) {
         if (!rec.contains("card") || !rec["card"].is_object()) continue;
         const std::string tId = rec.value("taskId", std::string());
         const std::string num = rec["card"].value("number", std::string());
         if (tId.empty() || num.empty()) continue;
-        const nlohmann::json head = FollowCardHeadLocked(directionStore_, rec);
+        const nlohmann::json head = FollowCardHeadIndexedLocked(idx, rec);
         const std::string headId = head.value("id", std::string());
         if (!headId.empty()) numberToDirIdByTask[tId][num] = headId;
     }
     nlohmann::json directions = nlohmann::json::array();
-    for (const auto& record : directionStore_.All()) {
+    for (const auto& record : allDirs) {
         const std::string id = record.value("id", std::string());
         std::string recTaskId = record.value("taskId", std::string());
         if (!taskIdFilter.empty() && recTaskId != taskIdFilter) {
             bool jobMatches = false;
-            for (const auto& [name, tq] : queues_) {
-                (void)name;
-                for (const auto& job : tq.jobs) {
-                    if (job.directionId == id && job.taskId == taskIdFilter) {
+            auto jobsIt = idx.jobsByDir.find(id);
+            if (jobsIt != idx.jobsByDir.end()) {
+                for (const TaskQueueJob* job : jobsIt->second) {
+                    if (job && job->taskId == taskIdFilter) {
                         jobMatches = true;
                         break;
                     }
                 }
-                if (jobMatches) break;
             }
             if (!jobMatches) continue;
         }
-        const nlohmann::json status = DirectionStateLocked(id);
+        const nlohmann::json status = DirectionStateIndexedLocked(idx, id);
         const std::string state = status.value("state", std::string());
         if (!stateFilter.empty() && state != stateFilter) continue;
         nlohmann::json item = {
@@ -11127,7 +11594,7 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
                         waitingFor.push_back(depNum);
                         continue;
                     }
-                    const nlohmann::json depStatus = DirectionStateLocked(depIt->second);
+                    const nlohmann::json depStatus = DirectionStateIndexedLocked(idx, depIt->second);
                     if (!IsDirectionSatisfiedForCardDep(depStatus)) {
                         waitingFor.push_back(depNum);
                     }
@@ -11150,7 +11617,7 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
                 const std::string effTask = job.taskId.empty() ? job.id : job.taskId;
                 if (!taskIdFilter.empty() && effTask != taskIdFilter) continue;
                 const std::string impId = "job:" + job.id;
-                const nlohmann::json status = DirectionStateLocked(impId);
+                const nlohmann::json status = DirectionStateIndexedLocked(idx, impId);
                 const std::string state = status.value("state", std::string());
                 if (!stateFilter.empty() && state != stateFilter) continue;
                 directions.push_back({
@@ -11964,7 +12431,7 @@ std::string TaskQueueManager::DirectionDelete(const std::string& id, const std::
         std::string btState = ReadBtStateFromFile(btId);
         if (btState.empty()) btState = record.value("btState", std::string());
         if (btState == "running" || btState == "paused" ||
-            btState == "waitingForLlm" || btState == "waitingForUser") {
+            IsWaitDecisionState(btState)) {
             outError = "direction '" + dirId + "' behavior tree '" + btId +
                        "' is still " + btState + "; cancel it first";
             return BuildError(outError);
@@ -12116,7 +12583,7 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
         const std::string s = ds.value("state", std::string("open"));
         const bool paused = ds.value("paused", false) || s == "paused";
         if (paused) anyPaused = true;
-        if (s == "running" || s == "paused" || s == "idle" || (s == "waitingForLlm" || s == "waitingForUser")) {
+        if (s == "running" || s == "paused" || s == "idle" || IsWaitDecisionState(s)) {
             anyRunning = true;
             if (s != "paused") anyUnpausedActive = true;
         } else if (s == "planned" || s == "open") {
@@ -12177,6 +12644,8 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
 
 nlohmann::json TaskQueueManager::TaskState(const std::string& taskId) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    directionStore_.ReloadExternal();
+    taskStore_.ReloadExternal();
     return TaskStateLocked(taskId);
 }
 
@@ -12297,6 +12766,7 @@ std::string TaskQueueManager::TaskUpdate(const std::string& id,
 }
 
 bool TaskQueueManager::TaskGet(const std::string& id, nlohmann::json& outRecord) const {
+    taskStore_.ReloadExternal();
     return taskStore_.Get(id, outRecord);
 }
 
@@ -12377,8 +12847,8 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
             nlohmann::json extra = {{"state", state}, {"directionKind", kind}};
             if (!btId.empty()) extra["btId"] = btId;
             addEntry(whyKind, dirId, detail, btId.empty() ? "direction" : "bt", extra);
-        } else if ((state == "waitingForLlm" || state == "waitingForUser") || state == "paused" || state == "idle") {
-            const std::string whyKind = ((state == "waitingForLlm" || state == "waitingForUser")) ? "waiting_for_llm"
+        } else if (IsWaitDecisionState(state) || state == "paused" || state == "idle") {
+            const std::string whyKind = (IsWaitDecisionState(state)) ? "waiting_for_llm"
                                         : (state == "paused") ? "paused" : "idle";
             const std::string id = btId.empty() ? dirId : btId;
             addEntry(whyKind, id, "direction " + dirId + " is " + state,
@@ -12444,7 +12914,7 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
             if ((job.state == "waitingForPermit" || job.state == "waitingForUser")) {
                 whyKind = "waiting_for_permit";
                 detail = "job " + job.id + " waits for a permit";
-            } else if ((job.state == "waitingForLlm" || job.state == "waitingForUser")) {
+            } else if (IsWaitDecisionState(job.state)) {
                 whyKind = "waiting_for_llm";
                 detail = "job " + job.id + " waits for an LLM";
             } else if (job.paused || job.state == "paused") {
@@ -12479,12 +12949,14 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
 
 std::string TaskQueueManager::TaskShow(const std::string& id, int64_t logLimit, std::string& outError) {
     outError.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    SyncExternalDirectionChangesLocked();
+    SyncExternalTaskChangesLocked();
     nlohmann::json record;
     if (id.empty() || !taskStore_.Get(id, record)) {
         outError = "task not found: " + id;
         return BuildError(outError);
     }
-    std::lock_guard<std::mutex> lock(mutex_);
     nlohmann::json jobs = nlohmann::json::array();
     for (const auto& [name, tq] : queues_) {
         (void)name;
@@ -12621,6 +13093,7 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
                               {"boot", bootId_}}.dump();
     }
     const int64_t effectiveLimit = (finishedLimit < 0) ? GetTaskListRecentCount() : finishedLimit;
+    StateEvalIndex idx = BuildStateEvalIndexLocked();
 
     std::unordered_map<std::string, std::vector<std::string>> taskDirTitles;
     std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> taskJobs;
@@ -12653,7 +13126,7 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
     std::vector<ListedTask> finished;
     for (const auto& record : taskStore_.All()) {
         const std::string id = record.value("id", std::string());
-        const nlohmann::json status = TaskStateLocked(id);
+        const nlohmann::json status = TaskStateIndexedLocked(idx, id);
         const std::string state = status.value("state", std::string());
         if (!stateFilter.empty() && state != stateFilter) continue;
         const std::string title = record.value("title", std::string());
@@ -13370,6 +13843,8 @@ std::string TaskQueueManager::CardShow(const std::string& idOrNumber, const std:
         return BuildError(outError);
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    SyncExternalDirectionChangesLocked();
+    SyncExternalTaskChangesLocked();
     nlohmann::json record;
     nlohmann::json directRec;
     if (directionStore_.Get(idOrNumber, directRec)) {

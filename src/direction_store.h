@@ -1,6 +1,9 @@
 #pragma once
 
 #include "nlohmann/json.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -31,6 +34,11 @@ public:
 
     // Creates dir when needed and loads every record found there.
     void Open(const std::wstring& dir);
+    // default ctor
+    DirectionStore() = default;
+    ~DirectionStore();
+    DirectionStore(const DirectionStore&) = delete;
+    DirectionStore& operator=(const DirectionStore&) = delete;
 
     // An explicit id must start with "dir_", be at most 64 characters and contain only ASCII
     // letters, digits, '_' and '-'.
@@ -100,6 +108,14 @@ private:
     mutable std::map<std::wstring, FileStamp> fileStamps_;
     mutable std::set<std::string> pendingExternalChangedIds_;
     mutable bool pendingExternalAnyChange_ = false;
+#ifdef _WIN32
+    // Directory change notification lets ReloadExternalLocked() return with zero filesystem
+    // syscalls when nothing in the directory has changed.
+    mutable HANDLE changeHandle_ = INVALID_HANDLE_VALUE;
+    mutable bool needsInitialScan_ = false;
+#else
+    mutable uint64_t lastScanTickMs_ = 0;
+#endif
 };
 
 } // namespace pc

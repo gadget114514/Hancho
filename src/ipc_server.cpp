@@ -261,16 +261,18 @@ static std::string AsciiLower(std::string s) {
     return s;
 }
 
-// A task group waiting for a decision is reported as "waitingForLlm". Callers often ask
-// for "waiting" instead, so treat that as an alias; otherwise the row silently disappears
-// from exactly the list a supervisor uses to decide whether to answer an escalation.
+// A task group waiting for a decision is reported as "waitForLLM(SV)", "waitForLLM(Auto)"
+// or "waitingForUser". "waiting" and the legacy "waitingForLlm" filter match both LLM wait
+// states so old queries keep finding the escalation rows.
 static bool TaskGroupStateMatches(const std::string& filter, const std::string& state) {
     if (filter.empty()) return true;
     const std::string f = AsciiLower(filter);
     const std::string s = AsciiLower(state);
     if (f == s) return true;
+    const bool llmWait = s == "waitforllm(sv)" || s == "waitforllm(auto)" || s == "waitingforllm";
+    if (f == "waitingforllm") return llmWait;
     if (f == "waiting" || f == "awaiting" || f == "awaiting_decision" || f == "awaitingdecision") {
-        return s == "waitingforllm" || s == "paused";
+        return llmWait || s == "waitingforuser" || s == "paused";
     }
     return false;
 }

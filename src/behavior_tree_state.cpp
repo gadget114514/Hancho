@@ -498,6 +498,11 @@ bool BehaviorTree::LoadFromStateJson(const std::string& jsonText,
     if (doc.contains("root") && doc["root"].is_object() && impl_ && impl_->root) {
         impl_->RestoreNodeStatus(*this, *impl_->root, doc["root"], baseMs, nextJobSeq_, vars_);
     }
+    // Backward compatibility: old saved trees used "waitingForLlm". Re-derive the new short
+    // state now that fallback jobs and responder flags have been restored.
+    if (state_ == "waitingForLlm" && impl_ && impl_->root) {
+        state_ = impl_->WaitingTreeState();
+    }
 
     version_ = 1;
     return true;
@@ -975,7 +980,7 @@ bool IsCompositeChildrenType(const std::string& type) {
 }
 
 bool HasActiveSubtreeState(const BtNode& n) {
-    if (n.state == "running" || n.state == "waitingForLlm" || n.state == "waitingForUser") {
+    if (n.state == "running" || IsWaitDecisionState(n.state)) {
         return true;
     }
     for (const auto& c : n.children) {
