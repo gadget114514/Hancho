@@ -16,11 +16,11 @@ MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照して�
 - **長時間・並列・対話型のジョブ**（ビルド、テスト、開発サーバー、TUI エージェント）を扱う人。チャットのセッションより長く動かしたい作業、依存関係やリトライのある決まった計画で進めたい作業、Claude 以外のワーカーが混ざる作業向けです。
 - **多数のエージェント端末を 1 つのダッシュボードで見ながら操作したい人**。タイムアウト、リトライ、依存関係を設定でき、ログは再起動後も残ります。
 
-**向いていないケース**: 短い推論やコード修正だけで、LLM のサブエージェントで足りている場合。トークンコストはどちらを使ってもほぼ同じです。Hancho で何が得られるか（耐久性、決定的な制御、可視性）は [サブエージェント vs. Hancho](doc/obsoleted/pros-cons-comparison-ja.md#トークンコストが決め手でなくなった今) を、全体は [Pros/Cons 比較](doc/obsoleted/pros-cons-comparison-ja.md) を参照してください。
+**向いていないケース**: 短い推論やコード修正だけで、LLM のサブエージェントで足りている場合。トークンコストはどちらを使ってもほぼ同じですが、Hancho は長時間・複数手順ジョブの耐久性、決定的な制御、リアルタイムな可視性に焦点を当てています。
 
 ![Hancho Dashboard](doc/images/dashboard.jpg)
 
-ダッシュボードのプロセス一覧・タスクキュー一覧の下には **実行状態監視ペイン** があります。選択中のプロセスに追従し、目標、今何をしているか、TODO の進捗、ジョブの成功条件・試行回数・制限時間、経過時間付きの平易な活動履歴を表示します。JSON ストリーミング中のプロセスはプロセス一覧で `{}` が付きます。詳しくは [主な特徴](doc/obsoleted/features-ja.md) を参照してください。
+ダッシュボードのプロセス一覧・タスクキュー一覧の下には **実行状態監視ペイン** があります。選択中のプロセスに追従し、目標、今何をしているか、TODO の進捗、ジョブの成功条件・試行回数・制限時間、経過時間付きの平易な活動履歴を表示します。JSON ストリーミング中のプロセスはプロセス一覧で `{}` が付きます。
 
 ---
 
@@ -73,7 +73,7 @@ Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 BT の末端ノード名を用語刷新に揃えました:
 - **`exec`**: 1 つの OS コマンドを実行（旧名・別名: `job`）。
 - **`agent`**: エンジン・モデル・自動切り替えを持つ LLM エージェントにタスクを委託（旧名・別名: `worker`）。
-- 決まった定型作業は名前付き**ルーチン**（`routine list/show/run/save/check/ask/approve/reject`）として保存し、LLM なしで一意の実行 ID で繰り返し実行できます。実行は必ず 1 つのタスクの下に 1 つの direction として載ります。`--task <id>`（MCP `routine_run` の `task`）を渡すと既存のオープンタスクに追加し、省略すると Hancho がタスクを自動生成します。詳しくは [ルーチン](doc/obsoleted/routines-ja.md)。
+- 決まった定型作業は名前付き**ルーチン**（`routine list/show/run/save/check/ask/approve/reject`）として保存し、LLM なしで一意の実行 ID で繰り返し実行できます。実行は必ず 1 つのタスクの下に 1 つの direction として載ります。`--task <id>`（MCP `routine_run` の `task`）を渡すと既存のオープンタスクに追加し、省略すると Hancho がタスクを自動生成します。詳しくは [ビヘイビアツリーとルーチン](skills/hancho/reference/04-behavior-tree-ja.md)。
 - 単体の BT 定義は、実行せずに既存タスクへ未実行登録できます: `hancho-cli bt register --file plan.json --task <id>`（MCP `bt_register`）。ジョブは作られず、UI 上では未実行カード（**予定**）と区別するため **待機**（色詳細タブで独立して背景色変更可能）として表示されます。後で同じ定義で `bt start` すると同じ direction を再利用します。
 - 実行中または planned のツリーは、JSON 全体を書き直さずにノード単位で構造編集できます:
   - `hancho-cli bt append --id <id> [--node <parent>] --bt '<node_json>'`（MCP `bt_append`）: 複合ノード（省略時は `root`）の末尾に子ノードを追加。
@@ -175,27 +175,15 @@ FreeHand は `~/.freehand/skills` と、信頼したリポジトリの `.agents/
 
 | ドキュメント | 内容 |
 | :--- | :--- |
-| [doc/ の文書一覧](doc/README.md) | `doc/` の文書の一覧と、どれが英語か |
-| [概要](doc/obsoleted/overview-ja.md) | 動作モデル、`run_worker`、サスペンド、ビヘイビアツリー、安定イベント、卒業 |
-| [スタート](doc/obsoleted/start-ja.md) | LLM エージェント向けクイックスタート、ビルド方法、`Hancho.exe` と `hancho-cli.exe` |
-| [主な特徴](doc/obsoleted/features-ja.md) | ダッシュボード GUI、シェル起動、履歴、トレイ、ログ、設定、タスクキュー概要 |
-| [トリアージ改善](doc/obsoleted/triage-improvements.md) | LLM 要約、目的セクション、読みやすさの改善 |
-| [CLI](doc/obsoleted/cli-ja.md) | `hancho-cli.exe` の使い方、stdin モード、完了通知 |
-| [タスクキュー](doc/obsoleted/taskqueue-ja.md) | 順序・依存・ジョブのフィールド・状態・ChainGuard |
-| [ビヘイビアツリー](doc/obsoleted/behavior-tree-ja.md) | BT の形式、ノードの種類、変数、ワーカーのエンジン、escalate、例 |
-| [ルーチン](doc/obsoleted/routines-ja.md) | 名前付き BT の繰り返し実行: `routine list/show/run/save/check`、実行 ID、stale/absorbed、triage、ダッシュボード |
-| [BT トークン削減ガイド](doc/obsoleted/behavior-tree-token-optimization-ja.md) | トークン削減アーキテクチャ、`compact: true`、軽量化パケット |
-| [BT 設計計画書](doc/obsoleted/behavior-tree-plan.md) | ビヘイビアツリーエンジンのアーキテクチャと実装計画 |
-| [MCP サーバー](doc/obsoleted/mcp-ja.md) | MCP 登録と MCP ツール |
-| [WCSP](doc/obsoleted/wcsp.md) | WinConsoleServer プロトコル（WCSP v1）: フレーミング、ハンドシェイク、フレーム、セッション、セキュリティ |
-| [データディレクトリ](doc/obsoleted/data-directory-ja.md) | プロジェクト内・git 管理の `--data-dir` |
-| [Pros/Cons](doc/obsoleted/pros-cons-comparison-ja.md) | サブエージェント等との使い分け |
-| [批判的比較](doc/obsoleted/critical-comparison-ja.md) | Hancho の限界と使うべきでないケースを辛口に整理 |
-| [競合比較](doc/obsoleted/competitive-comparison-ja.md) | エージェントフレームワークやメモリサービスとの位置づけ |
-| [Hancho v3 設計](doc/obsoleted/design-v3.md) | イベントスキーマとアダプター、ヘッドレス/リモート、意味的メモリ、失敗分析、卒業指針 |
-| [リリースチェックリスト](doc/obsoleted/release-checklist-ja.md) | リリースごとの卒業用機能対応表の見直しと片付けコマンドの確認 |
-| [CLI help 出力](doc/obsoleted/cli-help-ja.md) | `Hancho.exe --help` と `hancho-cli.exe help` の全文 |
-| [Hancho スキル](skills/hancho/SKILL-ja.md) | Hancho をうまく使うためのエージェントスキル（英語版: [SKILL.md](skills/hancho/SKILL.md)） |
+| [doc/ の文書一覧](doc/README.md) | `doc/` の文書の一覧 |
+| [direction と BT 仕様](doc/bt-spec.md) | `direction` とビヘイビアツリー定義の仕様 |
+| [用語集](doc/terminology-ja.md) | `task` / `direction` / `job` / `attempt` / `exec` / `agent` の用語定義（英語: [terminology.md](doc/terminology.md)） |
+| [MCP ツール一覧](doc/mcp-tools.md) | MCP ツール一覧、既定広告セット、`HANCHO_MCP_TOOLS` |
+| [CI ガイド](doc/ci-ja.md) | Jenkins / GitHub Actions 向けオプトインフラグ・環境変数（英語: [ci.md](doc/ci.md)） |
+| [イベントスキーマ](doc/schema/README-ja.md) | `hancho.event/1` JSON スキーマと正規化ストリームイベント（英語: [README.md](doc/schema/README.md)） |
+| [タスクライフサイクル](doc/task-lifecycle.txt) | `task` / `direction` / `job` / `attempt` の状態遷移図 |
+| [デモ／決定的実行モード](doc/demo.md) | 回帰テスト・スクリーンショット向けの固定時刻モード |
+| [Hancho スキル](skills/hancho/SKILL-ja.md) | CLI・タスクキュー・BT・ルーチン・トリアージ・メモリ・Chat のエージェントスキルおよびリファレンス（英語版: [SKILL.md](skills/hancho/SKILL.md)） |
 | [tools/ww](tools/ww/README-ww.md) | 任意・独立のタスクカード実行テンプレート（Hancho の一部ではない） |
 
 ---

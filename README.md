@@ -16,12 +16,12 @@ Check the version with `hancho-cli.exe --version` (current: 0.11.0).
 - **People running long, parallel, or interactive jobs** — builds, test suites, dev servers, TUI agents — that must outlive the chat session, follow a fixed plan with dependencies and retries, or mix in non-Claude workers.
 - **Anyone who wants to watch and steer** many agent terminals live on one dashboard, with timeouts, retries, dependencies, and logs that survive restarts.
 
-**Probably not for you if** your tasks are short reasoning or code edits that LLM sub-agents already handle well. Token cost is now about the same either way; see [Sub-agents vs. Hancho](doc/obsoleted/pros-cons-comparison.md#when-token-cost-is-no-longer-the-difference) for what Hancho adds (durability, deterministic control, visibility) and the full [Pros/Cons comparison](doc/obsoleted/pros-cons-comparison.md).
+**Probably not for you if** your tasks are short reasoning or code edits that LLM sub-agents already handle well. Token cost is now about the same either way; Hancho is designed for durability, deterministic control, and live visibility across long-running or multi-step jobs.
 
 ![Hancho Dashboard](doc/images/dashboardgraph.jpg)
 ![Hancho Dashboard](doc/images/dashboard.jpg)
 
-The dashboard has an **execution monitor pane** below the process and task lists. It follows the selected process and shows its goal, what it is doing now, its TODO progress, job success condition, attempts and time limits, plus a plain-language activity history with elapsed times. JSON-streaming processes are marked `{}` in the process list. See [Key Features](doc/obsoleted/features.md) for details.
+The dashboard has an **execution monitor pane** below the process and task lists. It follows the selected process and shows its goal, what it is doing now, its TODO progress, job success condition, attempts and time limits, plus a plain-language activity history with elapsed times. JSON-streaming processes are marked `{}` in the process list.
 
 ![Architecture](doc/images/archimage.jpg)
 
@@ -88,7 +88,7 @@ Large tasks are split into cards (planned directions) inside a task:
 Behavior tree leaf types are aligned around modern terminology:
 - **`exec`**: Runs a single OS command (alias: `job`).
 - **`agent`**: Delegates work to an LLM agent with engine, model, and automatic engine switching (alias: `worker`).
-- Saved workflows can be registered as named **routines** (`routine list/show/run/save/check/ask/approve/reject`) and executed repeatedly with unique run IDs without LLM intervention. Each run is one direction under a task: pass `--task <id>` (`routine_run` MCP: `task`) to attach it to an existing open task, or omit it to have Hancho create a task automatically. See [Routines](doc/obsoleted/routines.md).
+- Saved workflows can be registered as named **routines** (`routine list/show/run/save/check/ask/approve/reject`) and executed repeatedly with unique run IDs without LLM intervention. Each run is one direction under a task: pass `--task <id>` (`routine_run` MCP: `task`) to attach it to an existing open task, or omit it to have Hancho create a task automatically. See [Behavior Trees & Routines](skills/hancho/reference/04-behavior-tree.md).
 - A standalone BT definition can be registered without starting it: `hancho-cli bt register --file plan.json --task <id>` (MCP `bt_register`). No jobs are created, and the UI displays it as **Standby** (`待機`, with its own color slot in Settings → Colors) to distinguish it from unstarted task cards (**Planned** / `予定`). A later `bt start` with the same definition reuses the direction.
 - Running or planned trees can be structurally edited node-by-node without rewriting the entire JSON:
   - `hancho-cli bt append --id <id> [--node <parent>] --bt '<node_json>'` (MCP `bt_append`): append a child node to a composite (defaults to `root`).
@@ -190,28 +190,15 @@ The skill starts with `hancho-cli.exe help --json`, so the commands it shows alw
 
 | Document | Contents |
 | :--- | :--- |
-| [Docs index](doc/README.md) | Index of the documents under `doc/`, and which ones are in English |
-| [Overview](doc/obsoleted/overview.md) | Working model, `run_worker`, suspend, behavior trees, stable events, graduation |
-| [Start](doc/obsoleted/start.md) | Quick start for LLM agents, build instructions, `Hancho.exe` vs. `hancho-cli.exe` |
-| [Key Features](doc/obsoleted/features.md) | Dashboard GUI, shell launcher, history, tray, logs, Job Objects, settings, task queue overview |
-| [Triage improvements](doc/obsoleted/triage-improvements.md) | LLM summary, intent section and readability fixes |
-| [Console CLI](doc/obsoleted/cli.md) | `hancho-cli.exe` usage, JSON output, stdin modes, completion, `help --json` keys |
-| [Task Queue](doc/obsoleted/taskqueue.md) | Ordered jobs, dependencies, job fields, states, ChainGuard |
-| [Behavior Trees](doc/obsoleted/behavior-tree.md) | BT format, node types, variables, worker engines, escalate, examples |
-| [Routines](doc/obsoleted/routines.md) | Named, repeatable BT workflows: `routine list/show/run/save/check`, run ids, stale/absorbed, triage and dashboard |
-| [BT Token Optimization](doc/obsoleted/behavior-tree-token-optimization.md) | Token-saving architecture, `compact: true`, lightweight escalation packets |
-| [BT Design Plan](doc/obsoleted/behavior-tree-plan-en.md) | Architecture and implementation plan for the BT engine |
-| [MCP Server](doc/obsoleted/mcp.md) | MCP registration and the MCP tools |
-| [WCSP](doc/obsoleted/wcsp.md) | WinConsoleServer protocol (WCSP v1): framing, handshake, frames, sessions and security |
-| [Data Directory](doc/obsoleted/data-directory.md) | Project-local, git-managed `--data-dir` |
-| [Pros/Cons](doc/obsoleted/pros-cons-comparison.md) | When to use Hancho vs. sub-agents and alternatives |
-| [Critical Comparison](doc/obsoleted/critical-comparison.md) | A skeptical look at Hancho's limits and when not to use it |
-| [Competitive Comparison](doc/obsoleted/competitive-comparison.md) | How Hancho compares with agent frameworks and memory services |
-| [Hancho v3 Design](doc/obsoleted/design-v3-en.md) | Event schema and adapters, headless/remote, semantic memory, failure analysis, graduation guide |
-| [Release Checklist](doc/obsoleted/release-checklist.md) | Per-release review of the graduation feature map and cleanup commands |
-| [CLI help output](doc/obsoleted/cli-help.md) | Full `Hancho.exe --help` and `hancho-cli.exe help` text |
-| [Hancho skill](skills/hancho/SKILL.md) | Agent skill for using Hancho well (Japanese: [SKILL-ja.md](skills/hancho/SKILL-ja.md)) |
-| [CLAUDE.md example](doc/obsoleted/example-claude.md) | Example of CLAUDE.md |
+| [Docs index](doc/README.md) | Index of the documents under `doc/` |
+| [Behavior Tree & Direction Spec](doc/bt-spec.md) | Authoritative specification of `direction` and Behavior Tree definitions |
+| [Terminology](doc/terminology.md) | Glossary: `task`, `direction`, `job`, `attempt`, `exec` / `agent` (Japanese: [terminology-ja.md](doc/terminology-ja.md)) |
+| [MCP Tools](doc/mcp-tools.md) | Full MCP tool list, default advertised starter set, and `HANCHO_MCP_TOOLS` |
+| [CI Guide](doc/ci.md) | Opt-in CI flags and environment variables for Jenkins / GitHub Actions (Japanese: [ci-ja.md](doc/ci-ja.md)) |
+| [Event Schema](doc/schema/README.md) | `hancho.event/1` JSON Schema and normalized stream events (Japanese: [README-ja.md](doc/schema/README-ja.md)) |
+| [Task Lifecycle](doc/task-lifecycle.txt) | State lifecycle diagram for `task` / `direction` / `job` / `attempt` |
+| [Demo / Deterministic Mode](doc/demo.md) | Fixed-time deterministic mode for regression tests and screenshots |
+| [Hancho skill](skills/hancho/SKILL.md) | Agent skill and reference guides for CLI, queues, BTs, routines, triage, memory, and Chat (Japanese: [SKILL-ja.md](skills/hancho/SKILL-ja.md)) |
 | [tools/ww](tools/ww/README-ww.md) | Optional, independent task-card runner template (not part of Hancho) |
 
 ---
