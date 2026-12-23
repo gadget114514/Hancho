@@ -533,7 +533,6 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
                  "Launch the supervisor with this job's failure information.", false);
     AddCandidate(candidates, "cancel", "Cancel", "Cancel this job.", false);
     AddCandidate(candidates, "ignore", "Ignore", "Record that this failure needs no action.", false);
-    AddCandidate(candidates, "investigate", "Investigate", "Inspect the cause before taking action.", false);
 
     std::string candidateId;
     std::string recConfidence = "low";
@@ -558,13 +557,19 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
                 candidateId = "fix_spec";
                 recConfidence = "high";
             } else {
-                candidateId = "investigate";
-                recConfidence = "medium";
+                candidateId = "";
+                recConfidence = "low";
             }
         } else {
             candidateId = defaultCandidate;
-            recConfidence = (defaultCandidate == "retry_with_change" || defaultCandidate == "retry" || defaultCandidate == "fix_spec") ? "high" : "medium";
+            recConfidence = (defaultCandidate == "retry_with_change" || defaultCandidate == "retry" || defaultCandidate == "fix_spec")
+                ? "high" : (defaultCandidate.empty() ? "low" : "medium");
             if (candidateId == "retry_with_change") needsHuman = true;
+        }
+        if (candidateId.empty()) {
+            rationale = "Open the log and inspect the failure before choosing retry or fix.";
+            rationaleParams = json::object();
+            return;
         }
 
         const json likelyCauses = Array(failure, "likelyCauses");
@@ -599,7 +604,7 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
             rationale = "The job was still making progress near its timeout; retry with more time.";
             rationaleKey = "timeoutProgressing"; rationaleParams = {{"timeoutSec", timeoutSec}};
         } else if (pattern == "stalled") {
-            applyNextStepsRecommendation("investigate");
+            applyNextStepsRecommendation("");
             rationaleKey = "timeoutStalled";
         } else if (pattern == "repeated") {
             rationale = "Consecutive attempts timed out; gather more information before retrying.";
@@ -610,7 +615,7 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
             rationaleKey = "timeoutUnknown";
         }
     } else if (failureClass == "idle_stall") {
-        applyNextStepsRecommendation("investigate");
+        applyNextStepsRecommendation("");
         rationaleKey = "idleStall";
     } else if (failureClass == "permission_denied") {
         // 091-7: same three recommendations as the diagnostic (fix_spec / permit request /
@@ -819,6 +824,31 @@ std::vector<DirectionFailure> CollectDirections(const TriageInputs& in) {
     return dirs;
 }
 
+// direction 内の最新失敗世代を一意に表すスタンプ。
+// リトライ後に再び失敗すると試行番号または終了時刻が変わるため、再オープン判定に使える。
+std::string BuildDirectionFailureStamp(const DirectionFailure& dir) {
+    std::vector<std::string> parts;
+    parts.reserve(dir.failedJobs.size());
+    for (const json* job : dir.failedJobs) {
+        if (!job || !job->is_object()) continue;
+        const std::string id = String(*job, "id");
+        const json attempts = Array(*job, "attempts");
+        const json last = LastAttempt(*job);
+        const long long attemptN = attempts.empty()
+            ? Number(*job, "attempt_count", 0)
+            : Number(last, "n", static_cast<long long>(attempts.size()));
+        const std::string endAt = String(last, "end", String(*job, "updated_at"));
+        parts.push_back(id + "#" + std::to_string(attemptN) + "@" + endAt);
+    }
+    std::sort(parts.begin(), parts.end());
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += '|';
+        out += parts[i];
+    }
+    return out;
+}
+
 json BuildDirectionFailureCard(const DirectionFailure& dir, const TriageInputs& in,
                                const json* repeatedBadge) {
     const std::string key = "dir:" + dir.id;
@@ -869,9 +899,51 @@ json BuildDirectionFailureCard(const DirectionFailure& dir, const TriageInputs& 
         AddItem(info["background"], "task", dir.taskId, "task: " + dir.taskId);
     AddItem(info["reason"], "directionFailure", dir.id,
             "direction " + dir.id + " ended in failure; decide whether to retry, rescue or ignore it.");
+
+    bool anyNeedsHuman = (repeatedBadge && repeatedBadge->is_object());
+    bool allTransientHigh = !dir.failedJobs.empty();
+    bool allProgressingTimeout = !dir.failedJobs.empty();
+    for (const json* job : dir.failedJobs) {
+        const json failure = FailureFor(*job);
+        const std::string cls = FailureClass(failure);
+        const std::string sug = String(failure, "suggestedAction");
+        const std::string conf = Confidence(failure);
+        if (cls == "auth_error" || cls == "permission_denied" || cls == "cancelled" ||
+            sug == "human" || sug == "escalate") {
+            anyNeedsHuman = true;
+        }
+        const bool transient = (cls == "crash" || cls == "killed") && conf == "high";
+        if (!transient) allTransientHigh = false;
+        const bool progTimeout = (cls == "timeout" || AttemptReason(LastAttempt(*job)) == "timed_out") &&
+                                 TriageTimeoutPattern(*job) == "progressing";
+        if (!progTimeout) allProgressingTimeout = false;
+    }
+
+    std::string recCandidate;
+    std::string recConfidence = "low";
+    std::string recRationale = "Check the failed job(s) and choose whether to retry, rescue with changes, or ignore.";
+    std::string recRationaleKey = "directionCheckCause";
+
+    if (anyNeedsHuman) {
+        recCandidate.clear();
+        recConfidence = "low";
+        recRationale = "One or more failures require human judgment (or repeated lineage failure).";
+        recRationaleKey = "directionNeedsHuman";
+    } else if (allTransientHigh) {
+        recCandidate = "retry";
+        recConfidence = "high";
+        recRationale = "All failed jobs appear to be transient crashes; an unchanged retry is safe.";
+        recRationaleKey = "directionTransientRetry";
+    } else if (allProgressingTimeout) {
+        recCandidate = "retry";
+        recConfidence = "medium";
+        recRationale = "Jobs were still progressing near timeout; review timeout settings or retry.";
+        recRationaleKey = "directionTimeoutProgressing";
+    }
+
     AddItem(info["reason"], "recommendationRationale",
-            {{"key", "directionRetry"}, {"params", json::object()}},
-            "recommendation: retry the failed jobs in this direction before changing its specification.");
+            {{"key", recRationaleKey}, {"params", json::object()}},
+            "recommendation: " + recRationale);
 
     long long maxHops = 2;
     if (in.config.is_object() && in.config.contains("triage_redo_max_hops") &&
@@ -901,11 +973,12 @@ json BuildDirectionFailureCard(const DirectionFailure& dir, const TriageInputs& 
     if (!dir.btId.empty()) target["btId"] = dir.btId;
     if (!dir.taskId.empty()) target["taskId"] = dir.taskId;
     if (!queue.empty()) target["queue"] = queue;
+    target["failureStamp"] = BuildDirectionFailureStamp(dir);
     if (repeatedBadge && repeatedBadge->is_object()) {
         target["repeatedFailureCount"] = Number(*repeatedBadge, "failedCount", 0);
         target["lineageRoot"] = String(*repeatedBadge, "rootId");
     }
-    json flags = {{"needsHuman", false}, {"timeoutPattern", ""}, {"directionId", dir.id},
+    json flags = {{"needsHuman", anyNeedsHuman}, {"timeoutPattern", ""}, {"directionId", dir.id},
                   {"directionKind", dir.kind}};
     if (repeatedBadge && repeatedBadge->is_object())
         flags["repeatedFailure"] = {{"count", Number(*repeatedBadge, "failedCount", 0)},
@@ -914,10 +987,10 @@ json BuildDirectionFailureCard(const DirectionFailure& dir, const TriageInputs& 
     json card = {{"id", dir.id}, {"key", key}, {"kind", "direction_failure"},
                  {"target", std::move(target)}, {"createdAt", in.now}, {"updatedAt", in.now},
                  {"state", "pending"}, {"info", std::move(info)}, {"candidates", std::move(candidates)},
-                 {"recommendation", {{"source", "hancho"}, {"candidateId", "retry"},
-                                     {"confidence", "high"},
-                                     {"rationale", "The direction ended in failure; retrying its failed jobs is the safest first step."},
-                                     {"rationaleKey", "directionRetry"}, {"rationaleParams", json::object()}}},
+                 {"recommendation", {{"source", "hancho"}, {"candidateId", recCandidate},
+                                     {"confidence", recConfidence},
+                                     {"rationale", recRationale},
+                                     {"rationaleKey", recRationaleKey}, {"rationaleParams", json::object()}}},
                  {"advice", nullptr}, {"adviceState", "none"}, {"decision", nullptr},
                  {"flags", std::move(flags)}};
     return card;
@@ -1147,7 +1220,6 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
                     "The job is waiting for a resource lock.");
             json candidates = json::array();
             AddCandidate(candidates, "wait", "Wait", "Record the wait and let resource scheduling continue.", true);
-            AddCandidate(candidates, "show_holder", "Show resource holder", "Inspect which job holds the resource.", false);
             AddCandidate(candidates, "fix_spec", "Ask the supervisor to fix the specification", "Launch the supervisor with this wait information.", false);
             AddCandidate(candidates, "ignore", "Ignore", "Record that this wait needs no action.", false);
             fresh.push_back(BuildSimpleCard(key, "resource_wait",
@@ -1188,13 +1260,14 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
             AddItem(info["environment"], "representativeLog", repLog, "representative log: " + repLog);
         }
         json candidates = json::array();
-        AddCandidate(candidates, "retry", "Retry failed forEach items",
+        AddCandidate(candidates, "bt_retry", "Retry failed forEach items",
                      ("Run bt retry --id " + g.btId + " --from " + g.parentKey + " (succeeded items are skipped).").c_str(), true);
-        AddCandidate(candidates, "cancel", "Cancel BT", "Cancel the remaining behavior tree.", false);
+        AddCandidate(candidates, "bt_cancel", "Cancel BT", "Cancel the remaining behavior tree.", false);
         fresh.push_back(BuildSimpleCard(
             key, "bt_foreach_failure",
-            {{"btId", g.btId}, {"node", g.parentKey}, {"failedCount", static_cast<long long>(g.failedJobs.size())}},
-            info, candidates, "retry", "high",
+            {{"btId", g.btId}, {"nodeId", g.parentKey}, {"node", g.parentKey},
+             {"failedCount", static_cast<long long>(g.failedJobs.size())}},
+            info, candidates, "bt_retry", "high",
             "Retry only failed items in forEach '" + g.parentKey + "' via bt retry.", in.now));
     }
 
@@ -1456,7 +1529,6 @@ nlohmann::json BuildProcessTriageCandidates(const nlohmann::json& processes) {
         json candidates = json::array();
         AddCandidate(candidates, "restart", "Restart", "Start the same command again with the same name and working directory.", false);
         AddCandidate(candidates, "ack", "Acknowledge", "Record that this process failure was reviewed.", false);
-        AddCandidate(candidates, "investigate", "Investigate", "Record that the process needs investigation.", false);
         fresh.push_back(BuildSimpleCard(key, "process_failure",
             {{"processId", id}, {"name", name}, {"command", command}, {"cwd", cwd},
              {"mode", mode}, {"timeoutSec", timeoutSec}, {"idleTimeoutSec", idleTimeoutSec}},
@@ -1614,6 +1686,37 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
                 if (!outcome.empty()) (*found)["outcome"] = outcome;
                 if (!previousCardId.is_null()) (*found)["previousCardId"] = previousCardId;
                 if (!lifecycle.is_null()) (*found)["lifecycle"] = lifecycle;
+            } else if (String(*found, "kind") == "direction_failure" &&
+                       String(*found, "state") == "acted") {
+                const std::string oldStamp = String(Object(*found, "target"), "failureStamp");
+                const std::string newStamp = String(Object(candidate, "target"), "failureStamp");
+                const json prevDecision = Object(*found, "decision");
+                const std::string decidedStamp = String(prevDecision, "failureStamp", oldStamp);
+                // 前回の判断時点より新しい失敗が発生した → カードを再オープンして人間が再判断できるようにする
+                if (!newStamp.empty() && newStamp != decidedStamp) {
+                    json history = Array(*found, "decisionHistory");
+                    if (!prevDecision.empty()) {
+                        json entry = prevDecision;
+                        const json prevOutcome = Object(*found, "outcome");
+                        if (!prevOutcome.empty()) entry["outcome"] = prevOutcome;
+                        history.push_back(std::move(entry));
+                        while (history.size() > 10) history.erase(history.begin());
+                    }
+                    const std::string createdAt = String(*found, "createdAt", now);
+                    *found = candidate;
+                    (*found)["createdAt"] = createdAt;
+                    (*found)["updatedAt"] = now;
+                    (*found)["state"] = "pending";
+                    (*found)["lifecycle"] = "pending";
+                    (*found)["decision"] = nullptr;
+                    (*found)["advice"] = nullptr;
+                    (*found)["adviceState"] = "none";
+                    (*found).erase("outcome");
+                    (*found).erase("handoff");
+                    (*found).erase("manual");
+                    if (!history.empty()) (*found)["decisionHistory"] = std::move(history);
+                    added.push_back(String(*found, "id"));
+                }
             }
         }
     }
@@ -1645,7 +1748,8 @@ void ApplyTriageKindSettings(nlohmann::json& store, nlohmann::json& fresh,
     const json kinds = Object(config, "triage_kinds");
     auto enabled = [&](const std::string& kind) {
         const auto it = kinds.find(kind);
-        if (it == kinds.end() || !it->is_boolean()) return kind != "resource_wait";
+        if (it == kinds.end() || !it->is_boolean())
+            return kind != "resource_wait" && kind != "timing_divergence";
         return it->get<bool>();
     };
     if (fresh.is_array()) {
@@ -1668,6 +1772,11 @@ bool TriageNeedsLlm(const nlohmann::json& card, const std::string& mode,
     if (Lower(mode) == "auto") return true;
     if (Lower(llmMode) == "manual" || Lower(llmMode) == "always") return true;
     if (Lower(llmMode) != "uncertain") return false;
+    // 単発プロセス失敗・見積もり乖離・リソース待ちは、uncertain モードでは自動で LLM に送らない。
+    const std::string kind = String(card, "kind");
+    if (kind == "process_failure" || kind == "timing_divergence" || kind == "resource_wait") {
+        return false;
+    }
     const json info = Object(card, "info");
     // The summary is what the person reads first, so in "uncertain" mode a card without one is
     // worth a single LLM call: the same call also returns the advice. Once it is recorded the
@@ -1690,8 +1799,6 @@ bool TriageNeedsLlm(const nlohmann::json& card, const std::string& mode,
             break;
         }
     }
-    // Hancho cannot judge a plain process; in "uncertain" mode it is only sent to the LLM on request.
-    if (String(card, "kind") == "process_failure") return false;
     bool timedOut = currentClass == "timeout" || currentClass == "startup_hang" || currentClass == "idle_stall";
     for (const auto& item : Array(info, "reason")) {
         if (item.is_object() && String(item, "k") == "attemptReason") {
@@ -1798,23 +1905,33 @@ namespace {
 json BuildTriageCardLogDigests(const json& card) {
     json logDigests = json::object();
     std::unordered_set<std::string> seenLogPaths;
-    const json causeItems = Array(Object(card, "info"), "cause");
-    for (const auto& item : causeItems) {
-        if (!item.is_object() || logDigests.size() >= 3) continue;
-        const std::string type = String(item, "type");
-        std::string path;
-        if (type == "logFile" && item.contains("value") && item["value"].is_string()) {
-            path = item["value"].get<std::string>();
-        } else if ((type == "evidence" || type == "lastOutput") && item.contains("value") && item["value"].is_object()) {
-            path = String(item["value"], "file");
-        }
-        if (path.empty() || !seenLogPaths.insert(path).second) continue;
+    auto tryAddPath = [&](const std::string& path) {
+        if (path.empty() || logDigests.size() >= 3 || !seenLogPaths.insert(path).second) return;
         const std::string content = StripAnsiCodes(ReadFileUtf8Wide(Utf8ToWide(path)));
         if (content.size() > kDefaultOutputDigestBudget) {
             OutputDigestOptions opts;
             opts.budgetBytes = kDefaultOutputDigestBudget;
             opts.hintCommand = "hancho-cli logs --id <id> --lines A-B (file: " + path + ")";
             logDigests[path] = BuildOutputDigest(content, opts).text;
+        }
+    };
+    const json info = Object(card, "info");
+    for (const auto& item : Array(info, "cause")) {
+        if (!item.is_object()) continue;
+        const std::string key = String(item, "k", String(item, "type"));
+        const json val = item.contains("v") ? item["v"] : item.value("value", json());
+        if (key == "logFile" && val.is_string()) {
+            tryAddPath(val.get<std::string>());
+        } else if ((key == "evidence" || key == "lastOutput") && val.is_object()) {
+            tryAddPath(String(val, "file"));
+        } else if (key == "failedItems" && val.is_array()) {
+            for (const auto& fi : val) if (fi.is_object()) tryAddPath(String(fi, "logFile"));
+        }
+    }
+    for (const auto& item : Array(info, "environment")) {
+        if (!item.is_object()) continue;
+        if (String(item, "k") == "representativeLog" && item.contains("v") && item["v"].is_string()) {
+            tryAddPath(item["v"].get<std::string>());
         }
     }
     return logDigests;
@@ -1989,6 +2106,22 @@ nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& j
         if (dirId.empty()) return nullptr;
         const std::string dirKind = String(target, "directionKind");
         json out = {{"direction", {{"id", dirId}, {"kind", dirKind}}}};
+        const std::string decidedAt = String(Object(card, "decision"), "at");
+        auto failedAgainSinceDecision = [&]() {
+            if (decidedAt.empty()) return false;
+            for (const auto& tracked : Array(target, "failedJobIds")) {
+                const std::string id = tracked.is_string() ? tracked.get<std::string>() : std::string();
+                if (id.empty()) continue;
+                for (const auto& candidate : jobs.is_array() ? jobs : json::array()) {
+                    if (String(candidate, "id") != id) continue;
+                    const std::string endAt = String(LastAttempt(candidate), "end",
+                                                     String(candidate, "updated_at"));
+                    if (!endAt.empty() && endAt > decidedAt) return true;
+                    break;
+                }
+            }
+            return false;
+        };
         if (!String(target, "btId").empty()) {
             const std::string btId = String(target, "btId");
             const std::string treeState = btStates.is_object() ? String(btStates, btId.c_str()) : std::string();
@@ -2000,7 +2133,14 @@ nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& j
                 out["state"] = treeState; out["detail"] = "tree " + treeState; out["complete"] = true;
             } else if (treeState == "failed") {
                 if (state != "acted") return nullptr;
-                out["state"] = "not_rerun"; out["detail"] = "tree failed"; out["complete"] = false;
+                if (failedAgainSinceDecision()) {
+                    out["state"] = "failed_again";
+                    out["detail"] = "the direction failed again";
+                } else {
+                    out["state"] = "not_rerun";
+                    out["detail"] = "no rerun ran after the decision";
+                }
+                out["complete"] = false;
             } else {
                 out["state"] = "rerunning"; out["detail"] = "tree " + treeState; out["complete"] = false;
             }
@@ -2023,7 +2163,13 @@ nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& j
         out["direction"]["state"] = failed > 0 ? "failed" : running > 0 ? "running" : "succeeded";
         if (failed > 0) {
             if (state != "acted") return nullptr;
-            out["state"] = "not_rerun"; out["detail"] = "the direction failed again";
+            if (failedAgainSinceDecision()) {
+                out["state"] = "failed_again";
+                out["detail"] = "the direction failed again";
+            } else {
+                out["state"] = "not_rerun";
+                out["detail"] = "no rerun ran after the decision";
+            }
             out["complete"] = false;
         } else if (running > 0) {
             out["state"] = "rerunning"; out["detail"] = "failed jobs are running again";

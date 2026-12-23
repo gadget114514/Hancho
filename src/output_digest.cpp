@@ -547,19 +547,37 @@ bool ParseLineRange(const std::string& spec, LineRange& outRange, std::string& o
 std::string ExtractLineRange(const std::string& logText,
                              const LineRange& range,
                              size_t* outTotalLines) {
-    std::vector<std::string> lines = SplitLines(logText);
-    if (outTotalLines) *outTotalLines = lines.size();
-    if (lines.empty()) return "";
-
-    size_t start = std::max<size_t>(1, range.startLine);
-    if (start > lines.size()) return "";
-    size_t end = (range.endLine == 0) ? lines.size() : std::min(lines.size(), range.endLine);
-    if (start > end) return "";
-
+    // Scan newline offsets directly so only the requested lines are copied.
+    const size_t startLine = std::max<size_t>(1, range.startLine);
+    const size_t endLine = range.endLine;
     std::ostringstream oss;
-    for (size_t ln = start; ln <= end; ++ln) {
-        oss << "L" << ln << ": " << lines[ln - 1] << "\n";
+    size_t total = 0;
+    if (!logText.empty()) {
+        size_t lineStart = 0;
+        while (true) {
+            size_t nl = logText.find('\n', lineStart);
+            if (nl == std::string::npos) {
+                if (lineStart >= logText.size()) break;
+                ++total;
+                if (total >= startLine && (endLine == 0 || total <= endLine)) {
+                    size_t len = logText.size() - lineStart;
+                    if (len > 0 && logText[lineStart + len - 1] == '\r') --len;
+                    oss << "L" << total << ": " << logText.substr(lineStart, len) << "\n";
+                }
+                break;
+            }
+            ++total;
+            if (total >= startLine && (endLine == 0 || total <= endLine)) {
+                size_t len = nl - lineStart;
+                if (len > 0 && logText[lineStart + len - 1] == '\r') --len;
+                oss << "L" << total << ": " << logText.substr(lineStart, len) << "\n";
+            }
+            lineStart = nl + 1;
+            if (lineStart == logText.size()) break;
+        }
     }
+    if (outTotalLines) *outTotalLines = total;
+    if (total == 0 || startLine > total) return "";
     return oss.str();
 }
 

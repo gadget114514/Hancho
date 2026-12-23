@@ -700,4 +700,233 @@ bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::s
     }
 }
 
+IpcPersistentClient::IpcPersistentClient() {
+    ioEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
+
+IpcPersistentClient::~IpcPersistentClient() {
+    CloseLocked();
+    if (ioEvent_) {
+        CloseHandle(static_cast<HANDLE>(ioEvent_));
+        ioEvent_ = nullptr;
+    }
+}
+
+void IpcPersistentClient::CloseLocked() {
+    if (pipe_) {
+        HANDLE hPipe = static_cast<HANDLE>(pipe_);
+        pipe_ = nullptr;
+        CloseHandle(hPipe);
+    }
+}
+
+void IpcPersistentClient::Close() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CloseLocked();
+}
+
+bool IpcPersistentClient::IsConnected() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!pipe_) return false;
+    DWORD available = 0;
+    return PeekNamedPipe(static_cast<HANDLE>(pipe_), nullptr, 0, nullptr, &available, nullptr) != FALSE;
+}
+
+bool IpcPersistentClient::ConnectLocked(std::string& outError, bool autoStartGui, int timeoutMs, bool recover) {
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    const DWORD openFlags = FILE_FLAG_OVERLAPPED;
+    bool connected = TryConnectPipe(hPipe, openFlags);
+    if (!connected) {
+        if (autoStartGui) {
+            bool didAutoStart = false;
+            if (!ConnectOrAutoStart(hPipe, outError, openFlags, didAutoStart)) return false;
+            connected = true;
+        } else if (recover) {
+            const ULONGLONG budget = timeoutMs > 0 ? static_cast<ULONGLONG>(timeoutMs) : 2000ULL;
+            const ULONGLONG deadline = GetTickCount64() + budget;
+            while (!connected && GetTickCount64() < deadline) {
+                Sleep(25);
+                connected = TryConnectPipe(hPipe, openFlags);
+            }
+        }
+    }
+    if (!connected) {
+        if (outError.empty()) outError = "Hancho Named Pipe is not available.";
+        return false;
+    }
+    pipe_ = static_cast<void*>(hPipe);
+    return true;
+}
+
+bool IpcPersistentClient::SendOnPipeLocked(void* hPipePtr, const std::string& reqJson,
+                                           std::string& outRespJson, std::string& outError,
+                                           int timeoutMs, size_t& outWireSent, size_t& outWireRecv,
+                                           bool* outTimedOut, bool& outBrokenPipe) {
+    outWireSent = 0;
+    outWireRecv = 0;
+    outBrokenPipe = false;
+    if (outTimedOut) *outTimedOut = false;
+    HANDLE hPipe = static_cast<HANDLE>(hPipePtr);
+    HANDLE ioEvent = static_cast<HANDLE>(ioEvent_);
+    if (hPipe == nullptr || hPipe == INVALID_HANDLE_VALUE || ioEvent == nullptr) {
+        outBrokenPipe = true;
+        outError = "Persistent Named Pipe handle is not open.";
+        return false;
+    }
+
+    // Plain newline-delimited JSON keeps the stream line-oriented; responses are read as
+    // message-mode chunks and the trailing newline is stripped before decoding.
+    std::string wireReq = reqJson;
+    if (wireReq.empty() || wireReq.back() != '\n') wireReq.push_back('\n');
+    ResetEvent(ioEvent);
+    OVERLAPPED writeOv = {};
+    writeOv.hEvent = ioEvent;
+    DWORD written = 0;
+    BOOL writeOk = WriteFile(hPipe, wireReq.data(), static_cast<DWORD>(wireReq.size()), &written, &writeOv);
+    DWORD writeErr = writeOk ? ERROR_SUCCESS : GetLastError();
+    if (!writeOk && writeErr == ERROR_IO_PENDING) {
+        const DWORD waitMs = timeoutMs > 0 ? static_cast<DWORD>(timeoutMs) : INFINITE;
+        if (WaitForSingleObject(ioEvent, waitMs) != WAIT_OBJECT_0) {
+            CancelIoEx(hPipe, &writeOv);
+            GetOverlappedResult(hPipe, &writeOv, &written, TRUE);
+            if (outTimedOut) *outTimedOut = true;
+            outError = "The core did not answer within " + std::to_string(timeoutMs) + " ms.";
+            return false;
+        }
+        writeOk = GetOverlappedResult(hPipe, &writeOv, &written, FALSE);
+        writeErr = writeOk ? ERROR_SUCCESS : GetLastError();
+    }
+    if (!writeOk) {
+        outBrokenPipe = true;
+        outError = "WriteFile to Named Pipe failed (GetLastError=" + std::to_string(writeErr) + ").";
+        return false;
+    }
+    g_ipcTrafficBytes += wireReq.size();
+    outWireSent = wireReq.size();
+
+    outRespJson.clear();
+    char buf[16384];
+    bool firstRead = true;
+    bool readFailed = false;
+    while (true) {
+        ResetEvent(ioEvent);
+        OVERLAPPED ov = {};
+        ov.hEvent = ioEvent;
+        DWORD bytesRead = 0;
+        BOOL ok = ReadFile(hPipe, buf, sizeof(buf), &bytesRead, &ov);
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        if (!ok && err == ERROR_IO_PENDING) {
+            const DWORD waitMs = (firstRead && timeoutMs > 0)
+                ? static_cast<DWORD>(timeoutMs) : INFINITE;
+            if (WaitForSingleObject(ioEvent, waitMs) != WAIT_OBJECT_0) {
+                CancelIoEx(hPipe, &ov);
+                GetOverlappedResult(hPipe, &ov, &bytesRead, TRUE);
+                g_ipcTrafficBytes += outRespJson.size();
+                if (outTimedOut) *outTimedOut = true;
+                outError = "The core did not answer within " + std::to_string(timeoutMs) + " ms.";
+                return false;
+            }
+            ok = GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE);
+            err = ok ? ERROR_SUCCESS : GetLastError();
+        } else if (!ok && err == ERROR_MORE_DATA) {
+            ok = GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE);
+            err = ok ? ERROR_SUCCESS : GetLastError();
+        }
+        firstRead = false;
+        if (bytesRead > 0) outRespJson.append(buf, bytesRead);
+        if (err == ERROR_MORE_DATA) continue;
+        if (ok) break;
+        readFailed = true;
+        break;
+    }
+    g_ipcTrafficBytes += outRespJson.size();
+    outWireRecv = outRespJson.size();
+
+    if (readFailed || outRespJson.empty()) {
+        outBrokenPipe = true;
+        outError = "ReadFile from Named Pipe failed (GetLastError=" + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    while (!outRespJson.empty() &&
+           (outRespJson.back() == '\n' || outRespJson.back() == '\r')) {
+        outRespJson.pop_back();
+    }
+    if (outRespJson.empty() || !IpcDecodeResponse(outRespJson, outRespJson)) {
+        outError = "IPC response could not be decoded.";
+        return false;
+    }
+    return true;
+}
+
+bool IpcPersistentClient::Send(const std::string& reqJson, std::string& outRespJson,
+                               std::string& outError, bool autoStartGui, int timeoutMs,
+                               bool* outTimedOut) {
+    if (outTimedOut) *outTimedOut = false;
+    IpcLogGuard logGuard(reqJson, outRespJson);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!ioEvent_) {
+        outError = "CreateEventW for persistent Named Pipe failed.";
+        return false;
+    }
+    if (!pipe_) {
+        if (!ConnectLocked(outError, autoStartGui, timeoutMs, false)) return false;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool broken = false;
+        size_t wireSent = 0;
+        size_t wireRecv = 0;
+        if (SendOnPipeLocked(pipe_, reqJson, outRespJson, outError, timeoutMs,
+                             wireSent, wireRecv, outTimedOut, broken)) {
+            logGuard.wireSent = wireSent;
+            logGuard.wireRecv = wireRecv;
+            logGuard.ok = true;
+            AppendIpcTrafficLog(reqJson, wireSent, wireRecv);
+            return true;
+        }
+        const bool timedOut = outTimedOut && *outTimedOut;
+        CloseLocked();
+        if (timedOut || !broken) return false;
+        if (attempt == 0) {
+            std::string reconnectError;
+            if (!ConnectLocked(reconnectError, autoStartGui, timeoutMs, true)) {
+                outError = reconnectError;
+                return false;
+            }
+            outRespJson.clear();
+            outError.clear();
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool IpcPersistentClient::Send(const std::string& reqJson, std::string& outRespJson,
+                               std::string& outError, int timeoutMs) {
+    return Send(reqJson, outRespJson, outError, false, timeoutMs, nullptr);
+}
+
+bool IpcPersistentClient::SendRequest(const std::string& reqJson, std::string& outRespJson,
+                                      std::string& outError, bool autoStartGui, int timeoutMs,
+                                      bool* outTimedOut) {
+    return Send(reqJson, outRespJson, outError, autoStartGui, timeoutMs, outTimedOut);
+}
+
+bool IpcPersistentClient::Request(const std::string& reqJson, std::string& outRespJson,
+                                  std::string& outError, bool autoStartGui, int timeoutMs,
+                                  bool* outTimedOut) {
+    return Send(reqJson, outRespJson, outError, autoStartGui, timeoutMs, outTimedOut);
+}
+
+bool IpcPersistentClient::Request(const std::string& reqJson, std::string& outRespJson,
+                                  std::string& outError, int timeoutMs) {
+    return Send(reqJson, outRespJson, outError, false, timeoutMs, nullptr);
+}
+
+bool IpcPersistentClient::Call(const std::string& reqJson, std::string& outRespJson,
+                               std::string& outError, bool autoStartGui, int timeoutMs,
+                               bool* outTimedOut) {
+    return Send(reqJson, outRespJson, outError, autoStartGui, timeoutMs, outTimedOut);
+}
+
 } // namespace pc

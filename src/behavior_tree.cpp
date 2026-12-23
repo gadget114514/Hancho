@@ -355,11 +355,9 @@ std::vector<std::string> BehaviorTree::NodeJobs(const std::string& nodeKey) cons
 }
 
 std::vector<BtEvent> BehaviorTree::GetEventsSince(uint64_t sinceSeq) const {
-    std::vector<BtEvent> out;
-    for (const auto& e : events_) {
-        if (e.seq > sinceSeq) out.push_back(e);
-    }
-    return out;
+    auto it = std::upper_bound(events_.begin(), events_.end(), sinceSeq,
+                               [](uint64_t seq, const BtEvent& e) { return seq < e.seq; });
+    return std::vector<BtEvent>(it, events_.end());
 }
 
 void BehaviorTree::Impl::ResetSubtreeForRun(BehaviorTree& bt, BtNode& node, bool resetHistory) {

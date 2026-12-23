@@ -82,12 +82,16 @@ int main() {
         const json cards = BuildTriageCandidates(in);
         const json card = FindCard(cards, "job:job-timeout#1");
         bool hasExpected = true;
-        for (const char* expected : {"retry", "retry_raise_timeout", "cancel", "ignore", "investigate"}) {
+        bool hasInvestigate = false;
+        for (const char* expected : {"retry", "retry_raise_timeout", "cancel", "ignore"}) {
             bool found = false;
             for (const auto& candidate : card.value("candidates", json::array()))
                 found = found || candidate.value("id", std::string()) == expected;
             hasExpected = hasExpected && found;
         }
+        for (const auto& candidate : card.value("candidates", json::array()))
+            hasInvestigate = hasInvestigate || candidate.value("id", std::string()) == "investigate";
+        hasExpected = hasExpected && !hasInvestigate;
         const json failureClass = FindInfoItem(card, "cause", "failureClass");
         Check(TriageTimeoutPattern(TimeoutJob(3)) == "progressing" &&
               card.value("recommendation", json::object()).value("candidateId", std::string()) == "retry_raise_timeout" &&
@@ -154,16 +158,18 @@ int main() {
         Check(TriageNeedsLlm(legacy, "semi", "uncertain"), "legacy string-only card still triggers LLM advice");
     }
 
-    // 2. A timeout with no recent activity recommends investigation.
+    // 2. A timeout with no recent activity has no recommendation and points to the log.
     {
         TriageInputs in;
         in.jobs = json::array({TimeoutJob(50)});
         in.now = now;
         const json card = BuildTriageCandidates(in).front();
         Check(TriageTimeoutPattern(TimeoutJob(50)) == "stalled" &&
-              card["recommendation"]["candidateId"] == "investigate" &&
-              card["recommendation"]["confidence"] == "medium",
-              "stalled timeout recommends investigation");
+              card["recommendation"]["candidateId"] == "" &&
+              card["recommendation"]["confidence"] == "low" &&
+              card["recommendation"]["rationale"] ==
+                  "Open the log and inspect the failure before choosing retry or fix.",
+              "stalled timeout has no recommendation and asks to inspect the log");
     }
 
     // 2.5 startup_hang recommendation is not investigate (090-1)
@@ -378,13 +384,17 @@ int main() {
         const json timingCard = FindCard(cards, "timing:timed-job");
         const json resourceCard = FindCard(cards, "res:waiting-job=holder: @compiler");
         const json escalationCard = FindCard(cards, "esc:tree-1/ask");
+        bool hasShowHolder = false;
+        for (const auto& c : resourceCard.value("candidates", json::array()))
+            hasShowHolder = hasShowHolder || c.value("id", std::string()) == "show_holder";
         Check(!timingCard.empty() && timingCard["kind"] == "timing_divergence" &&
               !resourceCard.empty() && resourceCard["kind"] == "resource_wait" &&
               !escalationCard.empty() && escalationCard["kind"] == "bt_escalation_failure" &&
               StructuredInfo(timingCard) && StructuredInfo(resourceCard) && StructuredInfo(escalationCard) &&
               FindInfoItem(escalationCard, "background", "question").value("v", json()) == "Proceed?" &&
-              FindInfoItem(escalationCard, "background", "relatedJobs").value("v", json::array()).size() == 1,
-              "timing, resource and BT cards use structured information");
+              FindInfoItem(escalationCard, "background", "relatedJobs").value("v", json::array()).size() == 1 &&
+              !hasShowHolder,
+              "timing, resource and BT cards use structured information and resource_wait has no show_holder");
     }
 
     // 10. Plain process failures become cards, while task-linked and triage LLM processes are excluded.
@@ -406,9 +416,13 @@ int main() {
               cards[0]["candidates"][0]["id"] == "restart" &&
               cards[0]["candidates"][0]["safe"] == false,
               "process failure card and exclusions");
+        bool hasProcessInvestigate = false;
+        for (const auto& candidate : cards[0].value("candidates", json::array()))
+            hasProcessInvestigate = hasProcessInvestigate || candidate.value("id", std::string()) == "investigate";
         Check(StructuredInfo(cards[0]) &&
-              FindInfoItem(cards[0], "background", "command").value("v", json()) == "worker.exe --run",
-              "process card uses keyed information");
+              FindInfoItem(cards[0], "background", "command").value("v", json()) == "worker.exe --run" &&
+              !hasProcessInvestigate,
+              "process card uses keyed information and has no read-only investigate candidate");
     }
 
     // 11. Batch supervisor hand-off: the instructions name the card and the exact decide command, and a
@@ -953,6 +967,18 @@ int main() {
               "p1 reg: forEach child failures aggregate into one bt_foreach_failure card");
         Check(FindCard(cards, "job:j-fe-1#1").empty() && FindCard(cards, "job:j-fe-2#1").empty(),
               "p1 reg: individual job cards are suppressed for forEach children");
+        bool hasBtRetry = false;
+        bool hasBtCancel = false;
+        for (const auto& c : agg.value("candidates", json::array())) {
+            const std::string id = c.value("id", std::string());
+            hasBtRetry = hasBtRetry || id == "bt_retry";
+            hasBtCancel = hasBtCancel || id == "bt_cancel";
+        }
+        Check(hasBtRetry && hasBtCancel &&
+              agg.value("target", json::object()).value("nodeId", std::string()) == "batch" &&
+              agg.value("target", json::object()).value("node", std::string()) == "batch" &&
+              agg.value("recommendation", json::object()).value("candidateId", std::string()) == "bt_retry",
+              "TR-02: bt_foreach_failure uses bt_retry/bt_cancel and carries target.nodeId");
     }
 
     // Phase 3 regression: blockingCount >= 2 highlights highImpactBlocker + recover_workspace,
@@ -981,6 +1007,296 @@ int main() {
             if (c.value("id", std::string()) == "recover_workspace") hasRecover = true;
         }
         Check(hasRecover, "p3 reg: high-impact blocker offers recover_workspace candidate");
+    }
+
+    // TR-01: direction_failure recommendations follow the failure cause, and a new failure
+    // generation reopens an acted card instead of leaving it stuck.
+    {
+        auto makeDirJob = [](const std::string& id, const std::string& dirId,
+                             const std::string& cls, const std::string& conf,
+                             int attemptN, const std::string& endAt) {
+            json attempts = json::array();
+            for (int i = 1; i <= attemptN; ++i) {
+                attempts.push_back({{"n", i}, {"reason", "failed"},
+                                    {"start", "2026-12-23 09:59:00"},
+                                    {"end", i == attemptN ? endAt : "2026-12-23 09:59:30"},
+                                    {"failure", {{"class", cls}, {"confidence", conf}, {"summary", cls}}}});
+            }
+            return json{{"id", id}, {"name", "build"}, {"summary", "Build " + id},
+                        {"taskqueue", "main"}, {"state", "failed"}, {"direction_id", dirId},
+                        {"task_id", "task_dir"}, {"attempts", attempts},
+                        {"failure", {{"class", cls}, {"confidence", conf}, {"summary", cls},
+                                     {"suggestedAction", "retry"}}}};
+        };
+        auto dirRecord = [](const std::string& id) {
+            return json{{"id", id}, {"kind", "jobs"}, {"taskId", "task_dir"},
+                        {"title", "Build and test"}, {"closed", nullptr}, {"triage", true}};
+        };
+
+        // 1. A nonzero_exit failure is not auto-retried in semi mode.
+        {
+            TriageInputs in;
+            in.jobs = json::array({makeDirJob("j1", "dir_nonzero", "nonzero_exit", "high", 1,
+                                              "2026-12-23 10:00:00")});
+            in.directions = json::array({dirRecord("dir_nonzero")});
+            in.now = "2026-12-23 10:01:00";
+            const json card = FindCard(BuildTriageCandidates(in), "dir:dir_nonzero");
+            std::string by, whyNot;
+            Check(card.value("recommendation", json::object()).value("confidence", std::string()) == "low" &&
+                  TriageAutoChoice(json::object(), card, "semi", by, whyNot).empty(),
+                  "TR-01: nonzero_exit direction recommends low confidence and is not auto-retried");
+        }
+
+        // 2. High-confidence transient crashes may still be retried automatically.
+        {
+            TriageInputs in;
+            in.jobs = json::array({makeDirJob("j1", "dir_crash", "crash", "high", 1,
+                                              "2026-12-23 10:00:00")});
+            in.directions = json::array({dirRecord("dir_crash")});
+            in.now = "2026-12-23 10:01:00";
+            const json card = FindCard(BuildTriageCandidates(in), "dir:dir_crash");
+            std::string by, whyNot;
+            const json rec = card.value("recommendation", json::object());
+            Check(rec.value("candidateId", std::string()) == "retry" &&
+                  rec.value("confidence", std::string()) == "high" &&
+                  TriageAutoChoice(json::object(), card, "semi", by, whyNot) == "retry",
+                  "TR-01: high-confidence crash direction recommends retry and is auto-retried");
+        }
+
+        // 3. A newer failure stamp reopens an acted direction card and keeps the old decision.
+        {
+            TriageInputs first;
+            first.jobs = json::array({makeDirJob("j1", "dir_reopen", "nonzero_exit", "high", 1,
+                                                 "2026-12-23 10:00:00")});
+            first.directions = json::array({dirRecord("dir_reopen")});
+            first.now = "2026-12-23 10:01:00";
+            json card = FindCard(BuildTriageCandidates(first), "dir:dir_reopen");
+            card["state"] = "acted";
+            card["decision"] = {{"candidateId", "retry"},
+                                {"failureStamp", "j1#1@2026-12-23 10:00:00"}};
+            json store = {{"schema", "hancho.triage/1"}, {"cards", json::array({card})},
+                          {"autoRetries", json::array()}};
+
+            TriageInputs second;
+            second.jobs = json::array({makeDirJob("j1", "dir_reopen", "nonzero_exit", "high", 2,
+                                                  "2026-12-23 10:05:00")});
+            second.directions = json::array({dirRecord("dir_reopen")});
+            second.now = "2026-12-23 10:06:00";
+            const json fresh = BuildTriageCandidates(second);
+            MergeTriageCards(store, fresh, "2026-12-23 10:06:00");
+            const json reopened = store["cards"][0];
+            Check(card["target"].value("failureStamp", std::string()) ==
+                      "j1#1@2026-12-23 10:00:00" &&
+                  reopened.value("state", std::string()) == "pending" &&
+                  reopened["decision"].is_null() &&
+                  reopened.value("decisionHistory", json::array()).size() == 1 &&
+                  reopened["decisionHistory"][0].value("candidateId", std::string()) == "retry",
+                  "TR-01: newer failure stamp reopens an acted direction card with decision history");
+        }
+
+        // 4. Re-merging the same failure stamp leaves an acted card closed.
+        {
+            TriageInputs in;
+            in.jobs = json::array({makeDirJob("j1", "dir_same", "nonzero_exit", "high", 1,
+                                              "2026-12-23 10:00:00")});
+            in.directions = json::array({dirRecord("dir_same")});
+            in.now = "2026-12-23 10:01:00";
+            const json fresh = BuildTriageCandidates(in);
+            json card = FindCard(fresh, "dir:dir_same");
+            card["state"] = "acted";
+            card["decision"] = {{"candidateId", "retry"},
+                                {"failureStamp", "j1#1@2026-12-23 10:00:00"}};
+            json store = {{"schema", "hancho.triage/1"}, {"cards", json::array({card})},
+                          {"autoRetries", json::array()}};
+            MergeTriageCards(store, fresh, "2026-12-23 10:06:00");
+            const json still = store["cards"][0];
+            Check(still.value("state", std::string()) == "acted" && !still["decision"].is_null(),
+                  "TR-01: same failure stamp does not reopen an acted direction card");
+        }
+    }
+
+    // TR-03: LLM log digests, process_failure exclusion in uncertain mode, and missing translations.
+    {
+        wchar_t tempDir[MAX_PATH] = {};
+        wchar_t logPath[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempDir);
+        GetTempFileNameW(tempDir, L"trg", 0, logPath);
+        FILE* log = nullptr;
+        _wfopen_s(&log, logPath, L"wb");
+        if (log) {
+            for (int i = 0; i < 1200; ++i)
+                std::fprintf(log, "line %d: triage log digest test padding text\n", i);
+            std::fclose(log);
+        }
+        const std::string path = WideToUtf8(logPath);
+        const json card = {
+            {"id", "card_log"}, {"key", "dir:card_log"}, {"kind", "direction_failure"},
+            {"target", {{"directionId", "card_log"}, {"failedJobIds", json::array({"j1"})}}},
+            {"info", {
+                {"summary", json::array()},
+                {"cause", json::array({
+                    json{{"k", "lastOutput"},
+                         {"v", {{"file", path}, {"lines", json::array({"tail line"})}}},
+                         {"text", "last output"}},
+                    json{{"k", "evidence"},
+                         {"v", {{"file", path}, {"line", 1}, {"lines", json::array()}}},
+                         {"text", "evidence"}}
+                })},
+                {"background", json::array()}, {"environment", json::array()},
+                {"conditions", json::array()}, {"reason", json::array()}
+            }},
+            {"recommendation", {{"candidateId", "retry"}, {"confidence", "medium"}}},
+            {"candidates", json::array()}
+        };
+        const std::string packet = BuildTriageAdvicePacket(card, "ja");
+        const std::string escapedPath = json(path).dump();
+        const json processCard = {{"kind", "process_failure"},
+            {"info", {{"cause", json::array()}, {"summary", json::array()}}}};
+        Check(packet.find("\"logDigests\"") != std::string::npos &&
+              packet.find(escapedPath) != std::string::npos,
+              "TR-03: advice packet includes digests for logs larger than the budget");
+        Check(!TriageNeedsLlm(processCard, "semi", "uncertain"),
+              "TR-03: process_failure is not auto-sent to the LLM in uncertain mode");
+        Check(TriageLabel("ja", "kind", "direction_failure") == "指示の失敗" &&
+              TriageLabel("ja", "kind", "bt_foreach_failure") == "繰り返し処理の失敗" &&
+              TriageLabel("ja", "kind", "routine_stale_failure") == "古いルーチンの失敗" &&
+              TriageLabel("es", "kind", "direction_failure") == "Fallo de dirección" &&
+              TriageCandidateLabel("ja", "redo") == "変更してやり直し" &&
+              TriageCandidateLabel("ja", "retry_with_change") == "設定・モデルを変えて再実行" &&
+              TriageCandidateLabel("ja", "recover_workspace") == "既存作業フォルダで修復" &&
+              TriageCandidateLabel("ja", "update_routine") == "ルーチン定義を更新" &&
+              TriageCandidateLabel("en", "redo") == "Rescue with changes" &&
+              TriageFormatRationale("ja", "directionTransientRetry", json::object()).find("一時的") != std::string::npos &&
+              TriageFormatRationale("ja", "retryWithChange", json::object()).find("変更") != std::string::npos &&
+              TriageFormatInfo("ja", json{{"k", "directionTitle"}, {"v", "Build"}, {"text", "title: Build"}}) == "指示: Build" &&
+              TriageFormatInfo("ja", json{{"k", "representativeLog"}, {"v", "C:/x.log"}, {"text", "log"}}) == "代表ログ: C:/x.log",
+              "TR-03: kind, candidate, rationale and info translations are complete");
+        DeleteFileW(logPath);
+    }
+
+    // TR-06: deterministic action guide (bucket, what happened, next action) shared by GUI/CLI.
+    {
+        const json retryCandidate = json{{"id", "retry"}, {"label", "Retry direction"}};
+        const json actionCard = {
+            {"id", "g_action"}, {"kind", "job_failure"}, {"state", "pending"},
+            {"target", {{"jobId", "j9"}}},
+            {"info", {
+                {"summary", json::array({json{{"k", "summary"}, {"v", "Build broke. More detail follows."},
+                                              {"text", "Build broke. More detail follows."}}})},
+                {"cause", json::array()}, {"background", json::array()}
+            }},
+            {"recommendation", {{"candidateId", "retry"}, {"confidence", "high"}}},
+            {"candidates", json::array({retryCandidate})},
+            {"flags", {{"needsHuman", false}}}
+        };
+        const TriageActionGuide actionGuide = BuildTriageActionGuide("ja", actionCard);
+        Check(actionGuide.bucket == "action_required" && actionGuide.statusBadge == "要判断" &&
+              actionGuide.whatHappened == "Build broke." &&
+              actionGuide.nextAction.find("推奨は「そのまま再実行」") != std::string::npos &&
+              BuildTriageActionGuide("es", actionCard).statusBadge == "Requiere acción",
+              "TR-06: pending card is action_required with first sentence and recommended next action");
+
+        json handoffCard = actionCard;
+        handoffCard["handoff"] = {{"state", "queued"}, {"jobId", "sup1"}};
+        const TriageActionGuide handoffGuide = BuildTriageActionGuide("ja", handoffCard);
+        Check(handoffGuide.bucket == "in_progress" &&
+              handoffGuide.nextAction.find("バッチ AI が修正と再実行") != std::string::npos,
+              "TR-06: queued handoff card is in_progress waiting for batch AI");
+
+        json waitingCard = actionCard;
+        waitingCard["state"] = "acted";
+        waitingCard["lifecycle"] = "waiting_branch";
+        waitingCard["decision"] = {{"candidateId", "retry"}, {"by", "human"}, {"reviewed", true}};
+        const TriageActionGuide waitingGuide = BuildTriageActionGuide("ja", waitingCard);
+        Check(waitingGuide.bucket == "in_progress" &&
+              waitingGuide.nextAction.find("再実行または後続ジョブの完了待ち") != std::string::npos,
+              "TR-06: waiting_branch card is in_progress with no-action next step");
+
+        json autoCard = actionCard;
+        autoCard["state"] = "acted";
+        autoCard["decision"] = {{"candidateId", "retry"}, {"by", "hancho-auto"}, {"reviewed", false}};
+        autoCard["outcome"] = {{"state", "succeeded"}};
+        const TriageActionGuide autoGuide = BuildTriageActionGuide("ja", autoCard);
+        Check(autoGuide.bucket == "auto_unreviewed" &&
+              autoGuide.nextAction.find("Hancho が自動で「そのまま再実行」を実行しました") != std::string::npos &&
+              autoGuide.nextAction.find("成功") != std::string::npos &&
+              autoGuide.nextAction.find("✓ 確認OK") != std::string::npos,
+              "TR-06: unreviewed auto action is auto_unreviewed and asks for review");
+
+        json doneCard = actionCard;
+        doneCard["state"] = "resolved";
+        const TriageActionGuide doneGuide = BuildTriageActionGuide("ja", doneCard);
+        Check(doneGuide.bucket == "done" && doneGuide.statusBadge == "完了" &&
+              doneGuide.nextAction.find("このカードの処理は完了しています") != std::string::npos,
+              "TR-06: resolved card is done with no action");
+
+        json manualCard = actionCard;
+        manualCard["manual"] = {{"state", "working"}};
+        const TriageActionGuide manualGuide = BuildTriageActionGuide("ja", manualCard);
+        Check(manualGuide.bucket == "action_required" &&
+              manualGuide.nextAction.find("手動対応中です") != std::string::npos,
+              "TR-06: manual working card asks the user to rerun or close");
+
+        json failedHandoff = actionCard;
+        failedHandoff["handoff"] = {{"state", "done_undecided"}};
+        const TriageActionGuide failedHandoffGuide = BuildTriageActionGuide("ja", failedHandoff);
+        Check(failedHandoffGuide.bucket == "action_required" &&
+              failedHandoffGuide.nextAction.find("バッチ AI が自動解決を完了できませんでした") != std::string::npos,
+              "TR-06: failed batch handoff is action_required with supervisor note guidance");
+
+        const json dirCard = {
+            {"id", "dir_guide"}, {"kind", "direction_failure"}, {"state", "pending"},
+            {"target", {{"directionId", "dir_guide"}, {"failedCount", 2},
+                        {"failedJobIds", json::array({"j1", "j2"})}}},
+            {"info", {
+                {"summary", json::array()},
+                {"background", json::array({json{{"k", "directionTitle"}, {"v", "Build and test"},
+                                                  {"text", "title: Build and test"}}})},
+                {"cause", json::array({
+                    json{{"k", "failedCount"}, {"v", 2}, {"text", "failed jobs: 2"}},
+                    json{{"k", "failedJobs"},
+                         {"v", json::array({json{{"failureClass", "nonzero_exit"}, {"summary", "x"}}})},
+                         {"text", "failed jobs"}}
+                })}
+            }},
+            {"candidates", json::array()}, {"recommendation", json::object()},
+            {"flags", {{"needsHuman", true}}}
+        };
+        const TriageActionGuide dirGuide = BuildTriageActionGuide("ja", dirCard);
+        Check(dirGuide.whatHappened == "Build and test: 失敗ジョブ 2 件 (終了コード異常)" &&
+              dirGuide.nextAction.find("自動判断できませんでした") != std::string::npos,
+              "TR-06: direction_failure fallback composes title, failed count and failure class");
+
+        const json jobCard = {
+            {"id", "job_guide"}, {"kind", "job_failure"}, {"state", "pending"},
+            {"target", {{"jobId", "j_guide"}}},
+            {"info", {
+                {"summary", json::array()},
+                {"background", json::array({json{{"k", "jobName"}, {"v", "build"}, {"text", "name: build"}}})},
+                {"cause", json::array({
+                    json{{"k", "failureClass"},
+                         {"v", json{{"class", "timeout"}, {"confidence", "high"}}},
+                         {"text", "failure class: timeout"}},
+                    json{{"k", "summary"},
+                         {"v", json{{"summary", "timed out after 60s"}}},
+                         {"text", "timed out after 60s"}}
+                })}
+            }},
+            {"candidates", json::array()}, {"recommendation", json::object()},
+            {"flags", {{"needsHuman", false}}}
+        };
+        const TriageActionGuide jobGuide = BuildTriageActionGuide("ja", jobCard);
+        Check(jobGuide.whatHappened == "build: タイムアウト (timed out after 60s)",
+              "TR-06: job_failure fallback composes job name, failure class and summary");
+
+        json longCard = actionCard;
+        const std::string longText(200, 'a');
+        longCard["info"]["summary"] = json::array({longText});
+        const TriageActionGuide longGuide = BuildTriageActionGuide("en", longCard);
+        Check(longGuide.whatHappened.size() <= 142 &&
+              longGuide.whatHappened.find("…") != std::string::npos &&
+              longGuide.nextAction.find("Recommended:") != std::string::npos,
+              "TR-06: what happened is capped at 140 characters and English labels are localized");
     }
 
     return g_failures == 0 ? 0 : 1;

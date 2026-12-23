@@ -5,6 +5,7 @@
 
 #include "worker_engines.h"
 #include "bt_state.h"
+#include "nlohmann/json.hpp"
 
 #include <cstdint>
 #include <map>
@@ -135,12 +136,29 @@ public:
     }
 };
 
+struct BtEngineHealthInfo {
+    bool isDown = false;
+    int64_t nextProbeAtMs = 0;
+    int64_t retryAtMs = 0;
+};
+
 // Shared engine health (091-6). The BT core stays storage-agnostic: BtManager wires the
 // file-backed registry and tests use a fake.
 class IBtEngineHealth {
 public:
     virtual ~IBtEngineHealth() = default;
     virtual bool IsDown(const std::string& /*engine*/, const std::string& /*model*/) const { return false; }
+    // Single-lookup coalesced health query. The default keeps older fakes working by
+    // falling back to the three individual virtual calls.
+    virtual BtEngineHealthInfo GetEngineHealthInfo(const std::string& engine, const std::string& model) const {
+        BtEngineHealthInfo info;
+        info.isDown = IsDown(engine, model);
+        if (info.isDown) {
+            info.nextProbeAtMs = NextProbeAtMs(engine, model);
+            info.retryAtMs = RetryAtMs(engine, model);
+        }
+        return info;
+    }
     virtual void MarkDown(const std::string& /*engine*/, const std::string& /*model*/,
                           const std::string& /*failureClass*/, const std::string& /*detail*/,
                           int64_t /*nowMs*/) {}
@@ -278,10 +296,20 @@ public:
                                         const IBtEngineCatalog* catalog,
                                         bool strict);
 
-    // Parses and validates a fresh BT definition.
+    // Parses and validates a fresh BT definition in one pass. The overload with
+    // outWarnings also returns the lint warnings collected during the same parse.
     bool LoadDefinition(const std::string& jsonText,
                         const IBtEngineCatalog* catalog,
                         std::string& err);
+    bool LoadDefinition(const std::string& jsonText,
+                        const IBtEngineCatalog* catalog,
+                        std::string& err,
+                        std::vector<BtWarning>* outWarnings);
+    // Same as LoadDefinition(jsonText, ...) when the caller already parsed the document.
+    bool LoadDefinitionJson(const nlohmann::json& doc,
+                            const IBtEngineCatalog* catalog,
+                            std::string& err,
+                            std::vector<BtWarning>* outWarnings = nullptr);
 
     // Restores a tree from its persisted state JSON (section 7) so ticking can continue after restart.
     bool LoadFromStateJson(const std::string& jsonText,
@@ -451,6 +479,15 @@ public:
 
     // Persisted state format (section 7), compatible with ParseBtDebugTree.
     std::string ToStateJson() const;
+    // Same document built directly in memory (no serialize/parse round-trip).
+    nlohmann::json ToStateJsonObject() const;
+    // Compact one-line-per-node text view used by bt_wait / bt_get summaries.
+    std::string FormatCompactText() const;
+    // Running node ids (current deepest node + all running ids), derived from the live nodes.
+    void RunningNodeKeys(std::string& outCurrentNode,
+                         std::vector<std::string>& outRunningNodes) const;
+    // True when any node has success.filesNewer or a fileNewer condition.
+    bool UsesFileNewer() const { return usesFileNewer_; }
     // Original definition JSON (preserving top-level initial vars and definition structure,
     // without runtime state fields). Suitable for restarting the tree from scratch.
     std::string DefinitionJson() const;
@@ -499,6 +536,7 @@ private:
     std::vector<BtEvent> events_;
     uint64_t nextEventSeq_ = 1;
     uint64_t version_ = 0;
+    bool usesFileNewer_ = false;
 
     void EmitEvent(int64_t nowMs,
                    const std::string& type,

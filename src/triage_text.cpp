@@ -146,7 +146,10 @@ std::string TranslateToken(Lang lang, const std::string& type, const std::string
         if (value == "skipped") return Pick(lang, "スキップ", "skipped", "omitido");
     } else if (type == "kind") {
         if (value == "job_failure") return Pick(lang, "ジョブ失敗", "Job failure", "Fallo de tarea");
+        if (value == "direction_failure") return Pick(lang, "指示の失敗", "Direction failure", "Fallo de dirección");
         if (value == "bt_escalation_failure") return Pick(lang, "エスカレーション失敗", "Escalation failure", "Fallo de escalación");
+        if (value == "bt_foreach_failure") return Pick(lang, "繰り返し処理の失敗", "forEach failure", "Fallo de forEach");
+        if (value == "routine_stale_failure") return Pick(lang, "古いルーチンの失敗", "Stale routine failure", "Fallo de rutina desactualizada");
         if (value == "process_failure") return Pick(lang, "プロセス失敗", "Process failure", "Fallo de proceso");
         if (value == "timing_divergence") return Pick(lang, "見積もり乖離", "Timing divergence", "Desviación de tiempo");
         if (value == "resource_wait") return Pick(lang, "リソース待ち", "Resource wait", "Espera de recurso");
@@ -216,7 +219,6 @@ std::string InfoPrefix(Lang lang, const std::string& key) {
     if (key == "timeoutPattern") return Pick(lang, "タイムアウトの見立て: ", "Timeout pattern: ", "Patrón de tiempo límite: ");
     if (key == "lastOutput") return Pick(lang, "最後の出力", "Last output", "Última salida");
     if (key == "attemptHistory") return Pick(lang, "試行履歴:", "Attempt history:", "Historial de intentos:");
-    if (key == "eventSequence") return Pick(lang, "イベント番号: ", "Event sequence: ", "Secuencia del evento: ");
     if (key == "attemptDurationSec") return Pick(lang, "最後の試行時間: ", "Last attempt duration: ", "Duración del último intento: ");
     if (key == "actualDurationSec") return Pick(lang, "実際の所要時間: ", "Actual duration: ", "Duración real: ");
     if (key == "durationSec") return Pick(lang, "経過時間: ", "Elapsed: ", "Transcurrido: ");
@@ -230,7 +232,16 @@ std::string InfoPrefix(Lang lang, const std::string& key) {
     if (key == "options") return Pick(lang, "選択肢: ", "Options: ", "Opciones: ");
     if (key == "guidance") return Pick(lang, "ガイダンス: ", "Guidance: ", "Orientación: ");
     if (key == "relatedJobs") return Pick(lang, "関連ジョブ: ", "Related jobs: ", "Tareas relacionadas: ");
-    if (key == "escalationTimeoutSec") return Pick(lang, "エスカレーションのタイムアウト: ", "Escalation timeout: ", "Tiempo límite de escalación: ");
+    if (key == "directionKind") return Pick(lang, "指示の種類: ", "Direction kind: ", "Tipo de dirección: ");
+    if (key == "directionTitle") return Pick(lang, "指示: ", "Direction: ", "Dirección: ");
+    if (key == "directionState") return Pick(lang, "指示の状態: ", "Direction state: ", "Estado de la dirección: ");
+    if (key == "failedJobs") return Pick(lang, "失敗ジョブ: ", "Failed jobs: ", "Tareas fallidas: ");
+    if (key == "repeatedFailure") return Pick(lang, "繰り返し失敗: ", "Repeated failures: ", "Fallos repetidos: ");
+    if (key == "routineName") return Pick(lang, "ルーチン: ", "Routine: ", "Rutina: ");
+    if (key == "runId") return Pick(lang, "実行 ID: ", "Run ID: ", "ID de ejecución: ");
+    if (key == "inputDiff") return Pick(lang, "入力の差分: ", "Input diff: ", "Diferencia de entrada: ");
+    if (key == "failedNodes") return Pick(lang, "失敗ノード: ", "Failed nodes: ", "Nodos fallidos: ");
+    if (key == "representativeLog") return Pick(lang, "代表ログ: ", "Representative log: ", "Registro representativo: ");
     if (key == "endState") return Pick(lang, "状態: ", "State: ", "Estado: ");
     if (key == "logFile") return Pick(lang, "ログ: ", "Log: ", "Registro: ");
     if (key == "startedAt") return Pick(lang, "開始時刻: ", "Started at: ", "Inicio: ");
@@ -257,6 +268,306 @@ std::string FormatItems(const json& value) {
         out += JsonValue(entry);
     }
     return out;
+}
+
+const json& ObjectField(const json& card, const char* key) {
+    static const json empty = json::object();
+    if (!card.is_object()) return empty;
+    const auto it = card.find(key);
+    return it != card.end() && it->is_object() ? *it : empty;
+}
+
+const json& ArrayField(const json& value, const char* key) {
+    static const json empty = json::array();
+    if (!value.is_object()) return empty;
+    const auto it = value.find(key);
+    return it != value.end() && it->is_array() ? *it : empty;
+}
+
+std::string TrimText(const std::string& value) {
+    const size_t first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    const size_t last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+std::string TakeUtf8Chars(const std::string& text, size_t maxChars) {
+    size_t offset = 0;
+    size_t chars = 0;
+    while (offset < text.size() && chars < maxChars) {
+        const unsigned char c = static_cast<unsigned char>(text[offset]);
+        offset += c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 1;
+        if (offset > text.size()) offset = text.size();
+        ++chars;
+    }
+    return text.substr(0, offset);
+}
+
+std::string CapUtf8Chars(const std::string& text, size_t maxChars) {
+    size_t offset = 0;
+    size_t chars = 0;
+    while (offset < text.size() && chars < maxChars) {
+        const unsigned char c = static_cast<unsigned char>(text[offset]);
+        offset += c < 0x80 ? 1 : (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 1;
+        if (offset > text.size()) offset = text.size();
+        ++chars;
+    }
+    if (offset >= text.size()) return text;
+    if (maxChars == 0) return "";
+    return TakeUtf8Chars(text, maxChars - 1) + "…";
+}
+
+std::string FirstSentence(const std::string& input) {
+    std::string text;
+    text.reserve(input.size());
+    for (const char c : input) text.push_back((c == '\r' || c == '\n' || c == '\t') ? ' ' : c);
+    text = TrimText(text);
+    if (text.empty()) return "";
+    size_t cut = std::string::npos;
+    auto consider = [&](const std::string& token) {
+        const size_t at = text.find(token);
+        if (at != std::string::npos && at + token.size() < cut) cut = at + token.size();
+    };
+    consider("。");
+    consider("！");
+    consider("？");
+    consider("!");
+    consider("?");
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '.') continue;
+        if (i + 1 == text.size() || text[i + 1] == ' ') {
+            if (i + 1 < cut) cut = i + 1;
+            break;
+        }
+    }
+    if (cut != std::string::npos) text.resize(cut);
+    return TrimText(text);
+}
+
+std::string InfoTextByKey(const json& section, const char* key) {
+    for (const auto& item : section) {
+        if (!item.is_object()) continue;
+        if (Get(item, "k") != key) continue;
+        if (item.contains("v") && item["v"].is_string()) return item["v"].get<std::string>();
+        if (item.contains("v") && item["v"].is_number()) return item["v"].dump();
+        return Get(item, "text");
+    }
+    return "";
+}
+
+std::string SummaryFirstText(const json& card) {
+    const json& info = ObjectField(card, "info");
+    const json& summary = ArrayField(info, "summary");
+    if (summary.empty()) return "";
+    const json& first = summary.front();
+    if (first.is_string()) return first.get<std::string>();
+    if (first.is_object()) {
+        const std::string text = Get(first, "text");
+        if (!text.empty()) return text;
+        if (first.contains("v")) return ValueText(first["v"]);
+        return "";
+    }
+    return ValueText(first);
+}
+
+std::string FailClassFromCard(const json& card) {
+    const json& info = ObjectField(card, "info");
+    const json& cause = ArrayField(info, "cause");
+    for (const auto& item : cause) {
+        if (!item.is_object()) continue;
+        const std::string key = Get(item, "k");
+        if (key == "failureClass") {
+            const json& value = item.contains("v") ? item["v"] : json();
+            if (value.is_object()) return Get(value, "class");
+            if (value.is_string()) return value.get<std::string>();
+        }
+        if (key == "failedJob" && item.contains("v") && item["v"].is_object())
+            return Get(item["v"], "failureClass");
+        if (key == "failedJobs" && item.contains("v") && item["v"].is_array() && !item["v"].empty() &&
+            item["v"][0].is_object())
+            return Get(item["v"][0], "failureClass");
+    }
+    return "";
+}
+
+std::string CandidateLabelForCard(const std::string& language, const json& card,
+                                  const std::string& candidateId) {
+    if (candidateId.empty()) return TriageLabel(language, "noneLocal", "none");
+    std::string fallback = candidateId;
+    const json& candidates = ArrayField(card, "candidates");
+    for (const auto& candidate : candidates) {
+        if (!candidate.is_object()) continue;
+        if (Get(candidate, "id") == candidateId) {
+            const std::string label = Get(candidate, "label");
+            if (!label.empty()) fallback = label;
+            break;
+        }
+    }
+    return TriageCandidateLabel(language, candidateId, fallback);
+}
+
+std::string CardBucket(const json& card) {
+    if (!card.is_object()) return "done";
+    const std::string state = Get(card, "state");
+    const std::string lifecycle = Get(card, "lifecycle");
+    const json& decision = ObjectField(card, "decision");
+    if (state == "acted") {
+        const std::string by = Get(decision, "by");
+        const auto reviewedIt = decision.find("reviewed");
+        const bool reviewed = reviewedIt != decision.end() && reviewedIt->is_boolean() &&
+                              reviewedIt->get<bool>();
+        if ((by == "hancho-auto" || by == "llm-auto") && !reviewed) return "auto_unreviewed";
+    }
+    const std::string handoffState = Get(ObjectField(card, "handoff"), "state");
+    if (state == "pending" && (handoffState == "queued" || handoffState == "running"))
+        return "in_progress";
+    if (lifecycle == "running" || lifecycle == "waiting_branch" || lifecycle == "waiting_next")
+        return "in_progress";
+    if (state == "pending" || lifecycle == "follow_up") return "action_required";
+    return "done";
+}
+
+std::string BuildWhatHappened(const std::string& language, const json& card) {
+    const Lang lang = ParseLanguage(language);
+    const std::string summaryText = FirstSentence(SummaryFirstText(card));
+    if (!summaryText.empty()) return CapUtf8Chars(summaryText, 140);
+
+    const std::string kind = Get(card, "kind");
+    const json& info = ObjectField(card, "info");
+    const json& cause = ArrayField(info, "cause");
+    const json& background = ArrayField(info, "background");
+    const json& target = ObjectField(card, "target");
+
+    if (kind == "direction_failure") {
+        std::string title = InfoTextByKey(background, "directionTitle");
+        if (title.empty()) title = InfoTextByKey(ArrayField(info, "intent"), "summary");
+        if (title.empty()) title = Get(target, "directionId");
+        long long failedCount = Integer(target, "failedCount", -1);
+        if (failedCount < 0) failedCount = Integer(info, "failedCount", -1);
+        if (failedCount < 0) {
+            const json& failedJobs = ArrayField(target, "failedJobIds");
+            failedCount = static_cast<long long>(failedJobs.size());
+        }
+        if (failedCount < 0) failedCount = 0;
+        std::string cls = FailClassFromCard(card);
+        const std::string classLabel = TriageLabel(language, "class", cls.empty() ? "unknown" : cls);
+        std::string text;
+        if (lang == Lang::Ja) {
+            text = title + ": 失敗ジョブ " + std::to_string(failedCount) + " 件 (" + classLabel + ")";
+        } else if (lang == Lang::Es) {
+            text = title + ": " + std::to_string(failedCount) + " tarea(s) fallida(s) (" + classLabel + ")";
+        } else {
+            text = title + ": " + std::to_string(failedCount) + " failed job(s) (" + classLabel + ")";
+        }
+        return CapUtf8Chars(text, 140);
+    }
+    if (kind == "job_failure") {
+        std::string jobName = InfoTextByKey(background, "jobName");
+        if (jobName.empty()) jobName = Get(target, "jobId");
+        if (jobName.empty()) jobName = Get(card, "key");
+        const std::string cls = FailClassFromCard(card);
+        const std::string classLabel = TriageLabel(language, "class", cls.empty() ? "unknown" : cls);
+        std::string failureSummary;
+        for (const auto& item : cause) {
+            if (!item.is_object() || Get(item, "k") != "summary") continue;
+            if (item.contains("v") && item["v"].is_object()) failureSummary = Get(item["v"], "summary");
+            else if (item.contains("v") && item["v"].is_string()) failureSummary = item["v"].get<std::string>();
+            if (!failureSummary.empty()) break;
+            failureSummary = Get(item, "text");
+        }
+        std::string text = jobName + ": " + classLabel;
+        if (!failureSummary.empty()) text += " (" + failureSummary + ")";
+        return CapUtf8Chars(text, 140);
+    }
+    const std::string kindLabel = TriageLabel(language, "kind", kind.empty() ? "unknown" : kind);
+    std::string detail;
+    for (const auto& item : cause) {
+        if (!item.is_object()) continue;
+        const std::string key = Get(item, "k");
+        if (key == "failedCount") continue;
+        detail = TrimText(Get(item, "text"));
+        if (!detail.empty()) break;
+        detail = TrimText(TriageFormatInfo(language, item));
+        if (!detail.empty()) break;
+    }
+    if (detail.empty()) return CapUtf8Chars(kindLabel, 140);
+    return CapUtf8Chars(kindLabel + ": " + detail, 140);
+}
+
+std::string BuildNextAction(const std::string& language, const json& card, const std::string& bucket) {
+    const Lang lang = ParseLanguage(language);
+    if (bucket == "in_progress") {
+        const std::string handoffState = Get(ObjectField(card, "handoff"), "state");
+        if (handoffState == "queued" || handoffState == "running") {
+            return Pick(lang,
+                "バッチ AI が修正と再実行を進めています。完了まで待つだけで構いません。",
+                "Batch AI is fixing and rerunning the job. You can just wait for it to finish.",
+                "La IA por lotes está corrigiendo y reintentando. Solo espera a que termine.");
+        }
+        return Pick(lang,
+            "再実行または後続ジョブの完了待ちです。今は操作不要です。",
+            "Waiting for the rerun or follow-up jobs to finish. No action is needed now.",
+            "Esperando a que termine la ejecución repetida o las tareas siguientes. No se requiere acción ahora.");
+    }
+    if (bucket == "auto_unreviewed") {
+        const json& decision = ObjectField(card, "decision");
+        const std::string candLabel = CandidateLabelForCard(language, card, Get(decision, "candidateId"));
+        const std::string outcomeState = Get(ObjectField(card, "outcome"), "state");
+        const std::string outcomeLabel = outcomeState.empty()
+            ? std::string(Pick(lang, "不明", "unknown", "desconocido"))
+            : TriageLabel(language, "outcome", outcomeState);
+        if (lang == Lang::Ja) {
+            return "Hancho が自動で「" + candLabel + "」を実行しました（結果: " + outcomeLabel +
+                   "）。問題なければ「✓ 確認OK」を押してください。";
+        }
+        if (lang == Lang::Es) {
+            return "Hancho ejecutó automáticamente \"" + candLabel + "\" (resultado: " + outcomeLabel +
+                   "). Si está bien, pulsa \"✓ Revisado\".";
+        }
+        return "Hancho automatically ran \"" + candLabel + "\" (result: " + outcomeLabel +
+               "). If it looks right, press \"✓ Mark reviewed\".";
+    }
+    if (bucket == "done") {
+        return Pick(lang,
+            "このカードの処理は完了しています。操作は不要です。",
+            "This card has been handled. No action is needed.",
+            "Esta tarjeta ya se ha procesado. No se requiere acción.");
+    }
+    // action_required
+    const std::string manualState = Get(ObjectField(card, "manual"), "state");
+    if (manualState == "working") {
+        return Pick(lang,
+            "手動対応中です。手元のチャットで修正が終わったら、下の「再実行」または「対応不要で閉じる」を押してください。",
+            "Manual handling is in progress. When you finish fixing it in your chat, press \"Rerun\" or \"Close as no action needed\" below.",
+            "Gestión manual en curso. Cuando termines de corregirlo en tu chat, pulsa \"Reintentar\" o \"Cerrar sin acción necesaria\" abajo.");
+    }
+    const std::string handoffState = Get(ObjectField(card, "handoff"), "state");
+    if (handoffState == "done_undecided" || handoffState == "failed") {
+        return Pick(lang,
+            "バッチ AI が自動解決を完了できませんでした。右ペインの Supervisor メモを確認し、処置を選んで実行してください。",
+            "Batch AI could not finish the automatic resolution. Check the Supervisor note in the right pane, choose an action and run it.",
+            "La IA por lotes no pudo completar la resolución automática. Revisa la nota del Supervisor en el panel derecho, elige una acción y ejecútala.");
+    }
+    const bool needsHuman = ObjectField(card, "flags").value("needsHuman", false);
+    std::string recId;
+    const json& advice = ObjectField(card, "advice");
+    if (Get(card, "adviceState") == "done" && advice.is_object() && !advice.empty())
+        recId = Get(advice, "candidateId");
+    if (recId.empty()) recId = Get(ObjectField(card, "recommendation"), "candidateId");
+    if (!needsHuman && !recId.empty()) {
+        const std::string recLabel = CandidateLabelForCard(language, card, recId);
+        if (lang == Lang::Ja) {
+            return "推奨は「" + recLabel + "」です。内容を確認して「▶ 実行」を押すか、別の処置を選んでください。";
+        }
+        if (lang == Lang::Es) {
+            return "Se recomienda \"" + recLabel + "\". Revísalo y pulsa \"▶ Ejecutar\", o elige otra acción.";
+        }
+        return "Recommended: \"" + recLabel + "\". Review it and press \"▶ Run\", or choose another action.";
+    }
+    return Pick(lang,
+        "自動判断できませんでした。ログを確認し、再実行・AI に修正を任せる・自分で直す・対応不要のいずれかを選んでください。",
+        "No automatic decision was possible. Check the logs and choose one: rerun, let AI fix it, fix it yourself, or mark it as no action needed.",
+        "No se pudo decidir automáticamente. Revisa los registros y elige: reintentar, dejar que la IA lo corrija, corregirlo tú o marcar que no requiere acción.");
 }
 
 } // namespace
@@ -304,6 +615,14 @@ std::string TriageFormatRationale(const std::string& language, const std::string
     else if (key == "timingDivergence") text = Pick(lang, "実績時間を使って、同種・同キューの未完了ジョブの見積もりを調整してください。", "Use the measured duration to recalibrate unfinished jobs of the same kind and queue.", "Use la duración medida para reajustar tareas sin terminar del mismo tipo y cola.");
     else if (key == "resourceWait") text = Pick(lang, "待機を記録しながら、リソーススケジューラに処理を続けさせてください。", "Let the resource scheduler continue while recording the wait.", "Deje que el planificador de recursos continúe mientras registra la espera.");
     else if (key == "lineageRepeatedFailure") text = Pick(lang, "同じ系譜で失敗が繰り返されています。人が経緯を確認して判断してください。", "The same lineage has failed repeatedly; a human should inspect the pattern and decide.", "El mismo linaje ha fallado repetidamente; una persona debe revisar el patrón y decidir.");
+    else if (key == "directionTransientRetry") text = Pick(lang, "失敗したジョブはすべて一時的なクラッシュのようです。変更せずに再試行しても安全です。", "All failed jobs appear to be transient crashes; an unchanged retry is safe.", "Todas las tareas fallidas parecen fallos inesperados temporales; un reintento sin cambios es seguro.");
+    else if (key == "directionTimeoutProgressing") text = Pick(lang, "ジョブはタイムアウト直前まで進行していました。タイムアウト設定を見直すか、再試行してください。", "Jobs were still progressing near timeout; review timeout settings or retry.", "Las tareas seguían avanzando cerca del límite; revise el tiempo límite o reintente.");
+    else if (key == "directionNeedsHuman") text = Pick(lang, "1 件以上の失敗が人の判断を必要としています（または系譜の失敗が繰り返されています）。", "One or more failures require human judgment (or repeated lineage failure).", "Uno o más fallos requieren juicio humano (o fallo repetido de linaje).");
+    else if (key == "directionCheckCause") text = Pick(lang, "失敗したジョブを確認し、再試行・変更してやり直し・無視のどれを選ぶか決めてください。", "Check the failed job(s) and choose whether to retry, rescue with changes, or ignore.", "Revise las tareas fallidas y elija si reintentar, rehacer con cambios o ignorar.");
+    else if (key == "directionRetry") text = Pick(lang, "指示全体の再試行が推奨されています。内容を確認してから実行してください。", "Retrying the direction is recommended; review before running.", "Se recomienda reintentar la dirección; revise antes de ejecutar.");
+    else if (key == "startupHang") text = Pick(lang, "ワーカーが起動時にハングしました。設定やモデルを変えて再試行してください。", "The worker hung at startup; retry with changes.", "El trabajador se bloqueó al iniciar; reintente con cambios.");
+    else if (key == "permissionDenied") text = Pick(lang, "ワーカーがアクセスを拒否されました。指示をプロジェクト内に収めるよう書き直すか、許可を申請してください。", "The worker was denied access. Rewrite the instructions to stay inside the project or request a permit.", "Se denegó el acceso al trabajador. Reescriba las instrucciones para que permanezcan en el proyecto o solicite un permiso.");
+    else if (key == "retryWithChange") text = Pick(lang, "失敗分類器は変更を加えた再試行を推奨しています。", "The failure classifier recommends retrying with changes.", "El clasificador de fallos recomienda reintentar con cambios.");
     else return fallback;
     if (key == "transientRetry" || key == "retryCheckCause")
         text = Replace(std::move(text), "class", TriageLabel(language, "class", Get(params, "class")));
@@ -326,6 +645,10 @@ std::string TriageCandidateLabel(const std::string& language, const std::string&
     if (id == "recalibrate") return Pick(lang, "見積もりを調整", "Recalibrate estimate", "Reajustar estimación");
     if (id == "wait") return Pick(lang, "待機", "Wait", "Esperar");
     if (id == "show_holder") return Pick(lang, "保持ジョブを表示", "Show resource holder", "Mostrar titular del recurso");
+    if (id == "redo") return Pick(lang, "変更してやり直し", "Rescue with changes", "Rehacer con cambios");
+    if (id == "retry_with_change") return Pick(lang, "設定・モデルを変えて再実行", "Retry with changes", "Reintentar con cambios");
+    if (id == "recover_workspace") return Pick(lang, "既存作業フォルダで修復", "Recover in existing workspace", "Recuperar en el espacio actual");
+    if (id == "update_routine") return Pick(lang, "ルーチン定義を更新", "Update routine", "Actualizar rutina");
     return fallback.empty() ? id : fallback;
 }
 
@@ -345,6 +668,10 @@ std::string TriageCandidateEffect(const std::string& language, const std::string
     if (id == "recalibrate") return Pick(lang, "同種の未完了ジョブの見積もりを調整します。", "Adjusts estimates for unfinished jobs of the same kind.", "Ajusta las estimaciones de tareas similares sin terminar.");
     if (id == "wait") return Pick(lang, "スケジューラに待機を続けさせます。", "Leaves the job waiting for the scheduler.", "Deja que la tarea siga esperando al planificador.");
     if (id == "show_holder") return Pick(lang, "リソースを保持しているジョブを表示します。", "Shows the job holding the resource.", "Muestra la tarea que retiene el recurso.");
+    if (id == "redo") return Pick(lang, "変更した指示で対象を作り直します。", "Creates a new attempt with changed instructions.", "Crea un nuevo intento con instrucciones modificadas.");
+    if (id == "retry_with_change") return Pick(lang, "設定やモデルを変えてジョブを再実行します。", "Reruns the job with changed settings or model.", "Reintenta la tarea con ajustes o modelo distintos.");
+    if (id == "recover_workspace") return Pick(lang, "既存の作業フォルダを使って修復します。", "Recovers using the existing workspace.", "Recupera usando el espacio de trabajo actual.");
+    if (id == "update_routine") return Pick(lang, "ルーチン定義を更新します。", "Updates the routine definition.", "Actualiza la definición de la rutina.");
     return fallback;
 }
 
@@ -502,6 +829,24 @@ std::string TriageFormatInfo(const std::string& language, const json& item) {
         output += row;
     }
     return output;
+}
+
+TriageActionGuide BuildTriageActionGuide(const std::string& language, const nlohmann::json& card) {
+    TriageActionGuide guide;
+    guide.bucket = CardBucket(card);
+    const Lang lang = ParseLanguage(language);
+    if (guide.bucket == "action_required") {
+        guide.statusBadge = Pick(lang, "要判断", "Action needed", "Requiere acción");
+    } else if (guide.bucket == "in_progress") {
+        guide.statusBadge = Pick(lang, "進行中", "In progress", "En curso");
+    } else if (guide.bucket == "auto_unreviewed") {
+        guide.statusBadge = Pick(lang, "自動・要確認", "Auto, check", "Auto, revisar");
+    } else {
+        guide.statusBadge = Pick(lang, "完了", "Done", "Completado");
+    }
+    guide.whatHappened = BuildWhatHappened(language, card);
+    guide.nextAction = BuildNextAction(language, card, guide.bucket);
+    return guide;
 }
 
 } // namespace pc

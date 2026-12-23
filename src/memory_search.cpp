@@ -4,6 +4,7 @@
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -82,6 +84,8 @@ struct Doc {
     bool active = true;
     std::vector<std::string> files;
     std::vector<std::string> filesEdited;
+    std::vector<std::string> attempts;
+    std::vector<std::string> sources;
 };
 
 using Postings = std::unordered_map<std::string, std::vector<std::pair<uint32_t, uint32_t>>>;
@@ -761,6 +765,8 @@ Doc MakeNoteDoc(const json& body, const std::string& rel, int line) {
             d.active = false;
         }
     }
+    AppendStringArray(body, "attempt", d.attempts);
+    AppendStringArray(body, "sources", d.sources);
     auto sourcesIt = body.find("sources");
     if (sourcesIt != body.end()) d.sourcesJson = sourcesIt->dump();
     auto dataIt = body.find("data");
@@ -980,6 +986,7 @@ json DocToJson(const Doc& d) {
     o["sourceLine"] = d.sourceLine;
     if (!d.files.empty()) o["files"] = d.files;
     if (!d.filesEdited.empty()) o["filesEdited"] = d.filesEdited;
+    if (!d.attempts.empty()) o["attempts"] = d.attempts;
     json sources = json::parse(d.sourcesJson, nullptr, false);
     if (!sources.is_discarded()) o["sources"] = sources;
     return o;
@@ -1019,9 +1026,22 @@ Doc DocFromJson(const json& o) {
                                                              : JInt(o, "active", 1) != 0;
     d.sourceFile = JStr(o, "sourceFile");
     d.sourceLine = static_cast<int>(JInt(o, "sourceLine"));
+    AppendStringArray(o, "attempts", d.attempts);
     d.sourcesJson = "null";
     auto srcIt = o.find("sources");
-    if (srcIt != o.end()) d.sourcesJson = srcIt->dump();
+    if (srcIt != o.end()) {
+        d.sourcesJson = srcIt->dump();
+        if (srcIt->is_array()) {
+            for (const auto& source : *srcIt) {
+                if (source.is_string()) {
+                    try {
+                        d.sources.push_back(source.get<std::string>());
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    }
     auto filesIt = o.find("files");
     if (filesIt != o.end() && filesIt->is_array()) {
         for (const auto& f : *filesIt) {
@@ -1087,7 +1107,7 @@ bool SaveIndex(const Index& idx, std::string& outError) {
         return false;
     }
     std::string body = IndexToJson(idx).dump();
-    WriteFileAtomicWide(IndexPath().wstring(), body);
+    WriteFileAtomicWide(IndexPath().wstring(), body, /*durable=*/false);
     return true;
 }
 
@@ -1139,16 +1159,104 @@ bool LoadIndex(Index& idx, const std::map<std::string, SourceSig>& currentSig) {
     return true;
 }
 
-Index LoadOrBuildIndex() {
+struct CachedMemoryIndex {
+    std::mutex mu;
+    std::wstring rootPath;
+    std::string signature;
+    std::shared_ptr<const Index> index;
+    uint64_t lastDiskSaveMs = 0;
+    bool dirtyOnDisk = false;
+    bool valid = false;
+};
+
+CachedMemoryIndex& MemoryIndexCache() {
+    static CachedMemoryIndex cache;
+    return cache;
+}
+
+uint64_t NowMonotonicMs() {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+std::string SignatureString(const std::map<std::string, SourceSig>& sig) {
+    std::string out;
+    for (const auto& kv : sig) {
+        out += kv.first;
+        out.push_back('\x1f');
+        out += std::to_string(kv.second.size);
+        out.push_back('\x1f');
+        out += std::to_string(kv.second.mtime);
+        out.push_back('\x1e');
+    }
+    return out;
+}
+
+std::shared_ptr<const Index> GetOrBuildIndex(bool* outRebuilt = nullptr) {
+    constexpr uint64_t kDiskSaveDebounceMs = 10000;
+    if (outRebuilt) *outRebuilt = false;
+
+    CachedMemoryIndex& cache = MemoryIndexCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    const std::wstring root = MemoryRoot().wstring();
     auto sources = ListSources();
     auto sig = SignatureOf(sources);
+    const std::string sigStr = SignatureString(sig);
+    std::error_code ec;
+    const bool indexFileExists = fs::is_regular_file(IndexPath(), ec);
+    const uint64_t nowMs = NowMonotonicMs();
+
+    if (cache.valid && cache.index && cache.rootPath == root &&
+        cache.signature == sigStr && indexFileExists) {
+        if (cache.dirtyOnDisk && nowMs >= cache.lastDiskSaveMs + kDiskSaveDebounceMs) {
+            std::string err;
+            if (SaveIndex(*cache.index, err)) {
+                cache.lastDiskSaveMs = nowMs;
+                cache.dirtyOnDisk = false;
+            }
+        }
+        return cache.index;
+    }
+
     Index idx;
-    if (LoadIndex(idx, sig)) return idx;
-    idx = BuildIndex();
-    idx.rebuilt = true;
-    std::string err;
-    SaveIndex(idx, err);
-    return idx;
+    bool built = false;
+    if (indexFileExists && LoadIndex(idx, sig)) {
+        idx.rebuilt = false;
+    } else {
+        idx = BuildIndex();
+        idx.rebuilt = true;
+        built = true;
+    }
+
+    if (built) {
+        const bool coldBuild = !indexFileExists || !cache.valid || !cache.index ||
+                               cache.rootPath != root || cache.lastDiskSaveMs == 0;
+        const bool debounceElapsed =
+            nowMs >= cache.lastDiskSaveMs + kDiskSaveDebounceMs;
+        if (coldBuild || debounceElapsed) {
+            std::string err;
+            if (SaveIndex(idx, err)) {
+                cache.lastDiskSaveMs = nowMs;
+                cache.dirtyOnDisk = false;
+            } else {
+                cache.dirtyOnDisk = true;
+            }
+        } else {
+            cache.dirtyOnDisk = true;
+        }
+    } else {
+        cache.lastDiskSaveMs = nowMs;
+        cache.dirtyOnDisk = false;
+    }
+
+    idx.rebuilt = false;
+    cache.rootPath = root;
+    cache.signature = sigStr;
+    cache.index = std::make_shared<Index>(std::move(idx));
+    cache.valid = true;
+    if (outRebuilt) *outRebuilt = built;
+    return cache.index;
 }
 
 std::string KindName(const std::string& kind) {
@@ -1244,27 +1352,39 @@ bool WantsFailure(const Query& q) {
     return false;
 }
 
-double ScoreQuery(const Index& idx, uint32_t docIndex, const std::vector<std::string>& tokens) {
-    if (tokens.empty()) return 0.0;
-    const Doc& d = idx.docs[docIndex];
+// Term-at-a-time BM25 over the inverted index: O(T * avg_df) instead of scanning
+// every posting list once per matched document.
+void ScoreQueryAll(const Index& idx, const std::vector<size_t>& matched,
+                   const std::vector<std::string>& tokens,
+                   std::vector<double>& outScores) {
+    outScores.assign(matched.size(), 0.0);
+    if (tokens.empty() || matched.empty()) return;
+    std::vector<int32_t> docToSlot(idx.docs.size(), -1);
+    for (size_t slot = 0; slot < matched.size(); ++slot) {
+        const size_t docIndex = matched[slot];
+        if (docIndex < docToSlot.size()) {
+            docToSlot[docIndex] = static_cast<int32_t>(slot);
+        }
+    }
     const double k1 = 1.2;
     const double b = 0.75;
     const double n = idx.activeCount > 0 ? static_cast<double>(idx.activeCount) : 1.0;
-    double score = 0.0;
     for (const auto& token : tokens) {
         auto it = idx.postings.find(token);
         if (it == idx.postings.end() || it->second.empty()) continue;
         const double df = static_cast<double>(it->second.size());
-        double idf = std::log(1.0 + (n - df + 0.5) / (df + 0.5));
+        const double idf = std::log(1.0 + (n - df + 0.5) / (df + 0.5));
         for (const auto& p : it->second) {
-            if (p.first != docIndex) continue;
+            if (p.first >= docToSlot.size()) continue;
+            const int32_t slot = docToSlot[p.first];
+            if (slot < 0) continue;
             const double tf = static_cast<double>(p.second);
-            const double dl = static_cast<double>(d.length);
-            score += idf * (tf * (k1 + 1.0)) /
-                     (tf + k1 * (1.0 - b + b * dl / idx.avgLength));
+            const double dl = static_cast<double>(idx.docs[p.first].length);
+            outScores[static_cast<size_t>(slot)] +=
+                idf * (tf * (k1 + 1.0)) /
+                (tf + k1 * (1.0 - b + b * dl / idx.avgLength));
         }
     }
-    return score;
 }
 
 double ExtraBoost(const Doc& d, const Query& q, bool failureIntent, int64_t now) {
@@ -1328,38 +1448,75 @@ json HitJson(const Doc& d, double score) {
     return h;
 }
 
+bool SourceObjectIdMatches(const json& j, const std::string& id) {
+    if (id.empty()) return false;
+    if (JStr(j, "id") == id) return true;
+    auto noteIt = j.find("note");
+    if (noteIt != j.end() && noteIt->is_object() && JStr(*noteIt, "id") == id) return true;
+    auto knIt = j.find("knowledge");
+    if (knIt != j.end() && knIt->is_object() && JStr(*knIt, "id") == id) return true;
+    return false;
+}
+
 bool ReadSourceObject(const Doc& d, json& outObject) {
     if (d.sourceFile.empty() || d.sourceLine <= 0) return false;
     fs::path path = fs::path(GetEffectiveDataDirectoryWide()) / fs::path(Utf8ToWide(d.sourceFile));
     std::string content = ReadWholeFile(path);
     if (content.empty()) return false;
-    size_t start = 0;
+
+    // Jump to d.sourceLine without parsing earlier lines.
+    size_t pos = 0;
     int lineNo = 0;
+    json targetObject;
+    bool hasTargetObject = false;
+    while (pos <= content.size()) {
+        size_t end = content.find('\n', pos);
+        size_t lineEnd = (end == std::string::npos) ? content.size() : end;
+        ++lineNo;
+        if (lineNo == d.sourceLine) {
+            std::string line = content.substr(pos, lineEnd - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) {
+                json j = json::parse(line, nullptr, false);
+                if (!j.is_discarded() && j.is_object()) {
+                    if (SourceObjectIdMatches(j, d.id)) {
+                        outObject = std::move(j);
+                        return true;
+                    }
+                    targetObject = std::move(j);
+                    hasTargetObject = true;
+                }
+            }
+            break;
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+
+    // Only fall back to scanning the file when the target line did not match d.id.
     json fallback;
     bool hasFallback = false;
-    while (start <= content.size()) {
-        size_t end = content.find('\n', start);
-        std::string line = (end == std::string::npos)
-                               ? content.substr(start)
-                               : content.substr(start, end - start);
-        start = (end == std::string::npos) ? content.size() + 1 : end + 1;
-        ++lineNo;
+    pos = 0;
+    while (pos <= content.size()) {
+        size_t end = content.find('\n', pos);
+        size_t lineEnd = (end == std::string::npos) ? content.size() : end;
+        std::string line = content.substr(pos, lineEnd - pos);
+        pos = (end == std::string::npos) ? content.size() + 1 : end + 1;
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         json j = json::parse(line, nullptr, false);
         if (j.is_discarded() || !j.is_object()) continue;
-        if (lineNo == d.sourceLine) {
-            outObject = j;
-            return true;
-        }
-        if (JStr(j, "id") == d.id || (j.contains("note") && j["note"].is_object() &&
-                                      JStr(j["note"], "id") == d.id)) {
-            fallback = j;
+        if (SourceObjectIdMatches(j, d.id)) {
+            fallback = std::move(j);
             hasFallback = true;
         }
     }
     if (hasFallback) {
-        outObject = fallback;
+        outObject = std::move(fallback);
+        return true;
+    }
+    if (hasTargetObject) {
+        outObject = std::move(targetObject);
         return true;
     }
     return false;
@@ -1440,27 +1597,6 @@ bool IsSuccessOutcome(const std::string& outcome, int64_t exitCode) {
     return o == "success" || o == "succeeded" || o == "completed" || o == "ok" || o == "passed";
 }
 
-bool StringArrayContains(const json& j, const char* key, const std::string& wanted) {
-    auto it = j.find(key);
-    if (it == j.end()) return false;
-    if (it->is_string()) {
-        try {
-            return it->get<std::string>() == wanted;
-        } catch (...) {
-            return false;
-        }
-    }
-    if (!it->is_array()) return false;
-    for (const auto& v : *it) {
-        if (!v.is_string()) continue;
-        try {
-            if (v.get<std::string>() == wanted) return true;
-        } catch (...) {
-        }
-    }
-    return false;
-}
-
 std::string NoteAttemptId(const NoteInput& input) {
     if (!input.attemptId.empty()) return input.attemptId;
     for (const auto& s : input.sources) {
@@ -1469,25 +1605,18 @@ std::string NoteAttemptId(const NoteInput& input) {
     return input.sources.empty() ? std::string() : input.sources.front();
 }
 
-int CountAgentNotesForAttempt(const std::string& attemptId) {
+int CountAgentNotesForAttempt(const Index& idx, const std::string& attemptId) {
     if (attemptId.empty()) return 0;
-    fs::path notes = MemoryRoot() / L"notes.jsonl";
-    std::error_code ec;
-    if (!fs::is_regular_file(notes, ec)) return 0;
     int count = 0;
-    ForEachJsonLine(notes, "memory/notes.jsonl", [&](const json& j, const std::string&, int) {
-        json body = j;
-        auto noteIt = j.find("note");
-        if (noteIt != j.end() && noteIt->is_object()) body = *noteIt;
-        std::string op = LowerAscii(FirstNonEmpty({JStr(j, "op"), JStr(j, "operation"),
-                                                  JStr(body, "op"), JStr(body, "operation")}));
-        if (op == "retract" || op == "delete" || op == "remove") return;
-        if (!IEquals(AuthorType(body), "agent")) return;
-        if (StringArrayContains(body, "attempt", attemptId) ||
-            StringArrayContains(body, "sources", attemptId)) {
-            ++count;
-        }
-    });
+    for (const auto& d : idx.docs) {
+        if (d.kind != "note") continue;
+        if (!IEquals(d.authorType, "agent")) continue;
+        const bool attemptMatch =
+            std::find(d.attempts.begin(), d.attempts.end(), attemptId) != d.attempts.end();
+        const bool sourceMatch =
+            std::find(d.sources.begin(), d.sources.end(), attemptId) != d.sources.end();
+        if (attemptMatch || sourceMatch) ++count;
+    }
     return count;
 }
 
@@ -1603,12 +1732,39 @@ bool ParseQueryJson(const std::string& argsJson, Query& out, std::string& outErr
     return true;
 }
 
+namespace {
+
+// LoadAppConfig() only exposes theme/escalation fields; read the same config.json through
+// the same FileStamp-validated cache so memory settings do not hit disk on every call.
+json LoadCachedConfigJson() {
+    static CachedJsonFile<json> cache;
+    const std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    json doc;
+    std::string parseErr;
+    const auto parser = [](const std::string& content, json& out, std::string&) -> bool {
+        if (content.empty()) {
+            out = json::object();
+            return true;
+        }
+        json parsed = json::parse(content, nullptr, false);
+        if (parsed.is_discarded()) {
+            out = json::object();
+            return false;
+        }
+        out = std::move(parsed);
+        return true;
+    };
+    if (!cache.GetOrLoad(configPath, parser, doc, parseErr) || !doc.is_object()) {
+        return json::object();
+    }
+    return doc;
+}
+
+} // namespace
+
 std::string GetConfiguredRankerPluginPath() {
     try {
-        std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
-        std::string content = ReadFileUtf8Wide(configPath);
-        if (content.empty()) return "";
-        json j = json::parse(content, nullptr, false);
+        json j = LoadCachedConfigJson();
         if (!j.is_object()) return "";
 
         for (const char* key : {"ranker_plugin", "ranker", "memory_ranker_plugin", "memory_ranker"}) {
@@ -1651,10 +1807,7 @@ std::string GetConfiguredRankerPluginPath() {
 
 int GetConfiguredRankerTimeoutMs() {
     try {
-        std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
-        std::string content = ReadFileUtf8Wide(configPath);
-        if (content.empty()) return 5000;
-        json j = json::parse(content, nullptr, false);
+        json j = LoadCachedConfigJson();
         if (!j.is_object()) return 5000;
 
         for (const char* key : {"ranker_plugin", "ranker", "memory_ranker_plugin", "memory_ranker"}) {
@@ -1701,10 +1854,7 @@ std::unique_ptr<IMemoryRanker> CreateConfiguredRanker() {
 std::vector<std::string> GetConfiguredL3Promoters() {
     std::vector<std::string> promoters;
     try {
-        std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
-        std::string content = ReadFileUtf8Wide(configPath);
-        if (content.empty()) return promoters;
-        json j = json::parse(content, nullptr, false);
+        json j = LoadCachedConfigJson();
         if (!j.is_object()) return promoters;
 
         auto extractList = [&](const json& val) {
@@ -2139,7 +2289,9 @@ bool ProcessRanker::Rank(const std::string& query,
 
 std::string SearchJson(const Query& query, const IMemoryRanker* ranker) {
     try {
-        Index idx = LoadOrBuildIndex();
+        bool indexRebuilt = false;
+        std::shared_ptr<const Index> idxPtr = GetOrBuildIndex(&indexRebuilt);
+        const Index& idx = *idxPtr;
         Query q = query;
         if (q.limit <= 0) q.limit = 20;
         if (q.limit > 200) q.limit = 200;
@@ -2174,23 +2326,17 @@ std::string SearchJson(const Query& query, const IMemoryRanker* ranker) {
             std::string err;
             if (!activeRanker->Rank(q.text, candidates, baseScores, err)) {
                 // Fall back to built-in BM25 ranking so search does not halt if plugin fails
-                for (size_t i = 0; i < matched.size(); ++i) {
-                    baseScores[i] = ScoreQuery(idx, static_cast<uint32_t>(matched[i]), tokens);
-                }
+                ScoreQueryAll(idx, matched, tokens, baseScores);
                 rankerWarning = err.empty() ? "ranker failed" : err;
                 activeRanker = nullptr;
             } else if (baseScores.size() != matched.size()) {
-                for (size_t i = 0; i < matched.size(); ++i) {
-                    baseScores[i] = ScoreQuery(idx, static_cast<uint32_t>(matched[i]), tokens);
-                }
+                ScoreQueryAll(idx, matched, tokens, baseScores);
                 rankerWarning = "ranker returned " + std::to_string(baseScores.size()) +
                                 " scores for " + std::to_string(matched.size()) + " candidates";
                 activeRanker = nullptr;
             }
         } else {
-            for (size_t i = 0; i < matched.size(); ++i) {
-                baseScores[i] = ScoreQuery(idx, static_cast<uint32_t>(matched[i]), tokens);
-            }
+            ScoreQueryAll(idx, matched, tokens, baseScores);
         }
 
         struct Scored {
@@ -2237,7 +2383,7 @@ std::string SearchJson(const Query& query, const IMemoryRanker* ranker) {
         o["count"] = results.size();
         o["totalMatched"] = scored.size();
         o["limit"] = q.limit;
-        o["indexRebuilt"] = idx.rebuilt;
+        o["indexRebuilt"] = indexRebuilt;
         o["results"] = results;
         return JsonDump(o);
     } catch (const std::exception& e) {
@@ -2248,8 +2394,8 @@ std::string SearchJson(const Query& query, const IMemoryRanker* ranker) {
 std::string GetJson(const std::string& id, const std::string& kind) {
     if (id.empty()) return JsonDump(ErrorJson("id is required"));
     try {
-        Index idx = LoadOrBuildIndex();
-        json result = FindDocResult(idx, id, kind);
+        std::shared_ptr<const Index> idxPtr = GetOrBuildIndex();
+        json result = FindDocResult(*idxPtr, id, kind);
         if (result.is_null() || result.empty()) {
             return JsonDump(ErrorJson("memory id not found: " + id));
         }
@@ -2262,8 +2408,8 @@ std::string GetJson(const std::string& id, const std::string& kind) {
 std::string ApproveJson(const std::string& noteId, const std::string& approvedBy) {
     if (noteId.empty()) return JsonDump(ErrorJson("approve requires a note id"));
     try {
-        Index idx = LoadOrBuildIndex();
-        json found = FindDocResult(idx, noteId, "note");
+        std::shared_ptr<const Index> idxPtr = GetOrBuildIndex();
+        json found = FindDocResult(*idxPtr, noteId, "note");
         if (found.is_null() || found.empty()) {
             return JsonDump(ErrorJson("note not found: " + noteId));
         }
@@ -2366,7 +2512,8 @@ std::string NoteJson(const NoteInput& input) {
             return JsonDump(ErrorJson("expiresAt is not a valid timestamp: " + expiresAt));
         }
 
-        Index idx = LoadOrBuildIndex();
+        std::shared_ptr<const Index> idxPtr = GetOrBuildIndex();
+        const Index& idx = *idxPtr;
 
         for (const auto& source : in.sources) {
             if (source.empty()) continue;
@@ -2443,7 +2590,7 @@ std::string NoteJson(const NoteInput& input) {
         }
 
         if (author == "agent") {
-            int used = CountAgentNotesForAttempt(attemptId);
+            int used = CountAgentNotesForAttempt(idx, attemptId);
             if (used >= 5) {
                 return JsonDump(ErrorJson("agent note limit reached for attempt " + attemptId +
                                           " (5 notes per attempt)"));
@@ -2521,7 +2668,8 @@ std::string RetractJson(const std::string& noteId, const std::string& retractedB
                         const std::string& reason) {
     if (noteId.empty()) return JsonDump(ErrorJson("retract requires a note id"));
     try {
-        Index idx = LoadOrBuildIndex();
+        std::shared_ptr<const Index> idxPtr = GetOrBuildIndex();
+        const Index& idx = *idxPtr;
         const Doc* note = nullptr;
         const Doc* other = nullptr;
         for (const auto& d : idx.docs) {
@@ -2576,7 +2724,9 @@ std::string RetractJson(const std::string& noteId, const std::string& retractedB
 
 std::string StatsJson(const Query& filter) {
     try {
-        Index idx = LoadOrBuildIndex();
+        bool indexRebuilt = false;
+        std::shared_ptr<const Index> idxPtr = GetOrBuildIndex(&indexRebuilt);
+        const Index& idx = *idxPtr;
         Query q = filter;
         int64_t sinceEpoch = SinceToEpoch(q.since);
 
@@ -2661,7 +2811,7 @@ std::string StatsJson(const Query& filter) {
                                    ? static_cast<double>(overall.tokens) / static_cast<double>(overall.runs)
                                    : 0.0;
         o["since"] = q.since;
-        o["indexRebuilt"] = idx.rebuilt;
+        o["indexRebuilt"] = indexRebuilt;
 
         auto storage = GetMemoryStorageStats();
         json sJson;
@@ -2832,7 +2982,8 @@ BriefResult BuildBrief(const BriefOptions& options) {
         if (o.statsWindow > 20) o.statsWindow = 20;
         result.budgetChars = o.budgetChars;
 
-        Index idx = LoadOrBuildIndex();
+        std::shared_ptr<const Index> idxPtr = GetOrBuildIndex();
+        const Index& idx = *idxPtr;
         int64_t now = NowEpoch();
         (void)now;
 
@@ -2984,24 +3135,33 @@ std::string RebuildJson() {
             return JsonDump(ErrorJson(std::string("memory rebuild failed: ") + err));
         }
 
-        Index idx = BuildIndex();
-        idx.rebuilt = true;
+        std::shared_ptr<Index> idx = std::make_shared<Index>(BuildIndex());
         std::string err;
-        bool saved = SaveIndex(idx, err);
+        bool saved = SaveIndex(*idx, err);
         int64_t runs = 0;
         int64_t notes = 0;
         int64_t knowledge = 0;
-        for (const auto& d : idx.docs) {
+        for (const auto& d : idx->docs) {
             if (d.kind == "run") ++runs;
             else if (d.kind == "note") ++notes;
             else if (d.kind == "knowledge") ++knowledge;
         }
+        {
+            CachedMemoryIndex& cache = MemoryIndexCache();
+            std::lock_guard<std::mutex> lock(cache.mu);
+            cache.rootPath = MemoryRoot().wstring();
+            cache.signature = SignatureString(idx->sources);
+            cache.index = idx;
+            cache.lastDiskSaveMs = NowMonotonicMs();
+            cache.dirtyOnDisk = false;
+            cache.valid = true;
+        }
         json o;
         o["ok"] = saved;
         if (!saved) o["error"] = err;
-        o["docCount"] = idx.docs.size();
+        o["docCount"] = idx->docs.size();
         o["counts"] = {{"run", runs}, {"note", notes}, {"knowledge", knowledge}};
-        o["sources"] = idx.sources.size();
+        o["sources"] = idx->sources.size();
         o["records"] = std::move(recordInfo);
         o["indexPath"] = WideToUtf8(IndexPath().wstring());
         return JsonDump(o);

@@ -2,10 +2,29 @@
 #include "common.h"
 
 #include <algorithm>
+#include <sstream>
 
 namespace pc {
 
 namespace {
+
+bool SubtreeUsesFileNewer(const BtNode& node) {
+    if (!node.success.filesNewer.empty() || node.type == "fileNewer") return true;
+    for (const auto& c : node.children) {
+        if (c && SubtreeUsesFileNewer(*c)) return true;
+    }
+    if (node.condChild && SubtreeUsesFileNewer(*node.condChild)) return true;
+    if (node.thenChild && SubtreeUsesFileNewer(*node.thenChild)) return true;
+    if (node.elseChild && SubtreeUsesFileNewer(*node.elseChild)) return true;
+    if (node.singleChild && SubtreeUsesFileNewer(*node.singleChild)) return true;
+    if (node.untilChild && SubtreeUsesFileNewer(*node.untilChild)) return true;
+    if (node.otherwiseChild && SubtreeUsesFileNewer(*node.otherwiseChild)) return true;
+    if (node.doChild && SubtreeUsesFileNewer(*node.doChild)) return true;
+    for (const auto& h : node.catchHandlers) {
+        if (h.doNode && SubtreeUsesFileNewer(*h.doNode)) return true;
+    }
+    return false;
+}
 
 json NodeToJson(const BtNode& node, bool forceQueue = false) {
     json j = node.rawDef;
@@ -387,8 +406,8 @@ void BehaviorTree::Impl::RestoreNodeStatus(BehaviorTree& bt,
     }
 }
 
-std::string BehaviorTree::ToStateJson() const {
-    if (!impl_ || !impl_->root) return "{}";
+json BehaviorTree::ToStateJsonObject() const {
+    if (!impl_ || !impl_->root) return json::object();
 
     json out = impl_->rawRootDoc;
     out["id"] = id_;
@@ -435,8 +454,182 @@ std::string BehaviorTree::ToStateJson() const {
     out["createdAt"] = createdAt_.empty() ? "1970-01-01T00:00:00" : createdAt_;
     out["updatedAt"] = updatedAt_.empty() ? out["createdAt"].get<std::string>() : updatedAt_;
     out["root"] = NodeToJson(*impl_->root);
+    return out;
+}
 
-    return out.dump(2, ' ', false, json::error_handler_t::replace);
+std::string BehaviorTree::ToStateJson() const {
+    if (!impl_ || !impl_->root) return "{}";
+    return ToStateJsonObject().dump(2, ' ', false, json::error_handler_t::replace);
+}
+
+namespace {
+
+std::string CompactStrField(const json& j, const char* key) {
+    if (!j.is_object()) return "";
+    auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return "";
+    if (it->is_string()) return it->get<std::string>();
+    return it->dump();
+}
+
+std::string CompactOneLineState(std::string s, size_t maxLen = 80) {
+    for (char& c : s) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    }
+    if (s.size() > maxLen) {
+        size_t cut = maxLen - 3;
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) cut--;
+        s = s.substr(0, cut) + "...";
+    }
+    return s;
+}
+
+std::string CompactConditionTextState(const json& n) {
+    if (!n.is_object()) return "";
+    std::ostringstream ss;
+    for (const char* k : {"file", "path", "node", "name", "var", "than", "regex", "class", "cause"}) {
+        std::string v = CompactStrField(n, k);
+        if (!v.empty()) ss << ' ' << v;
+    }
+    for (const char* op : {"eq", "ne", "in", "gt", "lt", "exists", "state"}) {
+        auto it = n.find(op);
+        if (it != n.end()) ss << ' ' << op << ' ' << (it->is_string() ? it->get<std::string>() : it->dump());
+    }
+    return ss.str();
+}
+
+std::string FormatCompactNodeLineState(const BtNode& node, const std::string& role) {
+    const json& raw = node.rawDef;
+    std::string type = CompactStrField(raw, "type");
+    if (node.type == "exec" || node.type == "agent") type = node.type;
+    if (type.empty()) type = "?";
+    std::string state = node.state.empty() ? "idle" : node.state;
+
+    std::ostringstream ss;
+    ss << '[' << state << "] ";
+    if (!role.empty() && role != "child") ss << role << ": ";
+    ss << type;
+    if (!node.id.empty()) ss << ' ' << node.id;
+
+    const int runs = node.runs;
+    if (type == "retry" || type == "repeat") {
+        const int maxVal = raw.is_object() ? raw.value("max", 0) : 0;
+        ss << " (" << runs << '/' << maxVal << ')';
+    } else if (type == "job" || type == "worker" || type == "exec" || type == "agent") {
+        if (type == "worker" || type == "agent") {
+            std::string engine = CompactStrField(raw, "engine");
+            std::string model = CompactStrField(raw, "model");
+            if (!engine.empty() || !model.empty()) {
+                ss << " [" << (engine.empty() ? "default" : engine);
+                if (!model.empty()) ss << ' ' << model;
+                ss << ']';
+            }
+        }
+        std::string summary = CompactStrField(raw, "summary");
+        if (!summary.empty()) ss << " \"" << CompactOneLineState(summary, 60) << '"';
+        if (runs > 1) ss << " x" << runs;
+    } else if (type == "escalate") {
+        std::string q = CompactStrField(raw, "question");
+        if (!q.empty()) ss << " \"" << CompactOneLineState(q, 60) << '"';
+        if (!node.answer.empty()) ss << " -> " << CompactOneLineState(node.answer, 30);
+        if (node.takenOver) ss << " [takenOver]";
+    } else if (type == "wait" || type == "timeout") {
+        ss << ' ' << (raw.is_object() ? raw.value("sec", 0) : 0) << 's';
+    } else if (type == "parallel") {
+        if (raw.is_object() && raw.contains("success")) {
+            const auto& it = raw["success"];
+            ss << " success=" << (it.is_string() ? it.get<std::string>() : it.dump());
+        }
+    } else if (type == "catch") {
+        size_t handlerCount = 0;
+        if (raw.is_object() && raw.contains("handlers") && raw["handlers"].is_array()) {
+            handlerCount = raw["handlers"].size();
+        }
+        const int maxRetries = raw.is_object() ? raw.value("maxRetries", 1) : 1;
+        ss << " handlers=" << handlerCount << " maxRetries=" << maxRetries;
+        if (!node.catchHandler.empty()) ss << " -> " << CompactOneLineState(node.catchHandler, 50);
+    } else if (type == "set") {
+        std::string var = CompactStrField(raw, "var");
+        if (var.empty()) var = CompactStrField(raw, "name");
+        if (!var.empty()) ss << ' ' << var << " = " << CompactOneLineState(CompactStrField(raw, "value"), 40);
+    } else if (raw.is_object() && !raw.contains("children") && !raw.contains("child") && !raw.contains("cond")) {
+        std::string c = CompactConditionTextState(raw);
+        if (!c.empty()) ss << CompactOneLineState(c, 70);
+    }
+
+    if (!node.jobs.empty()) ss << "  job " << node.jobs.back();
+    if (!node.detail.empty()) ss << "  - " << CompactOneLineState(node.detail, 60);
+    return ss.str();
+}
+
+void AppendCompactNodeLinesState(const BtNode& n, const std::string& role, int depth,
+                                 std::ostringstream& out) {
+    if (depth > 64) return;
+    out << std::string(static_cast<size_t>(depth) * 2, ' ') << FormatCompactNodeLineState(n, role) << '\n';
+    if (n.condChild) AppendCompactNodeLinesState(*n.condChild, "cond", depth + 1, out);
+    if (n.thenChild) AppendCompactNodeLinesState(*n.thenChild, "then", depth + 1, out);
+    if (n.elseChild) AppendCompactNodeLinesState(*n.elseChild, "else", depth + 1, out);
+    if (n.singleChild) AppendCompactNodeLinesState(*n.singleChild, "child", depth + 1, out);
+    if (n.untilChild) AppendCompactNodeLinesState(*n.untilChild, "until", depth + 1, out);
+    if (n.otherwiseChild) AppendCompactNodeLinesState(*n.otherwiseChild, "otherwise", depth + 1, out);
+    for (const auto& h : n.catchHandlers) {
+        if (h.doNode) AppendCompactNodeLinesState(*h.doNode, "do", depth + 1, out);
+    }
+    for (const auto& c : n.children) {
+        if (c) AppendCompactNodeLinesState(*c, "", depth + 1, out);
+    }
+}
+
+void CollectRunningNodeKeysState(const BtNode& n, int depth, std::string& current, int& bestDepth,
+                                 std::vector<std::string>& running) {
+    if (depth > 64) return;
+    if (n.state == "running" && !n.id.empty()) {
+        running.push_back(n.id);
+        if (depth >= bestDepth) {
+            bestDepth = depth;
+            current = n.id;
+        }
+    }
+    if (n.condChild) CollectRunningNodeKeysState(*n.condChild, depth + 1, current, bestDepth, running);
+    if (n.thenChild) CollectRunningNodeKeysState(*n.thenChild, depth + 1, current, bestDepth, running);
+    if (n.elseChild) CollectRunningNodeKeysState(*n.elseChild, depth + 1, current, bestDepth, running);
+    if (n.singleChild) CollectRunningNodeKeysState(*n.singleChild, depth + 1, current, bestDepth, running);
+    if (n.untilChild) CollectRunningNodeKeysState(*n.untilChild, depth + 1, current, bestDepth, running);
+    if (n.otherwiseChild) CollectRunningNodeKeysState(*n.otherwiseChild, depth + 1, current, bestDepth, running);
+    for (const auto& h : n.catchHandlers) {
+        if (h.doNode) CollectRunningNodeKeysState(*h.doNode, depth + 1, current, bestDepth, running);
+    }
+    for (const auto& c : n.children) {
+        if (c) CollectRunningNodeKeysState(*c, depth + 1, current, bestDepth, running);
+    }
+}
+
+} // namespace
+
+std::string BehaviorTree::FormatCompactText() const {
+    if (!impl_ || !impl_->root) return "";
+    std::ostringstream ss;
+    std::string state = state_.empty() ? "idle" : state_;
+    ss << '[' << state << "] " << id_;
+    if (!summary_.empty()) ss << " \"" << CompactOneLineState(summary_, 70) << '"';
+    ss << "  runs " << nodeRuns_ << '/' << limits_.maxNodeRuns;
+    const std::string updated = !updatedAt_.empty() ? updatedAt_
+        : (!createdAt_.empty() ? createdAt_ : std::string("1970-01-01T00:00:00"));
+    if (!updated.empty()) ss << "  " << updated;
+    ss << '\n';
+    AppendCompactNodeLinesState(*impl_->root, "", 1, ss);
+    std::string res = ss.str();
+    if (!res.empty() && res.back() == '\n') res.pop_back();
+    return res;
+}
+
+void BehaviorTree::RunningNodeKeys(std::string& outCurrentNode,
+                                   std::vector<std::string>& outRunningNodes) const {
+    outCurrentNode.clear();
+    outRunningNodes.clear();
+    if (!impl_ || !impl_->root) return;
+    int bestDepth = -1;
+    CollectRunningNodeKeysState(*impl_->root, 0, outCurrentNode, bestDepth, outRunningNodes);
 }
 
 std::string BehaviorTree::DefinitionJson() const {
@@ -464,8 +657,9 @@ bool BehaviorTree::LoadFromStateJson(const std::string& jsonText,
                                      int64_t nowMs,
                                      std::string& err) {
     if (!LoadDefinition(jsonText, catalog, err)) return false;
+    if (!impl_) return false;
 
-    json doc = json::parse(jsonText, nullptr, false);
+    const json& doc = impl_->rawRootDoc;
     state_ = doc.value("state", "idle");
     detail_ = doc.value("detail", std::string());
     nodeRuns_ = doc.value("nodeRuns", 0);
@@ -956,6 +1150,7 @@ bool BehaviorTree::UpdateDefinition(const std::string& jsonText,
     }
 
     CopyNodeDefinitionRecursive(*target, *parsedNode);
+    usesFileNewer_ = SubtreeUsesFileNewer(*impl_->root);
     BumpVersion(nowMs);
     return true;
 }
@@ -1133,6 +1328,7 @@ bool BehaviorTree::AppendNode(const std::string& parentNodeKey,
     parent->children.push_back(std::move(parsed));
     RefreshPathKeys(*impl_->root, "root");
     impl_->rawRootDoc["root"] = RebuildRawDef(*impl_->root);
+    usesFileNewer_ = SubtreeUsesFileNewer(*impl_->root);
     BumpVersion(nowMs);
     return true;
 }
@@ -1190,6 +1386,7 @@ bool BehaviorTree::InsertNodeAfter(const std::string& afterNodeKey,
     parent->children.insert(parent->children.begin() + static_cast<ptrdiff_t>(anchorIdx + 1), std::move(parsed));
     RefreshPathKeys(*impl_->root, "root");
     impl_->rawRootDoc["root"] = RebuildRawDef(*impl_->root);
+    usesFileNewer_ = SubtreeUsesFileNewer(*impl_->root);
     BumpVersion(nowMs);
     return true;
 }
@@ -1245,6 +1442,7 @@ bool BehaviorTree::ReplaceNode(const std::string& targetNodeKey,
     *slot = std::move(parsed);
     RefreshPathKeys(*impl_->root, "root");
     impl_->rawRootDoc["root"] = RebuildRawDef(*impl_->root);
+    usesFileNewer_ = SubtreeUsesFileNewer(*impl_->root);
     BumpVersion(nowMs);
     return true;
 }
@@ -1285,6 +1483,7 @@ bool BehaviorTree::PruneNode(const std::string& targetNodeKey,
     parent->children.erase(parent->children.begin() + static_cast<ptrdiff_t>(idx));
     RefreshPathKeys(*impl_->root, "root");
     impl_->rawRootDoc["root"] = RebuildRawDef(*impl_->root);
+    usesFileNewer_ = SubtreeUsesFileNewer(*impl_->root);
     BumpVersion(nowMs);
     return true;
 }

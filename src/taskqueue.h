@@ -965,6 +965,8 @@ struct TaskQueue {
     int maxTimeoutSec = 7200;
     int defaultMaxAttempts = 2;
     std::vector<TaskQueueJob> jobs;
+    // Transient: set when a job/field in this queue changed and not yet persisted.
+    bool dirty = false;
 };
 
 // Remote dispatch (doc/obsoleted/design-v3.md 2.5). The IPC layer installs these; the task
@@ -1135,7 +1137,8 @@ public:
     nlohmann::json TaskOpenWhy(const std::string& taskId) const;
     std::string TaskList(const std::string& stateFilter, int64_t limit, std::string& outError,
                          int64_t sinceVersion = -1, int64_t finishedLimit = 0,
-                         const std::string& before = "", const std::string& query = "");
+                         const std::string& before = "", const std::string& query = "",
+                         uint64_t btStateRev = 0);
     std::string TaskNote(const std::string& id, const std::string& text, const std::string& session,
                          std::string& outError);
     std::string TaskClose(const std::string& id, const std::string& result, const std::string& reason,
@@ -1168,6 +1171,7 @@ public:
                            std::string& outError, bool triage = true);
     bool DirectionGet(const std::string& id, nlohmann::json& outRecord) const;
     std::vector<nlohmann::json> DirectionAll() const;
+    int64_t DirectionVersion() const;
     // Cache the BT's own state on every direction bound to btId, so the direction keeps
     // reflecting the tree even after its live group row is gone or its state file is removed.
     // When directionId is given it is authoritative: that record is updated (and rebound to
@@ -1191,7 +1195,8 @@ public:
                                 std::string& outError, bool afterAutoRun = true);
     std::string DirectionShow(const std::string& id, std::string& outError);
     std::string DirectionList(const std::string& taskIdFilter, const std::string& stateFilter,
-                              int64_t limit, std::string& outError, int64_t sinceVersion = -1);
+                              int64_t limit, std::string& outError, int64_t sinceVersion = -1,
+                              uint64_t btStateRev = 0);
     std::string DirectionUpdate(const std::string& id, const std::string& taskId,
                                 bool hasTitle, const std::string& title,
                                 bool hasTriage, bool triage,
@@ -1322,10 +1327,13 @@ private:
     };
 
     void LoadQueues();
-    void SaveQueue(const TaskQueue& tq);
-    void SaveAllLocked();
+    void SaveQueue(TaskQueue& tq);
+    void SaveDirtyQueuesLocked();
     void SchedulerLoop();
     void ProcessSchedulerTick();
+    int64_t ComputeNextSchedulerWakeMsLocked(int64_t nowMs) const;
+    void NotifySchedulerLocked();
+    void RecountArmedPowerJobsLocked();
     void FlushFinishedCallbacks();
     void CheckSuspendWhenDone();
     bool HasActiveOtherWork();
@@ -1355,6 +1363,8 @@ private:
     bool SyncExternalDirectionChangesLocked();
     // Same for task records under <data-dir>/tasks.
     bool SyncExternalTaskChangesLocked();
+    // Effective monotonic version shared by DirectionList / TaskList (caller holds mutex_).
+    int64_t EffectiveListVersionLocked(uint64_t btStateRev) const;
     void MarkJobChangedLocked(TaskQueueJob& job);
     void RecordJobTombstoneLocked(const std::string& jobId, const std::string& taskqueue = "");
     // Requeues one job (caller holds mutex_, has validated the state, and saves the queue).
@@ -1378,13 +1388,16 @@ private:
     // resource_wait text for a job ("holder: resource" or "holder (queued ahead): resource"); empty when none.
     // Only pending jobs can wait. allSat: all dependencies are satisfied. Caller holds mutex_.
     std::string ResourceWaitLocked(const TaskQueueJob& job, bool allSat, int64_t nowMs) const;
-    bool IsReadyLocked(const TaskQueueJob& job, int64_t nowMs) const;
+    bool IsReadyLocked(const TaskQueueJob& job, int64_t nowMs,
+                       const engine_health::Store* preloadedHealth = nullptr) const;
     static bool RunsBefore(const TaskQueueJob& a, const TaskQueueJob& b);
     // 091-6 engine health. All helpers are called with mutex_ held.
     static bool JobEngineModel(const TaskQueueJob& job, std::string& engine, std::string& model);
-    std::string JobHoldReasonLocked(const TaskQueueJob& job, int64_t nowMs) const;
+    std::string JobHoldReasonLocked(const TaskQueueJob& job, int64_t nowMs,
+                                    const engine_health::Store* preloadedHealth = nullptr) const;
     bool TryEngineSwitchLocked(TaskQueueJob& job, const std::string& engine,
-                               const std::string& model, int64_t nowMs);
+                               const std::string& model, int64_t nowMs,
+                               const engine_health::Store* preloadedHealth = nullptr);
     bool TryRestoreEngineSwitchLocked(TaskQueueJob& job, const engine_health::Store& health);
     void RefreshEngineHealthLocked(int64_t nowMs);
     bool HasDependencyCycle(const TaskQueue& tq, const std::string& jobId,
@@ -1394,9 +1407,11 @@ private:
     bool FinishRemoteAttemptLocked(TaskQueue& tq, TaskQueueJob& job, const RemotePollResult& result);
     bool EvaluateSuccess(const TaskQueueJob& job, TaskQueueAttempt& attempt,
                          const std::string& endKind, int exitCode,
-                         const std::string& logFile, std::string& detail);
+                         const std::string& logFile, std::string& detail,
+                         const std::string* preloadedLog = nullptr);
 
     void EmitEventLocked(TaskQueue& tq, const std::string& type, const std::string& jobId, int64_t attempt,
+                         const TaskQueueJob* job = nullptr,
                          const TaskQueueFailureDiagnostic* failure = nullptr);
     // Task history: records how an attempt of a task's job ended (attempt_finished) and when the
     // job gives up (job_failed), so retries that do not start a new lineage entry stay visible.
@@ -1499,7 +1514,11 @@ private:
     std::vector<std::pair<TaskQueueJob, std::string>> pendingFinished_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
+    uint64_t schedulerWakeSeq_ = 0;
     std::map<std::string, TaskQueue> queues_;
+    // One persistent append handle per queue for events.jsonl (guarded by mutex_).
+    std::map<std::string, BufferedLogAppender> eventAppenders_;
+    int armedPowerJobs_ = 0;
     mutable std::unordered_map<std::string, JobIndexEntry> jobIndex_;
     mutable bool jobIndexDirty_ = true;
     std::map<std::string, TaskQueueOrigin> btOrigins_; // behavior tree id -> who started it

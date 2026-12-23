@@ -129,10 +129,11 @@ std::wstring DefaultPath() {
     return PathJoinWide(GetEffectiveDataDirectoryWide(), L"llms.json");
 }
 
-bool Load(const std::wstring& path, Config& out, std::string& err) {
+namespace {
+
+bool ParseConfig(const std::string& text, Config& out, std::string& err) {
     err.clear();
     out = Config();
-    const std::string text = ReadFileUtf8Wide(path);
     if (text.empty()) return true;
     json root = json::parse(text, nullptr, false);
     if (root.is_discarded() || !root.is_object()) {
@@ -156,14 +157,26 @@ bool Load(const std::wstring& path, Config& out, std::string& err) {
     return true;
 }
 
+CachedJsonFile<Config>& ConfigCache() {
+    static CachedJsonFile<Config> cache;
+    return cache;
+}
+
+} // namespace
+
+bool Load(const std::wstring& path, Config& out, std::string& err) {
+    return ConfigCache().GetOrLoad(path, ParseConfig, out, err);
+}
+
 bool Save(const std::wstring& path, const Config& cfg, std::string& err) {
     err.clear();
     try {
-        WriteFileAtomicWide(path, cfg.ToJson().dump(2));
+        WriteFileAtomicWide(path, cfg.ToJson().dump(2), /*durable=*/true);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
     }
+    ConfigCache().Update(path, cfg);
     return true;
 }
 

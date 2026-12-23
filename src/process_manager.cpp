@@ -3,6 +3,7 @@
 #include "win_command.h"
 #include <sstream>
 #include <algorithm>
+#include <chrono>
 #include <regex>
 
 namespace pc {
@@ -245,6 +246,7 @@ ProcessManager::ProcessManager() {
 
 ProcessManager::~ProcessManager() {
     stopMonitor_ = true;
+    monitorCv_.notify_all();
     if (monitorThread_.joinable()) {
         monitorThread_.join();
     }
@@ -616,6 +618,7 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
             proc->cleanOutput = msg;
             proc->lastLinePreview = "Running in separate Console window (PID " + std::to_string(proc->rootPid) + ")";
             proc->outputVersion++;
+            proc->stateCv.notify_all();
             AppendToLogFileWide(proc->logFilePathWide, msg);
         } else if (proc->mode == ExecMode::Pipe && proc->hStdoutRead) {
             proc->readerThread = std::thread([this, proc] {
@@ -627,11 +630,18 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
                     WriteAuditLog("CRASH_GUARD", "Reader thread exception (#" + std::to_string(proc->id) + "): unknown");
                 }
                 proc->readerFinished.store(true);
+                {
+                    std::lock_guard<std::mutex> outLock(proc->outputMutex);
+                    proc->stateCv.notify_all();
+                }
             });
         }
 
         processes_.push_back(proc);
+        activeProcessIds_.insert(proc->id);
+        stateRev_.fetch_add(1);
     }
+    monitorCv_.notify_all();
     SaveState();
     return proc->id;
 }
@@ -694,6 +704,9 @@ void ProcessManager::EventPipeThreadFunc(std::shared_ptr<ManagedProcess> proc) {
 void ProcessManager::ReaderThreadFunc(std::shared_ptr<ManagedProcess> proc) {
     char buffer[4096];
     DWORD bytesRead = 0;
+    if (!proc->logFilePathWide.empty()) {
+        proc->logAppender.Open(proc->logFilePathWide);
+    }
     while (proc->hStdoutRead) {
         BOOL ok = ReadFile(proc->hStdoutRead, buffer, sizeof(buffer), &bytesRead, nullptr);
         if (!ok || bytesRead == 0) {
@@ -706,7 +719,6 @@ void ProcessManager::ReaderThreadFunc(std::shared_ptr<ManagedProcess> proc) {
 
         std::string chunk(buffer, bytesRead);
         std::string cleanChunk = StripAnsiCodes(chunk);
-        std::wstring logPathW;
 
         {
             std::lock_guard<std::mutex> outLock(proc->outputMutex);
@@ -714,13 +726,17 @@ void ProcessManager::ReaderThreadFunc(std::shared_ptr<ManagedProcess> proc) {
             proc->cleanOutput.append(cleanChunk);
             proc->totalBytesRead += bytesRead;
             proc->outputVersion++;
-            logPathW = proc->logFilePathWide;
 
+            // Trim with hysteresis: allow 512 KiB of growth past the cap before shifting once.
             constexpr size_t kMaxLogBytes = 2 * 1024 * 1024;
-            if (proc->cleanOutput.size() > kMaxLogBytes) {
-                proc->cleanOutput.erase(0, proc->cleanOutput.size() - kMaxLogBytes);
+            constexpr size_t kTrimHighWater = kMaxLogBytes + 512 * 1024;
+            if (proc->cleanOutput.size() > kTrimHighWater) {
+                const size_t drop = proc->cleanOutput.size() - kMaxLogBytes;
+                proc->cleanOutput.erase(0, drop);
+                proc->cleanOutputDroppedBytes += drop;
+                proc->cleanOutputGeneration++;
             }
-            if (proc->rawOutput.size() > kMaxLogBytes) {
+            if (proc->rawOutput.size() > kTrimHighWater) {
                 proc->rawOutput.erase(0, proc->rawOutput.size() - kMaxLogBytes);
             }
 
@@ -728,14 +744,19 @@ void ProcessManager::ReaderThreadFunc(std::shared_ptr<ManagedProcess> proc) {
             if (!preview.empty()) {
                 proc->lastLinePreview = preview;
             }
+            proc->stateCv.notify_all();
         }
-        if (!logPathW.empty() && !cleanChunk.empty()) {
-            AppendToLogFileWide(logPathW, cleanChunk);
+        if (!proc->logFilePathWide.empty() && !cleanChunk.empty()) {
+            if (!proc->logAppender.IsOpen()) proc->logAppender.Open(proc->logFilePathWide);
+            if (!proc->logAppender.Append(cleanChunk)) {
+                AppendToLogFileWide(proc->logFilePathWide, cleanChunk);
+            }
         }
         if (proc->streamTracker && !cleanChunk.empty()) {
             proc->streamTracker->IngestChunk(cleanChunk.data(), cleanChunk.size());
         }
     }
+    proc->logAppender.Close();
 }
 
 namespace {
@@ -1069,6 +1090,7 @@ void ProcessManager::BatchThreadFunc(std::shared_ptr<ManagedProcess> proc) {
             ? ("Batch completed (" + std::to_string(total) + " commands ok)")
             : ("Batch failed (exit " + std::to_string(aggCode) + ")");
         proc->outputVersion++;
+        proc->stateCv.notify_all();
     }
     if (!proc->logFilePathWide.empty() && !assembledLog.empty()) {
         AppendToLogFileWide(proc->logFilePathWide, assembledLog);
@@ -1222,6 +1244,8 @@ void ProcessManager::TerminateJobInternal(ManagedProcess& proc, ProcState finalS
     proc.endTickMs = endNow;
     proc.exitCode = 1;
     proc.state = finalState;
+    stateRev_.fetch_add(1);
+    NotifyStateCv(proc);
     proc.treeProcessCount = 0;
     proc.treeMemoryBytes = 0;
 
@@ -1244,6 +1268,7 @@ void ProcessManager::TerminateJobInternal(ManagedProcess& proc, ProcState finalS
         proc.cleanOutput += line;
         proc.lastLinePreview = reasonMsg;
         proc.outputVersion++;
+        proc.stateCv.notify_all();
     }
 
     if (!proc.logFilePathWide.empty()) {
@@ -1267,7 +1292,19 @@ void ProcessManager::TerminateJobInternal(ManagedProcess& proc, ProcState finalS
     NotifyProcessFinished(proc, 1, ProcStateToString(finalState));
 }
 
+void ProcessManager::NotifyStateCv(ManagedProcess& proc) {
+    std::lock_guard<std::mutex> outLock(proc.outputMutex);
+    proc.stateCv.notify_all();
+}
+
 void ProcessManager::NotifyProcessFinished(ManagedProcess& proc, int exitCode, const std::string& endKind) {
+    NotifyStateCv(proc);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activeProcessIds_.erase(proc.id);
+        stateRev_.fetch_add(1);
+    }
+    monitorCv_.notify_all();
     ProcessFinishedCallback cb;
     {
         std::lock_guard<std::mutex> lock(cbMutex_);
@@ -1279,11 +1316,24 @@ void ProcessManager::NotifyProcessFinished(ManagedProcess& proc, int exitCode, c
 }
 
 void ProcessManager::MonitorThreadFunc() {
+    constexpr auto kPollInterval = std::chrono::milliseconds(200);
     while (!stopMonitor_) {
         std::vector<std::shared_ptr<ManagedProcess>> copy;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            copy = processes_;
+            std::unique_lock<std::mutex> lock(mutex_);
+            // With no running process there is nothing to do: sleep until a start or stop.
+            monitorCv_.wait(lock, [this] { return stopMonitor_.load() || !activeProcessIds_.empty(); });
+            if (stopMonitor_) break;
+            copy.reserve(processes_.size());
+            for (auto& p : processes_) {
+                if (p->state == ProcState::Running) copy.push_back(p);
+            }
+        }
+        if (copy.empty()) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            monitorCv_.wait_for(lock, kPollInterval,
+                                [this] { return stopMonitor_.load() || !activeProcessIds_.empty(); });
+            continue;
         }
 
         uint64_t now = GetNowTickMs();
@@ -1306,14 +1356,20 @@ void ProcessManager::MonitorThreadFunc() {
                     if (proc->mode == ExecMode::Pipe && proc->readerThread.joinable()) {
                         constexpr uint64_t kFinalDrainMs = 250;
                         const uint64_t drainDeadline = GetNowTickMs() + kFinalDrainMs;
-                        while (!proc->readerFinished.load() && GetNowTickMs() < drainDeadline) {
-                            Sleep(5);
+                        std::unique_lock<std::mutex> outLock(proc->outputMutex);
+                        while (!proc->readerFinished.load()) {
+                            const uint64_t nowTick = GetNowTickMs();
+                            if (nowTick >= drainDeadline) break;
+                            proc->stateCv.wait_for(outLock, std::chrono::milliseconds(drainDeadline - nowTick),
+                                                   [&] { return proc->readerFinished.load(); });
                         }
                     }
                     proc->exitCode = code;
                     proc->endTickMs = now;
                     ProcState finalSt = (code == 0) ? ProcState::Completed : ProcState::Failed;
                     proc->state = finalSt;
+                    NotifyStateCv(*proc);
+                    stateRev_.fetch_add(1);
 
                     if (proc->hStdinWrite) {
                         CloseHandle(proc->hStdinWrite);
@@ -1329,6 +1385,7 @@ void ProcessManager::MonitorThreadFunc() {
                         proc->rawOutput += msg;
                         proc->lastLinePreview = "Exited (code " + std::to_string(code) + ")";
                         proc->outputVersion++;
+                        proc->stateCv.notify_all();
                     }
 
                     uint64_t elapsedMs = (now >= proc->startTickMs) ? (now - proc->startTickMs) : 0;
@@ -1425,7 +1482,12 @@ void ProcessManager::MonitorThreadFunc() {
             }
         }
 
-        Sleep(200);
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            monitorCv_.wait_for(lock, kPollInterval, [this] {
+                return stopMonitor_.load() || activeProcessIds_.empty();
+            });
+        }
     }
 }
 
@@ -1474,6 +1536,7 @@ bool ProcessManager::SendInput(int id, const std::string& text, bool appendNewli
         proc->cleanOutput += echo;
         proc->rawOutput += echo;
         proc->outputVersion++;
+        proc->stateCv.notify_all();
     }
     if (!proc->logFilePathWide.empty()) {
         std::string inputLog = "\r\n[Input @ " + GetCurrentTimestampStr() + "] > " + text + "\r\n";
@@ -1542,6 +1605,7 @@ bool ProcessManager::SuspendProcess(int id, bool suspend, std::string& outError)
             proc->suspended = true;
             proc->lastOutputTickMs = now;
             proc->lastCpuActivityTickMs = now;
+            stateRev_.fetch_add(1);
             WriteAuditLog("PROCESS_SUSPENDED", "Process #" + std::to_string(id) + " [" + proc->name + "] suspended");
         } else {
             const uint64_t start = proc->suspendStartTickMs.load();
@@ -1552,6 +1616,7 @@ bool ProcessManager::SuspendProcess(int id, bool suspend, std::string& outError)
             proc->suspended = false;
             proc->lastOutputTickMs = now;
             proc->lastCpuActivityTickMs = now;
+            stateRev_.fetch_add(1);
             WriteAuditLog("PROCESS_RESUMED", "Process #" + std::to_string(id) + " [" + proc->name + "] resumed");
         }
         return true;
@@ -1568,6 +1633,7 @@ bool ProcessManager::SuspendProcess(int id, bool suspend, std::string& outError)
         proc->suspended = true;
         proc->lastOutputTickMs = now;
         proc->lastCpuActivityTickMs = now;
+        stateRev_.fetch_add(1);
         WriteAuditLog("PROCESS_SUSPENDED", "Process #" + std::to_string(id) + " [" + proc->name + "] suspended");
     } else {
         if (!proc->tree->Resume(outError)) return false;
@@ -1579,6 +1645,7 @@ bool ProcessManager::SuspendProcess(int id, bool suspend, std::string& outError)
         proc->suspended = false;
         proc->lastOutputTickMs = now;
         proc->lastCpuActivityTickMs = now;
+        stateRev_.fetch_add(1);
         WriteAuditLog("PROCESS_RESUMED", "Process #" + std::to_string(id) + " [" + proc->name + "] resumed");
     }
     return true;
@@ -1615,6 +1682,7 @@ int ProcessManager::ClearFinished() {
             }
         }
     }
+    if (!toDestroy.empty()) stateRev_.fetch_add(1);
     SaveState();
     return static_cast<int>(toDestroy.size());
 }
@@ -1632,6 +1700,7 @@ bool ProcessManager::RemoveProcess(int id) {
         }
     }
     if (removed) {
+        stateRev_.fetch_add(1);
         SaveState();
         return true;
     }
@@ -1662,6 +1731,7 @@ int ProcessManager::ResetProcessIds(std::string& outError) {
         nextId_ = newId;
         count = static_cast<int>(ordered.size());
     }
+    if (count > 0) stateRev_.fetch_add(1);
 
     SaveState();
     return count;
@@ -1867,9 +1937,11 @@ bool ProcessManager::GetOutput(int id, bool stripAnsi, int tailLines, std::strin
         outText = (tailLines > 0) ? GetTailLines(proc->cleanOutput, tailLines) : proc->cleanOutput;
     }
     if (outText.empty() && !proc->logFilePathWide.empty()) {
-        std::string diskLog = ReadFileUtf8Wide(proc->logFilePathWide);
-        if (!diskLog.empty()) {
-            outText = (tailLines > 0) ? GetTailLines(diskLog, tailLines) : diskLog;
+        if (tailLines > 0) {
+            outText = ReadFileTailLinesWide(proc->logFilePathWide, static_cast<size_t>(tailLines));
+        } else {
+            std::string diskLog = ReadFileUtf8Wide(proc->logFilePathWide);
+            if (!diskLog.empty()) outText = std::move(diskLog);
         }
     }
     return true;
@@ -1898,33 +1970,76 @@ bool ProcessManager::GetAgentStream(int id, int tail, const std::string& typeFil
     std::wstring logsDirW = GetLogsDirectoryWide();
     std::string safeName = SanitizeFileNameComponent(proc->name);
     std::wstring streamPathW = logsDirW + L"\\proc_" + std::to_wstring(proc->id) + L"_" + Utf8ToWide(safeName) + L"_stream.jsonl";
-    std::string content = ReadFileUtf8Wide(streamPathW);
-    if (!content.empty()) {
-        std::istringstream iss(content);
-        std::string line;
-        uint64_t seq = 1;
-        while (std::getline(iss, line)) {
-            if (line.empty()) continue;
-            std::vector<LlmStreamEvent> parsed;
-            if (ParseLlmStreamLines(line, proc->agentType, parsed)) {
-                for (auto& ev : parsed) {
-                    ev.seq = seq++;
-                    if (ev.seq > sinceSeq && (typeFilter.empty() || ev.type == typeFilter)) {
-                        outEvents.push_back(ev);
+    const FileStamp stamp = GetFileStampWide(streamPathW);
+    if (!stamp.exists) return false;
+
+    struct StreamCacheEntry {
+        FileStamp stamp;
+        std::string agentType;
+        std::vector<LlmStreamEvent> events;
+    };
+    static std::mutex streamCacheMutex;
+    static std::map<std::wstring, StreamCacheEntry> streamCache;
+    const std::string cacheKeyAgent = proc->agentType;
+
+    std::vector<LlmStreamEvent> allEvents;
+    bool cacheHit = false;
+    {
+        std::lock_guard<std::mutex> lock(streamCacheMutex);
+        auto it = streamCache.find(streamPathW);
+        if (it != streamCache.end() && it->second.stamp == stamp &&
+            it->second.agentType == cacheKeyAgent) {
+            allEvents = it->second.events;
+            cacheHit = true;
+        }
+    }
+    if (!cacheHit) {
+        std::string content;
+        if (tail > 0 && sinceSeq == 0) {
+            const size_t maxLines = std::min<size_t>(static_cast<size_t>(tail) * 8 + 64, 100000);
+            content = ReadFileTailLinesWide(streamPathW, maxLines, 1024 * 1024);
+        } else {
+            content = ReadFileUtf8Wide(streamPathW);
+        }
+        if (!content.empty()) {
+            std::istringstream iss(content);
+            std::string line;
+            uint64_t seq = 1;
+            while (std::getline(iss, line)) {
+                if (line.empty()) continue;
+                std::vector<LlmStreamEvent> parsed;
+                if (ParseLlmStreamLines(line, cacheKeyAgent, parsed)) {
+                    for (auto& ev : parsed) {
+                        ev.seq = seq++;
+                        allEvents.push_back(std::move(ev));
                     }
                 }
             }
         }
-        if (tail > 0 && outEvents.size() > static_cast<size_t>(tail)) {
-            outEvents.erase(outEvents.begin(), outEvents.end() - tail);
+        if (tail == 0 || sinceSeq != 0) {
+            StreamCacheEntry entry;
+            entry.stamp = stamp;
+            entry.agentType = cacheKeyAgent;
+            entry.events = allEvents;
+            std::lock_guard<std::mutex> lock(streamCacheMutex);
+            if (streamCache.size() >= 16) streamCache.erase(streamCache.begin());
+            streamCache[streamPathW] = std::move(entry);
         }
-        outState.agentType = proc->agentType;
-        outState.streamFilePath = WideToUtf8(streamPathW);
-        outState.eventCount = static_cast<int>(seq - 1);
-        outState.status = (proc->state.load() == ProcState::Running) ? "idle" : "completed";
-        return true;
     }
-    return false;
+
+    for (const auto& ev : allEvents) {
+        if (ev.seq <= sinceSeq) continue;
+        if (!typeFilter.empty() && ev.type != typeFilter) continue;
+        outEvents.push_back(ev);
+    }
+    if (tail > 0 && outEvents.size() > static_cast<size_t>(tail)) {
+        outEvents.erase(outEvents.begin(), outEvents.end() - tail);
+    }
+    outState.agentType = proc->agentType;
+    outState.streamFilePath = WideToUtf8(streamPathW);
+    outState.eventCount = static_cast<int>(allEvents.size());
+    outState.status = (proc->state.load() == ProcState::Running) ? "idle" : "completed";
+    return true;
 }
 
 bool ProcessManager::UpdateAgentInfo(int id, const std::string& notes, const std::string& goal) {
@@ -1951,46 +2066,48 @@ bool ProcessManager::UpdateAgentInfo(int id, const std::string& notes, const std
 }
 
 bool ProcessManager::WaitForExit(int id, uint32_t maxWaitMs) {
-    uint64_t start = GetNowTickMs();
-    while (true) {
-        ProcessSnapshot snap;
-        if (!GetSnapshot(id, snap)) return true;
-        if (snap.state != ProcState::Running) return true;
-        if (maxWaitMs > 0 && (GetNowTickMs() - start) >= maxWaitMs) {
-            return false;
+    std::shared_ptr<ManagedProcess> proc;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& p : processes_) {
+            if (p->id == id) {
+                proc = p;
+                break;
+            }
         }
-        Sleep(100);
     }
+    if (!proc) return true;
+    std::unique_lock<std::mutex> outLock(proc->outputMutex);
+    auto exited = [&] { return proc->state.load() != ProcState::Running; };
+    if (exited()) return true;
+    if (maxWaitMs == 0) {
+        proc->stateCv.wait(outLock, exited);
+        return true;
+    }
+    return proc->stateCv.wait_for(outLock, std::chrono::milliseconds(maxWaitMs), exited);
 }
 
-static bool FindMatchingLineFromOffset(const std::string& text, size_t startOffset,
-                                       const std::regex& re,
-                                       std::string& outLine, int& outLineNumber) {
-    if (startOffset > text.size()) startOffset = 0;
-    int lineNum = 1;
-    for (size_t i = 0; i < startOffset; ++i) {
-        if (text[i] == '\n') ++lineNum;
-    }
-
-    size_t pos = startOffset;
-    while (pos < text.size()) {
-        size_t nl = text.find('\n', pos);
-        size_t end = (nl == std::string::npos) ? text.size() : nl;
-        size_t len = end - pos;
-        if (len > 0 && text[pos + len - 1] == '\r') {
-            --len;
+bool ProcessManager::WaitForReaderFinished(int id, uint32_t maxWaitMs) {
+    std::shared_ptr<ManagedProcess> proc;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& p : processes_) {
+            if (p->id == id) {
+                proc = p;
+                break;
+            }
         }
-        std::string line = text.substr(pos, len);
-        if (std::regex_search(line, re)) {
-            outLine = std::move(line);
-            outLineNumber = lineNum;
-            return true;
-        }
-        if (nl == std::string::npos) break;
-        pos = nl + 1;
-        ++lineNum;
     }
-    return false;
+    if (!proc) return false;
+    std::unique_lock<std::mutex> outLock(proc->outputMutex);
+    auto done = [&] { return proc->readerFinished.load() || stopMonitor_.load(); };
+    if (proc->readerFinished.load()) return true;
+    if (maxWaitMs == 0) {
+        proc->stateCv.wait(outLock, done);
+        return proc->readerFinished.load();
+    }
+    proc->stateCv.wait_for(outLock, std::chrono::milliseconds(maxWaitMs), done);
+    return proc->readerFinished.load();
 }
 
 bool ProcessManager::GetCleanOutputLength(int id, size_t& outLen) {
@@ -2042,93 +2159,156 @@ bool ProcessManager::WaitForOutput(int id, const std::string& pattern, uint32_t 
         return false;
     }
 
-    auto readCleanText = [&](uint64_t& outVer) -> std::string {
-        std::string text;
-        {
-            std::lock_guard<std::mutex> outLock(proc->outputMutex);
-            outVer = proc->outputVersion;
-            text = proc->cleanOutput;
-        }
-        if (text.empty() && !proc->logFilePathWide.empty()) {
-            text = ReadFileUtf8Wide(proc->logFilePathWide);
-        }
-        return text;
-    };
-
+    std::unique_lock<std::mutex> outLock(proc->outputMutex);
     size_t effectiveBaseline = 0;
     if (!fromStart) {
         if (baselineOffset != static_cast<size_t>(-1)) {
             effectiveBaseline = baselineOffset;
         } else {
-            std::lock_guard<std::mutex> outLock(proc->outputMutex);
             effectiveBaseline = proc->cleanOutput.size();
         }
     }
 
-    const uint64_t startTick = GetNowTickMs();
-    uint64_t lastCheckedVersion = static_cast<uint64_t>(-1);
-    std::string latestText;
+    // Cursor into cleanOutput: each completed line is checked at most once.
+    size_t scanPos = 0;
+    int scanLineNum = 1;
+    bool cursorInit = false;
+    uint64_t seenGeneration = proc->cleanOutputGeneration;
+    uint64_t seenDropped = proc->cleanOutputDroppedBytes;
+    std::string fallbackText;
+    bool fallbackLoaded = false;
+    auto currentText = [&]() -> const std::string& {
+        if (!proc->cleanOutput.empty()) return proc->cleanOutput;
+        if (!fallbackLoaded && !proc->logFilePathWide.empty()) {
+            fallbackText = ReadFileUtf8Wide(proc->logFilePathWide);
+            fallbackLoaded = true;
+        }
+        return proc->cleanOutput.empty() ? fallbackText : proc->cleanOutput;
+    };
 
-    auto checkNow = [&](bool force) -> bool {
-        uint64_t ver = 0;
-        {
-            std::lock_guard<std::mutex> outLock(proc->outputMutex);
-            ver = proc->outputVersion;
+    auto adjustCursorForTrim = [&]() {
+        if (proc->cleanOutputGeneration == seenGeneration) return;
+        const uint64_t delta = proc->cleanOutputDroppedBytes - seenDropped;
+        if (delta >= effectiveBaseline) effectiveBaseline = 0;
+        else effectiveBaseline -= static_cast<size_t>(delta);
+        if (cursorInit) {
+            if (delta >= scanPos) scanPos = 0;
+            else scanPos -= static_cast<size_t>(delta);
+            const std::string& text = currentText();
+            const size_t upto = (std::min)(scanPos, text.size());
+            scanLineNum = 1;
+            for (size_t i = 0; i < upto; ++i) {
+                if (text[i] == '\n') ++scanLineNum;
+            }
         }
-        if (!force && ver == lastCheckedVersion) {
-            return false;
+        seenGeneration = proc->cleanOutputGeneration;
+        seenDropped = proc->cleanOutputDroppedBytes;
+    };
+
+    auto checkNow = [&]() -> bool {
+        adjustCursorForTrim();
+        const std::string& text = currentText();
+        const size_t off = (effectiveBaseline <= text.size()) ? effectiveBaseline : 0;
+        if (!cursorInit) {
+            scanPos = off;
+            scanLineNum = 1;
+            for (size_t i = 0; i < scanPos; ++i) {
+                if (text[i] == '\n') ++scanLineNum;
+            }
+            cursorInit = true;
+        } else if (scanPos > text.size()) {
+            scanPos = off;
+            scanLineNum = 1;
+            for (size_t i = 0; i < scanPos; ++i) {
+                if (text[i] == '\n') ++scanLineNum;
+            }
         }
-        latestText = readCleanText(ver);
-        lastCheckedVersion = ver;
-        size_t off = (effectiveBaseline <= latestText.size()) ? effectiveBaseline : 0;
-        std::string matchedLine;
-        int lineNum = 0;
-        if (FindMatchingLineFromOffset(latestText, off, re, matchedLine, lineNum)) {
-            outResult.reason = WaitForReason::Matched;
-            outResult.matched = true;
-            outResult.finished = (proc->state.load() != ProcState::Running);
-            outResult.matchedLine = std::move(matchedLine);
-            outResult.lineNumber = lineNum;
-            outResult.newOutput = latestText.substr(off);
-            return true;
+
+        size_t pos = scanPos;
+        int lineNum = scanLineNum;
+        size_t completedPos = pos;
+        int completedLine = lineNum;
+        while (pos < text.size()) {
+            size_t nl = text.find('\n', pos);
+            size_t end = (nl == std::string::npos) ? text.size() : nl;
+            size_t len = end - pos;
+            if (len > 0 && text[pos + len - 1] == '\r') --len;
+            std::cmatch match;
+            if (std::regex_search(text.c_str() + pos, text.c_str() + pos + len, match, re)) {
+                outResult.reason = WaitForReason::Matched;
+                outResult.matched = true;
+                outResult.finished = (proc->state.load() != ProcState::Running);
+                outResult.matchedLine = text.substr(pos, len);
+                outResult.lineNumber = lineNum;
+                outResult.newOutput = text.substr(off);
+                return true;
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+            ++lineNum;
+            completedPos = pos;
+            completedLine = lineNum;
         }
+        scanPos = completedPos;
+        scanLineNum = completedLine;
         return false;
     };
 
+    auto buildNoMatch = [&](WaitForReason reason, bool finished) {
+        const std::string& text = currentText();
+        const size_t off = (effectiveBaseline <= text.size()) ? effectiveBaseline : 0;
+        outResult.reason = reason;
+        outResult.matched = false;
+        outResult.finished = finished;
+        outResult.newOutput = text.substr(off);
+    };
+
     // Initial check (immediately matches when fromStart=true or output arrived after baseline).
-    if (checkNow(true)) {
+    if (checkNow()) {
         return true;
     }
 
+    const uint64_t startTick = GetNowTickMs();
     while (true) {
         if (proc->state.load() != ProcState::Running) {
             // Give the reader thread a brief window to flush any final bytes written right before exit.
-            Sleep(50);
-            if (checkNow(true)) {
+            if (proc->mode == ExecMode::Pipe && !proc->readerFinished.load()) {
+                const uint64_t deadline = GetNowTickMs() + 50;
+                while (!proc->readerFinished.load()) {
+                    const uint64_t nowTick = GetNowTickMs();
+                    if (nowTick >= deadline) break;
+                    proc->stateCv.wait_for(outLock, std::chrono::milliseconds(deadline - nowTick),
+                                           [&] { return proc->readerFinished.load(); });
+                }
+            }
+            if (checkNow()) {
                 return true;
             }
-            size_t off = (effectiveBaseline <= latestText.size()) ? effectiveBaseline : 0;
-            outResult.reason = WaitForReason::Exited;
-            outResult.matched = false;
-            outResult.finished = true;
-            outResult.newOutput = latestText.substr(off);
+            buildNoMatch(WaitForReason::Exited, true);
             return true;
         }
 
         if (maxWaitMs > 0 && (GetNowTickMs() - startTick) >= maxWaitMs) {
-            if (checkNow(true)) {
+            if (checkNow()) {
                 return true;
             }
-            size_t off = (effectiveBaseline <= latestText.size()) ? effectiveBaseline : 0;
-            outResult.reason = WaitForReason::Timeout;
-            outResult.matched = false;
-            outResult.finished = (proc->state.load() != ProcState::Running);
-            outResult.newOutput = latestText.substr(off);
+            buildNoMatch(WaitForReason::Timeout, proc->state.load() != ProcState::Running);
             return true;
         }
 
-        Sleep(25);
-        if (checkNow(false)) {
+        const uint64_t seenVersion = proc->outputVersion;
+        auto changed = [&] {
+            return proc->outputVersion != seenVersion || proc->state.load() != ProcState::Running ||
+                   stopMonitor_.load();
+        };
+        if (maxWaitMs > 0) {
+            const uint64_t elapsed = GetNowTickMs() - startTick;
+            const uint64_t remaining = (elapsed < maxWaitMs) ? (maxWaitMs - elapsed) : 0;
+            proc->stateCv.wait_for(outLock, std::chrono::milliseconds(remaining), changed);
+        } else {
+            proc->stateCv.wait(outLock, changed);
+        }
+        if (checkNow()) {
             return true;
         }
     }
@@ -2303,17 +2483,14 @@ AgentExtractedResult ExtractAgentResult(ProcessManager& pm, int id, bool finishe
     // The monitor marks the process finished as soon as it exits, which can be before the reader
     // thread has ingested the last lines, and the last line is the one holding the result.
     if (finished && settleWaitMs > 0) {
-        int stableTicks = 0;
-        for (int i = 0; i < 30 && stableTicks < 3; ++i) {
-            uint64_t bytesBefore = out.snap.totalBytesRead;
-            Sleep(static_cast<DWORD>(settleWaitMs));
-            pm.GetSnapshot(id, out.snap);
-            stableTicks = (out.snap.totalBytesRead == bytesBefore) ? stableTicks + 1 : 0;
-        }
+        const uint32_t waitCap = static_cast<uint32_t>(std::max(settleWaitMs * 3, 50));
+        pm.WaitForReaderFinished(id, waitCap);
+        pm.GetSnapshot(id, out.snap);
     }
 
     std::vector<LlmStreamEvent> events;
-    pm.GetAgentStream(id, 0, "", 0, events, out.agentState);
+    // The result is at the tail; avoid copying every historical event.
+    pm.GetAgentStream(id, 64, "", 0, events, out.agentState);
 
     if (finished) {
         for (auto it = events.rbegin(); it != events.rend(); ++it) {

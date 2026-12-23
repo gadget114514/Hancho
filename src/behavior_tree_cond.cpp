@@ -79,24 +79,35 @@ bool NavigateLastJsonlValue(const std::string& text, const std::string& rawPath,
     json lastFailure;
     bool found = false;
     bool foundFailure = false;
-    std::istringstream iss(text);
-    std::string line;
-    while (std::getline(iss, line)) {
+    // Reverse-line scan: the newest event and the newest failure are usually within the
+    // last few lines, so stop as soon as both are known.
+    size_t end = text.size();
+    while (end > 0 && !(found && foundFailure)) {
+        while (end > 0 && (text[end - 1] == '\n' || text[end - 1] == '\r')) --end;
+        if (end == 0) break;
+        size_t begin = text.rfind('\n', end - 1);
+        begin = (begin == std::string::npos) ? 0 : begin + 1;
+        std::string line = text.substr(begin, end - begin);
+        end = begin;
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         json parsed = json::parse(line, nullptr, false);
         if (!parsed.is_discarded() && parsed.is_object()) {
-            if (parsed.contains("failure") && parsed["failure"].is_object()) {
-                lastFailure = parsed["failure"];
-                foundFailure = true;
-            } else if (parsed.contains("data") && parsed["data"].is_object() &&
-                       parsed["data"].contains("failure") &&
-                       parsed["data"]["failure"].is_object()) {
-                lastFailure = parsed["data"]["failure"];
-                foundFailure = true;
+            if (!foundFailure) {
+                if (parsed.contains("failure") && parsed["failure"].is_object()) {
+                    lastFailure = parsed["failure"];
+                    foundFailure = true;
+                } else if (parsed.contains("data") && parsed["data"].is_object() &&
+                           parsed["data"].contains("failure") &&
+                           parsed["data"]["failure"].is_object()) {
+                    lastFailure = parsed["data"]["failure"];
+                    foundFailure = true;
+                }
             }
-            last = std::move(parsed);
-            found = true;
+            if (!found) {
+                last = std::move(parsed);
+                found = true;
+            }
         }
     }
     if (!found) return false;
@@ -279,11 +290,13 @@ bool BehaviorTree::Impl::EvaluateCondition(BehaviorTree& bt, BtNode& node, int64
     if (t == "outputMatches") {
         const BtNode* target = FindNodeConst(node.condNode, bt.id_);
         if (!target) return finishCond(false, "unknown node: " + node.condNode);
+        const int wantLines = node.condLines > 0 ? node.condLines : 200;
         std::string text = target->lastLogTail;
         if (text.empty() && !target->lastLogFile.empty()) {
-            text = ReadFileUtf8Wide(Utf8ToWide(target->lastLogFile));
+            text = ReadFileTailLinesWide(Utf8ToWide(target->lastLogFile),
+                                         static_cast<size_t>(wantLines));
         }
-        text = GetTailLines(text, node.condLines > 0 ? node.condLines : 200);
+        text = GetTailLines(text, wantLines);
         std::string pattern;
         if (!ExpandString(bt, node.condRegex, false, pattern, undefVar)) {
             return finishCond(false, "undefinedVar: " + undefVar);
@@ -306,13 +319,17 @@ bool BehaviorTree::Impl::EvaluateCondition(BehaviorTree& bt, BtNode& node, int64
             !ExpandString(bt, node.condPath, false, jPath, undefVar)) {
             return finishCond(false, "undefinedVar: " + undefVar);
         }
-        std::string content = ReadFileUtf8Wide(ResolveBtPathWide(bt.cwd_, relFile));
+        const std::wstring fileW = ResolveBtPathWide(bt.cwd_, relFile);
+        const bool isJsonl = LooksLikeJsonlPath(relFile);
+        // JSONL event logs can be many MB: only the tail is needed for the last value.
+        std::string content = isJsonl ? ReadFileTailLinesWide(fileW, 500, 512 * 1024)
+                                      : ReadFileUtf8Wide(fileW);
         if (content.empty()) {
             return finishCond(false, "cannot read file: " + relFile);
         }
         json subVal;
         bool exists = false;
-        if (LooksLikeJsonlPath(relFile)) {
+        if (isJsonl) {
             exists = NavigateLastJsonlValue(content, jPath, subVal);
         } else {
             json doc = json::parse(content, nullptr, false);

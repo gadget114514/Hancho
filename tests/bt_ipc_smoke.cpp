@@ -529,6 +529,98 @@ int main() {
                   "bt_cancel sets state to cancelled");
         }
 
+        // 6b. taskqueue_changes virtual rows are cached by BT state revision: repeated polls
+        //     with virtual_since return an empty delta when unchanged, and a BT state change
+        //     (pause/cancel) is reflected immediately.
+        {
+            const std::string virtBtId = "ipc-virtual-cache";
+            json virtBt = {
+                {"id", virtBtId},
+                {"cwd", tempDirUtf8},
+                {"root", {
+                    {"type", "wait"},
+                    {"id", "hold"},
+                    {"sec", 120}
+                }}
+            };
+            json rStart = h.Call({{"action", "bt_start"}, {"bt", virtBt}});
+            Check(rStart.value("ok", false), "virtual cache: bt_start ok");
+            const std::string dirId = rStart.value("directionId", "");
+
+            json first = h.Call({{"action", "taskqueue_changes"}, {"since", 0}, {"virtual_since", 0}});
+            const uint64_t tqRev = first.value("rev", uint64_t(0));
+            uint64_t vRev = 0;
+            bool hasRow = false;
+            if (first.value("ok", false) && first.contains("virtual") && first["virtual"].is_object()) {
+                vRev = first["virtual"].value("rev", uint64_t(0));
+                for (const auto& row : first["virtual"]["rows"]) {
+                    if (!row.is_object()) continue;
+                    if (!dirId.empty() && row.value("direction_id", "") == dirId) hasRow = true;
+                    if (row.contains("group") && row["group"].is_object() &&
+                        row["group"].value("id", "") == virtBtId) hasRow = true;
+                }
+            }
+            Check(first.value("ok", false) && first.contains("virtual") && vRev > 0 && hasRow,
+                  "virtual cache: initial taskqueue_changes returns the BT virtual row");
+
+            json unchanged = h.Call({{"action", "taskqueue_changes"}, {"since", tqRev},
+                                     {"virtual_since", vRev}});
+            bool unchangedEmpty = false;
+            if (unchanged.value("ok", false) && unchanged.contains("virtual") &&
+                unchanged["virtual"].is_object()) {
+                unchangedEmpty = unchanged["virtual"].value("rev", uint64_t(0)) == vRev &&
+                                 unchanged["virtual"]["rows"].empty() &&
+                                 unchanged["virtual"]["removed"].empty();
+            }
+            Check(unchangedEmpty,
+                  "virtual cache: unchanged poll returns empty virtual.rows and same rev");
+
+            json rPause = h.Call({{"action", "bt_pause"}, {"id", virtBtId}, {"paused", true}});
+            Check(rPause.value("ok", false), "virtual cache: bt_pause ok");
+            json afterPause = h.Call({{"action", "taskqueue_changes"}, {"since", tqRev},
+                                      {"virtual_since", vRev}});
+            uint64_t vRevPaused = 0;
+            bool pausedRow = false;
+            if (afterPause.value("ok", false) && afterPause.contains("virtual") &&
+                afterPause["virtual"].is_object()) {
+                vRevPaused = afterPause["virtual"].value("rev", uint64_t(0));
+                for (const auto& row : afterPause["virtual"]["rows"]) {
+                    if (!row.is_object()) continue;
+                    const bool ours = (!dirId.empty() && row.value("direction_id", "") == dirId) ||
+                                      (row.contains("group") && row["group"].is_object() &&
+                                       row["group"].value("id", "") == virtBtId);
+                    if (ours && row.value("state", "") == "paused") pausedRow = true;
+                }
+            }
+            Check(afterPause.value("ok", false) && vRevPaused > vRev && pausedRow,
+                  "virtual cache: pause immediately emits the updated virtual row");
+
+            json unchangedPaused = h.Call({{"action", "taskqueue_changes"}, {"since", tqRev},
+                                           {"virtual_since", vRevPaused}});
+            bool unchangedPausedEmpty = unchangedPaused.value("ok", false) &&
+                                        unchangedPaused.contains("virtual") &&
+                                        unchangedPaused["virtual"].is_object() &&
+                                        unchangedPaused["virtual"]["rows"].empty() &&
+                                        unchangedPaused["virtual"]["removed"].empty();
+            Check(unchangedPausedEmpty,
+                  "virtual cache: repeated poll after pause returns empty virtual delta");
+
+            json rCancel = h.Call({{"action", "bt_cancel"}, {"id", virtBtId}});
+            Check(rCancel.value("ok", false), "virtual cache: bt_cancel ok");
+            json afterCancel = h.Call({{"action", "taskqueue_changes"}, {"since", tqRev},
+                                       {"virtual_since", vRevPaused}});
+            uint64_t vRevCancelled = 0;
+            bool cancelEmittedChange = false;
+            if (afterCancel.value("ok", false) && afterCancel.contains("virtual") &&
+                afterCancel["virtual"].is_object()) {
+                vRevCancelled = afterCancel["virtual"].value("rev", uint64_t(0));
+                cancelEmittedChange = !afterCancel["virtual"]["rows"].empty() ||
+                                      !afterCancel["virtual"]["removed"].empty();
+            }
+            Check(afterCancel.value("ok", false) && vRevCancelled > vRevPaused && cancelEmittedChange,
+                  "virtual cache: cancel immediately emits a virtual row update or removal");
+        }
+
         // 7. A finished BT started again under the same id gets fresh job ids (the old jobs are
         //    still in the queue), and a plain job does not set ${<id>.result}.
         {

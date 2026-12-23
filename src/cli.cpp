@@ -2718,7 +2718,9 @@ TRIAGE:
   triage advise <id>
       Ask an LLM worker for advice on this card.
   triage decide <id> <candidateId> [--reason <text>] [--multiplier <n>] [--answer <text>]
-      Execute a candidate and record the decision.
+                [--engine <name>] [--model <name>] [--command <cmd>] [--instructions <text>]
+      Execute a candidate and record the decision. --engine/--model/--command/--instructions
+      pass change parameters to retry_with_change (and --instructions to redo).
   triage ack <id> | --all-auto
       Mark one or all automatic decisions as reviewed.
   triage handoff <id>... | --all
@@ -3413,7 +3415,7 @@ void PrintCliUsageJson() {
         {"name": "list", "usage": "hancho-cli triage list [--all|--state <pending|acted|ignored|resolved|open|follow_up>]", "description": "List triage cards by lifecycle and task/process KPI counts."},
         {"name": "show", "usage": "hancho-cli triage show <id>", "description": "Show card information, recommendations, outcome, branches, LLM advice, candidates and decision."},
         {"name": "advise", "usage": "hancho-cli triage advise <id>", "description": "Request LLM advice. The engine starts directly as a worker process, not as a task-queue job, so it answers at once."},
-        {"name": "decide", "usage": "hancho-cli triage decide <id> <candidateId> [--reason <text>] [--multiplier <n>] [--answer <text>]", "description": "Run a listed candidate and record the decision."},
+        {"name": "decide", "usage": "hancho-cli triage decide <id> <candidateId> [--reason <text>] [--multiplier <n>] [--answer <text>] [--engine <name>] [--model <name>] [--command <cmd>] [--instructions <text>]", "description": "Run a listed candidate and record the decision. --engine/--model/--command/--instructions pass change parameters to retry_with_change; --instructions also applies to redo."},
         {"name": "ack", "usage": "hancho-cli triage ack <id> | hancho-cli triage ack --all-auto", "description": "Mark automatic decisions as reviewed."},
         {"name": "handoff", "usage": "hancho-cli triage handoff <id>... | hancho-cli triage handoff --all", "description": "Hand pending cards to a batch supervisor (hidden job in queue _supervisor, with a timeout). Cards stay pending until it records decisions."},
         {"name": "manual", "usage": "hancho-cli triage manual <id>", "description": "Mark a pending card as being handled manually and print an interactive prompt."}
@@ -5079,6 +5081,11 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
                       << TriageLabel(language, "cardState", card.value("state", std::string())) << "] "
                       << TriageLabel(language, "kind", card.value("kind", std::string()))
                       << " — " << TriageLabel(language, "lifecycle", card.value("lifecycle", std::string("pending"))) << "\n";
+            const TriageActionGuide guide = BuildTriageActionGuide(language, card);
+            std::cout << (language == "ja" ? "状況: " : language == "es" ? "Qué pasó: " : "Summary: ")
+                      << guide.whatHappened << "\n"
+                      << (language == "ja" ? "今すること: " : language == "es" ? "Siguiente paso: " : "Next action: ")
+                      << guide.nextAction << "\n";
             const json info = card.value("info", json::object());
             for (const auto& section : {"summary", "intent", "cause", "background", "environment", "conditions", "reason"}) {
                 std::cout << "\n" << TriageLabel(language, "section", section) << ":\n";
@@ -9800,6 +9807,7 @@ if (subcmd == "start" || subcmd == "run") {
                       << "  list [--all|--state <pending|acted|ignored|resolved|open|follow_up>]\n"
                       << "  show <id> | advise <id>\n"
                       << "  decide <id> <candidateId> [--reason <text>] [--multiplier <n>] [--answer <text>]\n"
+                      << "         [--engine <name>] [--model <name>] [--command <cmd>] [--instructions <text>]\n"
                       << "  ack <id> | ack --all-auto\n"
                       << "  handoff <id>... | handoff --all\n"
                       << "  manual <id>\n";
@@ -9830,6 +9838,10 @@ if (subcmd == "start" || subcmd == "run") {
                     try { params["multiplier"] = std::stod(args[++i]); }
                     catch (...) { return failWith("--multiplier must be numeric"); }
                 } else if (args[i] == "--answer" && i + 1 < args.size()) params["answer"] = args[++i];
+                else if (args[i] == "--engine" && i + 1 < args.size()) params["engine"] = args[++i];
+                else if (args[i] == "--model" && i + 1 < args.size()) params["model"] = args[++i];
+                else if (args[i] == "--command" && i + 1 < args.size()) params["command"] = args[++i];
+                else if (args[i] == "--instructions" && i + 1 < args.size()) params["instructions"] = args[++i];
                 else return failWith("unknown triage decide option: " + args[i]);
             }
             request = {{"action", "triage_decide"}, {"id", args[3]}, {"candidateId", args[4]},

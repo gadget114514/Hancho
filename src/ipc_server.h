@@ -11,6 +11,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <queue>
+#include <set>
 #include <vector>
 
 namespace pc {
@@ -130,6 +132,20 @@ private:
     void RestartIpmsg();
 #ifdef _WIN32
     void HandleClient(HANDLE hPipe);
+    void WorkerLoop(bool dynamicWorker);
+    // Fixed pool only; dynamic overflow workers are detached and counted by activeDynamicWorkers_.
+    std::vector<std::thread> workerThreads_;
+    std::mutex pipeQueueMutex_;
+    std::condition_variable pipeQueueCv_;
+    std::queue<HANDLE> pipeQueue_;
+    int totalWorkers_ = 0;
+    int idleWorkers_ = 0;
+    std::atomic<int> activeDynamicWorkers_{0};
+    std::mutex dynamicMu_;
+    std::condition_variable dynamicCv_;
+    // Client pipes currently being served, so Stop() can disconnect keep-alive connections.
+    std::mutex activeClientsMu_;
+    std::set<HANDLE> activeClients_;
 #else
     void HandleClient(std::unique_ptr<platform::IIpcConnection> conn);
     std::unique_ptr<platform::IIpcServer> transport_;

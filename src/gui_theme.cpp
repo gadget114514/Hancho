@@ -302,11 +302,8 @@ void ApplyNativeThemeToWindow(HWND hwnd, bool dark) {
 
 DashboardPalette GetDashboardPalette() {
     UiTheme theme = UiTheme::System;
-    const std::string content = ReadFileUtf8Wide(GetLogsDirectoryWide() + L"\\config.json");
-    if (!content.empty()) {
-        const std::string code = JsonGetString(content, "theme", "");
-        if (!code.empty()) theme = ParseTheme(code);
-    }
+    const std::string code = LoadAppConfig().theme;
+    if (!code.empty()) theme = ParseTheme(code);
     const ThemeColors c = ThemeFor(theme);
     DashboardPalette p;
     p.windowBg = c.windowBg;

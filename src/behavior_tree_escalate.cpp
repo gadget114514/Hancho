@@ -158,7 +158,8 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
         std::string tail;
         if (ln) {
             if (!ln->lastLogFile.empty()) {
-                tail = StripAnsiCodes(ReadFileUtf8Wide(Utf8ToWide(ln->lastLogFile)));
+                const size_t tailLines = static_cast<size_t>(std::max(logLines, 200));
+                tail = StripAnsiCodes(ReadFileTailLinesWide(Utf8ToWide(ln->lastLogFile), tailLines));
             }
             if (tail.empty()) {
                 tail = ln->lastLogTail;

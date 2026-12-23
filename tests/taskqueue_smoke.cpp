@@ -6723,6 +6723,170 @@ int main() {
         }
     }
 
+    // M-2: O(K log K) direction child ordering with 50+ dependent/superseding jobs and
+    // parallel branches; ties break by created_at descending, then input index descending.
+    {
+        std::vector<nlohmann::json> ordJobs;
+        // 20 parallel branches sharing the same created_at.
+        for (int i = 0; i < 20; ++i) {
+            ordJobs.push_back({{"id", "par_" + std::to_string(i)},
+                               {"task_id", "t_ord_m2"}, {"direction_id", "dir_ord_m2"},
+                               {"state", "succeeded"},
+                               {"created_at", "2026-12-23T10:00:00Z"}});
+        }
+        // 20 dependent jobs: each depends on the previous one.
+        for (int i = 0; i < 20; ++i) {
+            nlohmann::json j = {{"id", "dep_" + std::to_string(i)},
+                                {"task_id", "t_ord_m2"}, {"direction_id", "dir_ord_m2"},
+                                {"state", "succeeded"},
+                                {"created_at", "2026-12-23T09:00:00Z"}};
+            if (i > 0) {
+                j["depends_on"] = nlohmann::json::array({{{"id", "dep_" + std::to_string(i - 1)}, {"on", "success"}}});
+            }
+            ordJobs.push_back(std::move(j));
+        }
+        // 15 superseding jobs: each supersedes the previous one.
+        for (int i = 0; i < 15; ++i) {
+            nlohmann::json j = {{"id", "sup_" + std::to_string(i)},
+                                {"task_id", "t_ord_m2"}, {"direction_id", "dir_ord_m2"},
+                                {"state", "succeeded"},
+                                {"created_at", "2026-12-23T08:00:00Z"}};
+            if (i > 0) j["supersedes"] = "sup_" + std::to_string(i - 1);
+            ordJobs.push_back(std::move(j));
+        }
+        // Provisional planned steps still sit at the top, last step first.
+        ordJobs.push_back({{"id", "btplan:m2_a"}, {"task_id", "t_ord_m2"}, {"direction_id", "dir_ord_m2"},
+                           {"state", "planned"}, {"virtual", true}, {"created_at", ""}});
+        ordJobs.push_back({{"id", "btplan:m2_b"}, {"task_id", "t_ord_m2"}, {"direction_id", "dir_ord_m2"},
+                           {"state", "planned"}, {"virtual", true}, {"created_at", ""}});
+
+        std::vector<std::string> expected;
+        expected.push_back("btplan:m2_b");
+        expected.push_back("btplan:m2_a");
+        for (int i = 19; i >= 0; --i) expected.push_back("par_" + std::to_string(i));
+        for (int i = 19; i >= 0; --i) expected.push_back("dep_" + std::to_string(i));
+        for (int i = 14; i >= 0; --i) expected.push_back("sup_" + std::to_string(i));
+
+        const auto ordered = DirectionChildrenForDisplay(ordJobs);
+        std::vector<std::string> got;
+        got.reserve(ordered.size());
+        for (const auto& j : ordered) got.push_back(j.value("id", std::string()));
+        Check(got == expected, "M-2: DirectionChildrenForDisplay orders 55+ jobs topologically with created_at tie-break");
+
+        std::vector<const nlohmann::json*> ptrs;
+        ptrs.reserve(ordJobs.size());
+        for (const auto& j : ordJobs) ptrs.push_back(&j);
+        const auto orderedPtr = DirectionChildrenForDisplayPtr(ptrs);
+        std::vector<std::string> gotPtr;
+        gotPtr.reserve(orderedPtr.size());
+        for (const auto* j : orderedPtr) gotPtr.push_back(j->value("id", std::string()));
+        Check(gotPtr == expected, "M-2: DirectionChildrenForDisplayPtr matches the copy-based wrapper");
+    }
+
+    // M-2: BuildTaskDisplayRows/FilterTaskDisplayRows keep task headings, direction headings,
+    // planned cards, superseded chains, MoreJobs, LoadMoreFinished and case-insensitive search.
+    {
+        const std::vector<nlohmann::json> mTasks = {
+            {{"id", "t_run_m2"}, {"title", "Alpha Running"}, {"state", "running"}, {"updatedAt", "2026-12-23T12:00:00Z"}},
+            {{"id", "t_done_m2"}, {"title", "Beta Finished"}, {"state", "succeeded"}, {"updatedAt", "2026-12-23T11:00:00Z"}},
+            {{"id", "t_many_m2"}, {"title", "Gamma Many"}, {"state", "running"}, {"updatedAt", "2026-12-23T10:00:00Z"}}
+        };
+        const std::vector<nlohmann::json> mDirs = {
+            {{"id", "dir_plan_m2"}, {"taskId", "t_run_m2"}, {"kind", "card"}, {"state", "planned"},
+             {"card", {{"number", "1-2"}, {"title", "Planned Card"}}},
+             {"createdAt", "2026-12-23T12:05:00Z"}},
+            {{"id", "dir_chain_m2"}, {"taskId", "t_run_m2"}, {"kind", "card"}, {"state", "succeeded"},
+             {"card", {{"number", "1-1"}, {"title", "Chain Card"}}},
+             {"createdAt", "2026-12-23T12:01:00Z"}}
+        };
+        std::vector<nlohmann::json> mJobs = {
+            {{"id", "chain_old_m2"}, {"task_id", "t_run_m2"}, {"direction_id", "dir_chain_m2"},
+             {"state", "failed"}, {"summary", "old chain"}, {"superseded_by", "chain_new_m2"},
+             {"created_at", "2026-12-23T12:02:00Z"}},
+            {{"id", "chain_new_m2"}, {"task_id", "t_run_m2"}, {"direction_id", "dir_chain_m2"},
+             {"state", "succeeded"}, {"summary", "new chain"}, {"supersedes", "chain_old_m2"},
+             {"created_at", "2026-12-23T12:03:00Z"}}
+        };
+        for (int i = 0; i < 5; ++i) {
+            mJobs.push_back({{"id", "many_m2_" + std::to_string(i)},
+                             {"task_id", "t_many_m2"}, {"direction_id", "dir_many_m2"},
+                             {"state", "succeeded"}, {"summary", "many job " + std::to_string(i)},
+                             {"created_at", "2026-12-23T10:0" + std::to_string(i) + ":00Z"}});
+        }
+        std::unordered_map<std::string, bool> mOv;
+        mOv["direction:dir_many_m2"] = true;
+        mOv["direction:dir_chain_m2"] = true;
+        std::unordered_set<std::string> mAll;
+        TaskViewCounts mCounts;
+        const auto mRows = BuildTaskDisplayRows(mJobs, mTasks, true, mOv, mAll, mCounts, 2, mDirs);
+
+        const TaskDisplayRow* taskRun = nullptr;
+        const TaskDisplayRow* taskDone = nullptr;
+        const TaskDisplayRow* dirPlan = nullptr;
+        const TaskDisplayRow* dirChain = nullptr;
+        const TaskDisplayRow* chainNew = nullptr;
+        const TaskDisplayRow* chainOld = nullptr;
+        const TaskDisplayRow* more = nullptr;
+        int chainNewPos = -1;
+        int chainOldPos = -1;
+        for (size_t ri = 0; ri < mRows.size(); ++ri) {
+            const auto& r = mRows[ri];
+            if (r.kind == TaskDisplayRowKind::TaskHeading && r.taskId == "t_run_m2") taskRun = &r;
+            else if (r.kind == TaskDisplayRowKind::TaskHeading && r.taskId == "t_done_m2") taskDone = &r;
+            else if (r.kind == TaskDisplayRowKind::DirectionHeading && r.directionId == "dir_plan_m2") dirPlan = &r;
+            else if (r.kind == TaskDisplayRowKind::DirectionHeading && r.directionId == "dir_chain_m2") dirChain = &r;
+            else if (r.kind == TaskDisplayRowKind::Job && r.jobId == "chain_new_m2") {
+                chainNew = &r;
+                chainNewPos = static_cast<int>(ri);
+            } else if (r.kind == TaskDisplayRowKind::Job && r.jobId == "chain_old_m2") {
+                chainOld = &r;
+                chainOldPos = static_cast<int>(ri);
+            } else if (r.kind == TaskDisplayRowKind::MoreJobs && r.taskId == "t_many_m2") more = &r;
+        }
+        Check(taskRun != nullptr && taskDone != nullptr,
+              "M-2: task headings still emit for running and finished tasks");
+        Check(dirPlan != nullptr && dirPlan->directionState == "planned" && dirPlan->isCard &&
+                  dirPlan->cardNumber == "1-2" && dirPlan->directionTitle == "Planned Card",
+              "M-2: planned card keeps its direction heading fields");
+        Check(dirChain != nullptr && dirChain->isCard && dirChain->cardNumber == "1-1",
+              "M-2: direction heading keeps card fields");
+        Check(chainNew != nullptr && chainOld != nullptr && chainNewPos >= 0 && chainNewPos < chainOldPos,
+              "M-2: superseding job is displayed above the job it replaces");
+        Check(chainOld != nullptr && chainOld->isSuperseded && chainOld->supersededBy == "chain_new_m2",
+              "M-2: superseded chain keeps its dimming metadata");
+        Check(more != nullptr && more->hiddenJobCount == 3,
+              "M-2: MoreJobs reports hidden jobs for the capped direction");
+
+        const auto limited = FilterTaskDisplayRows(mRows, /*visibleFinishedCount=*/1, "");
+        Check(limited.hasMore && !limited.rows.empty() &&
+                  limited.rows.back().kind == TaskDisplayRowKind::LoadMoreFinished &&
+                  limited.rows.back().hiddenFinishedCount > 0,
+              "M-2: LoadMoreFinished row still reports hidden finished rows");
+
+        const auto lowerSearch = FilterTaskDisplayRows(mRows, 30, "chain card");
+        const auto upperSearch = FilterTaskDisplayRows(mRows, 30, "CHAIN CARD");
+        Check(lowerSearch.queryActive && upperSearch.queryActive &&
+                  !lowerSearch.rows.empty() && lowerSearch.rows.size() == upperSearch.rows.size(),
+              "M-2: case-insensitive search returns matching rows");
+        bool sameSearchRows = true;
+        bool sawChainSearch = false;
+        for (size_t i = 0; sameSearchRows && i < lowerSearch.rows.size(); ++i) {
+            const auto& a = lowerSearch.rows[i];
+            const auto& b = upperSearch.rows[i];
+            if (a.kind != b.kind || a.taskId != b.taskId || a.directionId != b.directionId || a.jobId != b.jobId) {
+                sameSearchRows = false;
+            }
+            if (a.directionId == "dir_chain_m2" && a.kind == TaskDisplayRowKind::DirectionHeading) sawChainSearch = true;
+        }
+        Check(sameSearchRows && sawChainSearch,
+              "M-2: lowercase and uppercase queries produce identical filtered rows including the matching direction");
+        bool noManyInSearch = true;
+        for (const auto& r : lowerSearch.rows) {
+            if (r.taskId == "t_many_m2" || r.directionId == "dir_many_m2") noManyInSearch = false;
+        }
+        Check(noManyInSearch, "M-2: search filters out unrelated task/direction rows");
+    }
+
     // Card 105-3 & 105-5: TaskQueueRunJUnitXml output, BT outcome, direction scoping.
     {
         nlohmann::json j1 = {
@@ -7672,6 +7836,94 @@ int main() {
             Check(dispById["dir_card_wait"] == "waiting", "display state: waiting card shows waiting");
             Check(dispById["dir_bt_standby"] == "standby", "display state: bt_register planned BT shows standby");
             Check(dispById["dir_sup"] == "continued", "display state: superseded direction shows continued");
+
+            // TaskListRowKindFor: unified row color keys for TaskHeading / DirectionHeading / Job.
+            {
+                auto jobRow = [](const std::string& state) {
+                    TaskDisplayRow r;
+                    r.kind = TaskDisplayRowKind::Job;
+                    r.jobJson = nlohmann::json{{"state", state}};
+                    return r;
+                };
+                Check(TaskListRowKindFor(jobRow("waiting")) == "planned", "row kind: Job waiting -> planned");
+                Check(TaskListRowKindFor(jobRow("pending")) == "planned", "row kind: Job pending -> planned");
+                Check(TaskListRowKindFor(jobRow("planned")) == "planned", "row kind: Job planned -> planned");
+                Check(TaskListRowKindFor(jobRow("running")) == "running", "row kind: Job running -> running");
+                Check(TaskListRowKindFor(jobRow("paused")) == "paused", "row kind: Job paused -> paused");
+                Check(TaskListRowKindFor(jobRow("running"), "", true) == "paused",
+                      "row kind: Job jobPaused=true -> paused");
+                Check(TaskListRowKindFor(jobRow("failed"), "timed_out") == "timeout",
+                      "row kind: Job failed+timed_out -> timeout");
+                Check(TaskListRowKindFor(jobRow("failed"), "idle_timed_out") == "timeout",
+                      "row kind: Job failed+idle_timed_out -> timeout");
+                Check(TaskListRowKindFor(jobRow("failed"), "startup_timed_out") == "timeout",
+                      "row kind: Job failed+startup_timed_out -> timeout");
+                Check(TaskListRowKindFor(jobRow("failed"), "nonzero_exit") == "failed",
+                      "row kind: Job failed+nonzero_exit -> failed");
+                Check(TaskListRowKindFor(jobRow("succeeded")) == "succeeded", "row kind: Job succeeded -> succeeded");
+                Check(TaskListRowKindFor(jobRow("blocked")) == "blocked", "row kind: Job blocked -> blocked");
+                Check(TaskListRowKindFor(jobRow("cancelled")) == "cancelled", "row kind: Job cancelled -> cancelled");
+                Check(TaskListRowKindFor(jobRow("closed")) == "closed", "row kind: Job closed -> closed");
+                Check(TaskListRowKindFor(jobRow("takenOver")) == "takenOver", "row kind: Job takenOver -> takenOver");
+                Check(TaskListRowKindFor(jobRow("waitingForPermit")) == "waitingForPermit",
+                      "row kind: Job waitingForPermit -> waitingForPermit");
+                Check(TaskListRowKindFor(jobRow("waitingForUser")) == "waitingForUser",
+                      "row kind: Job waitingForUser -> waitingForUser");
+                Check(TaskListRowKindFor(jobRow(kBtWaitLlmSupervisor)) == "waitingForLlm",
+                      "row kind: Job waitForLLM(SV) -> waitingForLlm");
+                Check(TaskListRowKindFor(jobRow(kBtWaitLlmAuto)) == "waitingForLlm",
+                      "row kind: Job waitForLLM(Auto) -> waitingForLlm");
+
+                auto dirRow = [](const std::string& state, const std::string& result,
+                                 const std::string& supersededBy, bool isCard,
+                                 const std::string& kind, std::vector<std::string> waitingFor) {
+                    TaskDisplayRow r;
+                    r.kind = TaskDisplayRowKind::DirectionHeading;
+                    r.directionState = state;
+                    r.directionResult = result;
+                    r.supersededBy = supersededBy;
+                    r.isCard = isCard;
+                    r.directionKind = kind;
+                    r.waitingFor = std::move(waitingFor);
+                    return r;
+                };
+                Check(TaskListRowKindFor(dirRow("closed", "failed", "", true, "card", {})) == "failed",
+                      "row kind: DirectionHeading closed+failed -> failed");
+                Check(TaskListRowKindFor(dirRow("closed", "succeeded", "", true, "card", {})) == "succeeded",
+                      "row kind: DirectionHeading closed+succeeded -> succeeded");
+                Check(TaskListRowKindFor(dirRow("closed", "cancelled", "", true, "card", {})) == "cancelled",
+                      "row kind: DirectionHeading closed+cancelled -> cancelled");
+                Check(TaskListRowKindFor(dirRow("failed", "", "dir_2", true, "card", {})) == "taskHeading",
+                      "row kind: DirectionHeading superseded -> taskHeading");
+                Check(TaskListRowKindFor(dirRow("planned", "", "", false, "bt", {})) == "standby",
+                      "row kind: DirectionHeading bt standby -> standby");
+                Check(TaskListRowKindFor(dirRow("planned", "", "", true, "card", {"C-1"})) == "planned",
+                      "row kind: DirectionHeading planned+waitingFor -> planned");
+                Check(TaskListRowKindFor(dirRow("running", "", "", true, "card", {})) == "running",
+                      "row kind: DirectionHeading running -> running");
+                Check(TaskListRowKindFor(dirRow("succeeded", "", "", true, "card", {})) == "succeeded",
+                      "row kind: DirectionHeading succeeded -> succeeded");
+                Check(TaskListRowKindFor(dirRow("failed", "", "", true, "card", {})) == "failed",
+                      "row kind: DirectionHeading failed -> failed");
+                Check(TaskListRowKindFor(dirRow("paused", "", "", true, "card", {})) == "paused",
+                      "row kind: DirectionHeading paused -> paused");
+                Check(TaskListRowKindFor(dirRow("takenOver", "", "", true, "card", {})) == "takenOver",
+                      "row kind: DirectionHeading takenOver -> takenOver");
+
+                auto taskRow = [](const std::string& state) {
+                    TaskDisplayRow r;
+                    r.kind = TaskDisplayRowKind::TaskHeading;
+                    r.taskState = state;
+                    return r;
+                };
+                Check(TaskListRowKindFor(taskRow("open")) == "taskOpen", "row kind: TaskHeading open -> taskOpen");
+                Check(TaskListRowKindFor(taskRow("running")) == "running", "row kind: TaskHeading running -> running");
+                Check(TaskListRowKindFor(taskRow("paused")) == "paused", "row kind: TaskHeading paused -> paused");
+                Check(TaskListRowKindFor(taskRow("failed")) == "failed", "row kind: TaskHeading failed -> failed");
+                Check(TaskListRowKindFor(taskRow("succeeded")) == "succeeded", "row kind: TaskHeading succeeded -> succeeded");
+                Check(TaskListRowKindFor(taskRow("cancelled")) == "cancelled", "row kind: TaskHeading cancelled -> cancelled");
+                Check(TaskListRowKindFor(taskRow("closed")) == "closed", "row kind: TaskHeading closed -> closed");
+            }
 
             // UI technical terms: normalization, formatting, contradiction rejection, and priority
             Check(NormalizeCardTerm("") == "card", "ui_terms: empty defaults to card");
@@ -8640,6 +8892,104 @@ int main() {
             Check(tm.GetCurrentRev() == revBeforeStop,
                   "perf M-5: currentRev persists across reload after stop");
         }
+        SetDataDirectoryOverride(dir);
+    }
+
+    // --- 2026-12-23 CL-01: TaskList / DirectionList effective version (R1) ---
+    {
+        auto parse = [](const std::string& s) {
+            return nlohmann::json::parse(s, nullptr, false);
+        };
+        const std::wstring clDir = dir + L"_cl01_version";
+        std::filesystem::remove_all(clDir);
+        std::filesystem::create_directories(clDir);
+        SetDataDirectoryOverride(clDir);
+
+        ProcessManager clPm;
+        TaskQueueManager clTm;
+        clTm.SetProcessManager(&clPm);
+        clPm.SetProcessFinishedCallback([&clTm](int pid, int ec, const std::string& kind) {
+            clTm.OnProcessFinished(pid, ec, kind);
+        });
+        std::string err;
+
+        const nlohmann::json task = parse(clTm.TaskCreate("CL-01 task", "effective version", "", "{}", err, kFallbackParams));
+        const std::string taskId = task.value("id", std::string());
+        Check(task.value("ok", false) && !taskId.empty(), "CL-01: task created");
+        const nlohmann::json card = parse(clTm.CardAdd(
+            taskId, "1-1", "CL-01 card", "## body\n", {}, "", kFallbackParams, "{}", err));
+        const std::string dirId = card.value("directionId", std::string());
+        Check(card.value("ok", false) && !dirId.empty(), "CL-01: card/direction created");
+
+        // 1) Initial versions with btStateRev = 0.
+        const nlohmann::json t0 = parse(clTm.TaskList("", 0, err, -1, 0, "", "", 0));
+        const nlohmann::json d0 = parse(clTm.DirectionList("", "", 0, err, -1, 0));
+        const int64_t vTask0 = t0.value("version", int64_t(-1));
+        const int64_t vDir0 = d0.value("version", int64_t(-1));
+        Check(t0.value("ok", false) && vTask0 >= 0, "CL-01: initial task_list version");
+        Check(d0.value("ok", false) && vDir0 >= 0, "CL-01: initial direction_list version");
+
+        // 2) No changes -> unchanged: true for both.
+        const nlohmann::json t0b = parse(clTm.TaskList("", 0, err, vTask0, 0, "", "", 0));
+        const nlohmann::json d0b = parse(clTm.DirectionList("", "", 0, err, vDir0, 0));
+        Check(t0b.value("ok", false) && t0b.value("unchanged", false),
+              "CL-01: task_list unchanged when nothing changed");
+        Check(d0b.value("ok", false) && d0b.value("unchanged", false),
+              "CL-01: direction_list unchanged when nothing changed");
+
+        // 3) Job state change with btStateRev still 0 -> version advances for both lists.
+        const std::string jobs = R"([{"id":"cl01-job","command":"cmd /c exit 0","summary":"cl01 job","timeoutSec":30,"maxAttempts":1}])";
+        Check(parse(clTm.TaskQueueAdd("cl01q", jobs, 0, "", err, "", taskId)).value("ok", false),
+              "CL-01: job added to task");
+        Check(WaitForState(clTm, "cl01-job", "succeeded", 20000), "CL-01: job succeeded");
+
+        const nlohmann::json t1 = parse(clTm.TaskList("", 0, err, vTask0, 0, "", "", 0));
+        const nlohmann::json d1 = parse(clTm.DirectionList("", "", 0, err, vDir0, 0));
+        const int64_t vTask1 = t1.value("version", int64_t(-1));
+        const int64_t vDir1 = d1.value("version", int64_t(-1));
+        Check(t1.value("ok", false) && !t1.value("unchanged", false) && vTask1 > vTask0,
+              "CL-01: task_list advances after job state change");
+        Check(d1.value("ok", false) && !d1.value("unchanged", false) && vDir1 > vDir0,
+              "CL-01: direction_list advances after job state change");
+
+        bool taskStateLatest = false;
+        for (const auto& item : t1.value("tasks", nlohmann::json::array())) {
+            if (item.value("id", std::string()) == taskId) {
+                taskStateLatest = item.value("state", std::string()) ==
+                                  clTm.TaskState(taskId).value("state", std::string());
+            }
+        }
+        Check(taskStateLatest, "CL-01: task_list returns the latest task state");
+        bool dirStateLatest = false;
+        for (const auto& item : d1.value("directions", nlohmann::json::array())) {
+            if (item.value("id", std::string()) == dirId) {
+                dirStateLatest = item.value("state", std::string()) ==
+                                 clTm.DirectionState(dirId).value("state", std::string());
+            }
+        }
+        Check(dirStateLatest, "CL-01: direction_list returns the latest direction state");
+
+        // 4) No job change, only btStateRev 0 -> 1 -> both lists advance.
+        const nlohmann::json t2 = parse(clTm.TaskList("", 0, err, vTask1, 0, "", "", 1));
+        const nlohmann::json d2 = parse(clTm.DirectionList("", "", 0, err, vDir1, 1));
+        const int64_t vTask2 = t2.value("version", int64_t(-1));
+        const int64_t vDir2 = d2.value("version", int64_t(-1));
+        Check(t2.value("ok", false) && !t2.value("unchanged", false) && vTask2 > vTask1,
+              "CL-01: task_list advances when btStateRev increases");
+        Check(d2.value("ok", false) && !d2.value("unchanged", false) && vDir2 > vDir1,
+              "CL-01: direction_list advances when btStateRev increases");
+
+        // 5) Same version with btStateRev = 1 again -> unchanged: true.
+        const nlohmann::json t3 = parse(clTm.TaskList("", 0, err, vTask2, 0, "", "", 1));
+        const nlohmann::json d3 = parse(clTm.DirectionList("", "", 0, err, vDir2, 1));
+        Check(t3.value("ok", false) && t3.value("unchanged", false),
+              "CL-01: task_list unchanged again for the same version and btStateRev");
+        Check(d3.value("ok", false) && d3.value("unchanged", false),
+              "CL-01: direction_list unchanged again for the same version and btStateRev");
+
+        clPm.SetProcessFinishedCallback(nullptr);
+        clTm.ShutdownTaskQueueManager();
+        clTm.SetProcessManager(nullptr);
         SetDataDirectoryOverride(dir);
     }
 

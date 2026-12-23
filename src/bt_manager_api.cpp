@@ -291,9 +291,6 @@ enum class TreeView {
 };
 
 json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view) {
-    json stateDoc = json::parse(tree.ToStateJson(), nullptr, false);
-    if (stateDoc.is_discarded()) stateDoc = json::object();
-
     json out;
     out["ok"] = true;
     out["id"] = tree.Id();
@@ -304,7 +301,17 @@ json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view) {
     out["nodeRuns"] = tree.NodeRuns();
     out["taskqueue"] = tree.TaskQueueName();
     out["pendingEstimateSec"] = tree.PendingEstimateSec();
-    out["compact"] = FormatCompactTreeText(stateDoc);
+    out["compact"] = tree.FormatCompactText();
+
+    bool stateDocBuilt = false;
+    json stateDoc;
+    auto ensureStateDoc = [&]() -> json& {
+        if (!stateDocBuilt) {
+            stateDoc = tree.ToStateJsonObject();
+            stateDocBuilt = true;
+        }
+        return stateDoc;
+    };
 
     if (IsWaitDecisionState(tree.State())) {
         std::string escNode;
@@ -315,8 +322,11 @@ json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view) {
                 break;
             }
         }
-        if (escNode.empty() && stateDoc.contains("root")) {
-            FindWaitingEscalationNodeKey(stateDoc["root"], tree.Id(), escNode);
+        if (escNode.empty()) {
+            json& doc = ensureStateDoc();
+            if (doc.contains("root")) {
+                FindWaitingEscalationNodeKey(doc["root"], tree.Id(), escNode);
+            }
         }
         if (!escNode.empty()) {
             std::string pktStr = tree.GetEscalationPacketJson(escNode);
@@ -328,19 +338,20 @@ json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view) {
     }
 
     if (view != TreeView::Summary) {
+        json& doc = ensureStateDoc();
         if (view == TreeView::TrimmedVars) {
-            auto vars = stateDoc.find("vars");
-            if (vars != stateDoc.end() && vars->is_object()) {
+            auto vars = doc.find("vars");
+            if (vars != doc.end() && vars->is_object()) {
                 for (auto& v : *vars) {
                     if (v.is_string()) v = BtVarPreview(v.get<std::string>());
                 }
             }
-            auto rootIt = stateDoc.find("root");
-            if (rootIt != stateDoc.end() && rootIt->is_object()) {
+            auto rootIt = doc.find("root");
+            if (rootIt != doc.end() && rootIt->is_object()) {
                 TrimNodeDefinition(*rootIt);
             }
         }
-        out["tree"] = std::move(stateDoc);
+        out["tree"] = std::move(doc);
     }
 
     json planned = json::array();
@@ -393,11 +404,12 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
     // (the origin recorded with SetBtOrigin). Without this, jobs inherited the core's own directory
     // (C:\WINDOWS\system32 when the core runs as a service-like process), and scripts that use
     // relative paths or git failed there.
-    std::string jsonText = jsonTextIn;
     json expandedDoc;
     bool hasExpandedDoc = false;
+    bool hasTriageOverride = false;
+    bool triageOverrideValue = true;
+    json def = json::parse(jsonTextIn, nullptr, false);
     {
-        json def = json::parse(jsonTextIn, nullptr, false);
         if (def.is_object()) {
             if (def.contains("id") && def["id"].is_string() &&
                 !(def.contains("cwd") && def["cwd"].is_string() && !def["cwd"].get<std::string>().empty())) {
@@ -412,16 +424,19 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
                 return MakeErrorJson(expErr);
             }
             hasExpandedDoc = true;
-            jsonText = expandedDoc.dump();
+        }
+        const json& triageDoc = hasExpandedDoc ? expandedDoc : def;
+        if (triageDoc.is_object() && triageDoc.contains("triage") &&
+            triageDoc["triage"].is_boolean()) {
+            hasTriageOverride = true;
+            triageOverrideValue = triageDoc["triage"].get<bool>();
         }
     }
 
-    std::vector<std::string> lintErrors;
     std::vector<BtWarning> warnings;
-    BehaviorTree::ValidateJson(jsonText, this, lintErrors, warnings);
-
     auto tree = std::make_unique<BehaviorTree>();
-    if (!tree->LoadDefinition(jsonText, this, err)) {
+    const json& defDoc = hasExpandedDoc ? expandedDoc : def;
+    if (!tree->LoadDefinitionJson(defDoc, this, err, &warnings)) {
         return MakeErrorJson(err);
     }
 
@@ -451,12 +466,7 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
     }
 
     bool effTriage = triage;
-    if (effTriage) {
-        auto parsedDef = json::parse(jsonText, nullptr, false);
-        if (parsedDef.is_object() && parsedDef.contains("triage") && parsedDef["triage"].is_boolean()) {
-            effTriage = parsedDef["triage"].get<bool>();
-        }
-    }
+    if (effTriage && hasTriageOverride) effTriage = triageOverrideValue;
 
     std::string dirId;
     std::string dirErr;
@@ -498,6 +508,7 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
     }
 
     PersistEntryLocked(*entryPtr);
+    BumpStateRev();
     json resp = BuildTreeResponseJson(*entryPtr->tree, TreeView::Summary);
     json warningArray = json::array();
     for (const auto& w : warnings) {
@@ -554,6 +565,7 @@ std::string BtManager::Wake(const std::string& id, const std::string& node) {
         return MakeErrorJson(err);
     }
     PersistEntryLocked(entry);
+    BumpStateRev();
     timerCv_.notify_all();
     waitCv_.notify_all();
     json resp = BuildTreeResponseJson(*entry.tree, TreeView::Summary);
@@ -574,6 +586,7 @@ int BtManager::WakeForEngine(const std::string& engine, const std::string& model
         if (woken > 0) {
             totalWoken += woken;
             PersistEntryLocked(*entry);
+            BumpStateRev();
         }
     }
     timerCv_.notify_all();
@@ -661,6 +674,7 @@ std::string BtManager::Register(const std::string& jsonTextIn, const std::string
     // Persist a planned state (no Start/Tick, no jobs) and make the direction reflect it.
     tqm_.SetDirectionBtState(btId, "planned", "", dirId);
     PersistEntryLocked(*entryPtr);
+    BumpStateRev();
 
     json resp = {
         {"ok", true},
@@ -751,13 +765,9 @@ std::string BtManager::StatusDigest(bool brief, int maxItems) {
         item["updated_at"] = tree.UpdatedAt();
         if (!brief) item["pending_estimate_sec"] = tree.PendingEstimateSec();
 
-        json stateDoc = json::parse(tree.ToStateJson(), nullptr, false);
         std::string currentNode;
-        int bestDepth = -1;
         std::vector<std::string> runningNodes;
-        if (stateDoc.is_object() && stateDoc.contains("root") && stateDoc["root"].is_object()) {
-            CollectRunningNodeKeys(stateDoc["root"], 0, currentNode, bestDepth, runningNodes);
-        }
+        tree.RunningNodeKeys(currentNode, runningNodes);
         if (!currentNode.empty()) item["current_node"] = currentNode;
         if (!runningNodes.empty()) {
             json nodes = json::array();
@@ -813,10 +823,10 @@ std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int ti
         if (timeoutMs >= 0) {
             int64_t elapsed = static_cast<int64_t>(GetNowTickMs() - startTick);
             if (elapsed >= timeoutMs) { timedOut = true; break; }
-            int64_t remain = std::min<int64_t>(100, timeoutMs - elapsed);
+            const int64_t remain = timeoutMs - elapsed;
             waitCv_.wait_for(lock, std::chrono::milliseconds(remain));
         } else {
-            waitCv_.wait_for(lock, std::chrono::milliseconds(100));
+            waitCv_.wait(lock);
         }
     }
 
@@ -920,9 +930,9 @@ std::string BtManager::WaitMany(const std::vector<std::string>& idsIn, const std
         if (timeoutMs >= 0) {
             const int64_t elapsed = static_cast<int64_t>(GetNowTickMs() - startTick);
             if (elapsed >= timeoutMs) { timedOut = true; break; }
-            waitCv_.wait_for(lock, std::chrono::milliseconds(std::min<int64_t>(100, timeoutMs - elapsed)));
+            waitCv_.wait_for(lock, std::chrono::milliseconds(timeoutMs - elapsed));
         } else {
-            waitCv_.wait_for(lock, std::chrono::milliseconds(100));
+            waitCv_.wait(lock);
         }
     }
 
@@ -998,6 +1008,7 @@ std::string BtManager::Resume(const std::string& id,
     }
 
     PersistEntryLocked(entry);
+    BumpStateRev();
     // Task log (100-3): record escalation answer on the BT's task if it has a record.
     if (!entry.tree->TaskId().empty()) {
         std::string text = answer;
@@ -1031,6 +1042,7 @@ std::string BtManager::Retry(const std::string& id,
     }
 
     PersistEntryLocked(entry);
+    BumpStateRev();
     return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
 }
 
@@ -1050,6 +1062,7 @@ std::string BtManager::Update(const std::string& id,
     }
 
     PersistEntryLocked(entry);
+    BumpStateRev();
     return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
 }
 
@@ -1072,6 +1085,7 @@ std::string BtManager::Append(const std::string& id,
         return MakeErrorJson(err);
     }
     PersistEntryLocked(entry);
+    BumpStateRev();
     return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
 }
 
@@ -1089,6 +1103,7 @@ std::string BtManager::InsertAfter(const std::string& id,
         return MakeErrorJson(err);
     }
     PersistEntryLocked(entry);
+    BumpStateRev();
     return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
 }
 
@@ -1106,6 +1121,7 @@ std::string BtManager::ReplaceNode(const std::string& id,
         return MakeErrorJson(err);
     }
     PersistEntryLocked(entry);
+    BumpStateRev();
     return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
 }
 
@@ -1122,6 +1138,7 @@ std::string BtManager::Prune(const std::string& id,
         return MakeErrorJson(err);
     }
     PersistEntryLocked(entry);
+    BumpStateRev();
     return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
 }
 
@@ -1136,6 +1153,7 @@ std::string BtManager::Cancel(const std::string& id) {
     const std::string btId = entry.tree->Id();
     entry.tree->Cancel(NowEpochMs());
     PersistEntryLocked(entry);
+    BumpStateRev();
     // The tree drops its active jobs itself; any other queued/provisional jobs that still
     // point at this tree have to be cancelled here or they would stay pending forever.
     CancelQueuedJobsForTree(btId);
@@ -1163,8 +1181,12 @@ std::string BtManager::Remove(const std::string& id) {
         WriteAuditLog("BT_REMOVE_ERR", "remove jobs for '" + btId + "' failed: " + tqErr);
     }
     trees_.erase(it);
+    activeTreeIds_.erase(btId);
     RemoveFileWide(GetBtStateFileWide(btId));
     RemoveFileWide(GetBtEventsFileWide(btId));
+    BumpStateRev();
+    waitCv_.notify_all();
+    timerCv_.notify_all();
     return "{\"ok\":true,\"id\":\"" + JsonEscape(btId) + "\"}";
 }
 
@@ -1193,6 +1215,7 @@ std::string BtManager::Pause(const std::string& id, bool paused) {
     tqm_.TaskQueuePause(entry.tree->TaskQueueName(), paused, tqErr);
 
     PersistEntryLocked(entry);
+    BumpStateRev();
     return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
 }
 

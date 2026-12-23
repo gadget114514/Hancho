@@ -84,6 +84,12 @@ bool MarkSuccess(const std::wstring& path, const std::string& engine, const std:
                  int64_t nowMs);
 bool RecordZeroEventFailure(const std::wstring& path, const std::string& engine,
                             const std::string& model, int64_t nowMs);
+// Combined failure path: optionally trips the breaker (MarkDown semantics) and optionally
+// records a zero-event failure in a single read-modify-write of engine-health.json.
+bool RecordFailure(const std::wstring& path, const std::string& engine, const std::string& model,
+                   const std::string& failureClass, const std::string& detail,
+                   bool zeroEventFailure, int64_t nowMs, int64_t retryAtMs,
+                   const Settings& settings);
 bool RecordFailedProbe(const std::wstring& path, const std::string& engine,
                        const std::string& model, const std::string& failureClass,
                        const std::string& detail, int64_t nowMs, const Settings& settings);
@@ -129,6 +135,11 @@ bool ProbeEngineIfDue(const std::wstring& healthPath, const std::string& engine,
 // True if engine/model is currently recorded as "down" in healthPath.
 bool IsEngineDown(const std::wstring& healthPath, const std::string& engine,
                   const std::string& model);
+// Fast cached checks for scheduler / BT loops.
+bool HasAnyDown(const std::wstring& path);
+// Returns 0 when there are no "down" entries; otherwise the earliest
+// max(nextProbeAtMs, retryAtMs) across them.
+int64_t EarliestProbeAtMs(const std::wstring& path);
 // Syncs a manual probe outcome (CLI/MCP agent_probe) into engine health.
 void SyncManualProbe(const std::wstring& healthPath, const std::string& engine,
                      const std::string& model, bool ok, const std::string& failureClass,

@@ -6,6 +6,8 @@
 #include <ctime>
 #include <deque>
 #include <fstream>
+#include <map>
+#include <mutex>
 
 namespace pc {
 
@@ -49,16 +51,17 @@ void PutText(std::string& out, const std::string& value, bool& truncated) {
     truncated = out.size() < value.size();
 }
 
-nlohmann::json ToolInputJson(const std::string& input) {
-    if (input.empty()) return nlohmann::json();
-    auto parsed = nlohmann::json::parse(input, nullptr, false);
+nlohmann::json ToolInputJson(const LlmStreamEvent& ev) {
+    if (ev.toolInput.empty()) return nlohmann::json();
+    const auto& parsed = ParsedLlmToolInput(ev);
     if (!parsed.is_discarded()) return parsed;
-    return nlohmann::json(input);
+    return nlohmann::json(ev.toolInput);
 }
 
-nlohmann::json PlanItems(const std::string& input) {
+nlohmann::json PlanItems(const LlmStreamEvent& ev) {
     nlohmann::json items = nlohmann::json::array();
-    auto parsed = nlohmann::json::parse(input, nullptr, false);
+    if (ev.toolInput.empty()) return items;
+    const auto& parsed = ParsedLlmToolInput(ev);
     if (!parsed.is_object()) return items;
     const char* key = parsed.contains("todos") ? "todos" : (parsed.contains("items") ? "items" : nullptr);
     if (!key || !parsed[key].is_array()) return items;
@@ -125,28 +128,88 @@ std::string HanchoEventsFilePathForStream(const std::string& streamFilePath) {
     return out;
 }
 
+namespace {
+
+struct EventsFileCacheEntry {
+    FileStamp stamp;
+    size_t tail = 0;
+    std::string kindFilter;
+    uint64_t sinceSeq = 0;
+    std::vector<nlohmann::json> result;
+};
+
+std::vector<nlohmann::json> ParseHanchoEventsText(const std::string& text, size_t tail,
+                                                  const std::string& kindFilter, uint64_t sinceSeq) {
+    std::vector<nlohmann::json> result;
+    size_t lineStart = 0;
+    while (lineStart < text.size()) {
+        size_t nl = text.find('\n', lineStart);
+        size_t end = (nl == std::string::npos) ? text.size() : nl;
+        size_t len = end - lineStart;
+        if (len > 0 && text[lineStart + len - 1] == '\r') --len;
+        if (len > 0) {
+            auto parsed = nlohmann::json::parse(
+                text.data() + lineStart, text.data() + lineStart + len, nullptr, false);
+            if (parsed.is_object() &&
+                parsed.value("schema", std::string()) == "hancho.event/1" &&
+                (kindFilter.empty() || parsed.value("kind", std::string()) == kindFilter) &&
+                parsed.value("seq", uint64_t{0}) > sinceSeq) {
+                result.push_back(std::move(parsed));
+            }
+        }
+        if (nl == std::string::npos) break;
+        lineStart = nl + 1;
+    }
+    if (tail > 0 && result.size() > tail) {
+        result.erase(result.begin(), result.begin() + static_cast<std::ptrdiff_t>(result.size() - tail));
+    }
+    return result;
+}
+
+} // namespace
+
 std::vector<nlohmann::json> ReadHanchoEventsFile(const std::string& path, size_t tail,
                                                  const std::string& kindFilter, uint64_t sinceSeq) {
     std::vector<nlohmann::json> result;
     if (path.empty()) return result;
-    std::ifstream in(Utf8ToWide(path), std::ios::binary);
-    if (!in) return result;
+    const std::wstring widePath = Utf8ToWide(path);
+    const FileStamp stamp = GetFileStampWide(widePath);
+    if (!stamp.exists) return result;
 
-    std::deque<nlohmann::json> kept;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty() || line == "\r") continue;
-        auto parsed = nlohmann::json::parse(line, nullptr, false);
-        if (!parsed.is_object()) continue;
-        if (parsed.value("schema", std::string()) != "hancho.event/1") continue;
-        if (!kindFilter.empty() && parsed.value("kind", std::string()) != kindFilter) continue;
-        if (parsed.value("seq", uint64_t{0}) <= sinceSeq) continue;
-        kept.push_back(std::move(parsed));
-        if (tail > 0 && kept.size() > tail) kept.pop_front();
+    static std::mutex cacheMutex;
+    static std::map<std::string, EventsFileCacheEntry> cache;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = cache.find(path);
+        if (it != cache.end() && it->second.stamp == stamp && it->second.tail == tail &&
+            it->second.kindFilter == kindFilter && it->second.sinceSeq == sinceSeq) {
+            return it->second.result;
+        }
     }
 
-    result.reserve(kept.size());
-    for (auto& ev : kept) result.push_back(std::move(ev));
+    std::string text;
+    if (tail > 0) {
+        // Fast path: only read the tail lines from disk. Leave headroom for lines filtered out.
+        const size_t maxLines = (kindFilter.empty() && sinceSeq == 0)
+                                    ? tail
+                                    : std::min<size_t>(tail * 16 + 128, 100000);
+        text = ReadFileTailLinesWide(widePath, maxLines, 1024 * 1024);
+    } else {
+        text = ReadFileUtf8Wide(widePath);
+    }
+    result = ParseHanchoEventsText(text, tail, kindFilter, sinceSeq);
+
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (cache.size() >= 24) cache.erase(cache.begin());
+        EventsFileCacheEntry entry;
+        entry.stamp = stamp;
+        entry.tail = tail;
+        entry.kindFilter = kindFilter;
+        entry.sinceSeq = sinceSeq;
+        entry.result = result;
+        cache[path] = std::move(entry);
+    }
     return result;
 }
 
@@ -168,7 +231,7 @@ nlohmann::json BuildHanchoEventV1(const LlmStreamEvent& ev, const HanchoEventSou
         data["activity"] = activity.empty() ? "tool" : activity;
         if (!ev.toolUseId.empty()) data["toolUseId"] = ev.toolUseId;
         if (!target.empty()) data["target"] = target;
-        if (!ev.toolInput.empty()) data["input"] = ToolInputJson(ev.toolInput);
+        if (!ev.toolInput.empty()) data["input"] = ToolInputJson(ev);
         std::string note = DescribeLlmNote(ev);
         if (!note.empty()) data["note"] = note;
     } else if (kind == "tool.result") {
@@ -186,7 +249,7 @@ nlohmann::json BuildHanchoEventV1(const LlmStreamEvent& ev, const HanchoEventSou
         data["text"] = text;
         if (truncated) data["truncated"] = true;
     } else if (kind == "plan") {
-        data["items"] = PlanItems(ev.toolInput);
+        data["items"] = PlanItems(ev);
     } else if (kind == "usage") {
         if (ev.inputTokens) data["inputTokens"] = ev.inputTokens;
         if (ev.outputTokens) data["outputTokens"] = ev.outputTokens;

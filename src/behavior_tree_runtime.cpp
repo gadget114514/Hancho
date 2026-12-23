@@ -349,14 +349,17 @@ void BehaviorTree::Impl::CheckTimers(BehaviorTree& bt, BtNode& node, int64_t now
     // 091-6: a held leaf wakes when its engine may have recovered. All candidates restart
     // from the original one, so a node that had switched away returns to its first choice.
     if (node.waitingForEngine) {
-        bool stillDown = bt.health_ && bt.health_->IsDown(node.lastEngine, node.lastModel);
+        BtEngineHealthInfo healthInfo = bt.health_
+            ? bt.health_->GetEngineHealthInfo(node.lastEngine, node.lastModel)
+            : BtEngineHealthInfo{};
+        bool stillDown = healthInfo.isDown;
         if (!stillDown || nowMs >= node.engineWaitUntilMs) {
             if (stillDown && TryRecoverDownEngine(bt, node, node.lastEngine, node.lastModel, nowMs)) {
                 stillDown = false;
             }
             if (stillDown) {
-                const int64_t next = std::max(bt.health_->NextProbeAtMs(node.lastEngine, node.lastModel),
-                                              bt.health_->RetryAtMs(node.lastEngine, node.lastModel));
+                healthInfo = bt.health_->GetEngineHealthInfo(node.lastEngine, node.lastModel);
+                const int64_t next = std::max(healthInfo.nextProbeAtMs, healthInfo.retryAtMs);
                 const int64_t cap = nowMs + 2000;
                 node.engineWaitUntilMs = (next > nowMs) ? (next < cap ? next : cap) : (nowMs + 1000);
             } else {
@@ -451,6 +454,8 @@ void BehaviorTree::Tick(int64_t nowMs) {
     if (!impl_ || !impl_->root) return;
     if (state_ == "succeeded" || state_ == "failed" || state_ == "cancelled" || state_ == "paused") return;
 
+    const uint64_t versionBefore = version_;
+    const std::string stateBefore = state_;
     impl_->TickNode(*this, *impl_->root, nowMs);
     impl_->ReleaseCompletedWorkspaces(*this, *impl_->root, nowMs);
     if (state_ == "failed" || state_ == "cancelled" || state_ == "succeeded") return;
@@ -464,8 +469,12 @@ void BehaviorTree::Tick(int64_t nowMs) {
         detail_ = impl_->root->detail;
         EmitEvent(nowMs, "btFailed", id_, state_, detail_, nodeRuns_);
     } else {
-        state_ = impl_->WaitingTreeState();
-        BumpVersion(nowMs);
+        const std::string newState = impl_->WaitingTreeState();
+        const bool stateChanged = newState != stateBefore;
+        state_ = newState;
+        // No state change and no event emitted means nothing changed at all: do not bump the
+        // version, or every persisted tree would be rewritten on startup.
+        if (stateChanged || version_ != versionBefore) BumpVersion(nowMs);
     }
 }
 
@@ -892,7 +901,8 @@ void BehaviorTree::Impl::WakeEngineNodes(BehaviorTree& bt, BtNode& node, const s
     if (node.waitingForEngine) {
         const bool engineMatch = engine.empty() ||
             (node.lastEngine == engine && (model.empty() || node.lastModel == model));
-        const bool stillDown = bt.health_ && bt.health_->IsDown(node.lastEngine, node.lastModel);
+        const bool stillDown = bt.health_ &&
+            bt.health_->GetEngineHealthInfo(node.lastEngine, node.lastModel).isDown;
         if (engineMatch && !stillDown) {
             node.waitingForEngine = false;
             node.engineWaitUntilMs = 0;

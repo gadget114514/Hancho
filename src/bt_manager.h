@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace pc {
@@ -46,6 +47,8 @@ public:
 
     void Shutdown();
 
+    uint64_t StateRevision() const { return stateRev_.load(std::memory_order_acquire); }
+
     bool ReloadEngines(std::string& outError);
     const WorkerEngineRegistry& Engines() const { return engines_; }
 
@@ -63,6 +66,8 @@ public:
 
     // IBtEngineHealth (091-6)
     bool IsDown(const std::string& engine, const std::string& model) const override;
+    BtEngineHealthInfo GetEngineHealthInfo(const std::string& engine,
+                                           const std::string& model) const override;
     void MarkDown(const std::string& engine, const std::string& model,
                   const std::string& failureClass, const std::string& detail,
                   int64_t nowMs) override;
@@ -163,6 +168,8 @@ private:
         std::unique_ptr<BehaviorTree> tree;
         uint64_t lastFlushedVersion = 0;
         size_t lastFlushedEventCount = 0;
+        std::string lastFlushedState;
+        std::string lastFlushedDetail;
     };
 
     void LoadPersistedTrees();
@@ -178,7 +185,9 @@ private:
                                  int64_t nowMs,
                                  const AgentExtractedResult* preExtracted);
     void PersistEntryLocked(TreeEntry& entry);
-    void SaveStateFileLocked(const TreeEntry& entry);
+    void SaveStateFileLocked(TreeEntry& entry);
+    void RefreshActiveTreeIdsLocked();
+    static bool IsTerminalTreeState(const std::string& state);
     std::string StartLocked(const std::string& jsonTextIn, bool paused, bool triage, bool replace);
     std::string LookupQueueNameForBtLocked(const std::string& btId) const;
     std::string LookupTaskIdForBtLocked(const std::string& btId) const;
@@ -186,6 +195,7 @@ private:
     // proposedId, or proposedId-r2, -r3, ... when a job with that id is still in the queue
     // (a BT started again under an id used before).
     std::string UniqueJobId(const std::string& proposedId) const;
+    void BumpStateRev() { stateRev_.fetch_add(1, std::memory_order_release); }
 
     ProcessManager& pm_;
     TaskQueueManager& tqm_;
@@ -195,9 +205,15 @@ private:
     std::condition_variable waitCv_;
     std::condition_variable timerCv_;
     std::map<std::string, std::unique_ptr<TreeEntry>> trees_;
+    std::unordered_set<std::string> activeTreeIds_;
     std::set<std::string> pendingAutoRunTasks_;
     std::string activeLaunchingQueueName_;
 
+    mutable uint64_t remainingCacheRev_ = 0;
+    mutable bool remainingCacheValid_ = false;
+    mutable BtRemainingInfo remainingCache_;
+
+    std::atomic<uint64_t> stateRev_{1};
     std::atomic<bool> stopped_{false};
     std::thread timerThread_;
 };

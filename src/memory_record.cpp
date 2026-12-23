@@ -11,8 +11,10 @@
 #include <ctime>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -221,9 +223,9 @@ const json* JObj(const json& j, const char* key) {
     return &*it;
 }
 
-std::vector<json> ReadEventsFile(const std::string& path) {
-    std::vector<json> events;
-    if (path.empty()) return events;
+template <typename Fn>
+void ForEachEventsLine(const std::string& path, Fn&& fn) {
+    if (path.empty()) return;
     std::string text = ReadFileUtf8Wide(Utf8ToWide(path));
     if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
         static_cast<unsigned char>(text[1]) == 0xBB &&
@@ -241,9 +243,8 @@ std::vector<json> ReadEventsFile(const std::string& path) {
         json j = json::parse(line, nullptr, false);
         if (j.is_discarded() || !j.is_object()) continue;
         if (JStr(j, "schema") != "hancho.event/1") continue;
-        events.push_back(std::move(j));
+        fn(j);
     }
-    return events;
 }
 
 std::string FindEventsFileForProcess(int processId) {
@@ -265,15 +266,16 @@ std::wstring AttemptLogPathWide(const std::string& jobId, int attempt) {
     return PathJoinWide(dir, fileName);
 }
 
-std::string ResolveLogText(const RunRecordInput& input, const std::string& logPath) {
-    // Prefer the file so a live record and a later rebuild see exactly the same bytes.
+std::string ResolveLogTail(const RunRecordInput& input, const std::string& logPath) {
+    // Only the last 50 lines are used for error extraction, so seek to the tail instead
+    // of loading the whole attempt log into memory.
     if (!logPath.empty()) {
-        std::string text = ReadFileUtf8Wide(Utf8ToWide(logPath));
-        if (!text.empty()) return text;
+        std::string tail = ReadFileTailLinesWide(Utf8ToWide(logPath), 50);
+        if (!tail.empty()) return tail;
     }
-    if (!input.logText.empty()) return input.logText;
+    if (!input.logText.empty()) return GetTailLines(input.logText, 50);
     if (!input.lastLinesFile.empty()) {
-        return ReadFileUtf8Wide(Utf8ToWide(input.lastLinesFile));
+        return ReadFileTailLinesWide(Utf8ToWide(input.lastLinesFile), 50);
     }
     return std::string();
 }
@@ -366,11 +368,38 @@ fs::path RecordsDirectory() {
     return MemoryRoot() / L"records";
 }
 
-bool RecordIdExists(const std::string& id) {
+using RecordStampMap = std::map<std::wstring, FileStamp>;
+
+RecordStampMap ComputeRecordStamps(const std::wstring& dir) {
+    RecordStampMap stamps;
     std::error_code ec;
-    fs::path dir = RecordsDirectory();
-    if (!fs::is_directory(dir, ec)) return false;
-    for (const auto& path : ListDirectoryWide(dir.wstring(), L"*.jsonl")) {
+    if (!fs::is_directory(fs::path(dir), ec)) return stamps;
+    for (const auto& path : ListDirectoryWide(dir, L"*.jsonl")) {
+        FileStamp stamp = GetFileStampWide(path);
+        if (!stamp.exists) continue;
+        stamps[fs::path(path).filename().wstring()] = stamp;
+    }
+    return stamps;
+}
+
+struct RecordIdCache {
+    std::mutex mu;
+    std::wstring rootPath;
+    std::unordered_set<std::string> seenIds;
+    RecordStampMap stamps;
+    bool loaded = false;
+};
+
+RecordIdCache& GetRecordIdCache() {
+    static RecordIdCache cache;
+    return cache;
+}
+
+void ReloadRecordIdCacheLocked(RecordIdCache& cache, const std::wstring& dir,
+                               const RecordStampMap& stamps) {
+    cache.rootPath = dir;
+    cache.seenIds.clear();
+    for (const auto& path : ListDirectoryWide(dir, L"*.jsonl")) {
         std::string text = ReadFileUtf8Wide(path);
         size_t start = 0;
         while (start < text.size()) {
@@ -382,10 +411,47 @@ bool RecordIdExists(const std::string& id) {
             if (line.empty()) continue;
             json j = json::parse(line, nullptr, false);
             if (!j.is_object()) continue;
-            if (JStr(j, "id") == id) return true;
+            std::string id = JStr(j, "id");
+            if (!id.empty()) cache.seenIds.insert(id);
         }
     }
-    return false;
+    cache.stamps = stamps;
+    cache.loaded = true;
+}
+
+bool RecordIdExists(const std::string& id) {
+    const std::wstring dir = RecordsDirectory().wstring();
+    const RecordStampMap current = ComputeRecordStamps(dir);
+    RecordIdCache& cache = GetRecordIdCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (!cache.loaded || cache.rootPath != dir || cache.stamps != current) {
+        ReloadRecordIdCacheLocked(cache, dir, current);
+    }
+    return cache.seenIds.find(id) != cache.seenIds.end();
+}
+
+void RememberRecordId(const std::string& id, const std::wstring& filePath) {
+    const std::wstring dir = RecordsDirectory().wstring();
+    RecordIdCache& cache = GetRecordIdCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (!cache.loaded || cache.rootPath != dir) return;
+    cache.seenIds.insert(id);
+    FileStamp stamp = GetFileStampWide(filePath);
+    const std::wstring name = fs::path(filePath).filename().wstring();
+    if (stamp.exists) {
+        cache.stamps[name] = stamp;
+    } else {
+        cache.stamps.erase(name);
+    }
+}
+
+void InvalidateRecordIdCache() {
+    RecordIdCache& cache = GetRecordIdCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cache.loaded = false;
+    cache.seenIds.clear();
+    cache.stamps.clear();
+    cache.rootPath.clear();
 }
 
 // Existing records are kept when a rebuild runs. They are not derived data the rebuild
@@ -482,13 +548,12 @@ std::string RunRecordId(const std::string& jobId, int attempt) {
 nlohmann::json BuildRunRecord(const RunRecordInput& input) {
     std::string eventsPath = input.eventsFile;
     if (eventsPath.empty()) eventsPath = FindEventsFileForProcess(input.processId);
-    std::vector<json> events = ReadEventsFile(eventsPath);
 
     std::string logPath = input.logFile;
     if (logPath.empty() && !input.jobId.empty()) {
         logPath = WideToUtf8(AttemptLogPathWide(input.jobId, input.attempt));
     }
-    std::string logText = ResolveLogText(input, logPath);
+    std::string logTail = ResolveLogTail(input, logPath);
 
     std::vector<std::string> filesRead;
     std::vector<std::string> filesEdited;
@@ -509,10 +574,34 @@ nlohmann::json BuildRunRecord(const RunRecordInput& input) {
     int64_t todoTotal = 0;
     int64_t totalTokens = 0;
     double costUsd = 0.0;
+    bool hasSeq = false;
+    uint64_t firstSeq = 0;
+    uint64_t lastSeq = 0;
 
-    for (const auto& ev : events) {
+    ForEachEventsLine(eventsPath, [&](const json& ev) {
+        auto seqIt = ev.find("seq");
+        if (seqIt != ev.end()) {
+            uint64_t seq = 0;
+            bool hasValue = false;
+            if (seqIt->is_number_unsigned()) {
+                seq = seqIt->get<uint64_t>();
+                hasValue = true;
+            } else if (seqIt->is_number_integer()) {
+                int64_t v = seqIt->get<int64_t>();
+                if (v >= 0) {
+                    seq = static_cast<uint64_t>(v);
+                    hasValue = true;
+                }
+            }
+            if (hasValue) {
+                if (!hasSeq || seq < firstSeq) firstSeq = seq;
+                if (!hasSeq || seq > lastSeq) lastSeq = seq;
+                hasSeq = true;
+            }
+        }
+
         const json* data = JObj(ev, "data");
-        if (!data) continue;
+        if (!data) return;
         const json* agent = JObj(ev, "agent");
         if (agent) {
             std::string aType = JStr(*agent, "type");
@@ -577,7 +666,7 @@ nlohmann::json BuildRunRecord(const RunRecordInput& input) {
                 subagentTypes.push_back(type);
             }
         }
-    }
+    });
 
     if (filesRead.size() > kFilesPerList) filesRead.resize(kFilesPerList);
     if (filesEdited.size() > kFilesPerList) filesEdited.resize(kFilesPerList);
@@ -585,14 +674,13 @@ nlohmann::json BuildRunRecord(const RunRecordInput& input) {
     commands = SelectCommands(commands);
 
     std::vector<std::string> logErrors;
-    if (!logText.empty()) {
-        std::string tail = GetTailLines(logText, 50);
+    if (!logTail.empty()) {
         size_t start = 0;
-        while (start <= tail.size()) {
-            size_t end = tail.find('\n', start);
-            std::string line = end == std::string::npos ? tail.substr(start)
-                                                        : tail.substr(start, end - start);
-            start = end == std::string::npos ? tail.size() + 1 : end + 1;
+        while (start <= logTail.size()) {
+            size_t end = logTail.find('\n', start);
+            std::string line = end == std::string::npos ? logTail.substr(start)
+                                                        : logTail.substr(start, end - start);
+            start = end == std::string::npos ? logTail.size() + 1 : end + 1;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             if (!LooksLikeErrorLine(line)) continue;
@@ -722,28 +810,7 @@ nlohmann::json BuildRunRecord(const RunRecordInput& input) {
     json sources;
     if (!eventsPath.empty()) {
         sources["eventsFile"] = BaseName(eventsPath);
-        if (!events.empty()) {
-            uint64_t first = 0;
-            uint64_t last = 0;
-            bool any = false;
-            for (const auto& ev : events) {
-                auto it = ev.find("seq");
-                if (it == ev.end()) continue;
-                uint64_t seq = 0;
-                if (it->is_number_unsigned()) seq = it->get<uint64_t>();
-                else if (it->is_number_integer()) {
-                    int64_t v = it->get<int64_t>();
-                    if (v < 0) continue;
-                    seq = static_cast<uint64_t>(v);
-                } else {
-                    continue;
-                }
-                if (!any || seq < first) first = seq;
-                if (!any || seq > last) last = seq;
-                any = true;
-            }
-            if (any) sources["seqRange"] = json::array({first, last});
-        }
+        if (hasSeq) sources["seqRange"] = json::array({firstSeq, lastSeq});
     }
     std::string logSource = !logPath.empty() ? logPath : input.lastLinesFile;
     if (!logSource.empty()) sources["logFile"] = BaseName(logSource);
@@ -779,6 +846,7 @@ std::string AppendRunRecordJson(const RunRecordInput& input) {
         EnsureDirectoryWide(dir);
         std::wstring path = PathJoinWide(dir, Utf8ToWide(month) + L".jsonl");
         AppendToLogFileWide(path, DumpJson(record) + "\r\n");
+        RememberRecordId(id, path);
         out["created"] = true;
         out["path"] = "memory/records/" + month + ".jsonl";
 
@@ -995,6 +1063,7 @@ std::string RebuildRunRecordsJson() {
             std::wstring path = PathJoinWide(dir, Utf8ToWide(kv.first) + L".jsonl");
             WriteFileAtomicWide(path, text);
         }
+        InvalidateRecordIdCache();
 
         json months = json::array();
         for (const auto& kv : byMonth) months.push_back(kv.first);
@@ -1024,12 +1093,39 @@ std::string RebuildRunRecordsJson() {
     }
 }
 
+namespace {
+
+// LoadAppConfig() only exposes theme/escalation fields; read the same config.json through
+// the same FileStamp-validated cache so memory limits do not hit disk on every append.
+json LoadCachedConfigJson() {
+    static CachedJsonFile<json> cache;
+    const std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    json doc;
+    std::string parseErr;
+    const auto parser = [](const std::string& content, json& out, std::string&) -> bool {
+        if (content.empty()) {
+            out = json::object();
+            return true;
+        }
+        json parsed = json::parse(content, nullptr, false);
+        if (parsed.is_discarded()) {
+            out = json::object();
+            return false;
+        }
+        out = std::move(parsed);
+        return true;
+    };
+    if (!cache.GetOrLoad(configPath, parser, doc, parseErr) || !doc.is_object()) {
+        return json::object();
+    }
+    return doc;
+}
+
+} // namespace
+
 int64_t GetConfiguredMemoryLimitBytes() {
     try {
-        std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
-        std::string content = ReadFileUtf8Wide(configPath);
-        if (content.empty()) return 0;
-        json j = json::parse(content, nullptr, false);
+        json j = LoadCachedConfigJson();
         if (!j.is_object()) return 0;
         if (j.contains("memory_max_bytes")) {
             return JInt(j, "memory_max_bytes", 0);
@@ -1047,10 +1143,7 @@ int64_t GetConfiguredMemoryLimitBytes() {
 
 int GetConfiguredRetentionDays() {
     try {
-        std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
-        std::string content = ReadFileUtf8Wide(configPath);
-        if (content.empty()) return 90;
-        json j = json::parse(content, nullptr, false);
+        json j = LoadCachedConfigJson();
         if (!j.is_object()) return 90;
         if (j.contains("memory_retention_days")) {
             int days = static_cast<int>(JInt(j, "memory_retention_days", 90));
@@ -1229,11 +1322,13 @@ PruneResult PruneRunRecords(const PruneOptions& options) {
 
         // If not dry-run, actually delete the marked files
         if (!options.dryRun) {
+            bool removedAny = false;
             for (const auto& mf : monthFiles) {
                 if (mf.pruneRetention || mf.pruneCapacity) {
-                    fs::remove(mf.path, ec);
+                    if (fs::remove(mf.path, ec)) removedAny = true;
                 }
             }
+            if (removedAny) InvalidateRecordIdCache();
         }
 
         res.totalBytesAfter = res.totalBytesBefore - res.bytesFreed;

@@ -44,10 +44,9 @@ bool IsRateLimitedClass(const std::string& s) {
            l.find("429") != std::string::npos || l.find("insufficient") != std::string::npos;
 }
 
-bool LoadUnlocked(const std::wstring& path, Store& out, std::string& err) {
+bool ParseStore(const std::string& text, Store& out, std::string& err) {
+    err.clear();
     out = Store();
-    if (!PathExistsWide(path)) return true;
-    const std::string text = ReadFileUtf8Wide(path);
     if (text.empty()) return true;
     json j = json::parse(text, nullptr, false);
     if (j.is_discarded() || !j.is_object()) {
@@ -66,9 +65,19 @@ bool LoadUnlocked(const std::wstring& path, Store& out, std::string& err) {
     return true;
 }
 
+CachedJsonFile<Store>& HealthCache() {
+    static CachedJsonFile<Store> cache;
+    return cache;
+}
+
+bool LoadUnlocked(const std::wstring& path, Store& out, std::string& err) {
+    return HealthCache().GetOrLoad(path, ParseStore, out, err);
+}
+
 bool SaveUnlocked(const std::wstring& path, const Store& store, std::string& err) {
     try {
-        WriteFileAtomicWide(path, store.ToJson().dump(2) + "\n");
+        WriteFileAtomicWide(path, store.ToJson().dump(2) + "\n", /*durable=*/false);
+        HealthCache().Update(path, store);
         return true;
     } catch (const std::exception& e) {
         err = e.what();
@@ -114,10 +123,20 @@ std::wstring EventsPath() {
 
 Settings LoadSettings() {
     Settings s;
-    const std::string text = ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"));
-    if (text.empty()) return s;
-    json cfg = json::parse(text, nullptr, false);
-    if (!cfg.is_object()) return s;
+    static CachedJsonFile<json> cache;
+    const std::wstring configPath =
+        PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    const auto parser = [](const std::string& content, json& out, std::string& outErr) -> bool {
+        (void)outErr;
+        out = json::object();
+        if (content.empty()) return true;
+        json parsed = json::parse(content, nullptr, false);
+        if (!parsed.is_discarded() && parsed.is_object()) out = std::move(parsed);
+        return true;
+    };
+    json cfg;
+    std::string parseErr;
+    if (!cache.GetOrLoad(configPath, parser, cfg, parseErr) || !cfg.is_object()) return s;
     auto eh = cfg.find("engine_health");
     if (eh == cfg.end() || !eh->is_object()) return s;
     auto getInt = [&](const char* key, int def) {
@@ -330,12 +349,68 @@ bool MarkSuccess(const std::wstring& path, const std::string& engine, const std:
     Store store;
     std::string err;
     if (!LoadUnlocked(path, store, err)) return false;
+    const Entry* existing = Find(store, engine, model);
+    if (existing && existing->status == "healthy" && existing->zeroEventFailures == 0 &&
+        nowMs - existing->lastSuccessMs < 10000) {
+        return true;
+    }
     Entry& e = store.entries[Key(engine, model)];
     e.engine = engine;
     e.model = model;
     e.lastSuccessMs = nowMs;
     e.zeroEventFailures = 0;
     return SaveUnlocked(path, store, err);
+}
+
+bool RecordFailure(const std::wstring& path, const std::string& engine, const std::string& model,
+                   const std::string& failureClass, const std::string& detail,
+                   bool zeroEventFailure, int64_t nowMs, int64_t retryAtMs,
+                   const Settings& settings) {
+    const bool downWorthy = IsDownWorthyFailure(failureClass);
+    bool emitDown = false;
+    int64_t sinceMs = 0;
+    int64_t nextProbeAtMs = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_fileMutex);
+        Store store;
+        std::string err;
+        if (!LoadUnlocked(path, store, err)) return false;
+        const std::string key = Key(engine, model);
+        bool changed = false;
+        if (downWorthy) {
+            Entry& e = store.entries[key];
+            // An unusable terminal state is not silently revived by later job failures.
+            if (e.status != "unusable") {
+                e.engine = engine;
+                e.model = model;
+                const bool wasDown = e.status == "down";
+                if (!wasDown) {
+                    e.status = "down";
+                    e.sinceMs = nowMs;
+                    e.probeCount = 0;
+                    e.nextProbeAtMs = nowMs + NextProbeDelayMs(settings, 0);
+                    emitDown = true;
+                }
+                e.reason = failureClass;
+                e.lastError = detail.empty() ? failureClass : detail;
+                if (retryAtMs > 0) e.retryAtMs = retryAtMs;
+                if (e.retryAtMs > e.nextProbeAtMs) e.nextProbeAtMs = e.retryAtMs;
+                sinceMs = e.sinceMs;
+                nextProbeAtMs = e.nextProbeAtMs;
+                changed = true;
+            }
+        }
+        if (zeroEventFailure) {
+            Entry& e = store.entries[key];
+            e.engine = engine;
+            e.model = model;
+            e.zeroEventFailures++;
+            changed = true;
+        }
+        if (changed && !SaveUnlocked(path, store, err)) return false;
+    }
+    if (emitDown) EmitEvent("engineDown", engine, model, failureClass, sinceMs, nextProbeAtMs);
+    return true;
 }
 
 bool RecordZeroEventFailure(const std::wstring& path, const std::string& engine,
@@ -485,6 +560,29 @@ bool IsEngineDown(const std::wstring& healthPath, const std::string& engine,
     std::string err;
     if (!Load(healthPath, store, err)) return false;
     return IsDown(store, engine, model);
+}
+
+bool HasAnyDown(const std::wstring& path) {
+    Store store;
+    std::string err;
+    if (!Load(path, store, err)) return false;
+    for (const auto& kv : store.entries) {
+        if (kv.second.status == "down" || kv.second.status == "unusable") return true;
+    }
+    return false;
+}
+
+int64_t EarliestProbeAtMs(const std::wstring& path) {
+    Store store;
+    std::string err;
+    if (!Load(path, store, err)) return 0;
+    int64_t earliest = 0;
+    for (const auto& kv : store.entries) {
+        if (kv.second.status != "down") continue;
+        const int64_t at = std::max(kv.second.nextProbeAtMs, kv.second.retryAtMs);
+        if (earliest == 0 || at < earliest) earliest = at;
+    }
+    return earliest;
 }
 
 void SyncManualProbe(const std::wstring& healthPath, const std::string& engine,

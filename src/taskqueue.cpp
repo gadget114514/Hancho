@@ -502,10 +502,9 @@ std::string TaskQueueFailureRulesPath() {
     return WideToUtf8(GetEffectiveDataDirectoryWide()) + "/failure-rules.json";
 }
 
-std::vector<TaskQueueFailureRule> LoadTaskQueueFailureRules(const std::string& path) {
+static std::vector<TaskQueueFailureRule> ParseTaskQueueFailureRulesText(const std::string& raw) {
     std::vector<TaskQueueFailureRule> rules;
-    if (path.empty()) return rules;
-    std::string text = ReadFileUtf8Wide(Utf8ToWide(path));
+    std::string text = raw;
     if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
         static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF) {
         text.erase(0, 3);
@@ -578,6 +577,21 @@ std::vector<TaskQueueFailureRule> LoadTaskQueueFailureRules(const std::string& p
         if (detail != entry.end() && detail->is_object()) r.detail = *detail;
         rules.push_back(std::move(r));
     }
+    return rules;
+}
+
+std::vector<TaskQueueFailureRule> LoadTaskQueueFailureRules(const std::string& path) {
+    std::vector<TaskQueueFailureRule> rules;
+    if (path.empty()) return rules;
+    static CachedJsonFile<std::vector<TaskQueueFailureRule>> cache;
+    const auto parser = [](const std::string& content, std::vector<TaskQueueFailureRule>& out,
+                           std::string& outErr) -> bool {
+        (void)outErr;
+        out = ParseTaskQueueFailureRulesText(content);
+        return true;
+    };
+    std::string err;
+    cache.GetOrLoad(Utf8ToWide(path), parser, rules, err);
     return rules;
 }
 
@@ -2914,12 +2928,12 @@ TaskQueueManager::TaskQueueManager() {
                                                : "Hancho restarted";
                     std::wstring logPath = GetAttemptLogPathWide(job.id, a.n);
                     fin.logFile = WideToUtf8(logPath);
-                    FillFailureLog(fin, ReadFileUtf8Wide(logPath));
+                    std::string logText = ReadFileUtf8Wide(logPath);
+                    FillFailureLog(fin, logText);
                     fin.fallbackEventsFile = WideToUtf8(GetTaskEventsFileWide(tq.name));
                     fin.fallbackEventSeq = static_cast<uint64_t>(tq.version + 1);
                     ApplyAttemptOutcome(tq, job, false, "interrupted", -1, fin.checkDetail, &fin);
-                    AppendRunRecordForAttempt(tq, job, a, fin,
-                                              ReadFileUtf8Wide(logPath));
+                    AppendRunRecordForAttempt(tq, job, a, fin, logText);
                 } else {
                     job.state = "pending";
                     job.updatedAt = GetCurrentTimestampStr();
@@ -2945,10 +2959,19 @@ TaskQueueManager::~TaskQueueManager() {
 void TaskQueueManager::ShutdownTaskQueueManager() {
     if (!schedulerRunning_.exchange(false)) {
         std::lock_guard<std::mutex> lock(mutex_);
+        SaveDirtyQueuesLocked();
         FlushLastRevLocked(true);
+        for (auto& [name, app] : eventAppenders_) {
+            (void)name;
+            app.Close();
+        }
+        eventAppenders_.clear();
         return;
     }
-    cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        NotifySchedulerLocked();
+    }
     if (schedulerThread_.joinable()) {
         schedulerThread_.join();
     }
@@ -2962,7 +2985,13 @@ void TaskQueueManager::ShutdownTaskQueueManager() {
         }
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    SaveDirtyQueuesLocked();
     FlushLastRevLocked(true);
+    for (auto& [name, app] : eventAppenders_) {
+        (void)name;
+        app.Close();
+    }
+    eventAppenders_.clear();
     for (auto& w : clientWatches_) {
 #ifdef _WIN32
         if (w.handle) { CloseHandle(static_cast<HANDLE>(w.handle)); w.handle = nullptr; }
@@ -2982,6 +3011,7 @@ void TaskQueueManager::ShutdownTaskQueueManager() {
 void TaskQueueManager::SetProcessManager(ProcessManager* pm) {
     std::lock_guard<std::mutex> lock(mutex_);
     pm_ = pm;
+    NotifySchedulerLocked();
 }
 
 void TaskQueueManager::SetProcessFinishedCallback(ProcessFinishedCallback cb) {
@@ -3014,6 +3044,7 @@ void TaskQueueManager::SetBtCancelCallback(BtCancelCallback cb) {
 void TaskQueueManager::SetSuspendCallback(SuspendCallback cb) {
     std::lock_guard<std::mutex> lock(mutex_);
     suspendCb_ = std::move(cb);
+    NotifySchedulerLocked();
 }
 
 void TaskQueueManager::SetRemoteCallbacks(RemoteStartCallback start, RemotePollCallback poll,
@@ -3028,6 +3059,7 @@ void TaskQueueManager::SetRemoteCallbacks(RemoteStartCallback start, RemotePollC
     }
     if (pollCopy) {
         ReconnectRemoteJobs();
+        RequestSchedulerTick();
     }
 }
 
@@ -3063,6 +3095,7 @@ void TaskQueueManager::SetEngineMaxConcurrent(const std::string& engine, int max
     st.configuredMax = maxConcurrent > 0 ? maxConcurrent : 0;
     st.effectiveMax = st.configuredMax;
     st.consecutiveSuccesses = 0;
+    NotifySchedulerLocked();
 }
 
 void TaskQueueManager::OnEngineRateLimitedLocked(const std::string& engine) {
@@ -3095,11 +3128,13 @@ int TaskQueueManager::EffectiveEngineMaxConcurrentLocked(const std::string& engi
 void TaskQueueManager::OnEngineRateLimited(const std::string& engine) {
     std::lock_guard<std::mutex> lock(mutex_);
     OnEngineRateLimitedLocked(engine);
+    NotifySchedulerLocked();
 }
 
 void TaskQueueManager::OnEngineSucceeded(const std::string& engine) {
     std::lock_guard<std::mutex> lock(mutex_);
     OnEngineSucceededLocked(engine);
+    NotifySchedulerLocked();
 }
 
 int TaskQueueManager::EffectiveEngineMaxConcurrent(const std::string& engine) const {
@@ -3107,8 +3142,14 @@ int TaskQueueManager::EffectiveEngineMaxConcurrent(const std::string& engine) co
     return EffectiveEngineMaxConcurrentLocked(engine);
 }
 
-void TaskQueueManager::RequestSchedulerTick() {
+void TaskQueueManager::NotifySchedulerLocked() {
+    ++schedulerWakeSeq_;
     cv_.notify_all();
+}
+
+void TaskQueueManager::RequestSchedulerTick() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    NotifySchedulerLocked();
 }
 
 int64_t TaskQueueManager::GetTaskQueueVersion(const std::string& taskqueue) const {
@@ -3267,6 +3308,15 @@ void TaskQueueManager::CheckSuspendWhenDone() {
             powerDueMs_ = 0;
             return;
         }
+        if (armedPowerJobs_ == 0) {
+            if (!powerPhase_.empty() || powerDueMs_ != 0 || powerDelaySec_ != 0 || !powerAction_.empty()) {
+                powerPhase_.clear();
+                powerDueMs_ = 0;
+                powerDelaySec_ = 0;
+                powerAction_.clear();
+            }
+            return;
+        }
 
         bool any = false;
         bool unfinished = false;
@@ -3293,6 +3343,7 @@ void TaskQueueManager::CheckSuspendWhenDone() {
             }
         }
         if (!any) {
+            armedPowerJobs_ = 0;
             powerPhase_.clear();
             powerDueMs_ = 0;
             powerDelaySec_ = 0;
@@ -3351,6 +3402,7 @@ void TaskQueueManager::CheckSuspendWhenDone() {
             }
         }
         if (!any) {
+            armedPowerJobs_ = 0;
             powerPhase_.clear();
             powerDueMs_ = 0;
             powerDelaySec_ = 0;
@@ -3424,6 +3476,7 @@ void TaskQueueManager::CheckSuspendWhenDone() {
             }
             if (changed) SaveQueue(tq);
         }
+        RecountArmedPowerJobsLocked();
         fireAction = powerAction_.empty() ? "sleep" : powerAction_;
         powerPhase_.clear();
         powerDueMs_ = 0;
@@ -3464,10 +3517,11 @@ std::string TaskQueueManager::SetJobPowerWhenDone(const std::string& id, const s
     job->shutdownDelaySec = normalized == "shutdown" ? delaySec : 0;
     job->updatedAt = GetCurrentTimestampStr();
     MarkJobChangedLocked(*job);
+    RecountArmedPowerJobsLocked();
     SaveQueue(*tq);
     powerPhase_.clear();
     powerDueMs_ = 0;
-    cv_.notify_all();
+    NotifySchedulerLocked();
     WriteAuditLog("POWER_ARM", "job=" + id + " state=" + job->state + " delay=" +
                                    std::to_string(delaySec) + " action=" + normalized);
     nlohmann::json out;
@@ -3505,10 +3559,12 @@ std::string TaskQueueManager::ClearPowerWhenDone(std::string& outError) {
             }
             if (changed) SaveQueue(tq);
         }
+        RecountArmedPowerJobsLocked();
         powerPhase_.clear();
         powerDueMs_ = 0;
         powerDelaySec_ = 0;
         powerAction_.clear();
+        NotifySchedulerLocked();
     }
     if (cleared > 0) {
         WriteAuditLog("POWER_CANCEL", "cleared=" + std::to_string(cleared));
@@ -3604,13 +3660,21 @@ bool TaskQueueManager::FindUnfinishedJobByCommand(const std::string& command, st
 void TaskQueueManager::EmitTaskQueueEvent(const std::string& taskqueue, const std::string& type, const std::string& jobId, int64_t attempt) {
     std::lock_guard<std::mutex> lock(mutex_);
     TaskQueue& tq = queues_[taskqueue];
-    EmitEventLocked(tq, type, jobId, attempt);
+    const TaskQueueJob* jobPtr = nullptr;
+    if (!jobId.empty()) {
+        for (const auto& j : tq.jobs) {
+            if (j.id == jobId) { jobPtr = &j; break; }
+        }
+    }
+    EmitEventLocked(tq, type, jobId, attempt, jobPtr);
     SaveQueue(tq);
 }
 
 void TaskQueueManager::EmitEventLocked(TaskQueue& tq, const std::string& type, const std::string& jobId,
-                                       int64_t attempt, const TaskQueueFailureDiagnostic* failure) {
+                                       int64_t attempt, const TaskQueueJob* job,
+                                       const TaskQueueFailureDiagnostic* failure) {
     tq.version++;
+    tq.dirty = true;
     std::ostringstream oss;
     oss << "{\"version\":" << tq.version
         << ",\"seq\":" << tq.version
@@ -3620,8 +3684,8 @@ void TaskQueueManager::EmitEventLocked(TaskQueue& tq, const std::string& type, c
         << ",\"attempt\":" << attempt
         << ",\"timestamp\":\"" << GetCurrentTimestampStr() << "\"";
     // Events of a job that belongs to a task carry the task id (100-2b). Empty taskId: left out.
-    for (const auto& j : tq.jobs) {
-        if (j.id != jobId) continue;
+    if (job && job->id == jobId) {
+        const TaskQueueJob& j = *job;
         if (!j.taskId.empty()) {
             oss << ",\"task_id\":\"" << JsonEscape(j.taskId) << "\"";
             LogAttemptToTaskLocked(j, type, attempt);
@@ -3643,14 +3707,20 @@ void TaskQueueManager::EmitEventLocked(TaskQueue& tq, const std::string& type, c
                 }
             }
         }
-        break;
     }
     if (failure && !failure->Empty()) {
         oss << ",\"failure\":" << TaskQueueFailureDiagnosticToJson(*failure);
     }
     oss << "}";
     std::string line = oss.str() + "\r\n";
-    AppendToLogFileWide(GetTaskEventsFileWide(tq.name), line);
+    const std::wstring eventsPath = GetTaskEventsFileWide(tq.name);
+    BufferedLogAppender& appender = eventAppenders_[tq.name];
+    if (appender.IsOpen() && appender.Path() != eventsPath) appender.Close();
+    bool written = appender.Open(eventsPath) && appender.Append(line);
+    if (!written) {
+        appender.Close();
+        AppendToLogFileWide(eventsPath, line);
+    }
     if (!tq.notifyFile.empty() &&
         (type == "taskqueueDrained" || type == "taskqueueStalled" || type == "jobFailed")) {
         WriteFileAtomicWide(Utf8ToWide(tq.notifyFile), oss.str());
@@ -3718,6 +3788,7 @@ void TaskQueueManager::LoadQueues() {
         }
         queues_[tq.name] = tq;
     }
+    RecountArmedPowerJobsLocked();
     jobIndexDirty_ = true;
 }
 
@@ -3763,6 +3834,9 @@ void TaskQueueManager::FlushLastRevLocked(bool force) {
 uint64_t TaskQueueManager::BumpRevLocked() {
     ++currentRev_;
     revDirty_ = true;
+    // The deadline-driven scheduler must wake to persist the revision and to schedule
+    // work affected by the change. Notifications are idempotent and coalesced.
+    if (schedulerRunning_.load()) NotifySchedulerLocked();
     return currentRev_;
 }
 
@@ -3774,6 +3848,14 @@ bool TaskQueueManager::SyncExternalDirectionChangesLocked() {
     const uint64_t rev = BumpRevLocked();
     for (const std::string& id : ids) directionStore_.SetInMemoryRev(id, rev);
     return true;
+}
+
+int64_t TaskQueueManager::EffectiveListVersionLocked(uint64_t btStateRev) const {
+    // 4 要素すべて同一 core 起動内では非負かつ単調非減少（再起動時は bootId_ が変わる）。
+    // ジョブ状態遷移 (currentRev_)、BT 状態遷移 (btStateRev)、ディレクション/タスク編集
+    // のいずれが起きても version が必ず進むため、動的計算 state/waitingFor の更新を取りこぼさない。
+    return taskStore_.Version() + directionStore_.Version() +
+           static_cast<int64_t>(currentRev_) + static_cast<int64_t>(btStateRev);
 }
 
 bool TaskQueueManager::SyncExternalTaskChangesLocked() {
@@ -3790,6 +3872,10 @@ void TaskQueueManager::MarkJobChangedLocked(TaskQueueJob& job) {
     job.rev = BumpRevLocked();
     job.cachedJsonFull_.clear();
     job.cachedJsonNoInstr_.clear();
+    if (!job.taskqueue.empty()) {
+        auto it = queues_.find(job.taskqueue);
+        if (it != queues_.end()) it->second.dirty = true;
+    }
 }
 
 void TaskQueueManager::RecordJobTombstoneLocked(const std::string& jobId, const std::string& taskqueue) {
@@ -3818,8 +3904,8 @@ void TaskQueueManager::SetMaxTombstonesForTest(size_t maxTombstones) {
     maxTombstones_ = maxTombstones;
 }
 
-void TaskQueueManager::SaveQueue(const TaskQueue& tq) {
-    if (tq.name.empty()) return;
+void TaskQueueManager::SaveQueue(TaskQueue& tq) {
+    if (tq.name.empty()) { tq.dirty = false; return; }
     std::ostringstream oss;
     oss << "{\r\n"
         << "  \"name\": \"" << JsonEscape(tq.name) << "\",\r\n"
@@ -3836,7 +3922,8 @@ void TaskQueueManager::SaveQueue(const TaskQueue& tq) {
     }
     oss << "\r\n  ]\r\n}\r\n";
     WriteFileAtomicWide(GetTaskQueueFileWide(tq.name), oss.str());
-    FlushLastRevLocked(true);
+    tq.dirty = false;
+    FlushLastRevLocked(false);
 }
 
 // Timing-divergence thresholds come from the data directory's config.json.
@@ -3943,7 +4030,8 @@ static std::string TimingFeedbackToJson(const TaskQueueJob& job) {
 }
 
 std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeInstructions) const {
-    if (job.state != "pending" || (job.holdReason.empty() && job.retryAtMs == 0)) {
+    const bool hasCountdown = job.retryAtMs > 0;
+    if (!hasCountdown) {
         const std::string& cached = includeInstructions ? job.cachedJsonFull_ : job.cachedJsonNoInstr_;
         if (!cached.empty()) return cached;
     }
@@ -4052,8 +4140,7 @@ std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeIns
             << ",\"attempts_at_switch\":" << job.engineSwitchState.attemptsAtSwitch << "}";
     }
     if (job.engineWaitRetry) oss << ",\"engine_wait_retry\":true";
-    const std::string hold = JobHoldReasonLocked(job, static_cast<int64_t>(GetNowTickMs()));
-    if (!hold.empty()) oss << ",\"hold_reason\":\"" << JsonEscape(hold) << "\"";
+    if (!job.holdReason.empty()) oss << ",\"hold_reason\":\"" << JsonEscape(job.holdReason) << "\"";
     if (!job.bt.id.empty()) {
         oss << ",\"bt\":{\"id\":\"" << JsonEscape(job.bt.id)
             << "\",\"node\":\"" << JsonEscape(job.bt.node)
@@ -4065,7 +4152,7 @@ std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeIns
     if (!tf.empty()) oss << ",\"timing_feedback\":" << tf;
     oss << ",\"rev\":" << job.rev << "}";
     std::string result = oss.str();
-    if (hold.empty()) {
+    if (!hasCountdown) {
         if (includeInstructions) job.cachedJsonFull_ = result;
         else job.cachedJsonNoInstr_ = result;
     }
@@ -4648,7 +4735,8 @@ void TaskQueueManager::SetResourceLocksEnabled(bool enabled) {
     RequestSchedulerTick();
 }
 
-bool TaskQueueManager::IsReadyLocked(const TaskQueueJob& job, int64_t nowMs) const {
+bool TaskQueueManager::IsReadyLocked(const TaskQueueJob& job, int64_t nowMs,
+                                     const engine_health::Store* preloadedHealth) const {
     if (job.paused) return false;
     if (job.state != "pending" || job.retryAtMs > nowMs) return false;
     for (const auto& d : job.dependsOn) {
@@ -4656,7 +4744,7 @@ bool TaskQueueManager::IsReadyLocked(const TaskQueueJob& job, int64_t nowMs) con
         if (!dep || !IsDepSatisfied(*dep, d.on)) return false;
     }
     // 091-6: a job on a down engine stays pending (held), never failed.
-    if (!JobHoldReasonLocked(job, nowMs).empty()) return false;
+    if (!JobHoldReasonLocked(job, nowMs, preloadedHealth).empty()) return false;
     return true;
 }
 
@@ -4665,12 +4753,19 @@ bool TaskQueueManager::JobEngineModel(const TaskQueueJob& job, std::string& engi
     return ParseCommandEngineModel(job.command, job.name, engine, model);
 }
 
-std::string TaskQueueManager::JobHoldReasonLocked(const TaskQueueJob& job, int64_t nowMs) const {
+std::string TaskQueueManager::JobHoldReasonLocked(const TaskQueueJob& job, int64_t nowMs,
+                                                  const engine_health::Store* preloadedHealth) const {
+    if (job.state != "pending") return "";
     std::string engine, model;
     if (!JobEngineModel(job, engine, model)) return "";
-    engine_health::Store store;
-    std::string err;
-    if (!engine_health::Load(engine_health::DefaultPath(), store, err)) return "";
+    engine_health::Store localStore;
+    const engine_health::Store* storePtr = preloadedHealth;
+    if (!storePtr) {
+        std::string err;
+        if (!engine_health::Load(engine_health::DefaultPath(), localStore, err)) return "";
+        storePtr = &localStore;
+    }
+    const engine_health::Store& store = *storePtr;
     const engine_health::Entry* e = engine_health::Find(store, engine, model);
     if (!e || !engine_health::IsDown(store, engine, model)) return "";
     (void)nowMs;
@@ -4678,7 +4773,8 @@ std::string TaskQueueManager::JobHoldReasonLocked(const TaskQueueJob& job, int64
 }
 
 bool TaskQueueManager::TryEngineSwitchLocked(TaskQueueJob& job, const std::string& engine,
-                                             const std::string& model, int64_t nowMs) {
+                                             const std::string& model, int64_t nowMs,
+                                             const engine_health::Store* preloadedHealth) {
     if (!job.engineSwitch) return false;
     const std::string& cmd = job.command;
     const bool switchable = cmd.find("{engine}") != std::string::npos ||
@@ -4691,8 +4787,13 @@ bool TaskQueueManager::TryEngineSwitchLocked(TaskQueueJob& job, const std::strin
     if (!llm::Load(llm::DefaultPath(), cfg, err)) return false;
     const std::vector<llm::Entry> usable = llm::Usable(cfg, llm::kWorker);
     if (usable.empty()) return false;
-    engine_health::Store health;
-    if (!engine_health::Load(engine_health::DefaultPath(), health, err)) return false;
+    engine_health::Store localHealth;
+    const engine_health::Store* healthPtr = preloadedHealth;
+    if (!healthPtr) {
+        if (!engine_health::Load(engine_health::DefaultPath(), localHealth, err)) return false;
+        healthPtr = &localHealth;
+    }
+    const engine_health::Store& health = *healthPtr;
 
     size_t currentIndex = usable.size();
     for (size_t i = 0; i < usable.size(); ++i) {
@@ -4911,31 +5012,39 @@ struct WorkerIdleDefaults {
 };
 
 static WorkerIdleDefaults LoadWorkerIdleDefaults() {
-    WorkerIdleDefaults defs;
-    std::string content = ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"));
-    if (!content.empty()) {
-        nlohmann::json cfg = nlohmann::json::parse(content, nullptr, false);
-        if (cfg.is_object()) {
-            if (cfg.contains("llm_idle_timeout_sec") && cfg["llm_idle_timeout_sec"].is_number()) {
-                int v = cfg["llm_idle_timeout_sec"].get<int>();
-                if (v >= 0) defs.outputSec = v;
-            }
-            if (cfg.contains("taskqueue") && cfg["taskqueue"].is_object()) {
-                const auto& tq = cfg["taskqueue"];
-                if (tq.contains("worker_idle_defaults") && tq["worker_idle_defaults"].is_object()) {
-                    const auto& wid = tq["worker_idle_defaults"];
-                    if (wid.contains("first_event_sec") && wid["first_event_sec"].is_number()) {
-                        int v = wid["first_event_sec"].get<int>();
-                        if (v >= 0) defs.firstEventSec = v;
-                    }
-                    if (wid.contains("output_sec") && wid["output_sec"].is_number()) {
-                        int v = wid["output_sec"].get<int>();
-                        if (v >= 0) defs.outputSec = v;
+    static CachedJsonFile<WorkerIdleDefaults> cache;
+    const auto parser = [](const std::string& content, WorkerIdleDefaults& out,
+                           std::string& outErr) -> bool {
+        (void)outErr;
+        out = WorkerIdleDefaults();
+        if (!content.empty()) {
+            nlohmann::json cfg = nlohmann::json::parse(content, nullptr, false);
+            if (cfg.is_object()) {
+                if (cfg.contains("llm_idle_timeout_sec") && cfg["llm_idle_timeout_sec"].is_number()) {
+                    int v = cfg["llm_idle_timeout_sec"].get<int>();
+                    if (v >= 0) out.outputSec = v;
+                }
+                if (cfg.contains("taskqueue") && cfg["taskqueue"].is_object()) {
+                    const auto& tq = cfg["taskqueue"];
+                    if (tq.contains("worker_idle_defaults") && tq["worker_idle_defaults"].is_object()) {
+                        const auto& wid = tq["worker_idle_defaults"];
+                        if (wid.contains("first_event_sec") && wid["first_event_sec"].is_number()) {
+                            int v = wid["first_event_sec"].get<int>();
+                            if (v >= 0) out.firstEventSec = v;
+                        }
+                        if (wid.contains("output_sec") && wid["output_sec"].is_number()) {
+                            int v = wid["output_sec"].get<int>();
+                            if (v >= 0) out.outputSec = v;
+                        }
                     }
                 }
             }
         }
-    }
+        return true;
+    };
+    WorkerIdleDefaults defs;
+    std::string err;
+    cache.GetOrLoad(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"), parser, defs, err);
     return defs;
 }
 
@@ -5734,6 +5843,7 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
         if (j.num <= 0) j.num = nextJobNum_++;
     }
     queues_[taskqueue] = tq;
+    RecountArmedPowerJobsLocked();
     jobIndexDirty_ = true;
     // Point each superseded job at its successor. Done after the assignment above, so the
     // pointers come from the stored queues; a head in another queue is saved separately.
@@ -5748,7 +5858,7 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
     }
     ReevaluateAll();
     SaveQueue(queues_[taskqueue]);
-    cv_.notify_all();
+    NotifySchedulerLocked();
     // Task log (100-2a). Written after the queue is saved, so a log failure never undoes the add.
     if (!dirId.empty() && !taskId.empty()) {
         nlohmann::json extra = {{"directionId", dirId}, {"directionKind", "jobs"}, {"title", dirTitle}};
@@ -5793,18 +5903,24 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
         << ",\"data_dir\":\"" << JsonEscape(WideToUtf8(GetEffectiveDataDirectoryWide())) << "\"";
     // 091-7: warn about declared permissions that have not been approved yet.
     {
-        permit::Config cfg;
-        std::string err;
-        permit::Load(permit::DefaultPath(), cfg, err);
-        const std::string scope = "taskqueue:" + taskqueue;
+        bool anyNeeds = false;
         for (const auto& job : newJobs) {
-            for (const auto& need : job.needs) {
-                if (permit::IsApproved(cfg, need.kind, need.target, "", scope)) continue;
-                warnings.push_back(nlohmann::json{
-                    {"code", "permit_not_approved"}, {"job", job.id},
-                    {"kind", need.kind}, {"target", need.target},
-                    {"suggestion", "hancho-cli permit request --kind " + need.kind +
-                                   " --target \"" + need.target + "\" --reason \"...\""}});
+            if (!job.needs.empty()) { anyNeeds = true; break; }
+        }
+        if (anyNeeds) {
+            permit::Config cfg;
+            std::string err;
+            permit::Load(permit::DefaultPath(), cfg, err);
+            const std::string scope = "taskqueue:" + taskqueue;
+            for (const auto& job : newJobs) {
+                for (const auto& need : job.needs) {
+                    if (permit::IsApproved(cfg, need.kind, need.target, "", scope)) continue;
+                    warnings.push_back(nlohmann::json{
+                        {"code", "permit_not_approved"}, {"job", job.id},
+                        {"kind", need.kind}, {"target", need.target},
+                        {"suggestion", "hancho-cli permit request --kind " + need.kind +
+                                       " --target \"" + need.target + "\" --reason \"...\""}});
+                }
             }
         }
         oss << ",\"warnings\":" << warnings.dump();
@@ -5875,10 +5991,11 @@ std::string TaskQueueManager::AddBtJob(const std::string& taskqueue, const std::
     MarkJobChangedLocked(job);
     tq.jobs.push_back(job);
     queues_[taskqueue] = tq;
+    RecountArmedPowerJobsLocked();
     jobIndexDirty_ = true;
     ReevaluateAll();
     SaveQueue(queues_[taskqueue]);
-    cv_.notify_all();
+    NotifySchedulerLocked();
 
     return "{\"ok\":true,\"taskqueue\":\"" + JsonEscape(taskqueue) +
            "\",\"id\":\"" + JsonEscape(job.id) +
@@ -5958,7 +6075,7 @@ std::string TaskQueueManager::TaskQueueList(const std::string& taskqueue, const 
         if (changed) {
             queue.version++;
             SaveQueue(queue);
-            cv_.notify_all();
+            NotifySchedulerLocked();
         }
     }
 
@@ -6090,6 +6207,10 @@ std::string TaskQueueManager::TaskQueueList(const std::string& taskqueue, const 
         << ",\"next_before\":\"" << JsonEscape(nextBefore) << "\""
         << ",\"remaining\":" << remaining << "}";
     return oss.str();
+}
+
+int64_t TaskQueueManager::DirectionVersion() const {
+    return directionStore_.Version();
 }
 
 std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidden, std::string& outError) {
@@ -6295,7 +6416,7 @@ void TaskQueueManager::RequeueJobLocked(TaskQueue& tq, TaskQueueJob& job, bool r
                 job.instructions.sha256 = sha;
                 job.instructions.rev++;
                 job.instructions.capturedAt = GetCurrentTimestampStr();
-                EmitEventLocked(tq, "instructionsUpdated", job.id, 0);
+                EmitEventLocked(tq, "instructionsUpdated", job.id, 0, &job);
             }
         }
     }
@@ -6355,7 +6476,7 @@ std::string TaskQueueManager::TaskQueueRetry(const std::string& id, bool resetAt
     RequeueJobLocked(*tq, *job, resetAttempts, refreshInstructions);
     ReevaluateAll();
     SaveQueue(*tq);
-    cv_.notify_all();
+    NotifySchedulerLocked();
     return "{\"ok\":true,\"source_changed\":false,\"job\":" + JobToJson(*job, true) + "}";
 }
 
@@ -6377,6 +6498,7 @@ std::string TaskQueueManager::TaskQueueRetryFailed(const std::string& taskqueue,
         }
         cb = btRetryCb_;
         const int64_t cutoff = GetNowEpochSec() - sinceSec;
+        bool anyChanged = false;
         for (auto& [name, tq] : queues_) {
             if (!taskqueue.empty() && name != taskqueue) continue;
             if (taskqueue.empty() && name == "plain") continue;
@@ -6398,11 +6520,15 @@ std::string TaskQueueManager::TaskQueueRetryFailed(const std::string& taskqueue,
                 changed = true;
             }
             if (changed) {
-                ReevaluateAll();
-                SaveQueue(tq);
+                tq.dirty = true;
+                anyChanged = true;
             }
         }
-        if (!retried.empty()) cv_.notify_all();
+        if (anyChanged) {
+            ReevaluateAll();
+            SaveDirtyQueuesLocked();
+            NotifySchedulerLocked();
+        }
     }
     if (cb) {
         for (const auto& item : btToRetry) {
@@ -6696,14 +6822,15 @@ std::string TaskQueueManager::TaskQueueUpdate(const std::string& id, const std::
         job->instructions.sha256 = Sha256Hex(newText);
         job->instructions.rev++;
         job->instructions.capturedAt = GetCurrentTimestampStr();
-        EmitEventLocked(*tq, "instructionsUpdated", job->id, 0);
+        EmitEventLocked(*tq, "instructionsUpdated", job->id, 0, job);
     }
 
     job->updatedAt = GetCurrentTimestampStr();
     MarkJobChangedLocked(*job);
+    RecountArmedPowerJobsLocked();
     ReevaluateAll();
     SaveQueue(*tq);
-    cv_.notify_all();
+    NotifySchedulerLocked();
     return "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
 }
 
@@ -7033,10 +7160,11 @@ std::string TaskQueueManager::TaskQueueSupersede(const std::string& id, const st
 
     MarkJobChangedLocked(newJob);
     srcQueue->jobs.push_back(newJob);
+    RecountArmedPowerJobsLocked();
     jobIndexDirty_ = true;
     ReevaluateAll();
     SaveQueue(*srcQueue);
-    cv_.notify_all();
+    NotifySchedulerLocked();
 
     if (!newJob.taskId.empty()) {
         TaskLog(newJob.taskId, "job_added", newJob.id, "", "", newJob.origin.session);
@@ -7102,10 +7230,10 @@ std::string TaskQueueManager::TaskQueuePauseJob(const std::string& id, bool paus
     job->paused = paused;
     job->updatedAt = GetCurrentTimestampStr();
     MarkJobChangedLocked(*job);
-    EmitEventLocked(*tq, paused ? "jobPaused" : "jobResumed", id, attemptN);
+    EmitEventLocked(*tq, paused ? "jobPaused" : "jobResumed", id, attemptN, job);
     if (!paused) ReevaluateAll();
     SaveQueue(*tq);
-    if (schedulerRunning_.load()) cv_.notify_all();
+    if (schedulerRunning_.load()) NotifySchedulerLocked();
     return "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
 }
 
@@ -7145,7 +7273,7 @@ std::string TaskQueueManager::TaskQueueCancel(const std::string& id, std::string
         job->retryAtMs = 0;
         job->updatedAt = GetCurrentTimestampStr();
         MarkJobChangedLocked(*job);
-        EmitEventLocked(*tq, "jobCancelled", id, job->attempts.empty() ? 0 : job->attempts.back().n);
+        EmitEventLocked(*tq, "jobCancelled", id, job->attempts.empty() ? 0 : job->attempts.back().n, job);
         ReevaluateAll();
         SaveQueue(*tq);
         if (!job->taskId.empty()) {
@@ -7155,6 +7283,7 @@ std::string TaskQueueManager::TaskQueueCancel(const std::string& id, std::string
         if (schedulerRunning_.load()) {
             pendingFinished_.push_back({*job, "cancelled"});
         }
+        NotifySchedulerLocked();
         resp = "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
         pm = pm_;
         remoteKill = remoteKillCb_;
@@ -7173,26 +7302,76 @@ std::string TaskQueueManager::TaskQueueCancel(const std::string& id, std::string
 }
 
 int TaskQueueManager::CancelAllActiveJobs(const std::string& reason) {
-    (void)reason;
-    std::vector<std::string> ids;
+    struct KillTarget {
+        int pid = 0;
+        std::string host;
+        int remotePid = 0;
+    };
+    std::vector<KillTarget> kills;
+    ProcessManager* pm = nullptr;
+    RemoteKillCallback remoteKill;
+    int cancelled = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& kv : queues_) {
-            for (const auto& job : kv.second.jobs) {
-                if (job.state != "succeeded" && job.state != "failed" &&
-                    job.state != "cancelled" && job.state != "closed" &&
-                    job.state != "takenOver") {
-                    ids.push_back(job.id);
+        pm = pm_;
+        remoteKill = remoteKillCb_;
+        for (auto& [name, tq] : queues_) {
+            (void)name;
+            bool changed = false;
+            for (auto& job : tq.jobs) {
+                if (job.state == "succeeded" || job.state == "failed" ||
+                    job.state == "cancelled" || job.state == "closed" ||
+                    job.state == "takenOver") {
+                    continue;
                 }
+                if (job.state == "running" && !job.attempts.empty()) {
+                    const TaskQueueAttempt& a = job.attempts.back();
+                    if (!a.remoteHost.empty() && a.remoteProcessId > 0) {
+                        kills.push_back({0, a.remoteHost, a.remoteProcessId});
+                    } else if (a.processId > 0) {
+                        kills.push_back({a.processId, "", 0});
+                    }
+                    if (!reason.empty()) job.attempts.back().reason = reason;
+                }
+                job.state = "cancelled";
+                job.paused = false;
+                job.blockedBy.clear();
+                job.retryAtMs = 0;
+                job.updatedAt = GetCurrentTimestampStr();
+                MarkJobChangedLocked(job);
+                EmitEventLocked(tq, "jobCancelled", job.id,
+                                job.attempts.empty() ? 0 : job.attempts.back().n, &job);
+                if (!job.taskId.empty()) {
+                    TaskLog(job.taskId, "job_cancelled", job.id, "",
+                            reason.empty() ? "cancelled" : reason, "");
+                }
+                RefreshJobStateChainLocked(job.directionId, job.taskId);
+                if (schedulerRunning_.load()) {
+                    pendingFinished_.push_back({job, "cancelled"});
+                }
+                ++cancelled;
+                changed = true;
             }
+            if (changed) tq.dirty = true;
+        }
+        if (cancelled > 0) {
+            ReevaluateAll();
+            SaveDirtyQueuesLocked();
+            NotifySchedulerLocked();
         }
     }
-    int cancelled = 0;
-    for (const auto& id : ids) {
-        std::string err;
-        TaskQueueCancel(id, err);
-        ++cancelled;
+    for (const auto& k : kills) {
+        if (!k.host.empty() && k.remotePid > 0) {
+            if (remoteKill) {
+                std::string err;
+                remoteKill(k.host, k.remotePid, err);
+            }
+        } else if (pm && k.pid > 0) {
+            std::string err;
+            pm->KillProcess(k.pid, err);
+        }
     }
+    if (cancelled > 0) FlushFinishedCallbacks();
     return cancelled;
 }
 
@@ -7226,7 +7405,7 @@ std::string TaskQueueManager::TaskQueueClose(const std::string& id, std::string&
         job->retryAtMs = 0;
         job->updatedAt = GetCurrentTimestampStr();
         MarkJobChangedLocked(*job);
-        EmitEventLocked(*tq, "jobClosed", id, job->attempts.empty() ? 0 : job->attempts.back().n);
+        EmitEventLocked(*tq, "jobClosed", id, job->attempts.empty() ? 0 : job->attempts.back().n, job);
         ReevaluateAll();
         SaveQueue(*tq);
         if (!job->taskId.empty()) {
@@ -7236,6 +7415,7 @@ std::string TaskQueueManager::TaskQueueClose(const std::string& id, std::string&
         if (schedulerRunning_.load()) {
             pendingFinished_.push_back({*job, "closed"});
         }
+        NotifySchedulerLocked();
         resp = "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
         pm = pm_;
         remoteKill = remoteKillCb_;
@@ -7302,7 +7482,7 @@ std::string TaskQueueManager::TaskQueueTakeover(const std::string& id, const std
         job->retryAtMs = 0;
         job->updatedAt = job->takeover.at;
         MarkJobChangedLocked(*job);
-        EmitEventLocked(*tq, "jobTakenOver", id, job->attempts.empty() ? 0 : job->attempts.back().n);
+        EmitEventLocked(*tq, "jobTakenOver", id, job->attempts.empty() ? 0 : job->attempts.back().n, job);
         ReevaluateAll();
         SaveQueue(*tq);
         if (!job->taskId.empty()) {
@@ -7368,15 +7548,15 @@ std::string TaskQueueManager::TaskQueueComplete(const std::string& id, const std
         job->takeover.completionReason = reason;
         job->updatedAt = job->takeover.completedAt;
         MarkJobChangedLocked(*job);
-        EmitEventLocked(*tq, "jobTakeoverCompleted", id, job->attempts.empty() ? 0 : job->attempts.back().n);
+        EmitEventLocked(*tq, "jobTakeoverCompleted", id, job->attempts.empty() ? 0 : job->attempts.back().n, job);
         ReevaluateAll();
-        SaveAllLocked();
+        SaveDirtyQueuesLocked();
         if (!job->taskId.empty()) {
             TaskLog(job->taskId, "takeover_completed", id, "", finalResult + ": " + reason, "");
         }
         RefreshJobStateChainLocked(job->directionId, job->taskId);
         CheckQueueNotices(*tq);
-        cv_.notify_all();
+        NotifySchedulerLocked();
         resp = "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
     }
     return resp;
@@ -7393,7 +7573,7 @@ std::string TaskQueueManager::TaskQueuePause(const std::string& taskqueue, bool 
     it->second.paused = paused;
     it->second.version++;
     SaveQueue(it->second);
-    if (!paused) cv_.notify_all();
+    if (!paused) NotifySchedulerLocked();
     return "{\"ok\":true,\"taskqueue\":\"" + JsonEscape(taskqueue) + "\",\"paused\":" +
            (paused ? "true" : "false") + ",\"version\":" + std::to_string(it->second.version) + "}";
 }
@@ -7708,9 +7888,13 @@ std::string TaskQueueManager::TaskQueuePurge(const std::string& taskqueue, const
         return std::find(states.begin(), states.end(), j.state) != states.end();
     }), jobs.end());
     size_t purged = before - jobs.size();
-    if (purged > 0) jobIndexDirty_ = true;
+    if (purged > 0) {
+        jobIndexDirty_ = true;
+        RecountArmedPowerJobsLocked();
+    }
     it->second.version++;
     SaveQueue(it->second);
+    if (purged > 0) NotifySchedulerLocked();
     return "{\"ok\":true,\"taskqueue\":\"" + JsonEscape(taskqueue) + "\",\"purged\":" + std::to_string(purged) + "}";
 }
 
@@ -7756,9 +7940,10 @@ std::string TaskQueueManager::TaskQueueRemove(const std::string& id, bool force,
         jobs.erase(std::remove_if(jobs.begin(), jobs.end(),
                                   [&](const TaskQueueJob& j) { return j.id == id; }), jobs.end());
         jobIndexDirty_ = true;
+        RecountArmedPowerJobsLocked();
         tq->version++;
         SaveQueue(*tq);
-        cv_.notify_all();
+        NotifySchedulerLocked();
         WriteAuditLog("TASKQUEUE_REMOVE", "id=" + id + " queue=" + queueName + " state=" + removedState +
                                               (force ? " force=1" : ""));
         resp = "{\"ok\":true,\"id\":\"" + JsonEscape(id) + "\",\"taskqueue\":\"" + JsonEscape(queueName) +
@@ -7808,7 +7993,8 @@ std::string TaskQueueManager::RemoveJobsForTree(const std::string& btId, std::st
     }
     if (removed > 0) {
         jobIndexDirty_ = true;
-        cv_.notify_all();
+        RecountArmedPowerJobsLocked();
+        NotifySchedulerLocked();
         WriteAuditLog("TASKQUEUE_REMOVE_TREE", "bt=" + btId + " removed=" + std::to_string(removed));
     }
     return "{\"ok\":true,\"bt\":\"" + JsonEscape(btId) + "\",\"removed\":" + std::to_string(removed) + "}";
@@ -7850,6 +8036,10 @@ std::string TaskQueueManager::TaskQueuePurgeOlderThan(const std::string& taskque
             tq.version++;
             SaveQueue(tq);
         }
+    }
+    if (purged > 0) {
+        RecountArmedPowerJobsLocked();
+        NotifySchedulerLocked();
     }
     return "{\"ok\":true,\"taskqueue\":\"" + JsonEscape(taskqueue) + "\",\"purged\":" + std::to_string(purged) + "}";
 }
@@ -7902,10 +8092,10 @@ std::string TaskQueueManager::TaskQueueLink(const std::string& jobId, const std:
     job->dependsOn = newDeps;
     job->updatedAt = GetCurrentTimestampStr();
     MarkJobChangedLocked(*job);
-    EmitEventLocked(*tq, "dependencyLinked", jobId, 0);
+    EmitEventLocked(*tq, "dependencyLinked", jobId, 0, job);
     ReevaluateAll();
     SaveQueue(*tq);
-    cv_.notify_all();
+    NotifySchedulerLocked();
     return "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
 }
 
@@ -7931,10 +8121,10 @@ std::string TaskQueueManager::TaskQueueUnlink(const std::string& jobId, const st
     deps.erase(it, deps.end());
     job->updatedAt = GetCurrentTimestampStr();
     MarkJobChangedLocked(*job);
-    EmitEventLocked(*tq, "dependencyUnlinked", jobId, 0);
+    EmitEventLocked(*tq, "dependencyUnlinked", jobId, 0, job);
     ReevaluateAll();
     SaveQueue(*tq);
-    cv_.notify_all();
+    NotifySchedulerLocked();
     return "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
 }
 
@@ -7972,7 +8162,7 @@ std::string TaskQueueManager::TaskQueueMoveToTask(const std::string& jobId, cons
     job->taskId = toTaskId;
     job->updatedAt = GetCurrentTimestampStr();
     MarkJobChangedLocked(*job);
-    EmitEventLocked(*tq, "jobMoved", jobId, 0);
+    EmitEventLocked(*tq, "jobMoved", jobId, 0, job);
     SaveQueue(*tq);
     nlohmann::json extra = {{"jobId", jobId}, {"fromTaskId", fromTaskId}, {"taskId", toTaskId}};
     const std::string text = "moved job " + jobId + " from " +
@@ -8002,11 +8192,23 @@ std::string TaskQueueManager::TaskQueueMoveToTask(const std::string& jobId, cons
 
 namespace pc {
 
-void TaskQueueManager::SaveAllLocked() {
-    for (const auto& [name, tq] : queues_) {
+void TaskQueueManager::SaveDirtyQueuesLocked() {
+    for (auto& [name, tq] : queues_) {
         (void)name;
+        if (!tq.dirty) continue;
         SaveQueue(tq);
     }
+}
+
+void TaskQueueManager::RecountArmedPowerJobsLocked() {
+    int count = 0;
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& job : tq.jobs) {
+            if (job.suspendWhenDone || job.shutdownWhenDone) ++count;
+        }
+    }
+    armedPowerJobs_ = count;
 }
 
 bool TaskQueueManager::ReevaluateJob(TaskQueue& tq, TaskQueueJob& job) {
@@ -8031,7 +8233,7 @@ bool TaskQueueManager::ReevaluateJob(TaskQueue& tq, TaskQueueJob& job) {
             job.blockedBy = blocker;
             job.updatedAt = GetCurrentTimestampStr();
             MarkJobChangedLocked(job);
-            EmitEventLocked(tq, "jobBlocked", job.id, 0);
+            EmitEventLocked(tq, "jobBlocked", job.id, 0, &job);
             return true;
         }
         return false;
@@ -8345,7 +8547,8 @@ static bool ToolMatchesRequired(const std::string& wantLower, const std::string&
 
 bool TaskQueueManager::EvaluateSuccess(const TaskQueueJob& job, TaskQueueAttempt& attempt,
                                        const std::string& endKind, int exitCode,
-                                       const std::string& logFile, std::string& detail) {
+                                       const std::string& logFile, std::string& detail,
+                                       const std::string* preloadedLog) {
     if (endKind != "completed") {
         // Batch jobs exit with endKind="failed" when any sub-command exits non-zero;
         // honor an explicit non-zero success.exitCode rule when it matches.
@@ -8458,12 +8661,16 @@ bool TaskQueueManager::EvaluateSuccess(const TaskQueueJob& job, TaskQueueAttempt
             }
         }
     }
-    std::string logText;
+    std::string logTextStorage;
+    const std::string* logTextPtr = preloadedLog;
     if (!job.success.outputRegex.empty() || job.success.engineResult) {
-        if (!logFile.empty()) logText = ReadFileUtf8Wide(Utf8ToWide(logFile));
+        if (!logTextPtr) {
+            if (!logFile.empty()) logTextStorage = ReadFileUtf8Wide(Utf8ToWide(logFile));
+            logTextPtr = &logTextStorage;
+        }
     }
     if (!job.success.outputRegex.empty()) {
-        const std::string text = GetTailLines(logText, 200);
+        const std::string text = GetTailLines(*logTextPtr, 200);
         try {
             std::regex re(job.success.outputRegex);
             if (!std::regex_search(text, re)) {
@@ -8478,7 +8685,7 @@ bool TaskQueueManager::EvaluateSuccess(const TaskQueueJob& job, TaskQueueAttempt
     if (job.success.engineResult) {
         std::string engineDetail;
         // The terminal result is at the end; a large stream file does not need re-reading whole.
-        if (EngineResultReportedError(GetTailLines(logText, 1000), engineDetail)) {
+        if (EngineResultReportedError(GetTailLines(*logTextPtr, 1000), engineDetail)) {
             detail = engineDetail;
             return false;
         }
@@ -8649,7 +8856,7 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
 
     if (job.state == "cancelled") {
         SaveQueue(tq);
-        cv_.notify_all();
+        NotifySchedulerLocked();
         return;
     }
 
@@ -8659,11 +8866,11 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
     if (!success && reason == "killed") {
         job.state = "cancelled";
         job.retryAtMs = 0;
-        EmitEventLocked(tq, "jobCancelled", job.id, a.n);
+        EmitEventLocked(tq, "jobCancelled", job.id, a.n, &job);
         ReevaluateAll();
-        SaveAllLocked();
+        SaveDirtyQueuesLocked();
         CheckQueueNotices(tq);
-        cv_.notify_all();
+        NotifySchedulerLocked();
         return;
     }
 
@@ -8678,14 +8885,14 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
         job.blockedBy.clear();
         job.retryAtMs = 0;
         job.holdReason.clear();
-        EmitEventLocked(tq, "jobSucceeded", job.id, a.n);
+        EmitEventLocked(tq, "jobSucceeded", job.id, a.n, &job);
         ReevaluateAll();
-        SaveAllLocked();
+        SaveDirtyQueuesLocked();
         CheckQueueNotices(tq);
         if (schedulerRunning_.load()) {
             pendingFinished_.push_back({job, "succeeded"});
         }
-        cv_.notify_all();
+        NotifySchedulerLocked();
         return;
     }
 
@@ -8704,10 +8911,10 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
             a.reason = "deferred";
             job.state = "pending";
             job.retryAtMs = static_cast<int64_t>(GetNowTickMs()) + static_cast<int64_t>(job.defer.delaySec) * 1000;
-            EmitEventLocked(tq, "jobDeferred", job.id, a.n);
-            SaveAllLocked();
+            EmitEventLocked(tq, "jobDeferred", job.id, a.n, &job);
+            SaveDirtyQueuesLocked();
             CheckQueueNotices(tq);
-            cv_.notify_all();
+            NotifySchedulerLocked();
             return;
         }
     }
@@ -8731,13 +8938,9 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
                 retryAtMs = ParseTimestampStrToEpoch(a.failure.retryAt) * 1000;
             }
             // Job-local hangs (idle_stall) must not trip the shared circuit breaker.
-            if (IsDownWorthyFailure(a.failure.failureClass)) {
-                MarkDown(DefaultPath(), eng, mod, a.failure.failureClass, checkDetail,
-                         nowEpoch, retryAtMs, LoadSettings());
-            }
-            if (!HasWorkerActivityEvents(failureInput->events)) {
-                RecordZeroEventFailure(DefaultPath(), eng, mod, nowEpoch);
-            }
+            RecordFailure(DefaultPath(), eng, mod, a.failure.failureClass, checkDetail,
+                          !HasWorkerActivityEvents(failureInput->events), nowEpoch, retryAtMs,
+                          LoadSettings());
         }
     }
 
@@ -8756,10 +8959,10 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
             job.state = "pending";
             job.retryAtMs = static_cast<int64_t>(GetNowTickMs()) + 1000;
             job.holdReason.clear();
-            EmitEventLocked(tq, "jobDeferred", job.id, a.n, &a.failure);
-            SaveAllLocked();
+            EmitEventLocked(tq, "jobDeferred", job.id, a.n, &job, &a.failure);
+            SaveDirtyQueuesLocked();
             CheckQueueNotices(tq);
-            cv_.notify_all();
+            NotifySchedulerLocked();
             return;
         }
         if (plan.wait && !plan.target.empty()) {
@@ -8779,10 +8982,10 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
         job.holdReason = "waiting for permit approval";
         a.failure.nextSteps.push_back({"wait_permit", nullptr, true,
                                        "Approve the requested permit in the dashboard or with `permit approve`."});
-        EmitEventLocked(tq, "jobWaitingForPermit", job.id, a.n, &a.failure);
-        SaveAllLocked();
+        EmitEventLocked(tq, "jobWaitingForPermit", job.id, a.n, &job, &a.failure);
+        SaveDirtyQueuesLocked();
         CheckQueueNotices(tq);
-        cv_.notify_all();
+        NotifySchedulerLocked();
         return;
     }
 
@@ -8820,10 +9023,10 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
             int64_t resets = a.failure.detail.value("resetsAtEpochSec", static_cast<int64_t>(0));
             job.retryAtMs = resets > 0 ? (resets + 30) * 1000
                                        : nowMs + static_cast<int64_t>(job.defer.delaySec) * 1000;
-            EmitEventLocked(tq, "jobDeferred", job.id, a.n, &a.failure);
-            SaveAllLocked();
+            EmitEventLocked(tq, "jobDeferred", job.id, a.n, &job, &a.failure);
+            SaveDirtyQueuesLocked();
             CheckQueueNotices(tq);
-            cv_.notify_all();
+            NotifySchedulerLocked();
             return;
         }
         // The deferral limit is used up: treat it as an ordinary failure from here.
@@ -8835,7 +9038,7 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
                                                            : TaskQueueRetryAction::GiveUp;
     }
 
-    EmitEventLocked(tq, "jobAttemptFailed", job.id, a.n, &a.failure);
+    EmitEventLocked(tq, "jobAttemptFailed", job.id, a.n, &job, &a.failure);
 
     // 091-6: the attempt that revealed the dead engine waits for recovery instead of using
     // up its retry budget. It is started again automatically once the engine probes healthy.
@@ -8855,10 +9058,10 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
                     job.retryAtMs = static_cast<int64_t>(GetNowTickMs()) + waitMs + 1000;
                     job.engineWaitRetry = true;
                     job.holdReason = e->HoldReason();
-                    EmitEventLocked(tq, "jobDeferred", job.id, a.n, &a.failure);
-                    SaveAllLocked();
+                    EmitEventLocked(tq, "jobDeferred", job.id, a.n, &job, &a.failure);
+                    SaveDirtyQueuesLocked();
                     CheckQueueNotices(tq);
-                    cv_.notify_all();
+                    NotifySchedulerLocked();
                     return;
                 }
             }
@@ -8871,15 +9074,15 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
     } else {
         job.state = "failed";
         job.retryAtMs = 0;
-        EmitEventLocked(tq, "jobFailed", job.id, a.n, &a.failure);
+        EmitEventLocked(tq, "jobFailed", job.id, a.n, &job, &a.failure);
         ReevaluateAll();
         if (schedulerRunning_.load()) {
             pendingFinished_.push_back({job, "failed"});
         }
     }
-    SaveAllLocked();
+    SaveDirtyQueuesLocked();
     CheckQueueNotices(tq);
-    cv_.notify_all();
+    NotifySchedulerLocked();
 }
 
 } // namespace pc
@@ -9091,10 +9294,17 @@ bool TaskQueueManager::BuildLaunchRequest(TaskQueue& tq, TaskQueueJob& job, int 
             nlohmann::json approved = nlohmann::json::array();
             for (const auto& row : rows) approved.push_back(row.ToJson());
             req.env["HANCHO_WORKER_PERMITS"] = BuildWorkerPermitsJson(approved);
-            WorkerEngineRegistry registry;
+            static CachedJsonFile<WorkerEngineRegistry> enginesCache;
+            const auto enginesParser = [](const std::string& content, WorkerEngineRegistry& out,
+                                          std::string& outErr) -> bool {
+                out.ResetToBuiltins();
+                if (!content.empty()) out.LoadFromJson(content, outErr);
+                return true;
+            };
             const std::wstring enginesPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"engines.json");
+            WorkerEngineRegistry registry;
             std::string engErr;
-            if (PathExistsWide(enginesPath)) registry.LoadFromJson(ReadFileUtf8Wide(enginesPath), engErr);
+            enginesCache.GetOrLoad(enginesPath, enginesParser, registry, engErr);
             std::vector<std::string> warnings;
             const WorkerEngineDef* def = registry.Find(req.agentType);
             const std::string envConfig = registry.BuildPermitEnvironment(req.agentType, approved, warnings);
@@ -9188,33 +9398,23 @@ void TaskQueueManager::ProcessSchedulerTick() {
 
     // Probe any due down engines OUTSIDE mutex_ so IPC and dashboard never freeze
     // for up to probeTimeoutSec (60s) during synchronous health probes.
-    bool runDueProbes = false;
+    bool checkProbes = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!pm_) return;
         const int64_t now = static_cast<int64_t>(GetNowTickMs());
         if (now - lastHealthCheckTickMs_ >= 1000) {
             lastHealthCheckTickMs_ = now;
-            runDueProbes = true;
+            checkProbes = true;
         }
     }
-    if (!runDueProbes) {
-        engine_health::Store health;
-        std::string healthErr;
-        if (engine_health::Load(engine_health::DefaultPath(), health, healthErr)) {
-            const int64_t nowEpoch = engine_health::NowEpochMs();
-            for (const auto& kv : health.entries) {
-                if (engine_health::ProbeDue(kv.second, nowEpoch)) {
-                    runDueProbes = true;
-                    break;
-                }
-            }
+    if (checkProbes) {
+        const int64_t earliestProbeAtMs = engine_health::EarliestProbeAtMs(engine_health::DefaultPath());
+        if (earliestProbeAtMs != 0 && earliestProbeAtMs <= engine_health::NowEpochMs()) {
+            engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                              engine_health::NowEpochMs(),
+                                              engine_health::LoadSettings());
         }
-    }
-    if (runDueProbes) {
-        engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
-                                          engine_health::NowEpochMs(),
-                                          engine_health::LoadSettings());
     }
 
     {
@@ -9227,7 +9427,18 @@ void TaskQueueManager::ProcessSchedulerTick() {
         bool healthChanged = false;
         // 091-7: a job held in waitingForPermit is resumed automatically when a human approves
         // one of the permits auto-requested on its denial. A rejected request fails the job.
-        {
+        bool anyWaitingForPermit = false;
+        for (const auto& [name, tq] : queues_) {
+            (void)name;
+            for (const auto& j : tq.jobs) {
+                if (j.state == "waitingForPermit" || j.state == "waitingForUser") {
+                    anyWaitingForPermit = true;
+                    break;
+                }
+            }
+            if (anyWaitingForPermit) break;
+        }
+        if (anyWaitingForPermit) {
             permit::Config permits;
             std::string permitErr;
             const bool permitsLoaded = permit::Load(permit::DefaultPath(), permits, permitErr);
@@ -9267,20 +9478,20 @@ void TaskQueueManager::ProcessSchedulerTick() {
                         TaskQueueFailureDiagnostic* diag = j.attempts.empty()
                             ? nullptr : &j.attempts.back().failure;
                         EmitEventLocked(tq, "jobPermitApproved", j.id,
-                                        j.attempts.empty() ? 1 : j.attempts.back().n, diag);
+                                        j.attempts.empty() ? 1 : j.attempts.back().n, &j, diag);
                         if (diag) diag->nextSteps.push_back({"retry", nullptr, false,
                             "A permit was approved; the job is being re-run."});
                         MarkJobChangedLocked(j);
+                        tq.dirty = true;
                         healthChanged = true;
-                        SaveAllLocked();
                     } else if (approveFailed && j.state == "waitingForPermit") {
                         // The approve tool returned an error: the permit now waits for a human.
                         j.state = "waitingForUser";
                         j.retryAtMs = 0;
                         j.holdReason = "waiting for user approval (permit approve failed: " + approveFailedReason + ")";
                         MarkJobChangedLocked(j);
+                        tq.dirty = true;
                         healthChanged = true;
-                        SaveAllLocked();
                     } else if (rejectedAll) {
                         j.state = "failed";
                         j.retryAtMs = 0;
@@ -9294,26 +9505,51 @@ void TaskQueueManager::ProcessSchedulerTick() {
                         }
                         MarkJobChangedLocked(j);
                         EmitEventLocked(tq, "jobFailed", j.id,
-                                        j.attempts.empty() ? 1 : j.attempts.back().n, diag);
+                                        j.attempts.empty() ? 1 : j.attempts.back().n, &j, diag);
+                        tq.dirty = true;
                         healthChanged = true;
-                        SaveAllLocked();
                     }
                 }
             }
         }
+        // Load engine health at most once per tick, and only when some job is pending.
+        bool hasPending = false;
+        for (const auto& [name, tq] : queues_) {
+            (void)name;
+            for (const auto& j : tq.jobs) {
+                if (j.state == "pending") { hasPending = true; break; }
+            }
+            if (hasPending) break;
+        }
         engine_health::Store health;
-        std::string healthErr;
-        const bool healthLoaded =
-            engine_health::Load(engine_health::DefaultPath(), health, healthErr);
+        engine_health::Store emptyHealth;
+        bool healthLoaded = false;
+        if (hasPending) {
+            std::string healthErr;
+            healthLoaded = engine_health::Load(engine_health::DefaultPath(), health, healthErr);
+        }
+        const engine_health::Store* healthPtr =
+            hasPending ? (healthLoaded ? &health : &emptyHealth) : nullptr;
         for (auto& [name, tq] : queues_) {
             (void)name;
             for (auto& j : tq.jobs) {
                 if (j.state != "pending") continue;
+                // A retry deadline that has passed no longer gates the job; clearing it keeps
+                // the deadline-driven scheduler from waking on the same stale value forever.
+                if (j.retryAtMs > 0 && j.retryAtMs <= now) {
+                    j.retryAtMs = 0;
+                    MarkJobChangedLocked(j);
+                }
                 if (healthLoaded && TryRestoreEngineSwitchLocked(j, health)) {
                     healthChanged = true;
                 }
                 const bool wasHeld = !j.holdReason.empty();
-                j.holdReason = JobHoldReasonLocked(j, now);
+                const std::string nextHold = JobHoldReasonLocked(j, now, healthPtr);
+                if (nextHold != j.holdReason) {
+                    j.holdReason = nextHold;
+                    MarkJobChangedLocked(j);
+                    healthChanged = true;
+                }
                 if (wasHeld && j.holdReason.empty()) {
                     healthChanged = true;
                     if (j.engineWaitRetry) {
@@ -9325,8 +9561,14 @@ void TaskQueueManager::ProcessSchedulerTick() {
                 if (!j.holdReason.empty()) {
                     std::string eng, mod;
                     if (JobEngineModel(j, eng, mod)) {
-                        healthChanged = TryEngineSwitchLocked(j, eng, mod, now) || healthChanged;
-                        j.holdReason = JobHoldReasonLocked(j, now);
+                        if (TryEngineSwitchLocked(j, eng, mod, now, healthPtr)) {
+                            healthChanged = true;
+                            const std::string switchedHold = JobHoldReasonLocked(j, now, healthPtr);
+                            if (switchedHold != j.holdReason) {
+                                j.holdReason = switchedHold;
+                                MarkJobChangedLocked(j);
+                            }
+                        }
                     }
                 }
             }
@@ -9352,7 +9594,7 @@ void TaskQueueManager::ProcessSchedulerTick() {
             running[name] = r;
             if (tq.paused) continue;
             for (auto& j : tq.jobs) {
-                if (IsReadyLocked(j, now)) ready.push_back({ &tq, &j });
+                if (IsReadyLocked(j, now, healthPtr)) ready.push_back({ &tq, &j });
             }
         }
         std::stable_sort(ready.begin(), ready.end(), [](const Candidate& a, const Candidate& b) {
@@ -9426,7 +9668,7 @@ void TaskQueueManager::ProcessSchedulerTick() {
             job.updatedAt = a.start;
             MarkJobChangedLocked(job);
             RefreshJobStateChainLocked(job.directionId, job.taskId);
-            EmitEventLocked(tq, "jobStarted", job.id, n);
+            EmitEventLocked(tq, "jobStarted", job.id, n, &job);
             job.attempts.back().startEventSeq = static_cast<uint64_t>(tq.version);
 
             std::string err;
@@ -9471,7 +9713,9 @@ void TaskQueueManager::ProcessSchedulerTick() {
             }
             changed = true;
         }
-        if (changed || healthChanged) SaveAllLocked();
+        (void)changed;
+        (void)healthChanged;
+        SaveDirtyQueuesLocked();
     }
     FlushFinishedCallbacks();
 }
@@ -9522,11 +9766,12 @@ void TaskQueueManager::ReconnectRemoteJobs() {
             fin.checkDetail = "Remote reconnect failed: " + (err.empty() ? "host unreachable" : err);
             std::wstring logPath = GetAttemptLogPathWide(job->id, a.n);
             fin.logFile = WideToUtf8(logPath);
-            FillFailureLog(fin, ReadFileUtf8Wide(logPath));
+            std::string logText = ReadFileUtf8Wide(logPath);
+            FillFailureLog(fin, logText);
             fin.fallbackEventsFile = WideToUtf8(GetTaskEventsFileWide(tq->name));
             fin.fallbackEventSeq = static_cast<uint64_t>(tq->version + 1);
             ApplyAttemptOutcome(*tq, *job, false, "interrupted", -1, fin.checkDetail, &fin);
-            AppendRunRecordForAttempt(*tq, *job, a, fin, ReadFileUtf8Wide(logPath));
+            AppendRunRecordForAttempt(*tq, *job, a, fin, logText);
             ReevaluateAll();
             SaveQueue(*tq);
             WriteAuditLog("REMOTE_RECONNECT_FAILED", target.host + " job " + target.jobId + ": " + err);
@@ -9591,7 +9836,7 @@ void TaskQueueManager::PollRemoteJobs() {
         TaskQueueAttempt& a = job->attempts.back();
         if (a.n != target.attemptN || a.remoteProcessId != target.remoteId) continue;
         FinishRemoteAttemptLocked(*tq, *job, result);
-        SaveAllLocked();
+        SaveDirtyQueuesLocked();
     }
     FlushFinishedCallbacks();
 }
@@ -9641,7 +9886,7 @@ bool TaskQueueManager::FinishRemoteAttemptLocked(TaskQueue& tq, TaskQueueJob& jo
     fin.fallbackEventSeq = static_cast<uint64_t>(tq.version + 1);
 
     std::string detail;
-    const bool ok = EvaluateSuccess(job, a, fin.endKind, result.exitCode, WideToUtf8(logPath), detail);
+    const bool ok = EvaluateSuccess(job, a, fin.endKind, result.exitCode, WideToUtf8(logPath), detail, &logText);
     fin.success = ok;
     fin.checkDetail = detail;
 
@@ -9655,15 +9900,80 @@ bool TaskQueueManager::FinishRemoteAttemptLocked(TaskQueue& tq, TaskQueueJob& jo
     return true;
 }
 
+int64_t TaskQueueManager::ComputeNextSchedulerWakeMsLocked(int64_t nowMs) const {
+    int64_t next = 0;
+    auto consider = [&next](int64_t at) {
+        if (at <= 0) return;
+        if (next == 0 || at < next) next = at;
+    };
+    bool anyWaitingForPermit = false;
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& job : tq.jobs) {
+            if (job.state == "pending") {
+                if (job.retryAtMs > 0) consider(job.retryAtMs);
+            } else if (job.state == "waitingForPermit" || job.state == "waitingForUser") {
+                anyWaitingForPermit = true;
+            } else if (job.state == "running" && !job.attempts.empty()) {
+                const TaskQueueAttempt& a = job.attempts.back();
+                if (!a.remoteHost.empty() && a.remoteProcessId > 0) {
+                    const int64_t nextPoll = a.lastRemotePollMs == 0
+                        ? nowMs
+                        : static_cast<int64_t>(a.lastRemotePollMs) + 750;
+                    consider(nextPoll);
+                }
+            }
+        }
+    }
+    if (anyWaitingForPermit) consider(nowMs + 500);
+    {
+        const int64_t earliestProbeAtMs = engine_health::EarliestProbeAtMs(engine_health::DefaultPath());
+        if (earliestProbeAtMs != 0) {
+            const int64_t delta = earliestProbeAtMs - engine_health::NowEpochMs();
+            int64_t probeAtTick = delta <= 0 ? nowMs : nowMs + delta;
+            if (lastHealthCheckTickMs_ != 0) {
+                const int64_t earliestCheck = static_cast<int64_t>(lastHealthCheckTickMs_) + 1000;
+                if (probeAtTick < earliestCheck) probeAtTick = earliestCheck;
+            }
+            consider(probeAtTick);
+        }
+    }
+    if (revDirty_) {
+        const int64_t due = lastRevPersistTickMs_ == 0
+            ? nowMs
+            : static_cast<int64_t>(lastRevPersistTickMs_) + 1000;
+        consider(due);
+    }
+    if (armedPowerJobs_ > 0 && powerPhase_ == "countdown" && powerDueMs_ > 0) {
+        consider(powerDueMs_);
+    }
+    return next;
+}
+
 void TaskQueueManager::SchedulerLoop() {
     while (schedulerRunning_.load()) {
+        uint64_t seqBeforeTick = 0;
         {
-            std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait_for(lock, std::chrono::milliseconds(300));
+            std::lock_guard<std::mutex> lock(mutex_);
+            seqBeforeTick = schedulerWakeSeq_;
         }
-        if (!schedulerRunning_.load()) break;
         ProcessSchedulerTick();
         CheckSuspendWhenDone();
+        if (!schedulerRunning_.load()) break;
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (schedulerWakeSeq_ != seqBeforeTick) continue;
+        const int64_t now = static_cast<int64_t>(GetNowTickMs());
+        const int64_t wakeAt = ComputeNextSchedulerWakeMsLocked(now);
+        const uint64_t seq = schedulerWakeSeq_;
+        auto wakeRequested = [this, seq] {
+            return !schedulerRunning_.load() || schedulerWakeSeq_ != seq;
+        };
+        if (wakeAt == 0) {
+            cv_.wait(lock, wakeRequested);
+        } else {
+            const int64_t waitMs = wakeAt > now ? (wakeAt - now) : 1;
+            cv_.wait_for(lock, std::chrono::milliseconds(waitMs), wakeRequested);
+        }
     }
 }
 
@@ -10190,7 +10500,14 @@ void TaskQueueManager::OnProcessFinished(int processId, int exitCode, const std:
                     if (!failureJson.empty()) evs << ",\"failure\":" << failureJson;
                     evs << "}\r\n";
                     std::string ev = evs.str();
-                    AppendToLogFileWide(GetTaskEventsFileWide(tq.name), ev);
+                    const std::wstring eventsPath = GetTaskEventsFileWide(tq.name);
+                    BufferedLogAppender& appender = eventAppenders_[tq.name];
+                    if (appender.IsOpen() && appender.Path() != eventsPath) appender.Close();
+                    bool written = appender.Open(eventsPath) && appender.Append(ev);
+                    if (!written) {
+                        appender.Close();
+                        AppendToLogFileWide(eventsPath, ev);
+                    }
                     if (!tq.notifyFile.empty()) {
                         std::string notify = ev;
                         if (notify.size() >= 2 && notify[notify.size()-2]=='\r' && notify[notify.size()-1]=='\n') notify = notify.substr(0, notify.size()-2);
@@ -10199,7 +10516,7 @@ void TaskQueueManager::OnProcessFinished(int processId, int exitCode, const std:
                     SaveQueue(tq);
                     CheckQueueNotices(tq);
                     AppendRunRecordForAttempt(tq, job, a, fin, logText);
-                    cv_.notify_all();
+                    NotifySchedulerLocked();
                     return;
                 }
 
@@ -10215,7 +10532,7 @@ void TaskQueueManager::OnProcessFinished(int processId, int exitCode, const std:
                     a.toolCounts = CollectToolCountsFromLog(WideToUtf8(logPath));
                 }
                 std::string detail;
-                bool ok = EvaluateSuccess(job, a, endKind, exitCode, WideToUtf8(logPath), detail);
+                bool ok = EvaluateSuccess(job, a, endKind, exitCode, WideToUtf8(logPath), detail, &logText);
                 fin.success = ok;
                 fin.checkDetail = detail;
                 std::string reason;
@@ -10260,6 +10577,7 @@ void TaskQueueManager::OnProcessFinished(int processId, int exitCode, const std:
             RecordPlainRunLocked(plain, err);
         }
     }
+    RequestSchedulerTick();
     FlushFinishedCallbacks();
 }
 
@@ -10557,38 +10875,40 @@ TaskQueueManager::StateEvalIndex TaskQueueManager::BuildStateEvalIndexLocked() c
 
 void TaskQueueManager::RecordRemovedJobsLocked(const std::vector<TaskQueueJob>& gone) {
     const std::string now = GetCurrentTimestampStr();
+    std::map<std::string, std::vector<nlohmann::json>> entriesByTask;
+    std::map<std::string, std::vector<nlohmann::json>> entriesByDirection;
     for (const auto& job : gone) {
         RecordJobTombstoneLocked(job.id, job.taskqueue);
         const nlohmann::json entry = {{"id", job.id}, {"state", job.state},
                                       {"supersedes", job.supersedes},
                                       {"supersededBy", job.supersededBy}};
-        if (!job.taskId.empty()) {
-            nlohmann::json record;
-            if (taskStore_.Get(job.taskId, record)) { // an implicit task keeps no record
-                nlohmann::json removed = record.value("removedJobs", nlohmann::json::array());
-                if (!removed.is_array()) removed = nlohmann::json::array();
-                removed.push_back(entry);
-                record["removedJobs"] = removed;
-                record["updatedAt"] = now;
-                record["rev"] = BumpRevLocked();
-                std::string err;
-                // The removal goes ahead even if the record cannot be saved; only the history is lost then.
-                taskStore_.Save(record, err);
-            }
-        }
-        if (!job.directionId.empty()) {
-            nlohmann::json dirRecord;
-            if (directionStore_.Get(job.directionId, dirRecord)) {
-                nlohmann::json removed = dirRecord.value("removedJobs", nlohmann::json::array());
-                if (!removed.is_array()) removed = nlohmann::json::array();
-                removed.push_back(entry);
-                dirRecord["removedJobs"] = removed;
-                dirRecord["updatedAt"] = now;
-                dirRecord["rev"] = BumpRevLocked();
-                std::string err;
-                directionStore_.Save(dirRecord, err);
-            }
-        }
+        if (!job.taskId.empty()) entriesByTask[job.taskId].push_back(entry);
+        if (!job.directionId.empty()) entriesByDirection[job.directionId].push_back(entry);
+    }
+    for (const auto& [taskId, entries] : entriesByTask) {
+        nlohmann::json record;
+        if (!taskStore_.Get(taskId, record)) continue; // an implicit task keeps no record
+        nlohmann::json removed = record.value("removedJobs", nlohmann::json::array());
+        if (!removed.is_array()) removed = nlohmann::json::array();
+        for (const auto& entry : entries) removed.push_back(entry);
+        record["removedJobs"] = removed;
+        record["updatedAt"] = now;
+        record["rev"] = BumpRevLocked();
+        std::string err;
+        // The removal goes ahead even if the record cannot be saved; only the history is lost then.
+        taskStore_.Save(record, err);
+    }
+    for (const auto& [directionId, entries] : entriesByDirection) {
+        nlohmann::json dirRecord;
+        if (!directionStore_.Get(directionId, dirRecord)) continue;
+        nlohmann::json removed = dirRecord.value("removedJobs", nlohmann::json::array());
+        if (!removed.is_array()) removed = nlohmann::json::array();
+        for (const auto& entry : entries) removed.push_back(entry);
+        dirRecord["removedJobs"] = removed;
+        dirRecord["updatedAt"] = now;
+        dirRecord["rev"] = BumpRevLocked();
+        std::string err;
+        directionStore_.Save(dirRecord, err);
     }
 }
 
@@ -11503,7 +11823,8 @@ nlohmann::json TaskQueueManager::TaskStateIndexedLocked(StateEvalIndex& idx,
 }
 
 std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, const std::string& stateFilter,
-                                            int64_t limit, std::string& outError, int64_t sinceVersion) {
+                                            int64_t limit, std::string& outError, int64_t sinceVersion,
+                                            uint64_t btStateRev) {
     outError.clear();
     static const std::vector<std::string> kStates = {
         "planned", "open", "running", "paused", "failed", "cancelled", "succeeded", "closed"
@@ -11513,9 +11834,10 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
         return BuildError(outError);
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    SyncExternalDirectionChangesLocked();
-    const int64_t version = directionStore_.Version();
-    if (sinceVersion >= 0 && sinceVersion == version && taskIdFilter.empty() &&
+    const bool dirsChanged = SyncExternalDirectionChangesLocked();
+    SyncExternalTaskChangesLocked();
+    const int64_t version = EffectiveListVersionLocked(btStateRev);
+    if (!dirsChanged && sinceVersion >= 0 && sinceVersion == version && taskIdFilter.empty() &&
         stateFilter.empty() && limit <= 0) {
         return nlohmann::json{{"ok", true}, {"version", version}, {"unchanged", true},
                               {"boot", bootId_}}.dump();
@@ -13076,7 +13398,8 @@ std::string TaskQueueManager::TaskShow(const std::string& id, int64_t logLimit, 
 
 std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t limit, std::string& outError,
                                        int64_t sinceVersion, int64_t finishedLimit,
-                                       const std::string& before, const std::string& query) {
+                                       const std::string& before, const std::string& query,
+                                       uint64_t btStateRev) {
     outError.clear();
     static const std::vector<std::string> kStates = {"open", "running", "failed", "cancelled", "succeeded", "closed"};
     if (!stateFilter.empty() && std::find(kStates.begin(), kStates.end(), stateFilter) == kStates.end()) {
@@ -13086,7 +13409,7 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
     std::lock_guard<std::mutex> lock(mutex_);
     const bool dirsChanged = SyncExternalDirectionChangesLocked();
     const bool tasksChanged = SyncExternalTaskChangesLocked();
-    const int64_t version = taskStore_.Version();
+    const int64_t version = EffectiveListVersionLocked(btStateRev);
     if (!dirsChanged && !tasksChanged && sinceVersion >= 0 && sinceVersion == version &&
         stateFilter.empty() && limit <= 0 && finishedLimit == 0 && before.empty() && query.empty()) {
         return nlohmann::json{{"ok", true}, {"version", version}, {"unchanged", true},
@@ -13403,27 +13726,76 @@ std::string TaskQueueManager::DirectionCancelJobs(const std::string& id, std::st
         outError = "direction not found: " + id;
         return BuildError(outError);
     }
-    std::vector<std::string> jobIds;
+    struct KillTarget {
+        int pid = 0;
+        std::string host;
+        int remotePid = 0;
+    };
+    std::vector<KillTarget> kills;
+    ProcessManager* pm = nullptr;
+    RemoteKillCallback remoteKill;
+    int cancelled = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& [name, tq] : queues_) {
+        pm = pm_;
+        remoteKill = remoteKillCb_;
+        for (auto& [name, tq] : queues_) {
             (void)name;
-            for (const auto& job : tq.jobs) {
+            bool changed = false;
+            for (auto& job : tq.jobs) {
                 if (job.directionId != id) continue;
                 if (job.state == "succeeded" || job.state == "failed" ||
                     job.state == "cancelled" || job.state == "closed" || job.state == "takenOver") {
                     continue;
                 }
-                jobIds.push_back(job.id);
+                if (job.state == "running" && !job.attempts.empty()) {
+                    const TaskQueueAttempt& a = job.attempts.back();
+                    if (!a.remoteHost.empty() && a.remoteProcessId > 0) {
+                        kills.push_back({0, a.remoteHost, a.remoteProcessId});
+                    } else if (a.processId > 0) {
+                        kills.push_back({a.processId, "", 0});
+                    }
+                    if (!reason.empty()) job.attempts.back().reason = reason;
+                }
+                job.state = "cancelled";
+                job.paused = false;
+                job.blockedBy.clear();
+                job.retryAtMs = 0;
+                job.updatedAt = GetCurrentTimestampStr();
+                MarkJobChangedLocked(job);
+                EmitEventLocked(tq, "jobCancelled", job.id,
+                                job.attempts.empty() ? 0 : job.attempts.back().n, &job);
+                if (!job.taskId.empty()) {
+                    TaskLog(job.taskId, "job_cancelled", job.id, "",
+                            reason.empty() ? "cancelled" : reason, "");
+                }
+                RefreshJobStateChainLocked(job.directionId, job.taskId);
+                if (schedulerRunning_.load()) {
+                    pendingFinished_.push_back({job, "cancelled"});
+                }
+                ++cancelled;
+                changed = true;
             }
+            if (changed) tq.dirty = true;
+        }
+        if (cancelled > 0) {
+            ReevaluateAll();
+            SaveDirtyQueuesLocked();
+            NotifySchedulerLocked();
         }
     }
-    int cancelled = 0;
-    for (const auto& jid : jobIds) {
-        std::string err;
-        TaskQueueCancel(jid, err, reason);
-        if (err.empty()) ++cancelled;
+    for (const auto& k : kills) {
+        if (!k.host.empty() && k.remotePid > 0) {
+            if (remoteKill) {
+                std::string err;
+                remoteKill(k.host, k.remotePid, err);
+            }
+        } else if (pm && k.pid > 0) {
+            std::string err;
+            pm->KillProcess(k.pid, err);
+        }
     }
+    if (cancelled > 0) FlushFinishedCallbacks();
     return nlohmann::json{{"ok", true}, {"id", id}, {"cancelled", cancelled}}.dump();
 }
 
@@ -13435,25 +13807,42 @@ std::string TaskQueueManager::DirectionRetryJobs(const std::string& id, bool res
         outError = "direction not found: " + id;
         return BuildError(outError);
     }
-    std::vector<std::string> jobIds;
+    int retried = 0;
+    std::vector<TaskQueueBtRef> btToRetry;
+    BtRetryCallback cb;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& [name, tq] : queues_) {
+        cb = btRetryCb_;
+        for (auto& [name, tq] : queues_) {
             (void)name;
-            for (const auto& job : tq.jobs) {
+            bool changed = false;
+            for (auto& job : tq.jobs) {
                 if (job.directionId != id) continue;
-                if (job.state == "failed" || job.state == "blocked" ||
-                    job.state == "cancelled" || job.state == "closed") {
-                    jobIds.push_back(job.id);
+                if (job.state != "failed" && job.state != "blocked" &&
+                    job.state != "cancelled" && job.state != "closed") {
+                    continue;
                 }
+                if (!job.bt.id.empty()) {
+                    if (caller != TaskQueueCaller::External) btToRetry.push_back(job.bt);
+                    continue;
+                }
+                RequeueJobLocked(tq, job, resetAttempts, refreshInstructions);
+                ++retried;
+                changed = true;
             }
+            if (changed) tq.dirty = true;
+        }
+        if (retried > 0) {
+            ReevaluateAll();
+            SaveDirtyQueuesLocked();
+            NotifySchedulerLocked();
         }
     }
-    int retried = 0;
-    for (const auto& jid : jobIds) {
-        std::string err;
-        TaskQueueRetry(jid, resetAttempts, refreshInstructions, caller, err);
-        if (err.empty()) ++retried;
+    if (cb) {
+        for (const auto& ref : btToRetry) {
+            std::string btErr;
+            if (cb(ref, resetAttempts, btErr)) ++retried;
+        }
     }
     return nlohmann::json{{"ok", true}, {"id", id}, {"retried", retried}}.dump();
 }
@@ -13465,26 +13854,50 @@ std::string TaskQueueManager::DirectionPauseJobs(const std::string& id, bool pau
         outError = "direction not found: " + id;
         return BuildError(outError);
     }
-    std::vector<std::string> jobIds;
+    int updated = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& [name, tq] : queues_) {
+        bool anyChanged = false;
+        for (auto& [name, tq] : queues_) {
             (void)name;
-            for (const auto& job : tq.jobs) {
+            bool changed = false;
+            for (auto& job : tq.jobs) {
                 if (job.directionId != id) continue;
                 if (job.state == "succeeded" || job.state == "failed" ||
                     job.state == "cancelled" || job.state == "closed" || job.state == "takenOver") {
                     continue;
                 }
-                jobIds.push_back(job.id);
+                if (job.paused == paused) {
+                    ++updated;
+                    continue;
+                }
+                const int attemptN = job.attempts.empty() ? 0 : job.attempts.back().n;
+                if (job.state == "running" && !job.attempts.empty()) {
+                    const TaskQueueAttempt& attempt = job.attempts.back();
+                    if (!attempt.remoteHost.empty() || attempt.remoteProcessId > 0) continue;
+                    if (attempt.processId > 0) {
+                        if (!pm_) continue;
+                        std::string pmErr;
+                        if (!pm_->SuspendProcess(attempt.processId, paused, pmErr)) continue;
+                    }
+                }
+                job.paused = paused;
+                job.updatedAt = GetCurrentTimestampStr();
+                MarkJobChangedLocked(job);
+                EmitEventLocked(tq, paused ? "jobPaused" : "jobResumed", job.id, attemptN, &job);
+                ++updated;
+                changed = true;
+            }
+            if (changed) {
+                tq.dirty = true;
+                anyChanged = true;
             }
         }
-    }
-    int updated = 0;
-    for (const auto& jid : jobIds) {
-        std::string err;
-        TaskQueuePauseJob(jid, paused, err);
-        if (err.empty()) ++updated;
+        if (anyChanged) {
+            if (!paused) ReevaluateAll();
+            SaveDirtyQueuesLocked();
+            if (!paused) NotifySchedulerLocked();
+        }
     }
     return nlohmann::json{{"ok", true}, {"id", id}, {"paused", paused}, {"updated", updated}}.dump();
 }
@@ -13496,27 +13909,83 @@ std::string TaskQueueManager::DirectionRemoveJobs(const std::string& id, bool fo
         outError = "direction not found: " + id;
         return BuildError(outError);
     }
-    std::vector<std::string> jobIds;
+    struct KillTarget {
+        int pid = 0;
+        std::string host;
+        int remotePid = 0;
+    };
+    std::vector<KillTarget> kills;
+    std::vector<TaskQueueJob> gone;
+    ProcessManager* pm = nullptr;
+    RemoteKillCallback remoteKill;
+    int removed = 0;
+    bool anyCandidate = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (const auto& [name, tq] : queues_) {
+        pm = pm_;
+        remoteKill = remoteKillCb_;
+        for (auto& [name, tq] : queues_) {
             (void)name;
+            std::vector<TaskQueueJob> queueGone;
             for (const auto& job : tq.jobs) {
-                if (job.directionId == id) jobIds.push_back(job.id);
+                if (job.directionId != id) continue;
+                anyCandidate = true;
+                const bool finished = job.state == "succeeded" || job.state == "failed" ||
+                                      job.state == "cancelled" || job.state == "closed";
+                if (!finished && !force) {
+                    if (outError.empty()) {
+                        outError = "cannot remove a " + job.state + " job; use force or cancel it first";
+                    }
+                    continue;
+                }
+                if (job.state == "running" && !job.attempts.empty()) {
+                    const TaskQueueAttempt& a = job.attempts.back();
+                    if (!a.remoteHost.empty() && a.remoteProcessId > 0) {
+                        kills.push_back({0, a.remoteHost, a.remoteProcessId});
+                    } else if (a.processId > 0) {
+                        kills.push_back({a.processId, "", 0});
+                    }
+                }
+                queueGone.push_back(job);
+            }
+            if (queueGone.empty()) continue;
+            auto& jobs = tq.jobs;
+            jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [&](const TaskQueueJob& j) {
+                if (j.directionId != id) return false;
+                if (force) return true;
+                return j.state == "succeeded" || j.state == "failed" ||
+                       j.state == "cancelled" || j.state == "closed";
+            }), jobs.end());
+            jobIndexDirty_ = true;
+            tq.version++;
+            tq.dirty = true;
+            for (const auto& job : queueGone) {
+                WriteAuditLog("TASKQUEUE_REMOVE", "id=" + job.id + " queue=" + tq.name +
+                                                      " state=" + job.state +
+                                                      (force ? " force=1" : ""));
+                gone.push_back(job);
+                ++removed;
             }
         }
-    }
-    int removed = 0;
-    for (const auto& jid : jobIds) {
-        std::string err;
-        TaskQueueRemove(jid, force, err);
-        if (err.empty()) {
-            ++removed;
-        } else if (outError.empty()) {
-            outError = err;
+        if (!gone.empty()) {
+            RecordRemovedJobsLocked(gone);
+            RecountArmedPowerJobsLocked();
+            SaveDirtyQueuesLocked();
+            NotifySchedulerLocked();
         }
     }
-    if (removed == 0 && !jobIds.empty() && !outError.empty()) {
+    for (const auto& k : kills) {
+        if (!k.host.empty() && k.remotePid > 0) {
+            if (remoteKill) {
+                std::string err;
+                remoteKill(k.host, k.remotePid, err);
+            }
+        } else if (pm && k.pid > 0) {
+            std::string err;
+            pm->KillProcess(k.pid, err);
+        }
+    }
+    if (removed == 0 && anyCandidate && !outError.empty()) {
         return BuildError(outError);
     }
     outError.clear();

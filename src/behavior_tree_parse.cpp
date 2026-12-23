@@ -28,6 +28,8 @@ struct ParseContext {
     std::set<std::string> blamedWorkers; // worker ids referenced by job.blame (101-6)
     int nodeCount = 0;
     bool insideForeach = false;
+    permit::Config permitCfg;
+    bool permitLoaded = false;
     std::vector<std::string> errors;
 
     void AddError(const std::string& path, const std::string& msg) {
@@ -1284,9 +1286,12 @@ void CheckNodeWarnings(const BtNode& n, ParseContext& ctx, bool guarded,
 
     // 091-7: declared needs must be approved before the node is allowed to run.
     if (n.rawDef.is_object() && n.rawDef.contains("needs") && n.rawDef["needs"].is_array()) {
-        permit::Config cfg;
-        std::string err;
-        permit::Load(permit::DefaultPath(), cfg, err);
+        if (!ctx.permitLoaded) {
+            std::string err;
+            permit::Load(permit::DefaultPath(), ctx.permitCfg, err);
+            ctx.permitLoaded = true;
+        }
+        const permit::Config& cfg = ctx.permitCfg;
         const std::string scope = "bt:" + ctx.baseQueue;
         for (const auto& need : n.rawDef["needs"]) {
             if (!need.is_object()) continue;
@@ -1594,16 +1599,26 @@ void ParseDefaultsBlock(const json& doc, ParseContext& ctx, std::vector<BtWarnin
     }
 }
 
-bool ParseTreeDocument(const std::string& jsonText, const IBtEngineCatalog* catalog,
-                       std::vector<std::string>& outErrors,
-                       std::vector<BtWarning>* outWarnings = nullptr) {
+bool ParseTreeDocumentJson(const json& doc, const IBtEngineCatalog* catalog,
+                           const std::string& baseQueue,
+                           const std::string& btCwd,
+                           std::vector<std::string>& outErrors,
+                           std::vector<BtWarning>* outWarnings,
+                           std::unique_ptr<BtNode>* outRoot,
+                           BtDefaults* outDefaults) {
     outErrors.clear();
     if (outWarnings) outWarnings->clear();
-    json doc = json::parse(jsonText, nullptr, false);
-    if (doc.is_discarded() || !doc.is_object()) { outErrors.push_back("$: invalid JSON object"); return false; }
+    if (!doc.is_object()) { outErrors.push_back("$: invalid JSON object"); return false; }
 
     ParseContext ctx;
     ctx.catalog = catalog;
+    ctx.baseQueue = baseQueue;
+    ctx.btCwd = btCwd;
+    if (outWarnings) {
+        std::string permitErr;
+        permit::Load(permit::DefaultPath(), ctx.permitCfg, permitErr);
+        ctx.permitLoaded = true;
+    }
     if (!doc.contains("id") || !doc["id"].is_string() || doc["id"].get<std::string>().empty())
         ctx.AddError("id", "missing required non-empty string 'id'");
 
@@ -1651,7 +1666,37 @@ bool ParseTreeDocument(const std::string& jsonText, const IBtEngineCatalog* cata
         std::set<std::string> seenWorkers;
         CollectNodeWarnings(*parsedRoot, ctx, false, seenWorkers, *outWarnings);
     }
+    if (outRoot) *outRoot = std::move(parsedRoot);
+    if (outDefaults) *outDefaults = ctx.defaults;
     return true;
+}
+
+bool ParseTreeDocument(const std::string& jsonText, const IBtEngineCatalog* catalog,
+                       std::vector<std::string>& outErrors,
+                       std::vector<BtWarning>* outWarnings = nullptr) {
+    outErrors.clear();
+    if (outWarnings) outWarnings->clear();
+    json doc = json::parse(jsonText, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object()) { outErrors.push_back("$: invalid JSON object"); return false; }
+    return ParseTreeDocumentJson(doc, catalog, "", "", outErrors, outWarnings, nullptr, nullptr);
+}
+
+bool NodeUsesFileNewer(const BtNode& node) {
+    if (!node.success.filesNewer.empty() || node.type == "fileNewer") return true;
+    for (const auto& c : node.children) {
+        if (c && NodeUsesFileNewer(*c)) return true;
+    }
+    if (node.condChild && NodeUsesFileNewer(*node.condChild)) return true;
+    if (node.thenChild && NodeUsesFileNewer(*node.thenChild)) return true;
+    if (node.elseChild && NodeUsesFileNewer(*node.elseChild)) return true;
+    if (node.singleChild && NodeUsesFileNewer(*node.singleChild)) return true;
+    if (node.untilChild && NodeUsesFileNewer(*node.untilChild)) return true;
+    if (node.otherwiseChild && NodeUsesFileNewer(*node.otherwiseChild)) return true;
+    if (node.doChild && NodeUsesFileNewer(*node.doChild)) return true;
+    for (const auto& h : node.catchHandlers) {
+        if (h.doNode && NodeUsesFileNewer(*h.doNode)) return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -1732,24 +1777,57 @@ std::string BehaviorTree::ValidateResponse(const std::string& jsonText,
 bool BehaviorTree::LoadDefinition(const std::string& jsonText,
                                   const IBtEngineCatalog* catalog,
                                   std::string& err) {
-    if (catalog) catalog_ = catalog;
-    if (!ValidateJson(jsonText, catalog_, err)) return false;
+    return LoadDefinition(jsonText, catalog, err, nullptr);
+}
 
+bool BehaviorTree::LoadDefinition(const std::string& jsonText,
+                                  const IBtEngineCatalog* catalog,
+                                  std::string& err,
+                                  std::vector<BtWarning>* outWarnings) {
     json doc = json::parse(jsonText, nullptr, false);
-    ParseContext ctx;
-    ctx.catalog = catalog_;
+    return LoadDefinitionJson(doc, catalog, err, outWarnings);
+}
+
+bool BehaviorTree::LoadDefinitionJson(const json& doc,
+                                      const IBtEngineCatalog* catalog,
+                                      std::string& err,
+                                      std::vector<BtWarning>* outWarnings) {
+    if (catalog) catalog_ = catalog;
+    if (doc.is_discarded() || !doc.is_object()) {
+        err = "$: invalid JSON object";
+        if (outWarnings) outWarnings->clear();
+        return false;
+    }
+
+    const std::string newId = (doc.contains("id") && doc["id"].is_string())
+        ? doc["id"].get<std::string>() : std::string();
+    std::string newTaskqueue = doc.value("taskqueue", "bt-" + newId);
+    if (newTaskqueue.empty()) newTaskqueue = "bt-" + newId;
+    const std::string newCwd = doc.value("cwd", std::string());
+
+    std::vector<std::string> errors;
+    std::unique_ptr<BtNode> parsedRoot;
+    BtDefaults parsedDefaults;
+    if (!ParseTreeDocumentJson(doc, catalog_, newTaskqueue, newCwd, errors, outWarnings,
+                               &parsedRoot, &parsedDefaults)) {
+        std::ostringstream oss;
+        for (size_t i = 0; i < errors.size(); ++i) {
+            if (i > 0) oss << "; ";
+            oss << errors[i];
+        }
+        err = oss.str();
+        return false;
+    }
 
     impl_ = std::make_unique<Impl>();
     impl_->rawRootDoc = doc;
-    id_ = doc["id"].get<std::string>();
+    id_ = newId;
     summary_ = doc.value("summary", std::string());
     intent_ = doc.value("intent", std::string());
     taskId_ = doc.value("taskId", std::string());
     directionId_ = doc.value("directionId", std::string());
-    taskqueue_ = doc.value("taskqueue", "bt-" + id_);
-    if (taskqueue_.empty()) taskqueue_ = "bt-" + id_;
-    ctx.baseQueue = taskqueue_;
-    cwd_ = doc.value("cwd", std::string());
+    taskqueue_ = newTaskqueue;
+    cwd_ = newCwd;
     notifyFile_ = doc.value("notifyFile", std::string());
 
     limits_ = BtLimits();
@@ -1758,18 +1836,8 @@ bool BehaviorTree::LoadDefinition(const std::string& jsonText,
         limits_.maxWallSec = doc["limits"].value("maxWallSec", 86400);
     }
 
-    defaults_ = BtDefaults();
-    workerDefaults_ = BtWorkerDefaults();
-    if (doc.contains("worker") && doc["worker"].is_object()) {
-        workerDefaults_.engine = doc["worker"].value("engine", std::string());
-        workerDefaults_.model = doc["worker"].value("model", std::string());
-    }
-    defaults_.worker = workerDefaults_;
-    ctx.defaults = defaults_;
-    ParseDefaultsBlock(doc, ctx);
-    defaults_ = ctx.defaults;
+    defaults_ = parsedDefaults;
     workerDefaults_ = defaults_.worker;
-    ctx.btCwd = cwd_;
 
     vars_.clear();
     if (doc.contains("vars") && doc["vars"].is_object()) {
@@ -1792,7 +1860,8 @@ bool BehaviorTree::LoadDefinition(const std::string& jsonText,
     nextEventSeq_ = 1;
     version_ = 0;
 
-    impl_->root = ParseNode(doc["root"], "root", "", 1, ctx, std::string());
+    impl_->root = std::move(parsedRoot);
+    usesFileNewer_ = impl_->root && NodeUsesFileNewer(*impl_->root);
     return true;
 }
 

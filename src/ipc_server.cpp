@@ -24,6 +24,7 @@
 #include "webui_server.h"
 #include "nlohmann/json.hpp"
 #include <atomic>
+#include <chrono>
 #include <ctime>
 #include <functional>
 #include <fstream>
@@ -45,6 +46,13 @@ static std::string HandleRoutineAsk(RoutineManager& routines, BtManager* btm,
                                     const std::string& requestedName, const std::string& cwd,
                                     const std::string& scope, const std::string& by,
                                     int timeoutMs);
+
+// Shared by the routine_run IPC action and triage's routine_stale_failure retry handler.
+static std::string HandleRoutineRun(RoutineManager& routines, BtManager* btm,
+                                    TaskQueueManager& tqm, TriageManager* triage,
+                                    const std::string& name, const std::string& cwd,
+                                    const std::string& taskId, const std::string& originRaw,
+                                    const std::string& originJson, bool wait, int timeoutMs);
 
 std::string SnapshotToJson(const ProcessSnapshot& s, bool full) {
     std::vector<std::string> fields;
@@ -118,25 +126,143 @@ std::string SnapshotToJson(const ProcessSnapshot& s, bool full) {
 // (process added or removed, state, name, paths, ...) makes the answer a full list.
 // Values only: the core sends numbers and states, and clients format them for display. Keys
 // ending in "_str" are display text, so they are never recorded or sent as deltas.
-static const std::set<std::string>& ListVolatileFields() {
-    static const std::set<std::string> fields = {
-        "elapsed_ms", "cpu_time_ms", "idle_ms", "memory_bytes", "total_bytes_read",
-        "stream_event_count", "step_count", "tree_procs",
-        // Changes on almost every output line / agent event. Left as "stable" they bumped the
-        // structural revision each tick, which disabled the delta and sent the full list (with
-        // command lines and notes) every refresh.
-        "last_line", "last_thought", "last_message", "current_tool", "current_tool_action",
-        "agent_status"};
-    return fields;
+// Native copies of the fields compared by the list revision check (every field of
+// SnapshotFullValue except the volatile ones and the display-only *_str keys).
+struct ListStableFields {
+    int id = 0;
+    std::string name;
+    std::string commandLine;
+    std::string workingDir;
+    ExecMode mode = ExecMode::Pipe;
+    ProcState state = ProcState::Running;
+    DWORD rootPid = 0;
+    DWORD exitCode = STILL_ACTIVE;
+    std::string startTimeStr;
+    std::string endTimeStr;
+    std::string estimatedEndTimeStr;
+    int timeoutSec = 0;
+    int idleTimeoutSec = 0;
+    int idleFirstEventSec = 0;
+    std::string logFilePath;
+    std::string doneFilePath;
+    std::string jobKey;
+    int jobId = 0;
+    int attemptN = 0;
+    std::string agentType;
+    std::string streamFilePath;
+    std::string supervisorNotes;
+    std::string supervisorGoal;
+
+    bool operator==(const ListStableFields& o) const {
+        return id == o.id && name == o.name && commandLine == o.commandLine &&
+               workingDir == o.workingDir && mode == o.mode && state == o.state &&
+               rootPid == o.rootPid && exitCode == o.exitCode &&
+               startTimeStr == o.startTimeStr && endTimeStr == o.endTimeStr &&
+               estimatedEndTimeStr == o.estimatedEndTimeStr && timeoutSec == o.timeoutSec &&
+               idleTimeoutSec == o.idleTimeoutSec && idleFirstEventSec == o.idleFirstEventSec &&
+               logFilePath == o.logFilePath && doneFilePath == o.doneFilePath &&
+               jobKey == o.jobKey && jobId == o.jobId && attemptN == o.attemptN &&
+               agentType == o.agentType && streamFilePath == o.streamFilePath &&
+               supervisorNotes == o.supervisorNotes && supervisorGoal == o.supervisorGoal;
+    }
+};
+
+struct ListVolatileFieldsSnapshot {
+    uint64_t elapsedMs = 0;
+    uint64_t cpuTimeMs = 0;
+    uint64_t idleMs = 0;
+    uint64_t treeMemoryBytes = 0;
+    uint64_t totalBytesRead = 0;
+    int streamEventCount = 0;
+    int stepCount = 0;
+    uint32_t treeProcessCount = 0;
+    std::string lastLinePreview;
+    std::string lastThought;
+    std::string lastMessage;
+    std::string currentTool;
+    std::string currentToolAction;
+    std::string agentStatus;
+
+    bool operator==(const ListVolatileFieldsSnapshot& o) const {
+        return elapsedMs == o.elapsedMs && cpuTimeMs == o.cpuTimeMs && idleMs == o.idleMs &&
+               treeMemoryBytes == o.treeMemoryBytes && totalBytesRead == o.totalBytesRead &&
+               streamEventCount == o.streamEventCount && stepCount == o.stepCount &&
+               treeProcessCount == o.treeProcessCount && lastLinePreview == o.lastLinePreview &&
+               lastThought == o.lastThought && lastMessage == o.lastMessage &&
+               currentTool == o.currentTool && currentToolAction == o.currentToolAction &&
+               agentStatus == o.agentStatus;
+    }
+};
+
+static ListStableFields MakeListStable(const ProcessSnapshot& s) {
+    ListStableFields f;
+    f.id = s.id;
+    f.name = s.name;
+    f.commandLine = s.commandLine;
+    f.workingDir = s.workingDir;
+    f.mode = s.mode;
+    f.state = s.state;
+    f.rootPid = s.rootPid;
+    f.exitCode = s.exitCode;
+    f.startTimeStr = s.startTimeStr;
+    f.endTimeStr = s.endTimeStr;
+    f.estimatedEndTimeStr = s.estimatedEndTimeStr;
+    f.timeoutSec = s.timeoutSec;
+    f.idleTimeoutSec = s.idleTimeoutSec;
+    f.idleFirstEventSec = s.idleFirstEventSec;
+    f.logFilePath = s.logFilePath;
+    f.doneFilePath = s.doneFilePath;
+    f.jobKey = s.jobKey;
+    f.jobId = s.jobId;
+    f.attemptN = s.attemptN;
+    f.agentType = s.agentType;
+    f.streamFilePath = s.streamFilePath;
+    f.supervisorNotes = s.supervisorNotes;
+    f.supervisorGoal = s.supervisorGoal;
+    return f;
 }
 
-static bool IsDisplayTextKey(const std::string& key) {
-    return key.size() > 4 && key.compare(key.size() - 4, 4, "_str") == 0;
+static ListVolatileFieldsSnapshot MakeListVolatile(const ProcessSnapshot& s) {
+    ListVolatileFieldsSnapshot f;
+    f.elapsedMs = s.elapsedMs;
+    f.cpuTimeMs = s.cpuTimeMs;
+    f.idleMs = s.idleMs;
+    f.treeMemoryBytes = s.treeMemoryBytes;
+    f.totalBytesRead = s.totalBytesRead;
+    f.streamEventCount = s.streamEventCount;
+    f.stepCount = s.stepCount;
+    f.treeProcessCount = s.treeProcessCount;
+    f.lastLinePreview = s.lastLinePreview;
+    f.lastThought = s.lastThought;
+    f.lastMessage = s.lastMessage;
+    f.currentTool = s.currentTool;
+    f.currentToolAction = s.currentToolAction;
+    f.agentStatus = s.agentStatus;
+    return f;
+}
+
+static nlohmann::json ListVolatileJson(const ListVolatileFieldsSnapshot& f) {
+    nlohmann::json j = nlohmann::json::object();
+    j["elapsed_ms"] = f.elapsedMs;
+    j["cpu_time_ms"] = f.cpuTimeMs;
+    j["idle_ms"] = f.idleMs;
+    j["memory_bytes"] = f.treeMemoryBytes;
+    j["total_bytes_read"] = f.totalBytesRead;
+    j["stream_event_count"] = f.streamEventCount;
+    j["step_count"] = f.stepCount;
+    j["tree_procs"] = f.treeProcessCount;
+    j["last_line"] = f.lastLinePreview;
+    j["last_thought"] = f.lastThought;
+    j["last_message"] = f.lastMessage;
+    j["current_tool"] = f.currentTool;
+    j["current_tool_action"] = f.currentToolAction;
+    j["agent_status"] = f.agentStatus;
+    return j;
 }
 
 struct ListRecord {
-    nlohmann::json stable;  // every field except the volatile ones
-    nlohmann::json vol;     // the volatile fields
+    ListStableFields stable;
+    ListVolatileFieldsSnapshot vol;
     uint64_t volRev = 0;    // revision at which vol last changed
 };
 
@@ -145,10 +271,10 @@ static std::map<int, ListRecord> g_listRecords;
 static uint64_t g_listRev = 0;                    // bumped on every change
 static uint64_t g_listStructRev = 0;              // last change that was not volatile
 
-// Same fields and values as SnapshotToJson(s, true), built as a json object directly. The list
-// revision check runs on every `list`, so it avoids the string-then-parse round trip.
-// Keep this field list in step with SnapshotToJson.
-static nlohmann::json SnapshotFullValue(const ProcessSnapshot& s) {
+// Same fields and values as SnapshotToJson(s, true), built as a json object directly.
+// Keep this field list in step with SnapshotToJson. The display-only *_str fields are not
+// recorded by the revision check and are no longer formatted here.
+[[maybe_unused]] static nlohmann::json SnapshotFullValue(const ProcessSnapshot& s) {
     nlohmann::json j = nlohmann::json::object();
     j["id"] = s.id;
     j["name"] = s.name;
@@ -162,17 +288,13 @@ static nlohmann::json SnapshotFullValue(const ProcessSnapshot& s) {
     j["end_time"] = s.endTimeStr;
     j["estimated_end_time"] = s.estimatedEndTimeStr;
     j["elapsed_ms"] = s.elapsedMs;
-    j["elapsed_str"] = FormatDurationSec(s.elapsedMs);
     j["cpu_time_ms"] = s.cpuTimeMs;
-    j["cpu_time_str"] = FormatUptimeHMS(s.cpuTimeMs);
-    j["uptime_str"] = FormatUptimeHMS(s.elapsedMs);
     j["idle_ms"] = s.idleMs;
     j["timeout_sec"] = s.timeoutSec;
     j["idle_timeout_sec"] = s.idleTimeoutSec;
     j["idle_first_event_sec"] = s.idleFirstEventSec;
     j["tree_procs"] = s.treeProcessCount;
     j["memory_bytes"] = s.treeMemoryBytes;
-    j["memory_str"] = FormatBytes(s.treeMemoryBytes);
     j["total_bytes_read"] = s.totalBytesRead;
     j["log_file"] = s.logFilePath;
     j["done_file"] = s.doneFilePath;
@@ -201,33 +323,26 @@ static void ListRecordsUpdate(const std::vector<ProcessSnapshot>& snaps) {
     std::set<int> present;
     for (const auto& s : snaps) {
         present.insert(s.id);
-        nlohmann::json full = SnapshotFullValue(s);
-        if (!full.is_object()) continue;
-        nlohmann::json stable = nlohmann::json::object();
-        nlohmann::json vol = nlohmann::json::object();
-        for (auto it = full.begin(); it != full.end(); ++it) {
-            if (IsDisplayTextKey(it.key())) continue;
-            if (ListVolatileFields().count(it.key())) vol[it.key()] = it.value();
-            else stable[it.key()] = it.value();
-        }
+        ListStableFields stable = MakeListStable(s);
+        ListVolatileFieldsSnapshot vol = MakeListVolatile(s);
         auto found = g_listRecords.find(s.id);
         if (found == g_listRecords.end()) {
             ListRecord rec;
-            rec.stable = stable;
-            rec.vol = vol;
+            rec.stable = std::move(stable);
+            rec.vol = std::move(vol);
             rec.volRev = ++g_listRev;
             g_listStructRev = g_listRev;
-            g_listRecords[s.id] = rec;
+            g_listRecords.emplace(s.id, std::move(rec));
             continue;
         }
         ListRecord& rec = found->second;
-        if (rec.stable != stable) {
-            rec.stable = stable;
-            rec.vol = vol;
+        if (!(rec.stable == stable)) {
+            rec.stable = std::move(stable);
+            rec.vol = std::move(vol);
             rec.volRev = ++g_listRev;
             g_listStructRev = g_listRev;
-        } else if (rec.vol != vol) {
-            rec.vol = vol;
+        } else if (!(rec.vol == vol)) {
+            rec.vol = std::move(vol);
             rec.volRev = ++g_listRev;
         }
     }
@@ -367,10 +482,13 @@ namespace pc {
 namespace {
 struct VirtualRowTracker {
     std::mutex mutex;
+    bool initialized = false;
     uint64_t rev = 0;
     uint64_t floor = 0;  // a since below this can no longer be answered as a delta
     std::map<std::string, std::pair<uint64_t, std::string>> rows;  // id -> (rev, row JSON)
     std::vector<std::pair<std::string, uint64_t>> tombstones;     // id -> rev removed at
+    uint64_t lastBtStateRev = 0;
+    int64_t lastDirVersion = -1;
 };
 VirtualRowTracker g_virtualRows;
 constexpr size_t kVirtualTombstoneLimit = 512;
@@ -379,10 +497,13 @@ static size_t g_virtualTombstoneLimit = kVirtualTombstoneLimit;
 
 [[maybe_unused]] static void ResetVirtualRowsForTest() {
     std::lock_guard<std::mutex> lock(g_virtualRows.mutex);
+    g_virtualRows.initialized = false;
     g_virtualRows.rev = 0;
     g_virtualRows.floor = 0;
     g_virtualRows.rows.clear();
     g_virtualRows.tombstones.clear();
+    g_virtualRows.lastBtStateRev = 0;
+    g_virtualRows.lastDirVersion = -1;
     g_virtualTombstoneLimit = kVirtualTombstoneLimit;
 }
 
@@ -440,7 +561,32 @@ static std::string AttachVirtualChanges(const std::string& changesJson, uint64_t
         }
     }
     doc["virtual"] = {{"rev", t.rev}, {"reset", reset}, {"rows", upserts}, {"removed", removed}};
+    t.initialized = true;
     return doc.dump();
+}
+
+// Fast path for repeated taskqueue_changes polls when neither the BT state nor the direction
+// store has changed and the caller already has the current virtual revision. Avoids rebuilding
+// and comparing every virtual row (and parsing the whole changes response).
+[[maybe_unused]] static bool TryFastUnchangedVirtual(const std::string& changesJson, uint64_t since,
+                                                     uint64_t btRev, int64_t dirVer,
+                                                     std::string& outJson) {
+    std::lock_guard<std::mutex> lock(g_virtualRows.mutex);
+    VirtualRowTracker& t = g_virtualRows;
+    if (!t.initialized || since != t.rev || t.lastBtStateRev != btRev ||
+        t.lastDirVersion != dirVer) {
+        return false;
+    }
+    const size_t end = changesJson.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos || changesJson[end] != '}') return false;
+    outJson.clear();
+    outJson.reserve(changesJson.size() + 64);
+    outJson.append(changesJson, 0, end);
+    outJson += ",\"virtual\":{\"rev\":";
+    outJson += std::to_string(t.rev);
+    outJson += ",\"reset\":false,\"rows\":[],\"removed\":[]}";
+    outJson += changesJson[end];
+    return true;
 }
 
 #ifdef HANCHO_TEST_VIRTUAL_CHANGES_ONLY
@@ -527,6 +673,11 @@ IpcServer::IpcServer(ProcessManager& pm, TaskQueueManager& tqm, HWND notifyHwnd)
                                 cwd.empty() ? WideToUtf8(GetCurrentDirectoryWide()) : cwd,
                                 "project", "triage", 600000);
     });
+    triageManager_->SetRoutineRunHandler([this](const std::string& name, const std::string& cwd) {
+        return HandleRoutineRun(*routineManager_, btm_, tqm_, triageManager_.get(), name,
+                                cwd.empty() ? WideToUtf8(GetCurrentDirectoryWide()) : cwd,
+                                "", "", "", false, 60000);
+    });
     ipmsg_ = std::make_unique<IpmsgNode>();
     ipmsgHandler_ = std::make_unique<IpmsgHandler>(tqm_, pm_, ipmsg_.get());
     InstallRemoteCallbacks();
@@ -546,6 +697,11 @@ IpcServer::IpcServer(ProcessManager& pm, TaskQueueManager& tqm, BtManager* btm, 
                                 cwd.empty() ? WideToUtf8(GetCurrentDirectoryWide()) : cwd,
                                 "project", "triage", 600000);
     });
+    triageManager_->SetRoutineRunHandler([this](const std::string& name, const std::string& cwd) {
+        return HandleRoutineRun(*routineManager_, btm_, tqm_, triageManager_.get(), name,
+                                cwd.empty() ? WideToUtf8(GetCurrentDirectoryWide()) : cwd,
+                                "", "", "", false, 60000);
+    });
     ipmsg_ = std::make_unique<IpmsgNode>();
     ipmsgHandler_ = std::make_unique<IpmsgHandler>(tqm_, pm_, ipmsg_.get());
     InstallRemoteCallbacks();
@@ -561,6 +717,13 @@ static void FlushPollingIpcSummary();
 bool IpcServer::Start() {
     stop_ = false;
     if (triageManager_) triageManager_->Start();
+    {
+        std::lock_guard<std::mutex> lock(pipeQueueMutex_);
+        for (int i = 0; i < 8; ++i) {
+            workerThreads_.emplace_back(&IpcServer::WorkerLoop, this, false);
+            ++totalWorkers_;
+        }
+    }
     acceptThread_ = std::thread(&IpcServer::AcceptLoop, this);
     StartRemoteListener();
     StartWebUiServer();
@@ -595,6 +758,33 @@ void IpcServer::Stop() {
     if (acceptThread_.joinable()) {
         acceptThread_.join();
     }
+    // Disconnect keep-alive clients so handlers blocked on ReadFile return.
+    {
+        std::lock_guard<std::mutex> lock(activeClientsMu_);
+        for (HANDLE hPipe : activeClients_) {
+            DisconnectNamedPipe(hPipe);
+        }
+    }
+    pipeQueueCv_.notify_all();
+    for (auto& t : workerThreads_) {
+        if (t.joinable()) t.join();
+    }
+    workerThreads_.clear();
+    {
+        std::unique_lock<std::mutex> lock(dynamicMu_);
+        dynamicCv_.wait(lock, [this]() { return activeDynamicWorkers_.load() == 0; });
+    }
+    {
+        std::lock_guard<std::mutex> lock(pipeQueueMutex_);
+        while (!pipeQueue_.empty()) {
+            HANDLE hPipe = pipeQueue_.front();
+            pipeQueue_.pop();
+            DisconnectNamedPipe(hPipe);
+            CloseHandle(hPipe);
+        }
+        totalWorkers_ = 0;
+        idleWorkers_ = 0;
+    }
     FlushPollingIpcSummary();
 }
 
@@ -621,55 +811,155 @@ void IpcServer::AcceptLoop() {
             break;
         }
         if (connected) {
-            std::thread([this, hPipe] {
-                try {
-                    HandleClient(hPipe);
-                } catch (const std::exception& e) {
-                    WriteAuditLog("CRASH_GUARD", std::string("IPC client exception: ") + e.what());
-                    DisconnectNamedPipe(hPipe);
-                    CloseHandle(hPipe);
-                } catch (...) {
-                    WriteAuditLog("CRASH_GUARD", "IPC client exception: unknown");
-                    DisconnectNamedPipe(hPipe);
-                    CloseHandle(hPipe);
+            {
+                std::lock_guard<std::mutex> lock(pipeQueueMutex_);
+                pipeQueue_.push(hPipe);
+                // Core workers (8) serve steady-state polling; if every worker is busy with a
+                // blocking call (bt_wait / taskqueue_wait / wait), add a temporary worker so
+                // short requests are never starved. Bounded at 64 active workers.
+                if (pipeQueue_.size() > static_cast<size_t>(idleWorkers_) && totalWorkers_ < 64) {
+                    ++totalWorkers_;
+                    activeDynamicWorkers_.fetch_add(1);
+                    try {
+                        std::thread(&IpcServer::WorkerLoop, this, true).detach();
+                    } catch (...) {
+                        --totalWorkers_;
+                        {
+                            std::lock_guard<std::mutex> dynamicLock(dynamicMu_);
+                            activeDynamicWorkers_.fetch_sub(1);
+                        }
+                        dynamicCv_.notify_all();
+                        // Keep the handle queued for an existing worker.
+                    }
                 }
-            }).detach();
+            }
+            pipeQueueCv_.notify_one();
         } else {
             CloseHandle(hPipe);
         }
     }
 }
 
-void IpcServer::HandleClient(HANDLE hPipe) {
-    std::string req;
-    char buf[16384];
-    DWORD bytesRead = 0;
-
-    while (true) {
-        BOOL ok = ReadFile(hPipe, buf, sizeof(buf), &bytesRead, nullptr);
-        if (bytesRead > 0) {
-            req.append(buf, bytesRead);
+void IpcServer::WorkerLoop(bool dynamicWorker) {
+    for (;;) {
+        HANDLE hPipe = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(pipeQueueMutex_);
+            ++idleWorkers_;
+            const auto ready = [this]() { return stop_.load() || !pipeQueue_.empty(); };
+            bool woke = true;
+            if (dynamicWorker) {
+                woke = pipeQueueCv_.wait_for(lock, std::chrono::seconds(30), ready);
+            } else {
+                pipeQueueCv_.wait(lock, ready);
+            }
+            --idleWorkers_;
+            if (!woke || stop_.load()) {
+                if (dynamicWorker) {
+                    --totalWorkers_;
+                    {
+                        std::lock_guard<std::mutex> dynamicLock(dynamicMu_);
+                        activeDynamicWorkers_.fetch_sub(1);
+                    }
+                    dynamicCv_.notify_all();
+                }
+                return;
+            }
+            hPipe = pipeQueue_.front();
+            pipeQueue_.pop();
         }
-        if (ok) {
-            break; // Message complete in PIPE_READMODE_MESSAGE
+        {
+            std::lock_guard<std::mutex> lock(activeClientsMu_);
+            activeClients_.insert(hPipe);
         }
-        if (GetLastError() != ERROR_MORE_DATA) {
-            break;
+        try {
+            HandleClient(hPipe);
+        } catch (const std::exception& e) {
+            WriteAuditLog("CRASH_GUARD", std::string("IPC client exception: ") + e.what());
+            {
+                std::lock_guard<std::mutex> lock(activeClientsMu_);
+                activeClients_.erase(hPipe);
+            }
+            DisconnectNamedPipe(hPipe);
+            CloseHandle(hPipe);
+        } catch (...) {
+            WriteAuditLog("CRASH_GUARD", "IPC client exception: unknown");
+            {
+                std::lock_guard<std::mutex> lock(activeClientsMu_);
+                activeClients_.erase(hPipe);
+            }
+            DisconnectNamedPipe(hPipe);
+            CloseHandle(hPipe);
         }
     }
+}
 
-    if (!req.empty()) {
-        std::string resp = HandleRequestJson(req);
-        const std::string encoding = JsonGetString(req, "encoding", "json");
-        const std::string compression = JsonGetString(req, "compression", "");
+void IpcServer::HandleClient(HANDLE hPipe) {
+    std::string pending;
+    char buf[16384];
+
+    const auto processLine = [&](const std::string& line, bool newlineTerminated) -> bool {
+        if (line.empty()) return true;
+        std::string resp = HandleRequestJson(line);
+        const std::string encoding = JsonGetString(line, "encoding", "json");
+        const std::string compression = JsonGetString(line, "compression", "");
         if (encoding != "json" || !compression.empty()) {
             resp = IpcEncodeResponse(resp, encoding, compression);
+        } else if (newlineTerminated) {
+            // Line-oriented clients get one response per line; old single-request clients do
+            // not send a trailing newline and keep receiving the exact JSON message as before.
+            resp.push_back('\n');
         }
         DWORD written = 0;
-        WriteFile(hPipe, resp.data(), static_cast<DWORD>(resp.size()), &written, nullptr);
+        if (!WriteFile(hPipe, resp.data(), static_cast<DWORD>(resp.size()), &written, nullptr)) {
+            return false;
+        }
         FlushFileBuffers(hPipe);
+        return true;
+    };
+
+    while (!stop_.load()) {
+        DWORD bytesRead = 0;
+        BOOL ok = ReadFile(hPipe, buf, sizeof(buf), &bytesRead, nullptr);
+        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        if (bytesRead > 0) {
+            pending.append(buf, bytesRead);
+        }
+        if (!ok && err == ERROR_MORE_DATA) {
+            continue; // Message complete in PIPE_READMODE_MESSAGE
+        }
+        if (!ok) {
+            break; // Client closed the pipe (or the connection was broken).
+        }
+
+        size_t start = 0;
+        bool connectionOk = true;
+        while (true) {
+            const size_t nl = pending.find('\n', start);
+            if (nl == std::string::npos) break;
+            std::string line = pending.substr(start, nl - start);
+            start = nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty() && !processLine(line, true)) {
+                connectionOk = false;
+                break;
+            }
+        }
+        if (!connectionOk) break;
+        if (start > 0) pending.erase(0, start);
+        if (!pending.empty()) {
+            // Message-mode clients may send one JSON request without a trailing newline.
+            std::string line = pending;
+            pending.clear();
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty() && !processLine(line, false)) break;
+        }
     }
 
+    {
+        std::lock_guard<std::mutex> lock(activeClientsMu_);
+        activeClients_.erase(hPipe);
+    }
     DisconnectNamedPipe(hPipe);
     CloseHandle(hPipe);
 }
@@ -1338,6 +1628,100 @@ static void FinalizeRoutineRun(RoutineManager& routines, TriageManager* triage, 
     }
 }
 
+static std::string HandleRoutineRun(RoutineManager& routines, BtManager* btm,
+                                    TaskQueueManager& tqm, TriageManager* triage,
+                                    const std::string& name, const std::string& cwd,
+                                    const std::string& taskIdIn, const std::string& originRaw,
+                                    const std::string& originJson, bool wait, int timeoutMs) {
+    using json = nlohmann::json;
+    if (name.empty()) return "{\"ok\":false,\"error\":\"name is required\"}";
+    if (!btm) return "{\"ok\":false,\"error\":\"behavior trees are not available\"}";
+    std::string err;
+    json resp = json::parse(routines.PrepareRun(name, cwd), nullptr, false);
+    if (resp.is_discarded() || !resp.value("ok", false)) {
+        return resp.is_discarded() ? "{\"ok\":false,\"error\":\"invalid routine response\"}" : resp.dump();
+    }
+    const std::string runId = resp["runId"].get<std::string>();
+    std::string btText = resp["bt"].get<std::string>();
+    const std::string taskqueue = resp["taskqueue"].get<std::string>();
+    const bool wasStale = resp.value("state", std::string()) == "stale";
+    json inputDiff = json::object();
+    for (const char* key : {"state", "added", "removed", "changed", "absorbed"}) {
+        if (resp.contains(key)) inputDiff[key] = resp[key];
+    }
+    json btDef = json::parse(btText, nullptr, false);
+    if (!btDef.is_object()) btDef = json::object();
+    std::string taskId = taskIdIn;
+    bool createdTask = false;
+    if (!taskId.empty()) {
+        if (!tqm.ValidateTaskActive(taskId, err)) {
+            return "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
+        }
+    } else {
+        const json created = json::parse(tqm.TaskCreate("Routine: " + name,
+                            btDef.value("summary", std::string()), "",
+                            originRaw, err), nullptr, false);
+        if (created.is_discarded() || !created.value("ok", false) ||
+            created.value("id", std::string()).empty()) {
+            return "{\"ok\":false,\"error\":\"failed to create task for routine run: " +
+                   JsonEscape(err.empty() ? "unknown error" : err) + "\"}";
+        }
+        taskId = created.value("id", "");
+        createdTask = true;
+    }
+    btDef["taskId"] = taskId;
+    btText = btDef.dump();
+    if (!originJson.empty()) tqm.SetBtOrigin(runId, originJson);
+    json start = json::parse(btm->Start(btText, false), nullptr, false);
+    if (start.is_discarded() || !start.value("ok", false)) {
+        if (createdTask) {
+            std::string closeErr;
+            tqm.TaskClose(taskId, "failed", "routine BT start failed", closeErr);
+        }
+        return start.is_discarded() ? "{\"ok\":false,\"error\":\"BT start failed\"}" : start.dump();
+    }
+    json runRecord;
+    runRecord["runId"] = runId;
+    runRecord["taskId"] = taskId;
+    runRecord["name"] = name;
+    runRecord["state"] = "running";
+    runRecord["startedAt"] = GetCurrentTimestampStr();
+    runRecord["finishedAt"] = "";
+    runRecord["taskqueue"] = taskqueue;
+    runRecord["staleAtStart"] = wasStale;
+    runRecord["inputDiff"] = inputDiff;
+    routines.AppendRun(name, runRecord, err);
+
+    json out;
+    out["ok"] = true;
+    out["name"] = name;
+    out["runId"] = runId;
+    out["taskId"] = taskId;
+    out["taskqueue"] = taskqueue;
+    out["state"] = "running";
+    out["waited"] = false;
+    out["inputsState"] = wasStale ? "stale" : "ok";
+    out["inputDiff"] = inputDiff;
+
+    if (wait) {
+        json waited = json::parse(btm->Wait(runId, 0, timeoutMs, false), nullptr, false);
+        const bool timedOut = waited.value("timedOut", false);
+        const std::string finalState = waited.value("state", "running");
+        out["waited"] = true;
+        out["timedOut"] = timedOut;
+        out["state"] = finalState;
+        if (!timedOut) {
+            FinalizeRoutineRun(routines, triage, btm, tqm, name, cwd, runId, finalState, wasStale, inputDiff);
+        }
+        out["nodes"] = RoutineNodeResults(btm, tqm, runId);
+        AddRoutineNodeDiff(out, btm, tqm, RoutineManager::ReadRuns(name), out["nodes"]);
+        out["bt"] = std::move(waited);
+    } else {
+        out["bt"] = std::move(start);
+    }
+    return out.dump();
+}
+
 // --------------------------------------------------------------------------------------------
 // 093-5: routine ask. A worker LLM writes a routine definition; Hancho validates it and stores
 // it as a proposal. All of this runs synchronously so `--wait` always returns the final result.
@@ -1866,7 +2250,15 @@ bool IsHighFreqPollingAction(const std::string& action) {
            action == "memory_storage_stats" || action == "memory_stats" ||
            action == "chat_status" || action == "chat_inbox" || action == "chat_peers" ||
            action == "routine_list" || action == "usage_stats" ||
-           action == "translate_status";
+           action == "translate_status" || action == "translate_get" ||
+           action == "get_usage_history" || action == "get_usage_daily" ||
+           action == "config_get" || action == "output" || action == "logs" ||
+           action == "remote_processes" || action == "remote_taskqueues" ||
+           action == "power_status" || action == "taskqueue_resource_locks" ||
+           action == "engine_health" ||
+           // Long-poll slices from mcp_server wait loops must not append an IPC_REQ line each slice.
+           action == "bt_wait" || action == "bt_wait_many" ||
+           action == "taskqueue_wait" || action == "chat_wait";
 }
 
 struct PollingIpcSummaryState {
@@ -1921,6 +2313,41 @@ static void FlushPollingIpcSummary() {
     }
     WritePollingIpcSummary(flushSnapshot);
 }
+
+namespace {
+constexpr uint64_t kMemoryStorageStatsCacheTtlMs = 5000;
+std::mutex g_memStorageStatsCacheMutex;
+bool g_memStorageStatsCacheValid = false;
+uint64_t g_memStorageStatsCacheTick = 0;
+std::wstring g_memStorageStatsCacheDataDir;
+memory::MemoryStorageStats g_memStorageStatsCache;
+
+void InvalidateMemoryStorageStatsCache() {
+    std::lock_guard<std::mutex> lock(g_memStorageStatsCacheMutex);
+    g_memStorageStatsCacheValid = false;
+}
+
+memory::MemoryStorageStats GetCachedMemoryStorageStats() {
+    const std::wstring dataDir = GetEffectiveDataDirectoryWide();
+    const uint64_t now = GetNowTickMs();
+    std::lock_guard<std::mutex> lock(g_memStorageStatsCacheMutex);
+    if (g_memStorageStatsCacheValid && g_memStorageStatsCacheDataDir == dataDir &&
+        now >= g_memStorageStatsCacheTick &&
+        now - g_memStorageStatsCacheTick < kMemoryStorageStatsCacheTtlMs) {
+        return g_memStorageStatsCache;
+    }
+    g_memStorageStatsCache = memory::GetMemoryStorageStats();
+    g_memStorageStatsCacheDataDir = dataDir;
+    g_memStorageStatsCacheTick = now;
+    g_memStorageStatsCacheValid = true;
+    return g_memStorageStatsCache;
+}
+
+CachedJsonFile<nlohmann::json>& ConfigJsonCache() {
+    static CachedJsonFile<nlohmann::json> cache;
+    return cache;
+}
+} // namespace
 
 std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
     std::string action = JsonGetString(reqJson, "action", "");
@@ -2460,16 +2887,25 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         uint64_t listRevNow = 0;
         {
             std::lock_guard<std::mutex> lock(g_listMutex);
-            ListRecordsUpdate(snaps);
-            listRevNow = g_listRev;
-            if (full && sinceRev > 0 && filterId == 0 && wanted.empty() && sinceRev >= g_listStructRev &&
-                sinceRev <= listRevNow) {
-                nlohmann::json changed = nlohmann::json::array();
-                for (const auto& [id, rec] : g_listRecords) {
-                    if (rec.volRev > sinceRev) changed.push_back({{"id", id}, {"fields", rec.vol}});
+            if (sinceRev == 0) {
+                // Full-list callers do not use the delta cache; serialize directly. Keep the
+                // returned revision non-zero so the next call can engage the revision check.
+                if (g_listRev == 0) g_listRev = 1;
+                listRevNow = g_listRev;
+            } else {
+                ListRecordsUpdate(snaps);
+                listRevNow = g_listRev;
+                if (full && filterId == 0 && wanted.empty() && sinceRev >= g_listStructRev &&
+                    sinceRev <= listRevNow) {
+                    nlohmann::json changed = nlohmann::json::array();
+                    for (const auto& [id, rec] : g_listRecords) {
+                        if (rec.volRev > sinceRev) {
+                            changed.push_back({{"id", id}, {"fields", ListVolatileJson(rec.vol)}});
+                        }
+                    }
+                    return nlohmann::json{{"ok", true}, {"rev", rev}, {"revision", listRevNow},
+                                          {"delta", true}, {"changed", changed}}.dump();
                 }
-                return nlohmann::json{{"ok", true}, {"rev", rev}, {"revision", listRevNow},
-                                      {"delta", true}, {"changed", changed}}.dump();
             }
         }
         oss << "{\"ok\":true,\"rev\":" << rev << ",\"revision\":" << listRevNow << ",\"full\":" << (full ? "true" : "false")
@@ -3023,11 +3459,13 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             } else if (req.contains("finishedLimit") && req["finishedLimit"].is_number_integer()) {
                 finishedLimit = req["finishedLimit"].get<int64_t>();
             }
+            const uint64_t btRev = btm_ ? btm_->StateRevision() : 0;
             resp = tqm_.TaskList(JsonGetString(reqJson, "state", ""),
                                  req.value("limit", int64_t(0)), err, sinceVer,
                                  finishedLimit,
                                  JsonGetString(reqJson, "before", ""),
-                                 JsonGetString(reqJson, "query", ""));
+                                 JsonGetString(reqJson, "query", ""),
+                                 btRev);
         } else if (action == "task_note") {
             std::string session = JsonGetString(reqJson, "session", "");
             if (session.empty() && req.contains("origin") && req["origin"].is_object()) {
@@ -3199,8 +3637,10 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             std::string taskId = JsonGetString(reqJson, "taskId", "");
             if (taskId.empty()) taskId = JsonGetString(reqJson, "task_id", "");
             if (taskId.empty()) taskId = JsonGetString(reqJson, "task", "");
+            const uint64_t btRev = btm_ ? btm_->StateRevision() : 0;
             resp = tqm_.DirectionList(taskId, JsonGetString(reqJson, "state", ""),
-                                      req.value("limit", int64_t(0)), err, sinceVer);
+                                      req.value("limit", int64_t(0)), err, sinceVer,
+                                      btRev);
         } else if (dirAction == "direction_close") {
             const std::string id = JsonGetString(reqJson, "id", "");
             if (id.empty() && !JsonGetString(reqJson, "state", "").empty()) {
@@ -3734,23 +4174,32 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 resp = tqm_.TaskQueueChanges(since, JsonGetBool(reqJson, "include_hidden", false), err);
                 // Callers that send virtual_since also get the virtual rows (planned, group and
                 // direction rows) as changes against that revision.
-                nlohmann::json changesReq = nlohmann::json::parse(reqJson, nullptr, false);
-                if (err.empty() && changesReq.is_object() && changesReq.contains("virtual_since")) {
+                if (err.empty() && req.is_object() && req.contains("virtual_since")) {
                     uint64_t virtualSince = 0;
-                    if (changesReq["virtual_since"].is_number_unsigned()) {
-                        virtualSince = changesReq["virtual_since"].get<uint64_t>();
-                    } else if (changesReq["virtual_since"].is_number_integer()) {
-                        const int64_t v = changesReq["virtual_since"].get<int64_t>();
+                    if (req["virtual_since"].is_number_unsigned()) {
+                        virtualSince = req["virtual_since"].get<uint64_t>();
+                    } else if (req["virtual_since"].is_number_integer()) {
+                        const int64_t v = req["virtual_since"].get<int64_t>();
                         virtualSince = v > 0 ? static_cast<uint64_t>(v) : 0;
-                    } else if (changesReq["virtual_since"].is_string()) {
+                    } else if (req["virtual_since"].is_string()) {
                         try {
-                            virtualSince = std::stoull(changesReq["virtual_since"].get<std::string>());
+                            virtualSince = std::stoull(req["virtual_since"].get<std::string>());
                         } catch (...) {
                             virtualSince = 0;
                         }
                     }
-                    const nlohmann::json rows = BuildVirtualRowsJson(btm_, tqm_, "", "", "");
-                    resp = AttachVirtualChanges(resp, virtualSince, rows);
+                    const uint64_t btRev = btm_ ? btm_->StateRevision() : 0;
+                    const int64_t dirVer = tqm_.DirectionVersion();
+                    std::string fastJson;
+                    if (TryFastUnchangedVirtual(resp, virtualSince, btRev, dirVer, fastJson)) {
+                        resp = std::move(fastJson);
+                    } else {
+                        const nlohmann::json rows = BuildVirtualRowsJson(btm_, tqm_, "", "", "");
+                        resp = AttachVirtualChanges(resp, virtualSince, rows);
+                        std::lock_guard<std::mutex> lock(g_virtualRows.mutex);
+                        g_virtualRows.lastBtStateRev = btRev;
+                        g_virtualRows.lastDirVersion = dirVer;
+                    }
                 }
             }
         } else if (action == "taskqueue_get") {
@@ -4564,6 +5013,10 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         return resp;
     }
     else if (action.rfind("memory_", 0) == 0) {
+        if (action == "memory_note" || action == "memory_approve" || action == "memory_promote" ||
+            action == "memory_retract" || action == "memory_prune") {
+            InvalidateMemoryStorageStatsCache();
+        }
         if (action == "memory_search") {
             memory::Query q;
             std::string qErr;
@@ -4588,7 +5041,7 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             memory::ParseQueryJson(reqJson, q, qErr);
             return memory::StatsJson(q);
         } else if (action == "memory_storage_stats") {
-            auto stats = memory::GetMemoryStorageStats();
+            auto stats = GetCachedMemoryStorageStats();
             nlohmann::json out;
             out["ok"] = true;
             out["total_bytes"] = stats.totalBytes;
@@ -4637,12 +5090,27 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
     else if (action.rfind("config_", 0) == 0) {
         std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
         if (action == "config_get") {
-            std::string content = ReadFileUtf8Wide(configPath);
             nlohmann::json cfg = nlohmann::json::object();
-            if (!content.empty()) {
+            const auto configParser = [](const std::string& content, nlohmann::json& out,
+                                         std::string& outErr) -> bool {
+                out = nlohmann::json::object();
+                if (content.empty()) return true;
                 nlohmann::json parsed = nlohmann::json::parse(content, nullptr, false);
-                if (parsed.is_object()) cfg = parsed;
+                if (parsed.is_discarded()) {
+                    outErr = "invalid json";
+                    return true;
+                }
+                if (parsed.is_object()) out = std::move(parsed);
+                return true;
+            };
+            nlohmann::json cachedCfg;
+            std::string cacheErr;
+            if (ConfigJsonCache().GetOrLoad(configPath, configParser, cachedCfg, cacheErr) &&
+                cachedCfg.is_object()) {
+                cfg = std::move(cachedCfg);
             }
+            // Warm the shared AppConfig cache used by theme/escalation readers as well.
+            (void)LoadAppConfig();
             if (!cfg.contains("resource_locks")) {
                 cfg["resource_locks"] = tqm_.GetResourceLocksEnabled();
             }
@@ -4879,6 +5347,7 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             const bool webuiChanged = blockChanged("webui");
             const bool chatChanged = blockChanged("chat");
             WriteFileAtomicWide(configPath, cfg.dump(2));
+            ConfigJsonCache().Invalidate(configPath);
             if (webuiChanged) ScheduleWebUiRestart();
             if (chatChanged) ScheduleIpmsgRestart();
             const UiTerms curTerms = ParseUiTermsFromConfigJson(cfg);
@@ -5046,96 +5515,15 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 name, cwd, req.value("reason", std::string()),
                 req.value("by", std::string("user"))), nullptr, false);
         } else if (action == "routine_run") {
-            if (name.empty()) return "{\"ok\":false,\"error\":\"name is required\"}";
-            if (!btm_) return "{\"ok\":false,\"error\":\"behavior trees are not available\"}";
-            resp = json::parse(routineManager_->PrepareRun(name, cwd), nullptr, false);
-            if (resp.is_discarded() || !resp.value("ok", false)) {
-                return resp.is_discarded() ? "{\"ok\":false,\"error\":\"invalid routine response\"}" : resp.dump();
-            }
-            const std::string runId = resp["runId"].get<std::string>();
-            std::string btText = resp["bt"].get<std::string>();
-            const std::string taskqueue = resp["taskqueue"].get<std::string>();
-            const bool wasStale = resp.value("state", std::string()) == "stale";
-            json inputDiff = json::object();
-            for (const char* key : {"state", "added", "removed", "changed", "absorbed"}) {
-                if (resp.contains(key)) inputDiff[key] = resp[key];
-            }
-            json btDef = json::parse(btText, nullptr, false);
-            if (!btDef.is_object()) btDef = json::object();
-            std::string taskId = JsonGetString(reqJson, "task", "");
-            bool createdTask = false;
-            if (!taskId.empty()) {
-                if (!tqm_.ValidateTaskActive(taskId, err)) {
-                    return "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
-                }
-            } else {
-                const json created = json::parse(tqm_.TaskCreate("Routine: " + name,
-                                    btDef.value("summary", std::string()), "",
-                                    ExtractRawJsonValue(reqJson, "origin"), err), nullptr, false);
-                if (created.is_discarded() || !created.value("ok", false) ||
-                    created.value("id", std::string()).empty()) {
-                    return "{\"ok\":false,\"error\":\"failed to create task for routine run: " +
-                           JsonEscape(err.empty() ? "unknown error" : err) + "\"}";
-                }
-                taskId = created.value("id", "");
-                createdTask = true;
-            }
-            btDef["taskId"] = taskId;
-            btText = btDef.dump();
-            if (req.contains("origin") && req["origin"].is_object()) {
-                tqm_.SetBtOrigin(runId, req["origin"].dump());
-            }
-            json start = json::parse(btm_->Start(btText, false), nullptr, false);
-            if (start.is_discarded() || !start.value("ok", false)) {
-                if (createdTask) {
-                    std::string closeErr;
-                    tqm_.TaskClose(taskId, "failed", "routine BT start failed", closeErr);
-                }
-                return start.is_discarded() ? "{\"ok\":false,\"error\":\"BT start failed\"}" : start.dump();
-            }
-            json runRecord;
-            runRecord["runId"] = runId;
-            runRecord["taskId"] = taskId;
-            runRecord["name"] = name;
-            runRecord["state"] = "running";
-            runRecord["startedAt"] = GetCurrentTimestampStr();
-            runRecord["finishedAt"] = "";
-            runRecord["taskqueue"] = taskqueue;
-            runRecord["staleAtStart"] = wasStale;
-            runRecord["inputDiff"] = inputDiff;
-            routineManager_->AppendRun(name, runRecord, err);
-
-            json out;
-            out["ok"] = true;
-            out["name"] = name;
-            out["runId"] = runId;
-            out["taskId"] = taskId;
-            out["taskqueue"] = taskqueue;
-            out["state"] = "running";
-            out["waited"] = false;
-            out["inputsState"] = wasStale ? "stale" : "ok";
-            out["inputDiff"] = inputDiff;
-
+            const std::string taskId = JsonGetString(reqJson, "task", "");
+            const std::string originRaw = ExtractRawJsonValue(reqJson, "origin");
+            const std::string originJson =
+                (req.contains("origin") && req["origin"].is_object()) ? req["origin"].dump() : "";
             const bool wait = req.value("wait", false);
-            if (wait) {
-                const int timeoutMs = static_cast<int>(JsonGetInt(reqJson, "timeout_ms", 60000));
-                json waited = json::parse(btm_->Wait(runId, 0, timeoutMs, false), nullptr, false);
-                const bool timedOut = waited.value("timedOut", false);
-                const std::string finalState = waited.value("state", "running");
-                out["waited"] = true;
-                out["timedOut"] = timedOut;
-                out["state"] = finalState;
-                if (!timedOut) {
-                    FinalizeRoutineRun(*routineManager_, triageManager_.get(), btm_, tqm_, name,
-                                       cwd, runId, finalState, wasStale, inputDiff);
-                }
-                out["nodes"] = RoutineNodeResults(btm_, tqm_, runId);
-                AddRoutineNodeDiff(out, btm_, tqm_, RoutineManager::ReadRuns(name), out["nodes"]);
-                out["bt"] = std::move(waited);
-            } else {
-                out["bt"] = std::move(start);
-            }
-            resp = std::move(out);
+            const int timeoutMs = static_cast<int>(JsonGetInt(reqJson, "timeout_ms", 60000));
+            resp = json::parse(HandleRoutineRun(*routineManager_, btm_, tqm_, triageManager_.get(),
+                                                name, cwd, taskId, originRaw, originJson,
+                                                wait, timeoutMs), nullptr, false);
         } else {
             return "{\"ok\":false,\"error\":\"Unknown routine IPC action: " + JsonEscape(action) + "\"}";
         }

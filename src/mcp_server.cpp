@@ -328,7 +328,7 @@ class PendingLongCalls {
 public:
     enum class Mode { Poll, OneShot };
     static constexpr int64_t kDefaultTimeoutMs = 600000;  // 10 minutes
-    static constexpr int64_t kSliceMs = 2000;
+    static constexpr int64_t kSliceMs = 5000;
 
     void Start(const std::string& rpcId, const std::string& toolName, const nlohmann::json& args,
                Mode mode = Mode::Poll, const std::string& timedOutKey = "timedOut",
@@ -1620,13 +1620,17 @@ int RunMcpServer() {
                 << ","
                 << "{"
                 << "\"name\":\"triage_decide\","
-                << "\"description\":\"Record a supervisor decision on a Hancho-prepared triage card. Read the card first, choose exactly one candidate id from that card and provide a reason. ignore and cancel are allowed only with a reason. Optional multiplier is for retry_raise_timeout; answer is for candidates that require an answer.\","
+                << "\"description\":\"Record a supervisor decision on a Hancho-prepared triage card. Read the card first, choose exactly one candidate id from that card and provide a reason. ignore and cancel are allowed only with a reason. Optional multiplier is for retry_raise_timeout; answer is for candidates that require an answer; engine, model, command and instructions are for retry_with_change (instructions also applies to redo).\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"id\":{\"type\":\"string\",\"description\":\"Triage card id\"},"
                 << "\"candidateId\":{\"type\":\"string\",\"description\":\"Exactly one candidate id listed on this card\"},"
                 << "\"reason\":{\"type\":\"string\",\"description\":\"Required explanation for the decision\"},"
                 << "\"multiplier\":{\"type\":\"number\",\"description\":\"Optional timeout multiplier for retry_raise_timeout (1.5 to 4; default 2)\"},"
-                << "\"answer\":{\"type\":\"string\",\"description\":\"Optional answer for a candidate that needs one, such as bt_resume\"}"
+                << "\"answer\":{\"type\":\"string\",\"description\":\"Optional answer for a candidate that needs one, such as bt_resume\"},"
+                << "\"engine\":{\"type\":\"string\",\"description\":\"Optional new engine for retry_with_change (rewrites the engine in the job command)\"},"
+                << "\"model\":{\"type\":\"string\",\"description\":\"Optional new model for retry_with_change (rewrites the model in the job command)\"},"
+                << "\"command\":{\"type\":\"string\",\"description\":\"Optional replacement command for retry_with_change\"},"
+                << "\"instructions\":{\"type\":\"string\",\"description\":\"Optional updated instructions for retry_with_change, or extra rescue instructions for redo\"}"
                 << "},\"required\":[\"id\",\"candidateId\",\"reason\"]}"
                 << "}"
                 << ","
@@ -2518,6 +2522,10 @@ int RunMcpServer() {
                         triageReq["params"]["multiplier"] = args["multiplier"];
                     if (args.contains("answer") && args["answer"].is_string())
                         triageReq["params"]["answer"] = args["answer"];
+                    for (const char* key : {"engine", "model", "command", "instructions"}) {
+                        if (args.contains(key) && args[key].is_string())
+                            triageReq["params"][key] = args[key];
+                    }
                 }
                 ipcReq << triageReq.dump();
             }

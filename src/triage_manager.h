@@ -61,6 +61,8 @@ public:
                                                         const std::string& cwd,
                                                         const std::string& request)>;
     void SetRoutineAskHandler(RoutineAskHandler handler) { routineAskHandler_ = std::move(handler); }
+    using RoutineRunHandler = std::function<std::string(const std::string& name, const std::string& cwd)>;
+    void SetRoutineRunHandler(RoutineRunHandler handler) { routineRunHandler_ = std::move(handler); }
     // Hands pending cards (the given ids, or every pending card when allPending) to a non-interactive
     // supervisor worker, run as a hidden job in queue `_supervisor` with a timeout. The cards stay pending;
     // the worker records its decisions with `hancho-cli triage decide`.
@@ -104,6 +106,7 @@ private:
     // Actions the triage advisor may take. Default is read-only; "run_commands",
     // "write_files" or "use_worker_permissions" opt into the engine's worker permission args.
     RoutineAskHandler routineAskHandler_;
+    RoutineRunHandler routineRunHandler_;
     std::vector<std::string> llmPermissions_{"read_files"};
     // The batch supervisor must act, so it defaults to the worker permissions. A person can
     // restrict it to the read-only advice flags when they only want proposals.

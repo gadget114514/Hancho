@@ -105,7 +105,10 @@ std::string BuildWorkerHandoffPromptSuffix(const BtNode& node) {
 }
 
 
-uint64_t CaptureStartFiletimeWithGuard() {
+uint64_t CaptureStartFiletimeWithGuard(bool usesFileNewer) {
+    // The double sleep widens the timestamp guard for filesNewer/fileNewer comparisons.
+    // Trees without any such node pay nothing (and never sleep while BtManager::mutex_ is held).
+    if (!usesFileNewer) return GetSystemTimeAsFiletime100ns();
     SleepMs(2);
     uint64_t value = GetSystemTimeAsFiletime100ns();
     SleepMs(2);
@@ -577,12 +580,10 @@ bool BehaviorTree::Impl::ExpandForeachNode(BehaviorTree& bt, BtNode& node, int64
 bool BehaviorTree::Impl::TryRecoverDownEngine(BehaviorTree& bt, const BtNode& node,
                                               const std::string& engine,
                                               const std::string& model, int64_t nowMs) {
-    if (!bt.health_ || !bt.prober_ || engine.empty() || !bt.health_->IsDown(engine, model)) {
-        return false;
-    }
-    const int64_t nextProbeAt = bt.health_->NextProbeAtMs(engine, model);
-    const int64_t retryAt = bt.health_->RetryAtMs(engine, model);
-    if (nextProbeAt > nowMs || retryAt > nowMs) return false;
+    if (!bt.health_ || !bt.prober_ || engine.empty()) return false;
+    const BtEngineHealthInfo info = bt.health_->GetEngineHealthInfo(engine, model);
+    if (!info.isDown) return false;
+    if (info.nextProbeAtMs > nowMs || info.retryAtMs > nowMs) return false;
     const int timeoutSec = node.probeTimeoutSec > 0 ? node.probeTimeoutSec : 0;
     BtProbeResult pr = bt.prober_->ProbeUncached(engine, model, timeoutSec);
     if (pr.ok) {
@@ -603,15 +604,29 @@ bool BehaviorTree::Impl::TryRecoverDownEngine(BehaviorTree& bt, const BtNode& no
 bool BehaviorTree::Impl::HoldForEngine(BehaviorTree& bt, BtNode& node,
                                        const std::string& engine,
                                        const std::string& model, int64_t nowMs) {
-    if (!bt.health_ || engine.empty() || !bt.health_->IsDown(engine, model)) return false;
-    if (TryRecoverDownEngine(bt, node, engine, model, nowMs)) return false;
+    if (!bt.health_ || engine.empty()) return false;
+    BtEngineHealthInfo info = bt.health_->GetEngineHealthInfo(engine, model);
+    if (!info.isDown) return false;
+    // A due probe may recover the engine immediately instead of holding the node.
+    if (bt.prober_ && info.nextProbeAtMs <= nowMs && info.retryAtMs <= nowMs) {
+        const int timeoutSec = node.probeTimeoutSec > 0 ? node.probeTimeoutSec : 0;
+        BtProbeResult pr = bt.prober_->ProbeUncached(engine, model, timeoutSec);
+        if (pr.ok) {
+            bt.health_->MarkHealthy(engine, model, "probe succeeded", nowMs);
+            return false;
+        }
+        if (pr.failureClass != "probe_in_flight" && pr.failureClass != "probe_not_due") {
+            const std::string cls = pr.failureClass.empty() ? "probe_failed" : pr.failureClass;
+            bt.health_->RecordFailedProbe(engine, model, cls, pr.detail, nowMs);
+            info = bt.health_->GetEngineHealthInfo(engine, model);
+        }
+    }
     node.waitingForEngine = true;
     node.state = "running";
     node.lastEngine = engine;
     node.lastModel = model;
     node.detail = "engine down: " + engine + "/" + model;
-    const int64_t next = std::max(bt.health_->NextProbeAtMs(engine, model),
-                                  bt.health_->RetryAtMs(engine, model));
+    const int64_t next = std::max(info.nextProbeAtMs, info.retryAtMs);
     const int64_t cap = nowMs + 2000;
     node.engineWaitUntilMs = (next > nowMs) ? (next < cap ? next : cap) : (nowMs + 1000);
     bt.EmitEvent(nowMs, "nodeHeldForEngine", node.nodeKey, node.state, node.detail, node.runs);
@@ -1003,7 +1018,7 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
 
         node.launchSeq++;
         std::string proposedId = bt.id_ + "-" + node.nodeKey + "-" + std::to_string(node.launchSeq);
-        node.lastStartMs = static_cast<int64_t>(CaptureStartFiletimeWithGuard());
+        node.lastStartMs = static_cast<int64_t>(CaptureStartFiletimeWithGuard(bt.UsesFileNewer()));
         node.startEpochMs = nowMs;
         node.lastStartTimestamp = FormatEpochMsIso(nowMs);
 

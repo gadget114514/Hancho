@@ -1348,7 +1348,6 @@ add_executable(bt_ipc_smoke
     src/Terminal/src/TerminalBuffer.cpp
     src/Terminal/src/TerminalEmulator.cpp
     src/Terminal/src/TerminalView.cpp
-    src/term_server.cpp
     src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )
@@ -1440,7 +1439,6 @@ add_executable(routine_smoke
     src/Terminal/src/TerminalBuffer.cpp
     src/Terminal/src/TerminalEmulator.cpp
     src/Terminal/src/TerminalView.cpp
-    src/term_server.cpp
     src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )
@@ -1745,7 +1743,6 @@ add_executable(webui_config_smoke
     src/Terminal/src/TerminalBuffer.cpp
     src/Terminal/src/TerminalEmulator.cpp
     src/Terminal/src/TerminalView.cpp
-    src/term_server.cpp
     src/wcsp/endpoint.cpp
     ${WCSP_SOURCES}
 )

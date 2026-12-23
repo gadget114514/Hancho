@@ -679,13 +679,22 @@ std::string GetFileTimestampStr() {
 
 static std::wstring g_dataDirOverride;
 static bool g_adoptedDefaultCore = false;
+static std::mutex g_dataDirCacheMutex;
+static uint64_t g_dataDirGeneration = 0;
 
 void SetDataDirectoryOverride(const std::wstring& dir) {
-    g_dataDirOverride = dir.empty() ? L"" : ResolveAbsolutePathWide(dir);
+    const std::wstring resolved = dir.empty() ? L"" : ResolveAbsolutePathWide(dir);
+    std::lock_guard<std::mutex> lock(g_dataDirCacheMutex);
+    const bool changed = (resolved != g_dataDirOverride) || g_adoptedDefaultCore;
+    g_dataDirOverride = resolved;
     g_adoptedDefaultCore = false;
+    if (changed) {
+        ++g_dataDirGeneration;
+    }
 }
 
 std::wstring GetDataDirectoryOverride() {
+    std::lock_guard<std::mutex> lock(g_dataDirCacheMutex);
     return g_dataDirOverride;
 }
 
@@ -731,6 +740,16 @@ DataDirSource g_dataDirSource = DataDirSource::Default;
 bool g_projectDirChecked = false;
 std::wstring g_projectDir;
 
+struct DataDirCacheState {
+    uint64_t generation = 0;
+    bool effectiveValid = false;
+    std::wstring effectiveDir;
+    DataDirSource source = DataDirSource::Default;
+    bool logsCreated = false;
+    uint64_t logsGeneration = 0;
+};
+DataDirCacheState g_dataDirCache;
+
 std::wstring DetectProjectDataDir() {
     if (g_projectDirChecked) return g_projectDir;
     g_projectDirChecked = true;
@@ -750,24 +769,55 @@ std::wstring DetectProjectDataDir() {
 } // namespace
 
 std::wstring GetEffectiveDataDirectoryWide() {
-    if (!g_dataDirOverride.empty()) {
-        g_dataDirSource = g_adoptedDefaultCore ? DataDirSource::Default : DataDirSource::Explicit;
-        return g_dataDirOverride;
+    uint64_t generation = 0;
+    std::wstring overrideDir;
+    bool adoptedDefault = false;
+    {
+        std::lock_guard<std::mutex> lock(g_dataDirCacheMutex);
+        generation = g_dataDirGeneration;
+        if (g_dataDirCache.effectiveValid && g_dataDirCache.generation == generation) {
+            g_dataDirSource = g_dataDirCache.source;
+            return g_dataDirCache.effectiveDir;
+        }
+        overrideDir = g_dataDirOverride;
+        adoptedDefault = g_adoptedDefaultCore;
     }
 
-    wchar_t envBuf[MAX_PATH] = {};
-    DWORD envLen = GetEnvironmentVariableW(L"HANCHO_LOG_DIR", envBuf, MAX_PATH);
-    if (envLen > 0 && envLen < MAX_PATH) {
-        g_dataDirSource = DataDirSource::Env;
-        return ResolveAbsolutePathWide(envBuf);
+    std::wstring result;
+    DataDirSource source = DataDirSource::Default;
+    if (!overrideDir.empty()) {
+        source = adoptedDefault ? DataDirSource::Default : DataDirSource::Explicit;
+        result = overrideDir;
+    } else {
+        wchar_t envBuf[MAX_PATH] = {};
+        DWORD envLen = GetEnvironmentVariableW(L"HANCHO_LOG_DIR", envBuf, MAX_PATH);
+        if (envLen > 0 && envLen < MAX_PATH) {
+            source = DataDirSource::Env;
+            result = ResolveAbsolutePathWide(envBuf);
+        } else {
+            const std::wstring projectDir = DetectProjectDataDir();
+            if (!projectDir.empty()) {
+                source = DataDirSource::Project;
+                result = projectDir;
+            } else {
+                source = DataDirSource::Default;
+                result = GetDefaultLogsDirectoryWide();
+            }
+        }
     }
-    const std::wstring projectDir = DetectProjectDataDir();
-    if (!projectDir.empty()) {
-        g_dataDirSource = DataDirSource::Project;
-        return projectDir;
+
+    {
+        std::lock_guard<std::mutex> lock(g_dataDirCacheMutex);
+        if (g_dataDirGeneration == generation) {
+            g_dataDirCache.generation = generation;
+            g_dataDirCache.effectiveValid = true;
+            g_dataDirCache.effectiveDir = result;
+            g_dataDirCache.source = source;
+            g_dataDirCache.logsCreated = false;
+        }
+        g_dataDirSource = source;
     }
-    g_dataDirSource = DataDirSource::Default;
-    return GetDefaultLogsDirectoryWide();
+    return result;
 }
 
 const char* GetDataDirSourceName() {
@@ -815,10 +865,17 @@ static std::wstring NormalizeDirPathForCompare(const std::wstring& s) {
 }
 
 bool HasCustomDataDirectory() {
-    if (g_adoptedDefaultCore) return false;
+    std::wstring overrideDir;
+    bool adoptedDefault = false;
+    {
+        std::lock_guard<std::mutex> lock(g_dataDirCacheMutex);
+        overrideDir = g_dataDirOverride;
+        adoptedDefault = g_adoptedDefaultCore;
+    }
+    if (adoptedDefault) return false;
     std::wstring custom;
-    if (!g_dataDirOverride.empty()) {
-        custom = g_dataDirOverride;
+    if (!overrideDir.empty()) {
+        custom = overrideDir;
     } else {
         wchar_t envBuf[MAX_PATH] = {};
         DWORD envLen = GetEnvironmentVariableW(L"HANCHO_LOG_DIR", envBuf, MAX_PATH);
@@ -836,8 +893,24 @@ bool HasCustomDataDirectory() {
 }
 
 std::wstring GetLogsDirectoryWide() {
-    std::wstring dir = GetEffectiveDataDirectoryWide();
-    CreateDirectoryW(dir.c_str(), nullptr);
+    const std::wstring dir = GetEffectiveDataDirectoryWide();
+    bool needCreate = false;
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dataDirCacheMutex);
+        generation = g_dataDirGeneration;
+        needCreate = !(g_dataDirCache.logsCreated &&
+                       g_dataDirCache.logsGeneration == generation &&
+                       g_dataDirCache.effectiveDir == dir);
+    }
+    if (needCreate) {
+        CreateDirectoryW(dir.c_str(), nullptr);
+        std::lock_guard<std::mutex> lock(g_dataDirCacheMutex);
+        if (g_dataDirGeneration == generation) {
+            g_dataDirCache.logsCreated = true;
+            g_dataDirCache.logsGeneration = generation;
+        }
+    }
     return dir;
 }
 
@@ -955,7 +1028,10 @@ std::wstring FormatDataDirCliArgWide(const std::wstring& dir) {
 
 bool AdoptActiveCoreDataDir(std::string& outWarning) {
     outWarning.clear();
-    if (!g_dataDirOverride.empty()) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_dataDirCacheMutex);
+        if (!g_dataDirOverride.empty()) return false;
+    }
     wchar_t buf[2] = {};
     if (GetEnvironmentVariableW(L"HANCHO_LOG_DIR", buf, 2) > 0) return false;
 
@@ -1006,7 +1082,11 @@ bool AdoptActiveCoreDataDir(std::string& outWarning) {
     }
     const auto& chosen = cores.begin()->second;
     SetDataDirectoryOverride(chosen.dataDir);
-    g_adoptedDefaultCore = chosen.usesDefaultPipe;
+    {
+        std::lock_guard<std::mutex> lock(g_dataDirCacheMutex);
+        g_adoptedDefaultCore = chosen.usesDefaultPipe;
+        ++g_dataDirGeneration;
+    }
     return true;
 }
 
@@ -1051,16 +1131,25 @@ std::vector<std::wstring> ListDirectoryWide(const std::wstring& dir,
     return out;
 }
 
+FileStamp GetFileStampWide(const std::wstring& path) {
+    FileStamp stamp;
+    if (path.empty()) return stamp;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        return stamp;
+    }
+    stamp.exists = true;
+    stamp.mtime100ns = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                       static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    stamp.sizeBytes = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+                      static_cast<uint64_t>(fad.nFileSizeLow);
+    return stamp;
+}
+
 bool GetFileMtimeWide(const std::wstring& path, uint64_t& outFiletime) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    FILETIME ft = {};
-    BOOL ok = GetFileTime(h, nullptr, nullptr, &ft);
-    CloseHandle(h);
-    if (!ok) return false;
-    outFiletime = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    const FileStamp stamp = GetFileStampWide(path);
+    if (!stamp.exists) return false;
+    outFiletime = stamp.mtime100ns;
     return true;
 }
 
@@ -1138,7 +1227,77 @@ void AppendToLogFileWide(const std::wstring& filePath, const std::string& data) 
     CloseHandle(hFile);
 }
 
-void WriteFileAtomicWide(const std::wstring& filePath, const std::string& data) {
+BufferedLogAppender::~BufferedLogAppender() { Close(); }
+
+BufferedLogAppender::BufferedLogAppender(BufferedLogAppender&& other) noexcept
+    : nativeHandle_(other.nativeHandle_), path_(std::move(other.path_)) {
+    other.nativeHandle_ = nullptr;
+    other.path_.clear();
+}
+
+BufferedLogAppender& BufferedLogAppender::operator=(BufferedLogAppender&& other) noexcept {
+    if (this != &other) {
+        Close();
+        nativeHandle_ = other.nativeHandle_;
+        path_ = std::move(other.path_);
+        other.nativeHandle_ = nullptr;
+        other.path_.clear();
+    }
+    return *this;
+}
+
+bool BufferedLogAppender::Open(const std::wstring& filePath) {
+    if (filePath.empty()) return false;
+    if (nativeHandle_ != nullptr) {
+        if (path_ == filePath) return true;
+        Close();
+    }
+    HANDLE hFile = CreateFileW(
+        filePath.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    nativeHandle_ = static_cast<void*>(hFile);
+    path_ = filePath;
+    return true;
+}
+
+bool BufferedLogAppender::Append(std::string_view data) {
+    if (nativeHandle_ == nullptr) return false;
+    if (data.empty()) return true;
+    HANDLE hFile = static_cast<HANDLE>(nativeHandle_);
+    const char* p = data.data();
+    size_t remaining = data.size();
+    while (remaining > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(remaining, 0x7FFFFFFFull));
+        DWORD written = 0;
+        if (!WriteFile(hFile, p, chunk, &written, nullptr) || written == 0) return false;
+        p += written;
+        remaining -= written;
+    }
+    return true;
+}
+
+void BufferedLogAppender::Flush() {
+    if (nativeHandle_ != nullptr) {
+        FlushFileBuffers(static_cast<HANDLE>(nativeHandle_));
+    }
+}
+
+void BufferedLogAppender::Close() {
+    if (nativeHandle_ != nullptr) {
+        CloseHandle(static_cast<HANDLE>(nativeHandle_));
+        nativeHandle_ = nullptr;
+    }
+    path_.clear();
+}
+
+void WriteFileAtomicWide(const std::wstring& filePath, const std::string& data, bool durable) {
     if (filePath.empty()) return;
     std::wstring tmpPath = filePath + L".tmp";
     HANDLE hFile = CreateFileW(
@@ -1155,9 +1314,11 @@ void WriteFileAtomicWide(const std::wstring& filePath, const std::string& data) 
         if (!data.empty()) {
             WriteFile(hFile, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
         }
-        FlushFileBuffers(hFile);
+        if (durable) FlushFileBuffers(hFile);
         CloseHandle(hFile);
-        MoveFileExW(tmpPath.c_str(), filePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        const DWORD moveFlags = MOVEFILE_REPLACE_EXISTING |
+                                (durable ? MOVEFILE_WRITE_THROUGH : 0);
+        MoveFileExW(tmpPath.c_str(), filePath.c_str(), moveFlags);
     } else {
         // Fallback direct write
         HANDLE hDirect = CreateFileW(
@@ -1174,6 +1335,7 @@ void WriteFileAtomicWide(const std::wstring& filePath, const std::string& data) 
             if (!data.empty()) {
                 WriteFile(hDirect, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
             }
+            if (durable) FlushFileBuffers(hDirect);
             CloseHandle(hDirect);
         }
     }
@@ -1212,11 +1374,91 @@ std::string ReadFileUtf8Wide(const std::wstring& filePath) {
     return buf;
 }
 
+std::string ReadFileTailLinesWide(const std::wstring& filePath, size_t maxLines,
+                                  size_t maxBytes) {
+    if (filePath.empty() || maxLines == 0 || maxBytes == 0) return "";
+    HANDLE hFile = CreateFileW(
+        filePath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) return "";
+    LARGE_INTEGER fileSizeLi = {};
+    if (!GetFileSizeEx(hFile, &fileSizeLi) || fileSizeLi.QuadPart <= 0) {
+        CloseHandle(hFile);
+        return "";
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(fileSizeLi.QuadPart);
+    const uint64_t limit = std::min<uint64_t>(fileSize, maxBytes);
+    constexpr size_t kChunkSize = 64 * 1024;
+
+    std::string buffer;
+    buffer.reserve(static_cast<size_t>(limit));
+    uint64_t collected = 0;
+    while (collected < limit) {
+        const uint64_t want = std::min<uint64_t>(
+            kChunkSize, std::min<uint64_t>(limit - collected, fileSize - collected));
+        if (want == 0) break;
+        const uint64_t readPos = fileSize - collected - want;
+        LARGE_INTEGER offset = {};
+        offset.QuadPart = static_cast<LONGLONG>(readPos);
+        if (!SetFilePointerEx(hFile, offset, nullptr, FILE_BEGIN)) break;
+        std::string chunk(static_cast<size_t>(want), '\0');
+        DWORD got = 0;
+        if (!ReadFile(hFile, chunk.data(), static_cast<DWORD>(want), &got, nullptr) || got == 0) break;
+        chunk.resize(got);
+        buffer.insert(0, chunk);
+        collected += got;
+
+        // Check whether the collected tail already has maxLines lines (a single
+        // trailing newline at EOF does not start an additional line).
+        size_t countEnd = buffer.size();
+        if (!buffer.empty() && buffer.back() == '\n') --countEnd;
+        size_t newlines = 0;
+        for (size_t i = 0; i < countEnd; ++i) {
+            if (buffer[i] == '\n') {
+                ++newlines;
+                if (newlines >= maxLines) break;
+            }
+        }
+        if (newlines >= maxLines) break;
+    }
+    CloseHandle(hFile);
+    if (buffer.empty()) return "";
+
+    size_t countEnd = buffer.size();
+    if (buffer[countEnd - 1] == '\n') --countEnd;
+    size_t start = 0;
+    size_t newlines = 0;
+    for (size_t i = countEnd; i > 0; --i) {
+        if (buffer[i - 1] == '\n') {
+            ++newlines;
+            if (newlines == maxLines) {
+                start = i;
+                break;
+            }
+        }
+    }
+    if (start == 0 && fileSize > buffer.size()) {
+        // Max bytes hit before enough lines: drop the partial leading line.
+        const size_t nl = buffer.find('\n');
+        if (nl != std::string::npos && nl + 1 < buffer.size()) start = nl + 1;
+    }
+    return buffer.substr(start);
+}
+
 namespace {
 
 constexpr uint64_t kAuditLogMaxBytes = 10ull * 1024 * 1024;
 constexpr int kAuditLogMaxGenerations = 5;
 std::mutex g_auditLogMutex;
+BufferedLogAppender g_auditLogAppender;
+std::wstring g_auditLogPath;
+uint64_t g_auditLogTrackedSize = 0;
 
 bool AuditLogNeedsRotation(const std::wstring& auditPath, size_t incomingBytes) {
     WIN32_FILE_ATTRIBUTE_DATA fad = {};
@@ -1286,8 +1528,26 @@ void WriteAuditLog(const std::string& category, const std::string& message) {
     const std::string line = oss.str();
 
     std::lock_guard<std::mutex> lock(g_auditLogMutex);
-    RotateAuditLogIfNeeded(auditPath, line.size());
-    AppendToLogFileWide(auditPath, line);
+    if (!g_auditLogAppender.IsOpen() || g_auditLogPath != auditPath) {
+        g_auditLogAppender.Close();
+        g_auditLogPath = auditPath;
+        const FileStamp stamp = GetFileStampWide(auditPath);
+        g_auditLogTrackedSize = stamp.exists ? stamp.sizeBytes : 0;
+        g_auditLogAppender.Open(auditPath);
+    }
+    const bool needsRotation =
+        g_auditLogTrackedSize >= kAuditLogMaxBytes ||
+        line.size() > kAuditLogMaxBytes - g_auditLogTrackedSize;
+    if (needsRotation) {
+        g_auditLogAppender.Close();
+        RotateAuditLogIfNeeded(auditPath, line.size());
+        const FileStamp stamp = GetFileStampWide(auditPath);
+        g_auditLogTrackedSize = stamp.exists ? stamp.sizeBytes : 0;
+        g_auditLogAppender.Open(auditPath);
+    }
+    if (g_auditLogAppender.Append(line)) {
+        g_auditLogTrackedSize += line.size();
+    }
 }
 
 std::string FormatUptimeHMS(uint64_t ms) {
@@ -1644,17 +1904,60 @@ std::string Sha256Hex(const std::string& input) {
 
 AppConfig LoadAppConfig() {
     AppConfig cfg;
-    const std::string content = ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"));
-    if (!content.empty()) {
-        const int64_t v = JsonGetInt(content, "task_list_recent_count", kDefaultTaskListRecentCount);
-        if (v > 0) cfg.taskListRecentCount = v;
-        const int64_t fallbackAfter =
-            JsonGetInt(content, "escalate_fallback_after_sec", kDefaultEscalateFallbackAfterSec);
-        cfg.escalateFallbackAfterSec = static_cast<int>(std::max<int64_t>(0, fallbackAfter));
-        const std::string fallbackList =
-            JsonGetString(content, "escalate_fallback_list", "supervisor");
-        if (!fallbackList.empty()) cfg.escalateFallbackList = fallbackList;
+    static CachedJsonFile<nlohmann::json> cache;
+    const std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    nlohmann::json doc;
+    std::string parseErr;
+    const auto parser = [](const std::string& content, nlohmann::json& out,
+                           std::string& outErr) -> bool {
+        if (content.empty()) {
+            out = nlohmann::json::object();
+            return true;
+        }
+        nlohmann::json parsed = nlohmann::json::parse(content, nullptr, false);
+        if (parsed.is_discarded()) {
+            out = nlohmann::json::object();
+            outErr = "invalid json";
+            return true;
+        }
+        out = std::move(parsed);
+        return true;
+    };
+    if (!cache.GetOrLoad(configPath, parser, doc, parseErr) || !doc.is_object()) {
+        return cfg;
     }
+    const auto getInt = [&doc](const char* key, int64_t defaultVal) -> int64_t {
+        auto it = doc.find(key);
+        if (it == doc.end()) return defaultVal;
+        if (it->is_number_unsigned()) return static_cast<int64_t>(it->get<uint64_t>());
+        if (it->is_number_integer()) return it->get<int64_t>();
+        if (it->is_number_float()) return static_cast<int64_t>(it->get<double>());
+        if (it->is_boolean()) return it->get<bool>() ? 1 : 0;
+        if (it->is_string()) {
+            try {
+                return std::stoll(it->get<std::string>());
+            } catch (...) {
+                return defaultVal;
+            }
+        }
+        return defaultVal;
+    };
+    const auto getString = [&doc](const char* key, const std::string& defaultVal) -> std::string {
+        auto it = doc.find(key);
+        if (it == doc.end()) return defaultVal;
+        if (it->is_string()) return it->get<std::string>();
+        if (it->is_null()) return defaultVal;
+        return it->dump();
+    };
+
+    const int64_t v = getInt("task_list_recent_count", kDefaultTaskListRecentCount);
+    if (v > 0) cfg.taskListRecentCount = v;
+    const int64_t fallbackAfter =
+        getInt("escalate_fallback_after_sec", kDefaultEscalateFallbackAfterSec);
+    cfg.escalateFallbackAfterSec = static_cast<int>(std::max<int64_t>(0, fallbackAfter));
+    const std::string fallbackList = getString("escalate_fallback_list", "supervisor");
+    if (!fallbackList.empty()) cfg.escalateFallbackList = fallbackList;
+    cfg.theme = getString("theme", "");
     return cfg;
 }
 

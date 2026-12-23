@@ -15,6 +15,14 @@ namespace llm {
 
 namespace {
 
+// The full raw line is already written to _stream.jsonl; keep only a bounded copy in RAM so a
+// multi-MB tool_result line is not duplicated across every split event.
+constexpr size_t kMaxRamRawJsonBytes = 256 * 1024;
+std::string BoundedRawJson(const std::string& line) {
+    if (line.size() <= kMaxRamRawJsonBytes) return line;
+    return line.substr(0, kMaxRamRawJsonBytes);
+}
+
 // Text of a tool_result / user content: a string, or an array of {"type":"text","text":...}.
 std::string ClaudeContentText(const nlohmann::json& content) {
     if (content.is_string()) return content.get<std::string>();
@@ -37,7 +45,7 @@ bool ParseClaudeMessageLine(const nlohmann::json& j, const std::string& trimmed,
     const bool isAssistant = JsonStr(j, "type") == "assistant";
 
     LlmStreamEvent base;
-    base.rawJson = trimmed;
+    base.rawJson = BoundedRawJson(trimmed);
     base.agentType = defaultAgentType.empty() ? "generic" : defaultAgentType;
     base.model = JsonStr(msg, "model");
     base.messageId = JsonStr(msg, "id");
@@ -113,7 +121,7 @@ void ParseClaudeStreamEvent(const nlohmann::json& j, const std::string& trimmed,
     const std::string et = JsonStr(e, "type");
 
     LlmStreamEvent ev;
-    ev.rawJson = trimmed;
+    ev.rawJson = BoundedRawJson(trimmed);
     ev.agentType = agentType.empty() ? "generic" : agentType;
     ev.sessionId = JsonStr(j, "session_id");
     ev.messageId = JsonStr(j, "api_message_id");
@@ -170,7 +178,7 @@ bool ParseClaudeLines(const nlohmann::json& j, const std::string& trimmed, const
     if (type == "assistant" || type == "user") return ParseClaudeMessageLine(j, trimmed, agentType, out);
 
     LlmStreamEvent ev;
-    ev.rawJson = trimmed;
+    ev.rawJson = BoundedRawJson(trimmed);
     ev.agentType = agentType.empty() ? "generic" : agentType;
     ev.sessionId = JsonStr(j, "session_id");
     ev.model = JsonStr(j, "model");

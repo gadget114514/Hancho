@@ -34,11 +34,15 @@ inline void PostMessageW(HWND, unsigned int, A, B) {}
 #endif
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
 #include <cstdint>
 #include <ctime>
 #include <chrono>
+#include <functional>
+#include <mutex>
+#include <utility>
 
 namespace pc {
 
@@ -89,6 +93,17 @@ bool IsDirectoryWide(const std::wstring& path);
 bool RemoveFileWide(const std::wstring& path);
 std::vector<std::wstring> ListDirectoryWide(const std::wstring& dir,
                                             const std::wstring& pattern = L"*");
+// File stamp (mtime + size + existence) fetched in a single stat syscall.
+struct FileStamp {
+    uint64_t mtime100ns = 0;
+    uint64_t sizeBytes = 0;
+    bool exists = false;
+    bool operator==(const FileStamp& o) const {
+        return exists == o.exists && mtime100ns == o.mtime100ns && sizeBytes == o.sizeBytes;
+    }
+    bool operator!=(const FileStamp& o) const { return !(*this == o); }
+};
+FileStamp GetFileStampWide(const std::wstring& path);
 // File mtime in 100 ns units since 1601-01-01, the same clock the behaviour
 // tree uses for filesNewer comparisons.
 bool GetFileMtimeWide(const std::wstring& path, uint64_t& outFiletime);
@@ -246,9 +261,102 @@ std::wstring GetPipeNameWide();
 std::wstring GetGuiMutexNameWide();
 std::string SanitizeFileNameComponent(const std::string& s);
 void AppendToLogFileWide(const std::wstring& filePath, const std::string& data);
-void WriteFileAtomicWide(const std::wstring& filePath, const std::string& data);
+void WriteFileAtomicWide(const std::wstring& filePath, const std::string& data, bool durable = false);
 std::string ReadFileUtf8Wide(const std::wstring& filePath);
+// Reads the last maxLines lines by seeking backwards from EOF in 64 KB chunks.
+// Reads at most maxBytes and returns the tail lines in forward order.
+std::string ReadFileTailLinesWide(const std::wstring& filePath, size_t maxLines,
+                                  size_t maxBytes = 256 * 1024);
 void WriteAuditLog(const std::string& category, const std::string& message);
+
+// Thread-safe cache keyed by file path, validated by FileStamp (mtime + size +
+// existence). Unchanged files return the cached value without opening or
+// parsing the file; missing files are negatively cached.
+template <typename T>
+class CachedJsonFile {
+public:
+    using Parser = std::function<bool(const std::string& content, T& outValue, std::string& outErr)>;
+
+    bool GetOrLoad(const std::wstring& path, const Parser& parseFn, T& outValue, std::string& outErr) {
+        const FileStamp stamp = GetFileStampWide(path);
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = entries_.find(path);
+        if (it != entries_.end() && it->second.valid && it->second.stamp == stamp) {
+            outValue = it->second.value;
+            outErr = it->second.err;
+            return it->second.ok;
+        }
+
+        std::string content;
+        if (stamp.exists) content = ReadFileUtf8Wide(path);
+        T value{};
+        std::string err;
+        bool ok = false;
+        if (parseFn) ok = parseFn(content, value, err);
+
+        Entry& entry = entries_[path];
+        entry.stamp = stamp;
+        entry.value = value;
+        entry.valid = true;
+        entry.ok = ok;
+        entry.err = err;
+
+        outValue = std::move(value);
+        outErr = std::move(err);
+        return ok;
+    }
+
+    void Update(const std::wstring& path, const T& value) {
+        const FileStamp stamp = GetFileStampWide(path);
+        std::lock_guard<std::mutex> lock(mutex_);
+        Entry& entry = entries_[path];
+        entry.stamp = stamp;
+        entry.value = value;
+        entry.valid = true;
+        entry.ok = true;
+        entry.err.clear();
+    }
+
+    void Invalidate(const std::wstring& path) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_.erase(path);
+    }
+
+private:
+    struct Entry {
+        FileStamp stamp;
+        T value{};
+        bool valid = false;
+        bool ok = false;
+        std::string err;
+    };
+
+    std::mutex mutex_;
+    std::map<std::wstring, Entry> entries_;
+};
+
+// Persistent append handle for log / JSONL files. Keeps the handle open across
+// appends; movable and non-copyable, closes on destruction.
+class BufferedLogAppender {
+public:
+    BufferedLogAppender() = default;
+    ~BufferedLogAppender();
+    BufferedLogAppender(BufferedLogAppender&& other) noexcept;
+    BufferedLogAppender& operator=(BufferedLogAppender&& other) noexcept;
+    BufferedLogAppender(const BufferedLogAppender&) = delete;
+    BufferedLogAppender& operator=(const BufferedLogAppender&) = delete;
+
+    bool Open(const std::wstring& filePath);
+    bool Append(std::string_view data);
+    void Flush();
+    void Close();
+    bool IsOpen() const { return nativeHandle_ != nullptr; }
+    const std::wstring& Path() const { return path_; }
+
+private:
+    void* nativeHandle_ = nullptr;
+    std::wstring path_;
+};
 
 // App configuration loaded from <data-dir>/config.json.
 constexpr int64_t kDefaultTaskListRecentCount = 30;
@@ -260,6 +368,7 @@ struct AppConfig {
     int64_t taskListRecentCount = kDefaultTaskListRecentCount;
     int escalateFallbackAfterSec = kDefaultEscalateFallbackAfterSec;
     std::string escalateFallbackList = "supervisor";
+    std::string theme;
 };
 AppConfig LoadAppConfig();
 int64_t GetTaskListRecentCount();

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <ctime>
 #include <map>
+#include <queue>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -130,29 +131,31 @@ inline std::string DirectionCompactState(const std::string& state, const nlohman
 // Orders the rows under a direction for display. Dependencies read top-down: a step that runs
 // later is above the step it depends on / replaces, and provisional planned steps (which run
 // after the jobs already shown) sit at the top, last step first.
-inline std::vector<nlohmann::json> DirectionChildrenForDisplay(const std::vector<nlohmann::json>& jobs) {
-    std::vector<nlohmann::json> planned;
-    std::vector<nlohmann::json> real;
+inline std::vector<const nlohmann::json*> DirectionChildrenForDisplayPtr(
+    const std::vector<const nlohmann::json*>& jobs) {
+    std::vector<const nlohmann::json*> planned;
+    std::vector<const nlohmann::json*> real;
     planned.reserve(jobs.size());
     real.reserve(jobs.size());
-    for (const auto& j : jobs) {
+    for (const auto* jp : jobs) {
+        const auto& j = *jp;
         const std::string id = j.value("id", std::string());
         const std::string state = j.value("state", std::string());
         if (id.rfind("btplan:", 0) == 0 || (j.value("virtual", false) && state == "planned")) {
-            planned.push_back(j);
+            planned.push_back(jp);
         } else {
-            real.push_back(j);
+            real.push_back(jp);
         }
     }
     std::unordered_map<std::string, size_t> index;
-    for (size_t i = 0; i < real.size(); ++i) index[real[i].value("id", std::string())] = i;
+    for (size_t i = 0; i < real.size(); ++i) index[real[i]->value("id", std::string())] = i;
     std::vector<std::vector<size_t>> edges(real.size());
     auto addEdge = [&](size_t from, const std::string& depId) {
         auto it = index.find(depId);
         if (it != index.end() && it->second != from) edges[from].push_back(it->second);
     };
     for (size_t i = 0; i < real.size(); ++i) {
-        const auto& job = real[i];
+        const auto& job = *real[i];
         if (job.contains("depends_on") && job["depends_on"].is_array()) {
             for (const auto& dep : job["depends_on"]) {
                 if (dep.is_object()) addEdge(i, dep.value("id", std::string()));
@@ -171,28 +174,52 @@ inline std::vector<nlohmann::json> DirectionChildrenForDisplay(const std::vector
     std::vector<bool> done(real.size(), false);
     std::vector<size_t> order;
     order.reserve(real.size());
-    for (size_t remaining = real.size(); remaining > 0; --remaining) {
-        size_t pick = static_cast<size_t>(-1);
-        for (size_t i = 0; i < real.size(); ++i) {
-            if (done[i] || indegree[i] != 0) continue;
-            if (pick == static_cast<size_t>(-1)) { pick = i; continue; }
-            const std::string a = real[i].value("created_at", std::string());
-            const std::string b = real[pick].value("created_at", std::string());
-            if (a > b || (a == b && i > pick)) pick = i;
+    std::vector<std::string> createdAt(real.size());
+    for (size_t i = 0; i < real.size(); ++i) createdAt[i] = real[i]->value("created_at", std::string());
+    auto cmp = [&](size_t a, size_t b) {
+        if (createdAt[a] != createdAt[b]) return createdAt[a] < createdAt[b];
+        return a < b;
+    };
+    std::priority_queue<size_t, std::vector<size_t>, decltype(cmp)> ready(cmp);
+    for (size_t i = 0; i < real.size(); ++i) {
+        if (indegree[i] == 0) ready.push(i);
+    }
+    while (order.size() < real.size()) {
+        if (ready.empty()) {
+            size_t pick = static_cast<size_t>(-1);
+            for (size_t i = 0; i < real.size(); ++i) {
+                if (!done[i]) { pick = i; break; }
+            }
+            if (pick == static_cast<size_t>(-1)) break;
+            ready.push(pick);
         }
-        if (pick == static_cast<size_t>(-1)) {
-            for (size_t i = 0; i < real.size(); ++i) if (!done[i]) { pick = i; break; }
-        }
+        const size_t pick = ready.top();
+        ready.pop();
+        if (done[pick]) continue;
         done[pick] = true;
         order.push_back(pick);
         for (size_t dep : edges[pick]) {
-            if (!done[dep] && indegree[dep] > 0) --indegree[dep];
+            if (!done[dep] && indegree[dep] > 0) {
+                --indegree[dep];
+                if (indegree[dep] == 0) ready.push(dep);
+            }
         }
     }
-    std::vector<nlohmann::json> out;
+    std::vector<const nlohmann::json*> out;
     out.reserve(planned.size() + real.size());
     for (auto it = planned.rbegin(); it != planned.rend(); ++it) out.push_back(*it);
     for (size_t i : order) out.push_back(real[i]);
+    return out;
+}
+
+inline std::vector<nlohmann::json> DirectionChildrenForDisplay(const std::vector<nlohmann::json>& jobs) {
+    std::vector<const nlohmann::json*> ptrs;
+    ptrs.reserve(jobs.size());
+    for (const auto& j : jobs) ptrs.push_back(&j);
+    const std::vector<const nlohmann::json*> ordered = DirectionChildrenForDisplayPtr(ptrs);
+    std::vector<nlohmann::json> out;
+    out.reserve(ordered.size());
+    for (const auto* p : ordered) out.push_back(*p);
     return out;
 }
 
@@ -264,11 +291,12 @@ struct RunningTimeLeft {
 };
 
 // A heading has no attempt of its own: use the shortest remaining time of its running jobs.
-inline RunningTimeLeft ComputeRunningTimeLeft(const std::vector<nlohmann::json>& jobs) {
+inline RunningTimeLeft ComputeRunningTimeLeftPtr(const std::vector<const nlohmann::json*>& jobs) {
     RunningTimeLeft out;
     const int64_t now = static_cast<int64_t>(
         std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-    for (const auto& j : jobs) {
+    for (const auto* jp : jobs) {
+        const auto& j = *jp;
         if (!j.is_object() || j.value("state", std::string()) != "running") continue;
         std::string startText;
         if (j.contains("attempts") && j["attempts"].is_array() && !j["attempts"].empty()) {
@@ -294,17 +322,25 @@ inline RunningTimeLeft ComputeRunningTimeLeft(const std::vector<nlohmann::json>&
     return out;
 }
 
-inline std::string ComputeImplicitTaskState(const std::vector<nlohmann::json>& jobs) {
+inline RunningTimeLeft ComputeRunningTimeLeft(const std::vector<nlohmann::json>& jobs) {
+    std::vector<const nlohmann::json*> ptrs;
+    ptrs.reserve(jobs.size());
+    for (const auto& j : jobs) ptrs.push_back(&j);
+    return ComputeRunningTimeLeftPtr(ptrs);
+}
+
+inline std::string ComputeImplicitTaskStatePtr(const std::vector<const nlohmann::json*>& jobs) {
     if (jobs.empty()) return "open";
     std::unordered_set<std::string> byIds;
-    for (const auto& j : jobs) {
-        const std::string id = j.value("id", std::string());
+    for (const auto* jp : jobs) {
+        const std::string id = jp->value("id", std::string());
         if (!id.empty()) byIds.insert(id);
     }
     bool anyRunning = false;
     bool anyFailed = false;
     bool anyCancelled = false;
-    for (const auto& j : jobs) {
+    for (const auto* jp : jobs) {
+        const auto& j = *jp;
         const std::string supBy = j.value("superseded_by", std::string());
         if (!supBy.empty() && byIds.count(supBy)) continue;
         const std::string st = j.value("state", std::string());
@@ -328,6 +364,13 @@ inline std::string ComputeImplicitTaskState(const std::vector<nlohmann::json>& j
     if (anyFailed) return "failed";
     if (anyCancelled) return "cancelled";
     return "succeeded";
+}
+
+inline std::string ComputeImplicitTaskState(const std::vector<nlohmann::json>& jobs) {
+    std::vector<const nlohmann::json*> ptrs;
+    ptrs.reserve(jobs.size());
+    for (const auto& j : jobs) ptrs.push_back(&j);
+    return ComputeImplicitTaskStatePtr(ptrs);
 }
 
 inline int TaskStateSortRank(const std::string& state) {
@@ -500,6 +543,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
     size_t maxVisibleJobsPerTask = 8,
     const std::vector<nlohmann::json>& directions = {}) {
     outCounts = TaskViewCounts{};
+    const nlohmann::json nullJson;
 
     // Index explicit task records from task_list.
     struct TaskMeta {
@@ -508,9 +552,9 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         std::string state;
         std::string sortTs;
         bool hasRecord = false;
-        nlohmann::json taskRecord;
-        std::vector<nlohmann::json> jobs;
-        std::vector<nlohmann::json> directions;
+        const nlohmann::json* taskRecord = nullptr;
+        std::vector<const nlohmann::json*> jobs;
+        std::vector<const nlohmann::json*> directions;
     };
     std::unordered_map<std::string, TaskMeta> taskMap;
     std::vector<std::string> taskOrder;
@@ -533,7 +577,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         if (id.empty()) continue;
         TaskMeta& m = ensureTask(id);
         m.hasRecord = true;
-        m.taskRecord = t;
+        m.taskRecord = &t;
         m.title = t.value("title", std::string());
         m.state = t.value("state", std::string());
         m.sortTs = t.value("updatedAt", t.value("createdAt", std::string()));
@@ -598,7 +642,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         }
         const std::string jTs = j.value("updated_at", j.value("created_at", std::string()));
         if (jTs > m.sortTs) m.sortTs = jTs;
-        m.jobs.push_back(j);
+        m.jobs.push_back(&j);
     }
 
     // Attach explicit direction/card records to their tasks.
@@ -611,21 +655,21 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         TaskMeta& m = ensureTask(tid);
         const std::string dTs = d.value("updatedAt", d.value("createdAt", std::string()));
         if (dTs > m.sortTs) m.sortTs = dTs;
-        m.directions.push_back(d);
+        m.directions.push_back(&d);
     }
 
     // Compute task-level states & counts.
     for (const auto& id : taskOrder) {
         TaskMeta& m = taskMap[id];
-        std::vector<nlohmann::json> realJobs;
-        for (const auto& j : m.jobs) {
-            if (!IsVirtualTaskRowId(j.value("id", std::string()))) realJobs.push_back(j);
+        std::vector<const nlohmann::json*> realJobs;
+        for (const auto* jp : m.jobs) {
+            if (!IsVirtualTaskRowId(jp->value("id", std::string()))) realJobs.push_back(jp);
         }
         if (m.state.empty()) {
             if (!realJobs.empty() || m.jobs.empty()) {
-                m.state = ComputeImplicitTaskState(realJobs);
+                m.state = ComputeImplicitTaskStatePtr(realJobs);
             } else {
-                m.state = m.jobs[0].value("state", std::string("open"));
+                m.state = m.jobs[0]->value("state", std::string("open"));
             }
         }
         if (!m.hasRecord && realJobs.empty()) continue; // pure virtual BT/btplan row
@@ -692,13 +736,14 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             std::string supersedes;
             std::string supersededBy;
             std::vector<std::string> waitingFor;
-            nlohmann::json dirRecord;
-            nlohmann::json virtualJob;
-            std::vector<nlohmann::json> realJobs;
+            const nlohmann::json* dirRecord = nullptr;
+            const nlohmann::json* virtualJob = nullptr;
+            std::vector<const nlohmann::json*> realJobs;
             std::vector<std::string> realStates;
             std::string startTime;
             std::string endTime;
             std::string runningDetail;
+            std::string sortKey;
         };
         std::unordered_map<std::string, DirMeta> dirMap;
         std::vector<std::string> dirOrder;
@@ -714,11 +759,12 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             return it->second;
         };
 
-        for (const auto& dirRec : m.directions) {
+        for (const auto* dirRecPtr : m.directions) {
+            const auto& dirRec = *dirRecPtr;
             const std::string did = dirRec.value("id", std::string());
             if (did.empty()) continue;
             DirMeta& d = ensureDir(did);
-            d.dirRecord = dirRec;
+            d.dirRecord = dirRecPtr;
             const std::string k = dirRec.value("kind", std::string());
             if (!k.empty()) d.kind = k;
             const std::string t = dirRec.value("title", std::string());
@@ -742,7 +788,8 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         }
 
         std::unordered_map<std::string, std::string> virtualStateByBt;
-        for (const auto& j : m.jobs) {
+        for (const auto* jp : m.jobs) {
+            const auto& j = *jp;
             const std::string jid = j.value("id", std::string());
             std::string did = j.value("direction_id", std::string());
             if (did.empty()) {
@@ -754,15 +801,15 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             if (jid.rfind("direction:", 0) == 0 || jid.rfind("group:", 0) == 0) {
                 d.isVirtualBt = true;
                 d.isLegacyGroup = (jid.rfind("group:", 0) == 0);
-                d.virtualJob = j;
+                d.virtualJob = jp;
                 d.kind = "bt";
                 if (d.title.empty()) d.title = j.value("summary", std::string());
                 // A closed or explicitly forced direction keeps its final state; the leftover
                 // BT row may still say "failed" from before a person/supervisor finished it.
-                const bool directionClosed = d.dirRecord.is_object() &&
-                    d.dirRecord.value("state", std::string()) == "closed";
-                const bool directionForced = d.dirRecord.is_object() &&
-                    d.dirRecord.contains("forcedState") && d.dirRecord["forcedState"].is_object();
+                const bool directionClosed = d.dirRecord && d.dirRecord->is_object() &&
+                    d.dirRecord->value("state", std::string()) == "closed";
+                const bool directionForced = d.dirRecord && d.dirRecord->is_object() &&
+                    d.dirRecord->contains("forcedState") && (*d.dirRecord)["forcedState"].is_object();
                 if (!directionClosed && !directionForced) d.state = j.value("state", std::string());
                 std::string vBtId;
                 if (j.contains("group") && j["group"].is_object()) vBtId = j["group"].value("id", "");
@@ -771,7 +818,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                 const std::string stTs = j.value("start_time", j.value("created_at", std::string()));
                 if (stTs > d.sortTs) d.sortTs = stTs;
             } else {
-                d.realJobs.push_back(j);
+                d.realJobs.push_back(jp);
                 if (d.kind.empty() && j.contains("bt") && j["bt"].is_object()) d.kind = "bt";
                 if (d.kind.empty() && !j.value("direction_id", std::string()).empty()) d.kind = "jobs";
                 const std::string jTs = j.value("updated_at", j.value("created_at", std::string()));
@@ -785,10 +832,10 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         // a BT that failed and was then closed as succeeded still shows as done.
         for (auto& [did, d] : dirMap) {
             (void)did;
-            if (!d.dirRecord.is_object()) continue;
+            if (!d.dirRecord || !d.dirRecord->is_object()) continue;
             if (d.state == "closed") continue;
-            if (d.dirRecord.contains("forcedState") && d.dirRecord["forcedState"].is_object()) continue;
-            const std::string btId = d.dirRecord.value("btId", std::string());
+            if (d.dirRecord->contains("forcedState") && (*d.dirRecord)["forcedState"].is_object()) continue;
+            const std::string btId = d.dirRecord->value("btId", std::string());
             if (btId.empty()) continue;
             auto vit = virtualStateByBt.find(btId);
             if (vit != virtualStateByBt.end() && !vit->second.empty()) d.state = vit->second;
@@ -798,27 +845,27 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         std::vector<std::string> dirStatesChrono;
         for (const auto& did : dirOrder) {
             DirMeta& d = dirMap[did];
-            std::stable_sort(d.realJobs.begin(), d.realJobs.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
-                return a.value("created_at", std::string()) < b.value("created_at", std::string());
+            std::stable_sort(d.realJobs.begin(), d.realJobs.end(), [](const nlohmann::json* a, const nlohmann::json* b) {
+                return a->value("created_at", std::string()) < b->value("created_at", std::string());
             });
-            for (const auto& j : d.realJobs) {
-                d.realStates.push_back(j.value("state", std::string()));
+            for (const auto* jp : d.realJobs) {
+                d.realStates.push_back(jp->value("state", std::string()));
             }
             totalRealJobs += static_cast<int>(d.realJobs.size());
             if (d.title.empty() && !d.realJobs.empty()) {
-                d.title = d.realJobs.front().value("summary", std::string());
+                d.title = d.realJobs.front()->value("summary", std::string());
             }
             if (d.state.empty()) {
-                d.state = ComputeImplicitTaskState(d.realJobs);
+                d.state = ComputeImplicitTaskStatePtr(d.realJobs);
             }
             if (d.kind.empty()) d.kind = "jobs";
-            const bool hasExplicitRecord = !d.dirRecord.empty() && !d.dirRecord.value("implicit", false);
+            const bool hasExplicitRecord = d.dirRecord && !d.dirRecord->empty() && !d.dirRecord->value("implicit", false);
             d.hasHeading = d.isCard || (d.state == "planned") ||
                            (d.isVirtualBt && (!d.isLegacyGroup || !d.realJobs.empty())) ||
                            hasExplicitRecord ||
                            (d.kind == "jobs" && d.realJobs.size() >= 2) ||
                            (d.kind == "bt" && d.realJobs.size() >= 2);
-            dirStatesChrono.push_back(DirectionCompactState(d.state, d.dirRecord));
+            dirStatesChrono.push_back(DirectionCompactState(d.state, d.dirRecord ? *d.dirRecord : nullJson));
 
             // Compute startTime for DirectionHeading:
             std::string dirEarliestStart;
@@ -832,34 +879,34 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                     }
                 }
             };
-            for (const auto& j : d.realJobs) {
-                checkAttemptStart(j);
+            for (const auto* jp : d.realJobs) {
+                checkAttemptStart(*jp);
             }
-            checkAttemptStart(d.virtualJob);
+            if (d.virtualJob) checkAttemptStart(*d.virtualJob);
 
             if (dirEarliestStart.empty()) {
                 if (d.state == "planned") {
                     std::string sAt;
-                    if (d.virtualJob.is_object()) {
-                        sAt = d.virtualJob.value("started_at", d.virtualJob.value("start_time", std::string()));
+                    if (d.virtualJob && d.virtualJob->is_object()) {
+                        sAt = d.virtualJob->value("started_at", d.virtualJob->value("start_time", std::string()));
                     }
-                    if (sAt.empty() && d.dirRecord.is_object()) {
-                        sAt = d.dirRecord.value("startedAt", d.dirRecord.value("started_at", std::string()));
+                    if (sAt.empty() && d.dirRecord && d.dirRecord->is_object()) {
+                        sAt = d.dirRecord->value("startedAt", d.dirRecord->value("started_at", std::string()));
                     }
                     dirEarliestStart = sAt;
                 } else {
                     std::string sAt;
-                    if (d.virtualJob.is_object()) {
-                        sAt = d.virtualJob.value("started_at", d.virtualJob.value("start_time", std::string()));
+                    if (d.virtualJob && d.virtualJob->is_object()) {
+                        sAt = d.virtualJob->value("started_at", d.virtualJob->value("start_time", std::string()));
                     }
-                    if (sAt.empty() && d.dirRecord.is_object()) {
-                        sAt = d.dirRecord.value("startedAt", d.dirRecord.value("started_at", std::string()));
+                    if (sAt.empty() && d.dirRecord && d.dirRecord->is_object()) {
+                        sAt = d.dirRecord->value("startedAt", d.dirRecord->value("started_at", std::string()));
                     }
-                    if (sAt.empty() && d.virtualJob.is_object()) {
-                        sAt = d.virtualJob.value("created_at", std::string());
+                    if (sAt.empty() && d.virtualJob && d.virtualJob->is_object()) {
+                        sAt = d.virtualJob->value("created_at", std::string());
                     }
-                    if (sAt.empty() && d.dirRecord.is_object()) {
-                        sAt = d.dirRecord.value("createdAt", d.dirRecord.value("created_at", std::string()));
+                    if (sAt.empty() && d.dirRecord && d.dirRecord->is_object()) {
+                        sAt = d.dirRecord->value("createdAt", d.dirRecord->value("created_at", std::string()));
                     }
                     dirEarliestStart = sAt;
                 }
@@ -868,14 +915,14 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
 
             // Compute endTime for DirectionHeading: jobs still running mean no end time yet.
             bool dirHasActiveWork = false;
-            for (const auto& j : d.realJobs) {
-                if (j.is_object() && IsActiveTaskState(j.value("state", std::string()))) {
+            for (const auto* jp : d.realJobs) {
+                if (jp->is_object() && IsActiveTaskState(jp->value("state", std::string()))) {
                     dirHasActiveWork = true;
                     break;
                 }
             }
-            if (!dirHasActiveWork && d.virtualJob.is_object() &&
-                IsActiveTaskState(d.virtualJob.value("state", std::string()))) {
+            if (!dirHasActiveWork && d.virtualJob && d.virtualJob->is_object() &&
+                IsActiveTaskState(d.virtualJob->value("state", std::string()))) {
                 dirHasActiveWork = true;
             }
             const bool dirFinished = !dirHasActiveWork &&
@@ -883,11 +930,11 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                                       d.state == "cancelled" || d.state == "closed");
             if (dirFinished) {
                 std::string closedAt;
-                if (d.dirRecord.is_object() && d.dirRecord.contains("closed") && d.dirRecord["closed"].is_object()) {
-                    closedAt = d.dirRecord["closed"].value("at", std::string());
+                if (d.dirRecord && d.dirRecord->is_object() && d.dirRecord->contains("closed") && (*d.dirRecord)["closed"].is_object()) {
+                    closedAt = (*d.dirRecord)["closed"].value("at", std::string());
                 }
-                if (closedAt.empty() && d.virtualJob.is_object() && d.virtualJob.contains("closed") && d.virtualJob["closed"].is_object()) {
-                    closedAt = d.virtualJob["closed"].value("at", std::string());
+                if (closedAt.empty() && d.virtualJob && d.virtualJob->is_object() && d.virtualJob->contains("closed") && (*d.virtualJob)["closed"].is_object()) {
+                    closedAt = (*d.virtualJob)["closed"].value("at", std::string());
                 }
                 if (!closedAt.empty()) {
                     d.endTime = closedAt;
@@ -909,12 +956,12 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                             dirLatestEnd = up;
                         }
                     };
-                    for (const auto& j : d.realJobs) {
-                        checkJobEnd(j);
+                    for (const auto* jp : d.realJobs) {
+                        checkJobEnd(*jp);
                     }
-                    checkJobEnd(d.virtualJob);
-                    if (dirLatestEnd.empty() && d.dirRecord.is_object()) {
-                        dirLatestEnd = d.dirRecord.value("updatedAt", d.dirRecord.value("updated_at", std::string()));
+                    if (d.virtualJob) checkJobEnd(*d.virtualJob);
+                    if (dirLatestEnd.empty() && d.dirRecord && d.dirRecord->is_object()) {
+                        dirLatestEnd = d.dirRecord->value("updatedAt", d.dirRecord->value("updated_at", std::string()));
                     }
                     d.endTime = dirLatestEnd;
                 }
@@ -937,11 +984,11 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                     }
                 }
             };
-            for (const auto& j : d.realJobs) {
-                checkActiveJob(j);
+            for (const auto* jp : d.realJobs) {
+                checkActiveJob(*jp);
             }
-            if (activeJobDescs.empty()) {
-                checkActiveJob(d.virtualJob);
+            if (activeJobDescs.empty() && d.virtualJob) {
+                checkActiveJob(*d.virtualJob);
             }
             std::string dRunningDetail;
             for (size_t ai = 0; ai < activeJobDescs.size(); ++ai) {
@@ -955,14 +1002,18 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         auto directionSortKey = [](const DirMeta& d) {
             if (!d.startTime.empty()) return d.startTime;
             if (!d.sortTs.empty()) return d.sortTs;
-            if (!d.realJobs.empty()) return d.realJobs.front().value("created_at", std::string());
+            if (!d.realJobs.empty()) return d.realJobs.front()->value("created_at", std::string());
             return std::string();
         };
+        for (const auto& did : dirOrder) {
+            DirMeta& d = dirMap[did];
+            d.sortKey = directionSortKey(d);
+        }
         std::sort(dirOrder.begin(), dirOrder.end(), [&](const std::string& a, const std::string& b) {
             const DirMeta& da = dirMap[a];
             const DirMeta& db = dirMap[b];
-            const std::string ta = directionSortKey(da);
-            const std::string tb = directionSortKey(db);
+            const std::string& ta = da.sortKey;
+            const std::string& tb = db.sortKey;
             if (!ta.empty() || !tb.empty()) {
                 if (ta != tb) return ta > tb;
                 if (da.cardNumber != db.cardNumber && !da.cardNumber.empty() && !db.cardNumber.empty()) {
@@ -980,12 +1031,13 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         });
         dirStatesChrono.clear();
         for (const auto& did : dirOrder) {
-            dirStatesChrono.push_back(DirectionCompactState(dirMap[did].state, dirMap[did].dirRecord));
+            const DirMeta& d = dirMap[did];
+            dirStatesChrono.push_back(DirectionCompactState(d.state, d.dirRecord ? *d.dirRecord : nullJson));
         }
 
         // Implicit single job (or legacy single group:<btId> with 0 jobs) and no task record: render flat.
         if (!m.hasRecord && m.jobs.size() == 1 && !dirMap[dirOrder[0]].hasHeading) {
-            const auto& j = m.jobs[0];
+            const auto& j = *m.jobs[0];
             TaskDisplayRow row;
             row.kind = TaskDisplayRowKind::Job;
             row.taskId = id;
@@ -1020,7 +1072,8 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                     taskEarliestStart = d.startTime;
                 }
             }
-            for (const auto& j : m.jobs) {
+            for (const auto* jp : m.jobs) {
+                const auto& j = *jp;
                 if (!j.is_object()) continue;
                 if (j.contains("attempts") && j["attempts"].is_array()) {
                     for (const auto& a : j["attempts"]) {
@@ -1033,8 +1086,8 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                 }
             }
             if (taskEarliestStart.empty() && (m.state != "open" || !m.jobs.empty())) {
-                if (m.taskRecord.is_object()) {
-                    taskEarliestStart = m.taskRecord.value("createdAt", m.taskRecord.value("created_at", std::string()));
+                if (m.taskRecord && m.taskRecord->is_object()) {
+                    taskEarliestStart = m.taskRecord->value("createdAt", m.taskRecord->value("created_at", std::string()));
                 }
             }
 
@@ -1049,8 +1102,8 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                 }
             }
             if (!taskHasActiveWork) {
-                for (const auto& j : m.jobs) {
-                    if (j.is_object() && IsActiveTaskState(j.value("state", std::string()))) {
+                for (const auto* jp : m.jobs) {
+                    if (jp->is_object() && IsActiveTaskState(jp->value("state", std::string()))) {
                         taskHasActiveWork = true;
                         break;
                     }
@@ -1066,7 +1119,8 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                         taskLatestEnd = d.endTime;
                     }
                 }
-                for (const auto& j : m.jobs) {
+                for (const auto* jp : m.jobs) {
+                    const auto& j = *jp;
                     if (!j.is_object()) continue;
                     if (j.contains("attempts") && j["attempts"].is_array()) {
                         for (const auto& a : j["attempts"]) {
@@ -1083,16 +1137,16 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                     }
                 }
                 std::string closedAt;
-                if (m.taskRecord.is_object() && m.taskRecord.contains("closed") && m.taskRecord["closed"].is_object()) {
-                    closedAt = m.taskRecord["closed"].value("at", std::string());
+                if (m.taskRecord && m.taskRecord->is_object() && m.taskRecord->contains("closed") && (*m.taskRecord)["closed"].is_object()) {
+                    closedAt = (*m.taskRecord)["closed"].value("at", std::string());
                 }
                 if (!closedAt.empty()) {
                     if (taskLatestEnd.empty() || closedAt > taskLatestEnd) {
                         taskLatestEnd = closedAt;
                     }
                 }
-                if (taskLatestEnd.empty() && m.taskRecord.is_object()) {
-                    taskLatestEnd = m.taskRecord.value("updatedAt", m.taskRecord.value("updated_at", std::string()));
+                if (taskLatestEnd.empty() && m.taskRecord && m.taskRecord->is_object()) {
+                    taskLatestEnd = m.taskRecord->value("updatedAt", m.taskRecord->value("updated_at", std::string()));
                 }
             }
 
@@ -1125,31 +1179,31 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             hdr.startTime = taskEarliestStart;
             hdr.endTime = taskLatestEnd;
             hdr.runningDetail = tRunningDetail;
-            const RunningTimeLeft taskLeft = ComputeRunningTimeLeft(m.jobs);
+            const RunningTimeLeft taskLeft = ComputeRunningTimeLeftPtr(m.jobs);
             hdr.hasTimeLeft = taskLeft.hasRunning;
             hdr.hasTimeBudget = taskLeft.hasBudget;
             hdr.remainingSec = taskLeft.remainingSec;
             hdr.elapsedSec = taskLeft.elapsedSec;
 
-            if (m.taskRecord.is_object()) {
-                hdr.jobJson = m.taskRecord;
+            if (m.taskRecord && m.taskRecord->is_object()) {
+                hdr.jobJson = *m.taskRecord;
             } else {
                 hdr.jobJson = nlohmann::json::object();
             }
             if (!hdr.jobJson.contains("origin")) {
-                nlohmann::json taskOrigin;
-                if (m.taskRecord.is_object() && m.taskRecord.contains("origin")) {
-                    taskOrigin = m.taskRecord["origin"];
+                const nlohmann::json* taskOrigin = nullptr;
+                if (m.taskRecord && m.taskRecord->is_object() && m.taskRecord->contains("origin")) {
+                    taskOrigin = &(*m.taskRecord)["origin"];
                 } else {
-                    for (const auto& j : m.jobs) {
-                        if (j.is_object() && j.contains("origin")) {
-                            taskOrigin = j["origin"];
+                    for (const auto* jp : m.jobs) {
+                        if (jp->is_object() && jp->contains("origin")) {
+                            taskOrigin = &(*jp)["origin"];
                             break;
                         }
                     }
                 }
-                if (!taskOrigin.is_null() && !taskOrigin.empty()) {
-                    hdr.jobJson["origin"] = taskOrigin;
+                if (taskOrigin && !taskOrigin->is_null() && !taskOrigin->empty()) {
+                    hdr.jobJson["origin"] = *taskOrigin;
                 }
             }
             out.push_back(std::move(hdr));
@@ -1165,8 +1219,9 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
         for (const auto& did : dirOrder) {
             const DirMeta& d = dirMap[did];
             if (!d.hasHeading) {
-                const std::vector<nlohmann::json> displayJobs = DirectionChildrenForDisplay(d.realJobs);
-                for (const auto& j : displayJobs) {
+                const std::vector<const nlohmann::json*> displayJobs = DirectionChildrenForDisplayPtr(d.realJobs);
+                for (const auto* jp : displayJobs) {
+                    const auto& j = *jp;
                     if (!showAllTask && emittedSingleDirJobs >= maxVisibleJobsPerTask) {
                         ++hiddenSingleDirJobs;
                         continue;
@@ -1215,8 +1270,8 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             dhdr.directionKind = d.kind;
             dhdr.directionTitle = d.title;
             dhdr.directionState = d.state;
-            dhdr.directionResult = d.dirRecord.is_object()
-                ? d.dirRecord.value("result", std::string()) : std::string();
+            dhdr.directionResult = d.dirRecord && d.dirRecord->is_object()
+                ? d.dirRecord->value("result", std::string()) : std::string();
             dhdr.indent = dirIndent;
             dhdr.expanded = dirExpanded;
             dhdr.isSuperseded = !d.supersededBy.empty();
@@ -1225,9 +1280,9 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             dhdr.taskState = m.state;
             dhdr.resultsCompact = FormatTaskResultsCompact(d.realStates);
             if (d.state == "closed" ||
-                (d.dirRecord.is_object() && d.dirRecord.contains("forcedState") &&
-                 d.dirRecord["forcedState"].is_object())) {
-                const std::string finalSymbol = JobStateSymbol(DirectionCompactState(d.state, d.dirRecord));
+                (d.dirRecord && d.dirRecord->is_object() && d.dirRecord->contains("forcedState") &&
+                 (*d.dirRecord)["forcedState"].is_object())) {
+                const std::string finalSymbol = JobStateSymbol(DirectionCompactState(d.state, d.dirRecord ? *d.dirRecord : nullJson));
                 if (!finalSymbol.empty()) dhdr.resultsCompact += finalSymbol;
             }
             dhdr.jobCount = static_cast<int>(d.realStates.size());
@@ -1239,51 +1294,51 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             dhdr.startTime = d.startTime;
             dhdr.endTime = d.endTime;
             dhdr.runningDetail = d.runningDetail;
-            std::vector<nlohmann::json> directionJobs = d.realJobs;
-            if (d.virtualJob.is_object()) directionJobs.push_back(d.virtualJob);
-            const RunningTimeLeft directionLeft = ComputeRunningTimeLeft(directionJobs);
+            std::vector<const nlohmann::json*> directionJobs = d.realJobs;
+            if (d.virtualJob && d.virtualJob->is_object()) directionJobs.push_back(d.virtualJob);
+            const RunningTimeLeft directionLeft = ComputeRunningTimeLeftPtr(directionJobs);
             dhdr.hasTimeLeft = directionLeft.hasRunning;
             dhdr.hasTimeBudget = directionLeft.hasBudget;
             dhdr.remainingSec = directionLeft.remainingSec;
             dhdr.elapsedSec = directionLeft.elapsedSec;
 
-            if (d.virtualJob.is_object()) {
-                dhdr.jobJson = d.virtualJob;
-            } else if (d.dirRecord.is_object()) {
-                dhdr.jobJson = d.dirRecord;
+            if (d.virtualJob && d.virtualJob->is_object()) {
+                dhdr.jobJson = *d.virtualJob;
+            } else if (d.dirRecord && d.dirRecord->is_object()) {
+                dhdr.jobJson = *d.dirRecord;
             } else {
                 dhdr.jobJson = nlohmann::json::object();
             }
             if (!dhdr.jobJson.contains("origin")) {
-                nlohmann::json dirOrigin;
-                if (d.virtualJob.is_object() && d.virtualJob.contains("origin")) {
-                    dirOrigin = d.virtualJob["origin"];
-                } else if (d.dirRecord.is_object() && d.dirRecord.contains("origin")) {
-                    dirOrigin = d.dirRecord["origin"];
+                const nlohmann::json* dirOrigin = nullptr;
+                if (d.virtualJob && d.virtualJob->is_object() && d.virtualJob->contains("origin")) {
+                    dirOrigin = &(*d.virtualJob)["origin"];
+                } else if (d.dirRecord && d.dirRecord->is_object() && d.dirRecord->contains("origin")) {
+                    dirOrigin = &(*d.dirRecord)["origin"];
                 } else {
-                    for (const auto& j : d.realJobs) {
-                        if (j.is_object() && j.contains("origin")) {
-                            dirOrigin = j["origin"];
+                    for (const auto* jp : d.realJobs) {
+                        if (jp->is_object() && jp->contains("origin")) {
+                            dirOrigin = &(*jp)["origin"];
                             break;
                         }
                     }
                 }
-                if (!dirOrigin.is_null() && !dirOrigin.empty()) {
-                    dhdr.jobJson["origin"] = dirOrigin;
+                if (dirOrigin && !dirOrigin->is_null() && !dirOrigin->empty()) {
+                    dhdr.jobJson["origin"] = *dirOrigin;
                 }
             }
             out.push_back(std::move(dhdr));
 
             if (!dirExpanded || d.realJobs.empty()) continue;
 
-            std::vector<nlohmann::json> descJobs = DirectionChildrenForDisplay(d.realJobs);
+            std::vector<const nlohmann::json*> descJobs = DirectionChildrenForDisplayPtr(d.realJobs);
             const bool showAll = (maxVisibleJobsPerTask == 0) ||
                                  (descJobs.size() <= maxVisibleJobsPerTask) ||
                                  (showAllJobsTasks.count(id) > 0) ||
                                  (showAllJobsTasks.count("direction:" + did) > 0);
             const size_t visibleCount = showAll ? descJobs.size() : maxVisibleJobsPerTask;
             for (size_t i = 0; i < visibleCount; ++i) {
-                const auto& j = descJobs[i];
+                const auto& j = *descJobs[i];
                 TaskDisplayRow child;
                 child.kind = TaskDisplayRowKind::Job;
                 child.taskId = id;
@@ -1360,6 +1415,55 @@ inline std::string DirectionDisplayState(const TaskDisplayRow& row) {
     }
     if (row.directionState == "planned" && !row.waitingFor.empty()) return "waiting";
     return row.directionState;
+}
+
+// Maps a TaskDisplayRow to the row-color kind key consumed by JobKindBaseColor in the GUI.
+// Keeps TaskHeading, DirectionHeading and Job rows consistent with Settings -> Color details.
+inline std::string TaskListRowKindFor(const TaskDisplayRow& row,
+                                      const std::string& lastAttemptReason = "",
+                                      bool jobPaused = false) {
+    auto mapCommonState = [](const std::string& state, const char* fallback) -> std::string {
+        if (state == "running") return "running";
+        if (state == "paused") return "paused";
+        if (IsWaitForLlmState(state)) return "waitingForLlm";
+        if (state == "waitingForUser") return "waitingForUser";
+        if (state == "waitingForPermit") return "waitingForPermit";
+        if (state == "failed") return "failed";
+        if (state == "blocked") return "blocked";
+        if (state == "succeeded") return "succeeded";
+        if (state == "cancelled") return "cancelled";
+        if (state == "closed") return "closed";
+        if (state == "takenOver") return "takenOver";
+        if (state == "standby") return "standby";
+        if (state == "planned" || state == "pending" || state == "waiting") return "planned";
+        return fallback;
+    };
+
+    if (row.kind == TaskDisplayRowKind::TaskHeading) {
+        if (row.taskState == "open") return "taskOpen";
+        return mapCommonState(row.taskState, "taskHeading");
+    }
+    if (row.kind == TaskDisplayRowKind::DirectionHeading) {
+        const std::string disp = DirectionDisplayState(row);
+        if (disp == "continued") return "taskHeading";
+        if (disp == "open") return "taskOpen";
+        return mapCommonState(disp, "taskHeading");
+    }
+    if (row.kind == TaskDisplayRowKind::Job) {
+        const std::string state = row.jobJson.is_object()
+            ? row.jobJson.value("state", std::string())
+            : std::string();
+        if (jobPaused || state == "paused") return "paused";
+        if (state == "failed") {
+            if (lastAttemptReason == "timed_out" || lastAttemptReason == "idle_timed_out" ||
+                lastAttemptReason == "startup_timed_out") {
+                return "timeout";
+            }
+            return "failed";
+        }
+        return mapCommonState(state, "other");
+    }
+    return "other";
 }
 
 // Human-facing UI display terminology for Hancho's work hierarchy (UI only; all internal
@@ -1954,13 +2058,18 @@ inline std::string TaskDisplayRowQueryText(const TaskDisplayRow& row) {
     return out;
 }
 
+inline bool TaskDisplayRowMatchesQueryLower(const TaskDisplayRow& row, const std::string& needleLower) {
+    if (needleLower.empty()) return true;
+    std::string hay = TaskDisplayRowQueryText(row);
+    for (char& c : hay) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return hay.find(needleLower) != std::string::npos;
+}
+
 inline bool TaskDisplayRowMatchesQuery(const TaskDisplayRow& row, const std::string& query) {
     if (query.empty()) return true;
-    std::string hay = TaskDisplayRowQueryText(row);
     std::string needle = query;
-    for (char& c : hay) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     for (char& c : needle) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return hay.find(needle) != std::string::npos;
+    return TaskDisplayRowMatchesQueryLower(row, needle);
 }
 
 struct TaskDisplayFilterOptions {
@@ -1989,14 +2098,21 @@ inline TaskDisplayFilterResult FilterTaskDisplayRows(
     if (!result.queryActive) {
         for (const auto& row : input) matched.push_back(row);
     } else {
+        std::string loweredQuery = options.query;
+        for (char& c : loweredQuery) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string needleLower = std::move(loweredQuery);
+        std::vector<uint8_t> directMatch(input.size(), 0);
         std::unordered_set<std::string> keepTasks;
-        for (const auto& row : input) {
-            if (!TaskDisplayRowMatchesQuery(row, options.query)) continue;
+        for (size_t i = 0; i < input.size(); ++i) {
+            const auto& row = input[i];
+            if (!TaskDisplayRowMatchesQueryLower(row, needleLower)) continue;
+            directMatch[i] = 1;
             if (!row.taskId.empty()) keepTasks.insert(row.taskId);
             if (!row.directionId.empty()) keepTasks.insert("direction:" + row.directionId);
         }
-        for (const auto& row : input) {
-            const bool direct = TaskDisplayRowMatchesQuery(row, options.query);
+        for (size_t i = 0; i < input.size(); ++i) {
+            const auto& row = input[i];
+            const bool direct = directMatch[i] != 0;
             const bool sameTask = !row.taskId.empty() && keepTasks.count(row.taskId) > 0;
             const bool sameDir = !row.directionId.empty() && keepTasks.count("direction:" + row.directionId) > 0;
             if (direct || sameTask || sameDir) matched.push_back(row);

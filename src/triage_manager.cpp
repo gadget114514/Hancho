@@ -79,6 +79,122 @@ bool ResponseOk(const std::string& response, std::string& error) {
     return true;
 }
 
+void TriageReplaceTextAll(std::string& text, const std::string& from, const std::string& to) {
+    if (from.empty()) return;
+    size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+struct TriageCommandArgSpan {
+    size_t begin = 0;
+    size_t end = 0;
+    std::string value;
+    bool quoted = false;
+};
+
+std::vector<TriageCommandArgSpan> TriageScanCommandArgs(const std::string& command) {
+    std::vector<TriageCommandArgSpan> args;
+    size_t i = 0;
+    while (i < command.size()) {
+        while (i < command.size() && (command[i] == ' ' || command[i] == '\t')) ++i;
+        if (i >= command.size()) break;
+        TriageCommandArgSpan arg;
+        arg.begin = i;
+        bool quoted = false;
+        while (i < command.size()) {
+            const char c = command[i];
+            if (c == '"') {
+                quoted = !quoted;
+                arg.quoted = true;
+                ++i;
+                continue;
+            }
+            if (!quoted && (c == ' ' || c == '\t')) break;
+            arg.value.push_back(c);
+            ++i;
+        }
+        arg.end = i;
+        args.push_back(std::move(arg));
+    }
+    return args;
+}
+
+std::string TriageFormatCommandArgValue(const std::string& value, bool quoted) {
+    bool needQuote = quoted;
+    if (!needQuote) {
+        for (char c : value) {
+            if (c == ' ' || c == '\t' || c == '"') {
+                needQuote = true;
+                break;
+            }
+        }
+    }
+    return needQuote ? ("\"" + value + "\"") : value;
+}
+
+// Token-aware engine/model rewrite for triage retry_with_change. Only the values of
+// -Engine/-Model/--model/-m (including =value forms) and {engine}/{model} placeholders change.
+bool RewriteTriageCommandEngineModel(const std::string& original, const std::string& engine,
+                                     const std::string& model, std::string& updated) {
+    std::string command = original;
+    bool changed = false;
+    if (!engine.empty() && command.find("{engine}") != std::string::npos) {
+        TriageReplaceTextAll(command, "{engine}", engine);
+        changed = true;
+    }
+    if (!model.empty() && command.find("{model}") != std::string::npos) {
+        TriageReplaceTextAll(command, "{model}", model);
+        changed = true;
+    }
+    const std::vector<TriageCommandArgSpan> args = TriageScanCommandArgs(command);
+    struct Edit {
+        size_t begin = 0;
+        size_t end = 0;
+        std::string text;
+    };
+    std::vector<Edit> edits;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& value = args[i].value;
+        const std::string raw = command.substr(args[i].begin, args[i].end - args[i].begin);
+        auto replaceEqualsForm = [&](const std::string& flag, const std::string& newValue) -> bool {
+            if (newValue.empty()) return false;
+            const std::string prefix = flag + "=";
+            if (value.rfind(prefix, 0) != 0) return false;
+            const size_t eq = raw.find('=');
+            if (eq == std::string::npos) return false;
+            const bool oldQuoted = eq + 1 < raw.size() && raw[eq + 1] == '"';
+            edits.push_back({args[i].begin, args[i].end,
+                             raw.substr(0, eq + 1) +
+                                 TriageFormatCommandArgValue(newValue, oldQuoted)});
+            return true;
+        };
+        if (replaceEqualsForm("-Engine", engine) || replaceEqualsForm("-Model", model) ||
+            replaceEqualsForm("--model", model) || replaceEqualsForm("-m", model)) {
+            changed = true;
+            continue;
+        }
+        if ((value == "-Engine" || value == "-Model" || value == "--model" || value == "-m") &&
+            i + 1 < args.size()) {
+            const std::string& newValue = value == "-Engine" ? engine : model;
+            if (!newValue.empty()) {
+                edits.push_back({args[i + 1].begin, args[i + 1].end,
+                                 TriageFormatCommandArgValue(newValue, args[i + 1].quoted)});
+                changed = true;
+            }
+            ++i;
+        }
+    }
+    if (!changed) return false;
+    for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
+        command.replace(it->begin, it->end - it->begin, it->text);
+    }
+    updated = std::move(command);
+    return true;
+}
+
 std::wstring TriageDirectory() {
     return PathJoinWide(GetLogsDirectoryWide(), L"triage");
 }
@@ -643,6 +759,14 @@ void TriageManager::PumpAdvice() {
             if (ParseTriageAdvice(done.resultText, *found, parsedAdvice, adviceError)) {
                 parsedAdvice["adviceId"] = done.run.adviceId;
                 parsedAdvice["at"] = GetCurrentTimestampStr();
+                const std::string adviceSummary = GetString(parsedAdvice, "summary");
+                if (!adviceSummary.empty()) {
+                    if (!(*found).contains("info") || !(*found)["info"].is_object())
+                        (*found)["info"] = json::object();
+                    (*found)["info"]["summary"] = json::array({
+                        json{{"k", "summary"}, {"v", adviceSummary}, {"text", adviceSummary}}
+                    });
+                }
                 (*found)["advice"] = std::move(parsedAdvice);
                 (*found)["adviceState"] = "done";
             } else {
@@ -1017,7 +1141,8 @@ std::string TriageManager::Decide(const std::string& id, const std::string& cand
                                  const std::string& reason, const json& params, const std::string& by) {
     // A person choosing "ask the supervisor to fix the specification" hands the card to a batch
     // supervisor; the card stays pending until the supervisor records what it did.
-    if (candidateId == "fix_spec" && by == "human") return Handoff({id}, false);
+    if ((candidateId == "fix_spec" || candidateId == "recover_workspace") && by == "human")
+        return Handoff({id}, false);
     return DecideInternal(id, candidateId, reason, params, by);
 }
 
@@ -1075,6 +1200,7 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
         }
     } else if (candidateId == "redo" && !directionId.empty()) {
         // Rescue: a superseding direction in the same task, capped at two hops by default.
+        const std::string extraInstructions = GetString(params, "instructions");
         int hops = 0;
         std::unordered_set<std::string> visited;
         std::string walk = directionId;
@@ -1099,8 +1225,9 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
 
         if (!cardNumber.empty()) {
             std::string redoErr;
+            const std::string redoNote = !extraInstructions.empty() ? extraInstructions : reason;
             const std::string redoResponse = tqm_.CardRedo(effTaskId, cardNumber, false, "", false, "",
-                                                           reason, false, "", redoErr);
+                                                           redoNote, false, "", redoErr);
             if (!redoErr.empty() || !ResponseOk(redoResponse, redoErr)) return Error(redoErr).dump();
             json redone = json::parse(redoResponse, nullptr, false);
             const std::string rescueDirId = redone.value("directionId", redone.value("id", std::string()));
@@ -1129,6 +1256,14 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
                 job["supersedes"] = jobId;
                 if (queue.empty()) queue = GetString(job, "taskqueue");
                 job.erase("taskqueue");
+                if (!extraInstructions.empty()) {
+                    std::string baseInstr = GetString(GetObject(job, "instructions"), "text",
+                                                      GetString(job, "instructions_text"));
+                    if (!baseInstr.empty()) baseInstr += "\n\n";
+                    baseInstr += "## Rescue instructions\n" + extraInstructions;
+                    job["instructions_text"] = baseInstr;
+                    job.erase("instructions");
+                }
                 rescueJobs.push_back(std::move(job));
             }
             if (rescueJobs.empty()) return Error("no failed jobs left to rescue").dump();
@@ -1150,6 +1285,7 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
             }
             result = "Created rescue direction " + rescueDirId + " with " +
                      std::to_string(rescueJobs.size()) + " job(s).";
+            if (!extraInstructions.empty()) result += " Rescue instructions were applied to the job instructions.";
         }
     } else if (TriageDecisionClosesDirection(candidateId) && !directionId.empty()) {
         // 102-7: closing the card closes only its direction, never the parent task. Retry and
@@ -1169,42 +1305,50 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
         if (!closeErr.empty())
             result = "Recorded " + candidateId + "; direction close failed: " + closeErr;
     } else if (candidateId == "retry" || candidateId == "retry_raise_timeout") {
-        const std::string jobId = GetString(target, "jobId");
-        if (jobId.empty()) return Error("job target is missing").dump();
-        if (candidateId == "retry_raise_timeout") {
-            TaskQueueJob snapshot;
-            if (!tqm_.GetJobSnapshot(jobId, snapshot)) return Error("task queue job not found: " + jobId).dump();
-            // The 4x cap is measured from the job's first timeout, not from an already raised one.
-            int original = static_cast<int>(GetNumber(target, "originalTimeoutSec", snapshot.timeoutSec));
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (!store_.contains("originalTimeouts") || !store_["originalTimeouts"].is_object())
-                    store_["originalTimeouts"] = json::object();
-                json& originals = store_["originalTimeouts"];
-                if (originals.contains(jobId) && originals[jobId].is_number()) original = originals[jobId].get<int>();
-                else originals[jobId] = original;
+        const std::string routineName = GetString(target, "routine");
+        if (candidateId == "retry" && !routineName.empty()) {
+            if (!routineRunHandler_) return Error("routine run handler is unavailable").dump();
+            const std::string resp = routineRunHandler_(routineName, GetString(params, "cwd"));
+            if (!ResponseOk(resp, actionError)) return Error(actionError).dump();
+            result = "Started routine " + routineName + ".";
+        } else {
+            const std::string jobId = GetString(target, "jobId");
+            if (jobId.empty()) return Error("job target is missing").dump();
+            if (candidateId == "retry_raise_timeout") {
+                TaskQueueJob snapshot;
+                if (!tqm_.GetJobSnapshot(jobId, snapshot)) return Error("task queue job not found: " + jobId).dump();
+                // The 4x cap is measured from the job's first timeout, not from an already raised one.
+                int original = static_cast<int>(GetNumber(target, "originalTimeoutSec", snapshot.timeoutSec));
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (!store_.contains("originalTimeouts") || !store_["originalTimeouts"].is_object())
+                        store_["originalTimeouts"] = json::object();
+                    json& originals = store_["originalTimeouts"];
+                    if (originals.contains(jobId) && originals[jobId].is_number()) original = originals[jobId].get<int>();
+                    else originals[jobId] = original;
+                }
+                double multiplier = 2.0;
+                if (params.contains("multiplier") && params["multiplier"].is_number()) multiplier = params["multiplier"].get<double>();
+                if (!std::isfinite(multiplier) || multiplier < 1.5 || multiplier > 4.0)
+                    return Error("multiplier must be between 1.5 and 4").dump();
+                const std::wstring queuePath = TaskQueueManager::GetTaskQueueFileWide(snapshot.taskqueue);
+                json queueFile = json::parse(ReadFileUtf8Wide(queuePath), nullptr, false);
+                int queueMax = queueFile.is_object() ? static_cast<int>(GetNumber(queueFile, "max_timeout_sec", 7200)) : 7200;
+                int newTimeout = static_cast<int>(std::ceil(original * multiplier));
+                newTimeout = std::min(newTimeout, std::min(original * 4, queueMax));
+                if (original <= 0 || newTimeout <= snapshot.timeoutSec)
+                    return Error("timeout cannot be raised within the configured cap").dump();
+                const std::string updated = tqm_.TaskQueueUpdate(jobId, json{{"timeout_sec", newTimeout}}.dump(),
+                                                                  TaskQueueCaller::External, actionError);
+                if (!actionError.empty() || !ResponseOk(updated, actionError)) return Error(actionError).dump();
+                result = "Raised timeout to " + std::to_string(newTimeout) + " seconds.";
             }
-            double multiplier = 2.0;
-            if (params.contains("multiplier") && params["multiplier"].is_number()) multiplier = params["multiplier"].get<double>();
-            if (!std::isfinite(multiplier) || multiplier < 1.5 || multiplier > 4.0)
-                return Error("multiplier must be between 1.5 and 4").dump();
-            const std::wstring queuePath = TaskQueueManager::GetTaskQueueFileWide(snapshot.taskqueue);
-            json queueFile = json::parse(ReadFileUtf8Wide(queuePath), nullptr, false);
-            int queueMax = queueFile.is_object() ? static_cast<int>(GetNumber(queueFile, "max_timeout_sec", 7200)) : 7200;
-            int newTimeout = static_cast<int>(std::ceil(original * multiplier));
-            newTimeout = std::min(newTimeout, std::min(original * 4, queueMax));
-            if (original <= 0 || newTimeout <= snapshot.timeoutSec)
-                return Error("timeout cannot be raised within the configured cap").dump();
-            const std::string updated = tqm_.TaskQueueUpdate(jobId, json{{"timeout_sec", newTimeout}}.dump(),
-                                                              TaskQueueCaller::External, actionError);
-            if (!actionError.empty() || !ResponseOk(updated, actionError)) return Error(actionError).dump();
-            result = "Raised timeout to " + std::to_string(newTimeout) + " seconds.";
+            // The user chose retry on the card, so a behavior-tree job is retried through its tree (bt_retry)
+            // instead of being refused as an external taskqueue_retry.
+            const std::string response = tqm_.TaskQueueRetry(jobId, false, false, TaskQueueCaller::Gui, actionError);
+            if (!actionError.empty() || !ResponseOk(response, actionError)) return Error(actionError).dump();
+            result += " Retried job " + jobId + ".";
         }
-        // The user chose retry on the card, so a behavior-tree job is retried through its tree (bt_retry)
-        // instead of being refused as an external taskqueue_retry.
-        const std::string response = tqm_.TaskQueueRetry(jobId, false, false, TaskQueueCaller::Gui, actionError);
-        if (!actionError.empty() || !ResponseOk(response, actionError)) return Error(actionError).dump();
-        result += " Retried job " + jobId + ".";
     } else if (candidateId == "cancel") {
         const std::string response = tqm_.TaskQueueCancel(GetString(target, "jobId"), actionError);
         if (!actionError.empty() || !ResponseOk(response, actionError)) return Error(actionError).dump();
@@ -1231,6 +1375,44 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
         if (!actionError.empty()) return Error(actionError).dump();
         result = updatedCount ? "Recalibrated " + std::to_string(updatedCount) + " unfinished job(s)."
                               : "No unfinished matching jobs; recorded the measured duration.";
+    } else if (candidateId == "retry_with_change") {
+        const std::string jobId = GetString(target, "jobId");
+        if (jobId.empty()) return Error("job target is missing").dump();
+        TaskQueueJob snapshot;
+        if (!tqm_.GetJobSnapshot(jobId, snapshot)) return Error("task queue job not found: " + jobId).dump();
+
+        const std::string newEngine = GetString(params, "engine");
+        const std::string newModel = GetString(params, "model");
+        const std::string newCommand = GetString(params, "command");
+        const std::string newInstructions = GetString(params, "instructions");
+        if (newEngine.empty() && newModel.empty() && newCommand.empty() && newInstructions.empty()) {
+            return Error("retry_with_change requires params.engine/model, params.command, or params.instructions").dump();
+        }
+
+        json patch = json::object();
+        if (!newCommand.empty()) {
+            patch["command"] = newCommand;
+        } else if (!newEngine.empty() || !newModel.empty()) {
+            // Rewrite only the flag values / placeholders; never replace the old engine by substring.
+            std::string updatedCmd;
+            if (!RewriteTriageCommandEngineModel(snapshot.command, newEngine, newModel, updatedCmd)) {
+                return Error("cannot rewrite engine/model in command; pass params.command explicitly").dump();
+            }
+            patch["command"] = updatedCmd;
+            if (by == "human") {
+                patch["approved_by"] = "human";
+                patch["approval_reason"] = reason.empty() ? "triage retry_with_change" : reason;
+            }
+        }
+        if (!newInstructions.empty()) {
+            patch["instructions_text"] = newInstructions;
+        }
+        const std::string updResp = tqm_.TaskQueueUpdate(jobId, patch.dump(), TaskQueueCaller::Gui, actionError);
+        if (!actionError.empty() || !ResponseOk(updResp, actionError)) return Error(actionError).dump();
+
+        const std::string retryResp = tqm_.TaskQueueRetry(jobId, false, false, TaskQueueCaller::Gui, actionError);
+        if (!actionError.empty() || !ResponseOk(retryResp, actionError)) return Error(actionError).dump();
+        result = "Updated job " + jobId + " and retried.";
     } else if (candidateId == "bt_retry") {
         if (!btm_) return Error("behavior tree manager is unavailable").dump();
         const std::string response = btm_->Retry(GetString(target, "btId"), GetString(target, "nodeId"), false);
@@ -1286,6 +1468,8 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
                                                           : routineAskResult.value("error", response))).dump();
         }
         result = "Asked the LLM to update routine " + routineName + "; a proposal is awaiting approval.";
+    } else if (candidateId == "recover_workspace") {
+        result = "Recorded recover_workspace for supervisor handling.";
     } else if (candidateId == "show_holder" || candidateId == "fix_spec") {
         result = "Recorded " + candidateId + " for the dashboard to handle.";
     } else {
@@ -1321,6 +1505,8 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
         json decision = {{"candidateId", candidateId}, {"by", by}, {"actor", actor},
                          {"actorDetail", by}, {"reason", reason},
                          {"at", GetCurrentTimestampStr()}, {"result", result}, {"ok", true}};
+        const std::string failureStamp = GetString(target, "failureStamp");
+        if (!failureStamp.empty()) decision["failureStamp"] = failureStamp;
         if (!adviceCandidateId.empty()) {
             decision["adviceCandidateId"] = adviceCandidateId;
             decision["adviceConfidence"] = GetString(advice, "confidence");

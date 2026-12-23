@@ -27,4 +27,15 @@ std::string TriageCandidateLabel(const std::string& language, const std::string&
 std::string TriageCandidateEffect(const std::string& language, const std::string& id,
                                   const std::string& fallback = "");
 
+struct TriageActionGuide {
+    std::string bucket;        // "action_required" | "in_progress" | "auto_unreviewed" | "done"
+    std::string statusBadge;   // 3言語の短い状態名
+    std::string whatHappened;  // 何が起きたか（1行）
+    std::string nextAction;    // 今あなたがすること（1〜2行）
+};
+
+// Deterministic "what happened / what to do now" guide shared by the GUI banner,
+// the CLI `triage show` header and the 4 status tabs.
+TriageActionGuide BuildTriageActionGuide(const std::string& language, const nlohmann::json& card);
+
 } // namespace pc

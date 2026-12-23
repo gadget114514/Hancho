@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+#include <mutex>
 
 namespace pc {
 
@@ -30,6 +31,45 @@ bool ShouldSuppressDialogs();
 // timeout apart from a connection failure and must not repeat the request.
 bool SendIpcRequest(const std::string& reqJson, std::string& outRespJson, std::string& outError,
                      bool autoStartGui = true, int timeoutMs = 0, bool* outTimedOut = nullptr);
+
+// Long-lived client that keeps one Named Pipe handle (and reusable overlapped event handles)
+// open across requests. A broken pipe is closed and reconnected automatically once; callers
+// keep the same request/response contract as SendIpcRequest.
+class IpcPersistentClient {
+public:
+    IpcPersistentClient();
+    ~IpcPersistentClient();
+
+    IpcPersistentClient(const IpcPersistentClient&) = delete;
+    IpcPersistentClient& operator=(const IpcPersistentClient&) = delete;
+
+    bool Send(const std::string& reqJson, std::string& outRespJson, std::string& outError,
+              bool autoStartGui = false, int timeoutMs = 0, bool* outTimedOut = nullptr);
+    bool Send(const std::string& reqJson, std::string& outRespJson, std::string& outError,
+              int timeoutMs);
+    bool SendRequest(const std::string& reqJson, std::string& outRespJson, std::string& outError,
+                     bool autoStartGui = false, int timeoutMs = 0, bool* outTimedOut = nullptr);
+    bool Request(const std::string& reqJson, std::string& outRespJson, std::string& outError,
+                 bool autoStartGui = false, int timeoutMs = 0, bool* outTimedOut = nullptr);
+    bool Request(const std::string& reqJson, std::string& outRespJson, std::string& outError,
+                 int timeoutMs);
+    bool Call(const std::string& reqJson, std::string& outRespJson, std::string& outError,
+              bool autoStartGui = false, int timeoutMs = 0, bool* outTimedOut = nullptr);
+
+    bool IsConnected() const;
+    void Close();
+
+private:
+    bool ConnectLocked(std::string& outError, bool autoStartGui, int timeoutMs, bool recover);
+    void CloseLocked();
+    bool SendOnPipeLocked(void* hPipe, const std::string& reqJson, std::string& outRespJson,
+                          std::string& outError, int timeoutMs, size_t& outWireSent,
+                          size_t& outWireRecv, bool* outTimedOut, bool& outBrokenPipe);
+
+    void* pipe_ = nullptr;
+    void* ioEvent_ = nullptr;
+    mutable std::mutex mutex_;
+};
 
 // Total bytes exchanged with the core over the named pipe since startup (request + response,
 // as sent on the wire). The dashboard samples it to show the traffic rate.

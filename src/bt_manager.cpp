@@ -299,10 +299,21 @@ BtProbeResult BtManager::ProbeUncached(const std::string& engine, const std::str
 }
 
 bool BtManager::IsDown(const std::string& engine, const std::string& model) const {
+    return GetEngineHealthInfo(engine, model).isDown;
+}
+
+BtEngineHealthInfo BtManager::GetEngineHealthInfo(const std::string& engine,
+                                                  const std::string& model) const {
+    BtEngineHealthInfo info;
     engine_health::Store store;
     std::string err;
-    if (!engine_health::Load(engine_health::DefaultPath(), store, err)) return false;
-    return engine_health::IsDown(store, engine, model);
+    if (!engine_health::Load(engine_health::DefaultPath(), store, err)) return info;
+    const engine_health::Entry* e = engine_health::Find(store, engine, model);
+    if (!e) return info;
+    info.isDown = e->status == "down" || e->status == "unusable";
+    info.nextProbeAtMs = e->nextProbeAtMs;
+    info.retryAtMs = e->retryAtMs;
+    return info;
 }
 
 void BtManager::MarkDown(const std::string& engine, const std::string& model,
@@ -310,6 +321,7 @@ void BtManager::MarkDown(const std::string& engine, const std::string& model,
                          int64_t nowMs) {
     engine_health::MarkDown(engine_health::DefaultPath(), engine, model, failureClass, detail,
                             nowMs, 0, engine_health::LoadSettings());
+    timerCv_.notify_all();
 }
 
 void BtManager::MarkHealthy(const std::string& engine, const std::string& model,
@@ -323,6 +335,7 @@ void BtManager::RecordFailedProbe(const std::string& engine, const std::string& 
                                   int64_t nowMs) {
     engine_health::RecordFailedProbe(engine_health::DefaultPath(), engine, model, failureClass,
                                      detail, nowMs, engine_health::LoadSettings());
+    timerCv_.notify_all();
 }
 
 int64_t BtManager::NextProbeAtMs(const std::string& engine, const std::string& model) const {
@@ -537,8 +550,12 @@ std::string BtManager::StartWorker(const BtWorkerSpec& spec) {
 }
 
 BtRemainingInfo BtManager::GetRemainingInfo() const {
-    BtRemainingInfo out;
     std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t rev = stateRev_.load(std::memory_order_acquire);
+    if (remainingCacheValid_ && remainingCacheRev_ == rev) {
+        return remainingCache_;
+    }
+    BtRemainingInfo out;
     for (const auto& [id, entry] : trees_) {
         (void)id;
         if (!entry || !entry->tree) continue;
@@ -563,6 +580,9 @@ BtRemainingInfo BtManager::GetRemainingInfo() const {
         std::vector<BtPlannedTask> planned = entry->tree->PlannedTasks();
         out.planned.insert(out.planned.end(), planned.begin(), planned.end());
     }
+    remainingCache_ = out;
+    remainingCacheRev_ = rev;
+    remainingCacheValid_ = true;
     return out;
 }
 
@@ -572,11 +592,29 @@ void BtManager::CancelJob(const std::string& jobId) {
     tqm_.TaskQueueCancel(jobId, err);
 }
 
-void BtManager::SaveStateFileLocked(const TreeEntry& entry) {
+bool BtManager::IsTerminalTreeState(const std::string& state) {
+    return state == "succeeded" || state == "failed" || state == "cancelled";
+}
+
+void BtManager::RefreshActiveTreeIdsLocked() {
+    activeTreeIds_.clear();
+    for (const auto& [id, entry] : trees_) {
+        if (!entry || !entry->tree) continue;
+        if (!IsTerminalTreeState(entry->tree->State())) activeTreeIds_.insert(id);
+    }
+}
+
+void BtManager::SaveStateFileLocked(TreeEntry& entry) {
     if (!entry.tree) return;
-    WriteFileAtomicWide(GetBtStateFileWide(entry.tree->Id()), entry.tree->ToStateJson());
-    tqm_.SetDirectionBtState(entry.tree->Id(), entry.tree->State(), entry.tree->Detail(),
-                             entry.tree->DirectionId());
+    WriteFileAtomicWide(GetBtStateFileWide(entry.tree->Id()), entry.tree->ToStateJson(),
+                        /*durable=*/false);
+    const std::string& state = entry.tree->State();
+    const std::string& detail = entry.tree->Detail();
+    if (state != entry.lastFlushedState || detail != entry.lastFlushedDetail) {
+        tqm_.SetDirectionBtState(entry.tree->Id(), state, detail, entry.tree->DirectionId());
+        entry.lastFlushedState = state;
+        entry.lastFlushedDetail = detail;
+    }
 }
 
 void BtManager::PersistEntryLocked(TreeEntry& entry) {
@@ -584,6 +622,7 @@ void BtManager::PersistEntryLocked(TreeEntry& entry) {
     const auto& events = entry.tree->Events();
     if (events.size() > entry.lastFlushedEventCount) {
         std::wstring evFileW = GetBtEventsFileWide(entry.tree->Id());
+        std::string batch;
         for (size_t i = entry.lastFlushedEventCount; i < events.size(); ++i) {
             const BtEvent& ev = events[i];
             nlohmann::json ej;
@@ -639,7 +678,8 @@ void BtManager::PersistEntryLocked(TreeEntry& entry) {
             }
 
             std::string line = ej.dump();
-            AppendToLogFileWide(evFileW, line + "\r\n");
+            batch += line;
+            batch += "\r\n";
 
             if (ev.type == "escalated" && !ev.nodeKey.empty()) {
                 int run = ev.run > 0 ? ev.run : 1;
@@ -659,12 +699,18 @@ void BtManager::PersistEntryLocked(TreeEntry& entry) {
                 WriteFileAtomicWide(notifyPathW, line);
             }
         }
+        if (!batch.empty()) AppendToLogFileWide(evFileW, batch);
         entry.lastFlushedEventCount = events.size();
     }
+
+    const std::string treeId = entry.tree->Id();
+    if (IsTerminalTreeState(entry.tree->State())) activeTreeIds_.erase(treeId);
+    else activeTreeIds_.insert(treeId);
 
     if (entry.tree->Version() != entry.lastFlushedVersion) {
         SaveStateFileLocked(entry);
         entry.lastFlushedVersion = entry.tree->Version();
+        BumpStateRev();
         waitCv_.notify_all();
         timerCv_.notify_all();
     }
@@ -687,7 +733,7 @@ void BtManager::DeliverJobOutcomeLocked(TreeEntry& entry,
         lastLines = ReadFileUtf8Wide(Utf8ToWide(job.attempts.back().lastLinesFile));
     }
     if (lastLines.empty() && !logFile.empty()) {
-        lastLines = GetTailLines(ReadFileUtf8Wide(Utf8ToWide(logFile)), 50);
+        lastLines = ReadFileTailLinesWide(Utf8ToWide(logFile), 50);
     }
 
     std::string resultFile;
@@ -775,6 +821,7 @@ void BtManager::OnTaskQueueJobFinished(const TaskQueueJob& job, const std::strin
 
     DeliverJobOutcomeLocked(*it->second, job, finalState, NowEpochMs(), extractedPtr);
     PersistEntryLocked(*it->second);
+    BumpStateRev();
 }
 
 void BtManager::CancelQueuedJobsForTree(const std::string& btId) {
@@ -835,6 +882,7 @@ bool BtManager::OnTaskQueueBtRetry(const TaskQueueBtRef& ref, bool resetCounters
     activeLaunchingQueueName_.clear();
     if (ok) {
         PersistEntryLocked(entry);
+        BumpStateRev();
     }
     return ok;
 }
@@ -855,6 +903,7 @@ void BtManager::LoadPersistedTrees() {
         tree->SetJobRunner(this);
         tree->SetProber(this);
         tree->SetEngineHealth(this);
+        BumpStateRev();
 
         auto entry = std::make_unique<TreeEntry>();
         entry->lastFlushedVersion = tree->Version();
@@ -882,6 +931,8 @@ void BtManager::LoadPersistedTrees() {
             tqm_.SetDirectionBtState(btId, st, entryPtr->tree->Detail(),
                                      entryPtr->tree->DirectionId());
         }
+        entryPtr->lastFlushedState = st;
+        entryPtr->lastFlushedDetail = entryPtr->tree->Detail();
         if (st == "running" || IsWaitDecisionState(st)) {
             auto runningIds = entryPtr->tree->RunningJobIds();
             for (const auto& jobId : runningIds) {
@@ -899,7 +950,9 @@ void BtManager::LoadPersistedTrees() {
             activeLaunchingQueueName_.clear();
             PersistEntryLocked(*entryPtr);
         }
+        BumpStateRev();
     }
+    RefreshActiveTreeIdsLocked();
 }
 
 void BtManager::TriggerAutoRun(const std::string& taskId) {
@@ -912,64 +965,120 @@ void BtManager::TriggerAutoRun(const std::string& taskId) {
 
 void BtManager::TimerLoop() {
     while (!stopped_.load()) {
-        bool hasTrees = false;
+        // 1. Run pending auto-run requests outside mutex_.
         std::set<std::string> autoRunTasks;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            hasTrees = !trees_.empty();
             autoRunTasks.swap(pendingAutoRunTasks_);
         }
         for (const std::string& taskId : autoRunTasks) {
             if (stopped_.load()) break;
             TriggerAutoRun(taskId);
         }
-        if (hasTrees) {
-            // Probe any due down engines OUTSIDE mutex_ so BT IPC and dashboard
-            // never freeze for up to probeTimeoutSec (60s).
-            engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
-                                              engine_health::NowEpochMs(),
-                                              engine_health::LoadSettings());
-            if (stopped_.load()) break;
-        }
-        int64_t sleepMs = 500;
+        if (stopped_.load()) break;
+
+        // 2. Probe due down engines OUTSIDE mutex_ (up to probeTimeoutSec), but only when an
+        //    active tree is actually waiting for an engine and a probe deadline has passed.
+        bool anyWaitingEngine = false;
         {
-            std::unique_lock<std::mutex> lock(mutex_);
-            int64_t nowMs = NowEpochMs();
-            int64_t earliestWake = 0;
-            for (auto& [id, entry] : trees_) {
-                (void)id;
-                if (!entry || !entry->tree) continue;
-                int64_t w = entry->tree->NextWakeMs();
-                const bool waitingEng = entry->tree->HasWaitingForEngine();
-                if (waitingEng) {
-                    activeLaunchingQueueName_ = entry->tree->TaskQueueName();
-                    const int woken = entry->tree->OnEngineRecovered("", "", nowMs);
-                    activeLaunchingQueueName_.clear();
-                    if (woken > 0) {
-                        PersistEntryLocked(*entry);
-                        w = entry->tree->NextWakeMs();
-                    } else if (w == 0 || w > nowMs + 2000) {
-                        w = nowMs + 2000;
-                    }
-                }
-                if (w > 0 && w <= nowMs) {
-                    activeLaunchingQueueName_ = entry->tree->TaskQueueName();
-                    entry->tree->OnTimer(nowMs);
-                    activeLaunchingQueueName_.clear();
-                    PersistEntryLocked(*entry);
-                    w = entry->tree->NextWakeMs();
-                }
-                if (w > 0 && (earliestWake == 0 || w < earliestWake)) {
-                    earliestWake = w;
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const std::string& id : activeTreeIds_) {
+                auto it = trees_.find(id);
+                if (it != trees_.end() && it->second && it->second->tree &&
+                    it->second->tree->HasWaitingForEngine()) {
+                    anyWaitingEngine = true;
+                    break;
                 }
             }
-            if (stopped_.load()) break;
-            nowMs = NowEpochMs();
-            if (earliestWake > 0) {
-                int64_t diff = earliestWake - nowMs;
-                sleepMs = std::max<int64_t>(10, std::min<int64_t>(diff, 500));
+        }
+        if (anyWaitingEngine) {
+            const int64_t probeAt = engine_health::EarliestProbeAtMs(engine_health::DefaultPath());
+            if (probeAt > 0 && probeAt <= NowEpochMs()) {
+                engine_health::RunDueHealthProbes(engine_health::DefaultPath(),
+                                                  engine_health::NowEpochMs(),
+                                                  engine_health::LoadSettings());
+                if (stopped_.load()) break;
             }
-            timerCv_.wait_for(lock, std::chrono::milliseconds(sleepMs));
+        }
+
+        std::unique_lock<std::mutex> lock(mutex_);
+        const int64_t nowMs = NowEpochMs();
+        int64_t earliestWake = 0;
+        bool anyWaiting = false;
+        // Snapshot ids: PersistEntryLocked below may insert/erase activeTreeIds_.
+        std::vector<std::string> activeIds(activeTreeIds_.begin(), activeTreeIds_.end());
+        for (const std::string& id : activeIds) {
+            auto tIt = trees_.find(id);
+            if (tIt == trees_.end() || !tIt->second || !tIt->second->tree) {
+                activeTreeIds_.erase(id);
+                continue;
+            }
+            TreeEntry& entry = *tIt->second;
+            if (IsTerminalTreeState(entry.tree->State())) {
+                activeTreeIds_.erase(id);
+                continue;
+            }
+            int64_t w = entry.tree->NextWakeMs();
+            const bool waitingEng = entry.tree->HasWaitingForEngine();
+            if (waitingEng) {
+                anyWaiting = true;
+                activeLaunchingQueueName_ = entry.tree->TaskQueueName();
+                const int woken = entry.tree->OnEngineRecovered("", "", nowMs);
+                activeLaunchingQueueName_.clear();
+                if (woken > 0) {
+                    PersistEntryLocked(entry);
+                    BumpStateRev();
+                    w = entry.tree->NextWakeMs();
+                } else if (w == 0 || w > nowMs + 2000) {
+                    w = nowMs + 2000;
+                }
+            }
+            if (w > 0 && w <= nowMs) {
+                activeLaunchingQueueName_ = entry.tree->TaskQueueName();
+                const uint64_t verBefore = entry.tree->Version();
+                entry.tree->OnTimer(nowMs);
+                activeLaunchingQueueName_.clear();
+                PersistEntryLocked(entry);
+                if (entry.tree->Version() != verBefore) BumpStateRev();
+                w = entry.tree->NextWakeMs();
+            }
+            if (w > 0 && (earliestWake == 0 || w < earliestWake)) {
+                earliestWake = w;
+            }
+        }
+        if (anyWaiting) {
+            const int64_t probeAt = engine_health::EarliestProbeAtMs(engine_health::DefaultPath());
+            if (probeAt > 0 && (earliestWake == 0 || probeAt < earliestWake)) {
+                earliestWake = probeAt;
+            }
+        }
+        if (!pendingAutoRunTasks_.empty() &&
+            (earliestWake == 0 || nowMs < earliestWake)) {
+            earliestWake = nowMs;
+        }
+        if (stopped_.load()) break;
+
+        const bool hasWork = !activeTreeIds_.empty() || !pendingAutoRunTasks_.empty();
+        if (!hasWork) {
+            // No active trees, no due health probe and no pending auto-run: sleep until an
+            // external event (Start/Resume/Wake/OnJobFinished/PersistEntry/MarkDown/Shutdown).
+            timerCv_.wait(lock, [this] {
+                return stopped_.load() || !activeTreeIds_.empty() || !pendingAutoRunTasks_.empty();
+            });
+            continue;
+        }
+        if (earliestWake > 0) {
+            const int64_t diff = earliestWake - NowEpochMs();
+            if (diff > 0) {
+                timerCv_.wait_for(lock, std::chrono::milliseconds(diff));
+            } else {
+                // A deadline was already due but produced no new deadline: avoid a spin.
+                timerCv_.wait_for(lock, std::chrono::milliseconds(10));
+            }
+        } else {
+            // Active tree with no timer deadline (running job or waiting for a decision):
+            // block indefinitely until woken by an event.
+            timerCv_.wait(lock);
         }
     }
 }

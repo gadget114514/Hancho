@@ -51,6 +51,67 @@ std::string HostTokenEnvName(const RemoteHost& host) {
     return host.tokenEnv.empty() ? DefaultHostTokenEnv(host.name) : host.tokenEnv;
 }
 
+bool ParseHosts(const std::string& text, std::vector<RemoteHost>& out, std::string& outError) {
+    outError.clear();
+    out.clear();
+    if (Trim(text).empty()) return true;
+
+    nlohmann::json doc = nlohmann::json::parse(text, nullptr, false);
+    if (doc.is_discarded()) {
+        outError = "hosts.json is not valid JSON";
+        return false;
+    }
+
+    const nlohmann::json* list = nullptr;
+    if (doc.is_array()) {
+        list = &doc;
+    } else if (doc.is_object()) {
+        auto it = doc.find("hosts");
+        if (it != doc.end()) {
+            if (!it->is_array()) {
+                outError = "hosts.json: \"hosts\" must be an array";
+                return false;
+            }
+            list = &*it;
+        }
+    }
+    if (!list) return true;
+
+    for (const auto& item : *list) {
+        if (!item.is_object()) {
+            outError = "hosts.json: every host must be an object";
+            return false;
+        }
+        RemoteHost host;
+        host.name = item.value("name", std::string());
+        host.address = item.value("address", std::string());
+        host.tokenEnv = item.value("token_env", std::string());
+        host.tokenCredential = item.value("token_credential", std::string());
+        host.enabled = item.value("enabled", true);
+
+        std::string err;
+        if (!ValidateRemoteHost(host, err)) {
+            outError = "hosts.json: host '" + host.name + "': " + err;
+            return false;
+        }
+        bool duplicate = false;
+        for (const auto& existing : out) {
+            if (existing.name == host.name) { duplicate = true; break; }
+        }
+        if (duplicate) {
+            outError = "hosts.json: duplicate host name '" + host.name + "'";
+            return false;
+        }
+        out.push_back(std::move(host));
+    }
+    return true;
+}
+
+CachedJsonFile<std::vector<RemoteHost>>& HostCache() {
+    static CachedJsonFile<std::vector<RemoteHost>> cache;
+    return cache;
+}
+
 } // namespace
 
 std::string DefaultHostTokenEnv(const std::string& hostName) {
@@ -191,57 +252,9 @@ std::wstring HostRegistry::FilePathWide() {
 bool HostRegistry::Load(std::string& outError) {
     outError.clear();
     hosts_.clear();
-    const std::string text = ReadFileUtf8Wide(FilePathWide());
-    if (Trim(text).empty()) return true;
-
-    nlohmann::json doc = nlohmann::json::parse(text, nullptr, false);
-    if (doc.is_discarded()) {
-        outError = "hosts.json is not valid JSON";
-        return false;
-    }
-
-    const nlohmann::json* list = nullptr;
-    if (doc.is_array()) {
-        list = &doc;
-    } else if (doc.is_object()) {
-        auto it = doc.find("hosts");
-        if (it != doc.end()) {
-            if (!it->is_array()) {
-                outError = "hosts.json: \"hosts\" must be an array";
-                return false;
-            }
-            list = &*it;
-        }
-    }
-    if (!list) return true;
-
-    for (const auto& item : *list) {
-        if (!item.is_object()) {
-            outError = "hosts.json: every host must be an object";
-            return false;
-        }
-        RemoteHost host;
-        host.name = item.value("name", std::string());
-        host.address = item.value("address", std::string());
-        host.tokenEnv = item.value("token_env", std::string());
-        host.tokenCredential = item.value("token_credential", std::string());
-        host.enabled = item.value("enabled", true);
-
-        std::string err;
-        if (!ValidateRemoteHost(host, err)) {
-            outError = "hosts.json: host '" + host.name + "': " + err;
-            return false;
-        }
-        bool duplicate = false;
-        for (const auto& existing : hosts_) {
-            if (existing.name == host.name) { duplicate = true; break; }
-        }
-        if (duplicate) {
-            outError = "hosts.json: duplicate host name '" + host.name + "'";
-            return false;
-        }
-        hosts_.push_back(std::move(host));
-    }
+    std::vector<RemoteHost> loaded;
+    if (!HostCache().GetOrLoad(FilePathWide(), ParseHosts, loaded, outError)) return false;
+    hosts_ = std::move(loaded);
     return true;
 }
 
@@ -261,6 +274,7 @@ bool HostRegistry::Save(std::string& outError) const {
     }
     EnsureDirectoryWide(GetEffectiveDataDirectoryWide());
     WriteFileAtomicWide(FilePathWide(), doc.dump(2) + "\n");
+    HostCache().Update(FilePathWide(), hosts_);
     return true;
 }
 

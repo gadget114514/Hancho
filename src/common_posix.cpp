@@ -251,19 +251,31 @@ uint64_t GetSystemTimeAsFiletime100ns() {
            static_cast<uint64_t>(kWindowsToUnixEpochSec) * 10000000ull;
 }
 
+FileStamp GetFileStampWide(const std::wstring& path) {
+    FileStamp stamp;
+    if (path.empty()) return stamp;
+    struct stat st = {};
+    const std::string native = ToPath(path).string();
+    if (::stat(native.c_str(), &st) != 0) return stamp;
+    stamp.exists = true;
+    stamp.sizeBytes = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+    const time_t sec = st.st_mtimespec.tv_sec;
+    const long nsec = st.st_mtimespec.tv_nsec;
+#else
+    const time_t sec = st.st_mtim.tv_sec;
+    const long nsec = st.st_mtim.tv_nsec;
+#endif
+    stamp.mtime100ns =
+        (static_cast<uint64_t>(sec) + static_cast<uint64_t>(kWindowsToUnixEpochSec)) * 10000000ull +
+        static_cast<uint64_t>(nsec) / 100ull;
+    return stamp;
+}
+
 bool GetFileMtimeWide(const std::wstring& path, uint64_t& outFiletime) {
-    std::error_code ec;
-    fs::path p = ToPath(path);
-    if (!fs::exists(p, ec) || ec) return false;
-    auto ft = fs::last_write_time(p, ec);
-    if (ec) return false;
-    using FileClock = decltype(ft)::clock;
-    const auto systemTime = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-        ft - FileClock::now() + std::chrono::system_clock::now());
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-        systemTime.time_since_epoch()).count();
-    outFiletime = static_cast<uint64_t>(us) * 10ull +
-                  static_cast<uint64_t>(kWindowsToUnixEpochSec) * 10000000ull;
+    const FileStamp stamp = GetFileStampWide(path);
+    if (!stamp.exists) return false;
+    outFiletime = stamp.mtime100ns;
     return true;
 }
 
@@ -789,7 +801,61 @@ void AppendToLogFileWide(const std::wstring& filePath, const std::string& data) 
     if (out) out.write(data.data(), static_cast<std::streamsize>(data.size()));
 }
 
-void WriteFileAtomicWide(const std::wstring& filePath, const std::string& data) {
+BufferedLogAppender::~BufferedLogAppender() { Close(); }
+
+BufferedLogAppender::BufferedLogAppender(BufferedLogAppender&& other) noexcept
+    : nativeHandle_(other.nativeHandle_), path_(std::move(other.path_)) {
+    other.nativeHandle_ = nullptr;
+    other.path_.clear();
+}
+
+BufferedLogAppender& BufferedLogAppender::operator=(BufferedLogAppender&& other) noexcept {
+    if (this != &other) {
+        Close();
+        nativeHandle_ = other.nativeHandle_;
+        path_ = std::move(other.path_);
+        other.nativeHandle_ = nullptr;
+        other.path_.clear();
+    }
+    return *this;
+}
+
+bool BufferedLogAppender::Open(const std::wstring& filePath) {
+    if (filePath.empty()) return false;
+    if (nativeHandle_ != nullptr) {
+        if (path_ == filePath) return true;
+        Close();
+    }
+    std::FILE* file = std::fopen(ToPath(filePath).string().c_str(), "ab");
+    if (!file) return false;
+    nativeHandle_ = static_cast<void*>(file);
+    path_ = filePath;
+    return true;
+}
+
+bool BufferedLogAppender::Append(std::string_view data) {
+    if (nativeHandle_ == nullptr) return false;
+    if (data.empty()) return true;
+    std::FILE* file = static_cast<std::FILE*>(nativeHandle_);
+    return std::fwrite(data.data(), 1, data.size(), file) == data.size();
+}
+
+void BufferedLogAppender::Flush() {
+    if (nativeHandle_ != nullptr) {
+        std::fflush(static_cast<std::FILE*>(nativeHandle_));
+    }
+}
+
+void BufferedLogAppender::Close() {
+    if (nativeHandle_ != nullptr) {
+        std::fclose(static_cast<std::FILE*>(nativeHandle_));
+        nativeHandle_ = nullptr;
+    }
+    path_.clear();
+}
+
+void WriteFileAtomicWide(const std::wstring& filePath, const std::string& data, bool durable) {
+    (void)durable;
     if (filePath.empty()) return;
     fs::path finalPath = ToPath(filePath);
     fs::path tmpPath = finalPath;
@@ -826,13 +892,113 @@ std::string ReadFileUtf8Wide(const std::wstring& filePath) {
     return out;
 }
 
+std::string ReadFileTailLinesWide(const std::wstring& filePath, size_t maxLines,
+                                  size_t maxBytes) {
+    if (filePath.empty() || maxLines == 0 || maxBytes == 0) return "";
+    std::ifstream in(ToPath(filePath), std::ios::binary);
+    if (!in) return "";
+    in.seekg(0, std::ios::end);
+    const std::streamoff endOff = in.tellg();
+    if (endOff <= 0) return "";
+    const uint64_t fileSize = static_cast<uint64_t>(endOff);
+    const uint64_t limit = std::min<uint64_t>(fileSize, maxBytes);
+    constexpr size_t kChunkSize = 64 * 1024;
+
+    std::string buffer;
+    uint64_t collected = 0;
+    while (collected < limit) {
+        const uint64_t want = std::min<uint64_t>(kChunkSize, limit - collected);
+        const uint64_t readPos = fileSize - collected - want;
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(readPos), std::ios::beg);
+        std::string chunk(static_cast<size_t>(want), '\0');
+        in.read(chunk.data(), static_cast<std::streamsize>(want));
+        const std::streamsize got = in.gcount();
+        if (got <= 0) break;
+        chunk.resize(static_cast<size_t>(got));
+        buffer.insert(0, chunk);
+        collected += static_cast<uint64_t>(got);
+
+        size_t countEnd = buffer.size();
+        if (!buffer.empty() && buffer.back() == '\n') --countEnd;
+        size_t newlines = 0;
+        for (size_t i = 0; i < countEnd; ++i) {
+            if (buffer[i] == '\n') {
+                ++newlines;
+                if (newlines >= maxLines) break;
+            }
+        }
+        if (newlines >= maxLines) break;
+    }
+    if (buffer.empty()) return "";
+
+    size_t countEnd = buffer.size();
+    if (buffer[countEnd - 1] == '\n') --countEnd;
+    size_t start = 0;
+    size_t newlines = 0;
+    for (size_t i = countEnd; i > 0; --i) {
+        if (buffer[i - 1] == '\n') {
+            ++newlines;
+            if (newlines == maxLines) {
+                start = i;
+                break;
+            }
+        }
+    }
+    if (start == 0 && fileSize > buffer.size()) {
+        const size_t nl = buffer.find('\n');
+        if (nl != std::string::npos && nl + 1 < buffer.size()) start = nl + 1;
+    }
+    return buffer.substr(start);
+}
+
 void WriteAuditLog(const std::string& category, const std::string& message) {
     std::string date = GetCurrentTimestampStr().substr(0, 10);
     std::wstring auditPath = GetLogsDirectoryWide() + L"/hancho_" + Utf8ToWide(date) + L".log";
     std::ostringstream oss;
     oss << "[" << GetCurrentTimestampStr() << "] [PID:" << getpid() << "] [" << category << "] "
         << message << "\r\n";
-    AppendToLogFileWide(auditPath, oss.str());
+    const std::string line = oss.str();
+
+    constexpr uint64_t kAuditLogMaxBytes = 10ull * 1024 * 1024;
+    constexpr int kAuditLogMaxGenerations = 5;
+    static std::mutex auditMutex;
+    static BufferedLogAppender appender;
+    static std::wstring currentPath;
+    static uint64_t trackedSize = 0;
+
+    std::lock_guard<std::mutex> lock(auditMutex);
+    if (!appender.IsOpen() || currentPath != auditPath) {
+        appender.Close();
+        currentPath = auditPath;
+        const FileStamp stamp = GetFileStampWide(auditPath);
+        trackedSize = stamp.exists ? stamp.sizeBytes : 0;
+        appender.Open(auditPath);
+    }
+    const bool needsRotation = trackedSize >= kAuditLogMaxBytes ||
+                               line.size() > kAuditLogMaxBytes - trackedSize;
+    if (needsRotation) {
+        appender.Close();
+        std::error_code ec;
+        fs::remove(ToPath(auditPath + L"." + std::to_wstring(kAuditLogMaxGenerations)), ec);
+        for (int gen = kAuditLogMaxGenerations - 1; gen >= 1; --gen) {
+            const fs::path src = ToPath(auditPath + L"." + std::to_wstring(gen));
+            const fs::path dst = ToPath(auditPath + L"." + std::to_wstring(gen + 1));
+            ec.clear();
+            if (fs::exists(src, ec)) {
+                ec.clear();
+                fs::rename(src, dst, ec);
+            }
+        }
+        ec.clear();
+        fs::rename(ToPath(auditPath), ToPath(auditPath + L".1"), ec);
+        const FileStamp stamp = GetFileStampWide(auditPath);
+        trackedSize = stamp.exists ? stamp.sizeBytes : 0;
+        appender.Open(auditPath);
+    }
+    if (appender.Append(line)) {
+        trackedSize += line.size();
+    }
 }
 
 std::string FormatUptimeHMS(uint64_t ms) {

@@ -85,6 +85,45 @@ static std::atomic<uint64_t> g_recordCalls{0};
 static std::atomic<int64_t> g_lastUsagePruneSec{0};
 static std::string g_lastSkipReason;
 
+// Persistent append handles for the usage files (guarded by g_usageFileMutex).
+static BufferedLogAppender g_usageHistoryAppender;
+static BufferedLogAppender g_dailyUsageAppender;
+
+struct DailyUsageRecordKey {
+    std::string date;
+    std::string engine;
+    std::string model;
+    bool operator<(const DailyUsageRecordKey& o) const {
+        if (date != o.date) return date < o.date;
+        if (engine != o.engine) return engine < o.engine;
+        return model < o.model;
+    }
+};
+using DailyUsageAggMap = std::map<DailyUsageRecordKey, LlmDailyUsageRecord>;
+
+struct DailyMonthCacheEntry {
+    FileStamp stamp;
+    DailyUsageAggMap agg;
+};
+static std::map<std::wstring, DailyMonthCacheEntry> g_dailyMonthCache;
+
+struct HistoryFileCache {
+    std::wstring path;
+    FileStamp stamp;
+    uint64_t consumedOffset = 0;
+    bool valid = false;
+    std::vector<LlmUsagePoint> points;
+};
+static HistoryFileCache g_historyFileCache;
+
+// Deferred maintenance requested by RecordLlmUsagePoint (never runs on the hot ingestion path).
+static std::mutex g_deferredMaintMutex;
+static int64_t g_pendingPruneEpoch = 0;
+static std::vector<std::string> g_pendingCompactMonths;
+static bool g_dailyMaintenanceChecked = false;
+static std::string g_lastRecordedYm;
+static std::wstring g_usageMaintenanceDir;
+
 #ifdef _WIN32
 static inline int64_t UtcTimeFromTm(std::tm* tmv) {
     return static_cast<int64_t>(_mkgmtime64(tmv));
@@ -221,6 +260,61 @@ bool ParseDailyUsageRecordJson(const nlohmann::json& j, LlmDailyUsageRecord& out
     return !out.date.empty();
 }
 
+static void AccumulateDailyUsage(DailyUsageAggMap& agg, LlmDailyUsageRecord rec) {
+    DailyUsageRecordKey key{rec.date, rec.engine, rec.model};
+    auto it = agg.find(key);
+    if (it == agg.end()) {
+        if (rec.runs == 0) rec.runs = 1;
+        agg.emplace(std::move(key), std::move(rec));
+        return;
+    }
+    auto& ex = it->second;
+    ex.inputTokens += rec.inputTokens;
+    ex.outputTokens += rec.outputTokens;
+    ex.thinkingTokens += rec.thinkingTokens;
+    ex.cacheReadTokens += rec.cacheReadTokens;
+    ex.cacheWriteTokens += rec.cacheWriteTokens;
+    ex.totalTokens += rec.totalTokens;
+    ex.costUsd += rec.costUsd;
+    if (!rec.costKnown) ex.costKnown = false;
+    ex.runs += (rec.runs > 0 ? rec.runs : 1);
+    if (rec.firstEpochSec > 0 && (ex.firstEpochSec == 0 || rec.firstEpochSec < ex.firstEpochSec)) {
+        ex.firstEpochSec = rec.firstEpochSec;
+    }
+    if (rec.lastEpochSec > 0 && (ex.lastEpochSec == 0 || rec.lastEpochSec > ex.lastEpochSec)) {
+        ex.lastEpochSec = rec.lastEpochSec;
+    }
+    if (rec.tzOffsetMin != 0 && ex.tzOffsetMin == 0) {
+        ex.tzOffsetMin = rec.tzOffsetMin;
+    }
+}
+
+static void RunDeferredUsageMaintenance() {
+    int64_t pruneEpoch = 0;
+    std::vector<std::string> compactMonths;
+    const std::wstring currentDir = GetEffectiveDataDirectoryWide();
+    {
+        std::lock_guard<std::mutex> lock(g_deferredMaintMutex);
+        if (g_usageMaintenanceDir != currentDir) {
+            // Data directory changed: pending work from the old directory must not run here.
+            g_usageMaintenanceDir = currentDir;
+            g_pendingPruneEpoch = 0;
+            g_pendingCompactMonths.clear();
+            g_dailyMaintenanceChecked = false;
+            g_lastRecordedYm.clear();
+        }
+        pruneEpoch = g_pendingPruneEpoch;
+        g_pendingPruneEpoch = 0;
+        compactMonths.swap(g_pendingCompactMonths);
+    }
+    if (pruneEpoch > 0) {
+        PruneUsageHistory(kUsageDiskRetentionSec, pruneEpoch);
+    }
+    for (const auto& ym : compactMonths) {
+        CompactDailyUsage(ym);
+    }
+}
+
 // Most recent local occurrence of hh:mm at or before `epoch`.
 static int64_t LastRoundBoundary(int64_t epoch, int minutesOfDay) {
     std::tm tm = {};
@@ -276,6 +370,8 @@ void PruneUsageHistory(int64_t retentionSec, int64_t nowSec) {
     std::wstring path = UsageHistoryPathWide();
 
     std::lock_guard<std::mutex> fileLock(g_usageFileMutex);
+    g_usageHistoryAppender.Close();
+    g_historyFileCache = HistoryFileCache{};
     std::ifstream f(path);
     if (!f) return;
 
@@ -411,6 +507,7 @@ static std::string NormalizeDateFilter(const std::string& raw, bool isUntil) {
 }
 
 std::vector<LlmDailyUsageRecord> ReadDailyUsageSummary(const std::string& since, const std::string& until) {
+    RunDeferredUsageMaintenance();
     std::wstring dailyDir = GetDailyUsageDirWide();
     std::error_code ec;
     if (!std::filesystem::exists(dailyDir, ec)) {
@@ -419,71 +516,62 @@ std::vector<LlmDailyUsageRecord> ReadDailyUsageSummary(const std::string& since,
 
     std::string sinceDate = NormalizeDateFilter(since, false);
     std::string untilDate = NormalizeDateFilter(until, true);
+    // Prune month files by name before opening any of them.
+    const std::string sinceYm = (sinceDate.size() >= 7 && IsValidYearMonth(sinceDate.substr(0, 7)))
+                                    ? sinceDate.substr(0, 7) : "";
+    const std::string untilYm = (untilDate.size() >= 7 && IsValidYearMonth(untilDate.substr(0, 7)))
+                                    ? untilDate.substr(0, 7) : "";
 
     std::vector<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::directory_iterator(dailyDir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
-        if (entry.path().extension() == L".jsonl") {
-            files.push_back(entry.path());
-        }
+        if (entry.path().extension() != L".jsonl") continue;
+        std::string ym = WideToUtf8(entry.path().stem().wstring());
+        if (!IsValidYearMonth(ym)) continue;
+        if (!sinceYm.empty() && ym < sinceYm) continue;
+        if (!untilYm.empty() && ym > untilYm) continue;
+        files.push_back(entry.path());
     }
     std::sort(files.begin(), files.end());
 
-    struct RecordKey {
-        std::string date;
-        std::string engine;
-        std::string model;
-        bool operator<(const RecordKey& o) const {
-            if (date != o.date) return date < o.date;
-            if (engine != o.engine) return engine < o.engine;
-            return model < o.model;
-        }
-    };
-    std::map<RecordKey, LlmDailyUsageRecord> agg;
+    DailyUsageAggMap agg;
 
     std::lock_guard<std::mutex> fileLock(g_usageFileMutex);
     for (const auto& filePath : files) {
-        std::ifstream in(filePath);
-        if (!in) continue;
-        std::string line;
-        while (std::getline(in, line)) {
-            if (line.empty()) continue;
-            auto j = nlohmann::json::parse(line, nullptr, false);
-            if (!j.is_object()) continue;
-            LlmDailyUsageRecord rec;
-            if (!ParseDailyUsageRecordJson(j, rec)) continue;
+        const std::wstring widePath = filePath.wstring();
+        const FileStamp stamp = GetFileStampWide(widePath);
+        if (!stamp.exists) continue;
 
+        DailyUsageAggMap* monthAgg = nullptr;
+        auto cached = g_dailyMonthCache.find(widePath);
+        if (cached != g_dailyMonthCache.end() && cached->second.stamp == stamp) {
+            monthAgg = &cached->second.agg;
+        } else {
+            DailyUsageAggMap parsedAgg;
+            std::ifstream in(filePath);
+            if (!in) continue;
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.empty()) continue;
+                auto j = nlohmann::json::parse(line, nullptr, false);
+                if (!j.is_object()) continue;
+                LlmDailyUsageRecord rec;
+                if (!ParseDailyUsageRecordJson(j, rec)) continue;
+                AccumulateDailyUsage(parsedAgg, std::move(rec));
+            }
+            in.close();
+            DailyMonthCacheEntry entry;
+            entry.stamp = GetFileStampWide(widePath);
+            entry.agg = std::move(parsedAgg);
+            cached = g_dailyMonthCache.insert_or_assign(widePath, std::move(entry)).first;
+            monthAgg = &cached->second.agg;
+        }
+
+        for (const auto& kv : *monthAgg) {
+            const LlmDailyUsageRecord& rec = kv.second;
             if (!sinceDate.empty() && rec.date < sinceDate) continue;
             if (!untilDate.empty() && rec.date > untilDate) continue;
-
-            RecordKey key{rec.date, rec.engine, rec.model};
-            auto it = agg.find(key);
-            if (it == agg.end()) {
-                if (rec.runs == 0) rec.runs = 1;
-                agg.emplace(key, std::move(rec));
-            } else {
-                auto& ex = it->second;
-                ex.inputTokens += rec.inputTokens;
-                ex.outputTokens += rec.outputTokens;
-                ex.thinkingTokens += rec.thinkingTokens;
-                ex.cacheReadTokens += rec.cacheReadTokens;
-                ex.cacheWriteTokens += rec.cacheWriteTokens;
-                ex.totalTokens += rec.totalTokens;
-                ex.costUsd += rec.costUsd;
-                if (!rec.costKnown) {
-                    ex.costKnown = false;
-                }
-                ex.runs += (rec.runs > 0 ? rec.runs : 1);
-                if (rec.firstEpochSec > 0 && (ex.firstEpochSec == 0 || rec.firstEpochSec < ex.firstEpochSec)) {
-                    ex.firstEpochSec = rec.firstEpochSec;
-                }
-                if (rec.lastEpochSec > 0 && (ex.lastEpochSec == 0 || rec.lastEpochSec > ex.lastEpochSec)) {
-                    ex.lastEpochSec = rec.lastEpochSec;
-                }
-                if (rec.tzOffsetMin != 0 && ex.tzOffsetMin == 0) {
-                    ex.tzOffsetMin = rec.tzOffsetMin;
-                }
-            }
+            AccumulateDailyUsage(agg, rec);
         }
     }
 
@@ -944,7 +1032,11 @@ LlmUsageCompactResult CompactDailyUsage(const std::string& yearMonth) {
                 compactedData += DailyUsageRecordToJson(kv.second).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                 compactedData += "\n";
             }
+            if (g_dailyUsageAppender.IsOpen() && g_dailyUsageAppender.Path() == filePath.wstring()) {
+                g_dailyUsageAppender.Close();
+            }
             WriteFileAtomicWide(filePath.wstring(), compactedData);
+            g_dailyMonthCache.erase(filePath.wstring());
             result.filesCompacted++;
             uint64_t fileBytesAfter = static_cast<uint64_t>(compactedData.size());
             if (fileBytesBefore > fileBytesAfter) {
@@ -988,7 +1080,9 @@ void RecordLlmUsagePoint(int64_t epochSec, const LlmUsagePoint& point) {
         int64_t lastPrune = g_lastUsagePruneSec.load();
         if (lastPrune == 0 || std::abs(p.epochSec - lastPrune) >= 3600) {
             g_lastUsagePruneSec.store(p.epochSec);
-            PruneUsageHistory(kUsageDiskRetentionSec, p.epochSec);
+            // Do the prune on the reader side, not while ingesting a chunk.
+            std::lock_guard<std::mutex> lock(g_deferredMaintMutex);
+            if (g_pendingPruneEpoch == 0) g_pendingPruneEpoch = p.epochSec;
         }
 
         nlohmann::json j;
@@ -1004,7 +1098,13 @@ void RecordLlmUsagePoint(int64_t epochSec, const LlmUsagePoint& point) {
         j["model"] = p.model;
         std::string text = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
         std::lock_guard<std::mutex> fileLock(g_usageFileMutex);
-        AppendToLogFileWide(UsageHistoryPathWide(), text);
+        std::wstring historyPath = UsageHistoryPathWide();
+        if (!g_usageHistoryAppender.IsOpen() || g_usageHistoryAppender.Path() != historyPath) {
+            g_usageHistoryAppender.Open(historyPath);
+        }
+        if (!g_usageHistoryAppender.Append(text)) {
+            AppendToLogFileWide(historyPath, text);
+        }
     }
     if (persistDaily) {
         std::tm local = {};
@@ -1021,28 +1121,36 @@ void RecordLlmUsagePoint(int64_t epochSec, const LlmUsagePoint& point) {
         std::snprintf(ymBuf, sizeof(ymBuf), "%04d-%02d",
                       local.tm_year + 1900, local.tm_mon + 1);
 
-        static std::string s_lastRecordedYm;
-        static std::atomic<bool> s_checkedPreviousMonths{false};
         std::string currentYm(ymBuf);
-
-        if (!s_checkedPreviousMonths.exchange(true)) {
-            std::wstring dailyDir = GetDailyUsageDirWide();
-            std::error_code ec;
-            if (std::filesystem::exists(dailyDir, ec)) {
-                for (const auto& entry : std::filesystem::directory_iterator(dailyDir, ec)) {
-                    if (entry.is_regular_file(ec) && entry.path().extension() == L".jsonl") {
-                        std::string stem = WideToUtf8(entry.path().stem().wstring());
-                        if (IsValidYearMonth(stem) && stem < currentYm) {
-                            CompactDailyUsage(stem);
+        {
+            std::lock_guard<std::mutex> lock(g_deferredMaintMutex);
+            const std::wstring currentDir = GetEffectiveDataDirectoryWide();
+            if (g_usageMaintenanceDir != currentDir) {
+                g_usageMaintenanceDir = currentDir;
+                g_pendingPruneEpoch = 0;
+                g_pendingCompactMonths.clear();
+                g_dailyMaintenanceChecked = false;
+                g_lastRecordedYm.clear();
+            }
+            if (!g_dailyMaintenanceChecked) {
+                g_dailyMaintenanceChecked = true;
+                std::wstring dailyDir = GetDailyUsageDirWide();
+                std::error_code ec;
+                if (std::filesystem::exists(dailyDir, ec)) {
+                    for (const auto& entry : std::filesystem::directory_iterator(dailyDir, ec)) {
+                        if (entry.is_regular_file(ec) && entry.path().extension() == L".jsonl") {
+                            std::string stem = WideToUtf8(entry.path().stem().wstring());
+                            if (IsValidYearMonth(stem) && stem < currentYm) {
+                                g_pendingCompactMonths.push_back(stem);
+                            }
                         }
                     }
                 }
+            } else if (!g_lastRecordedYm.empty() && g_lastRecordedYm != currentYm) {
+                g_pendingCompactMonths.push_back(g_lastRecordedYm);
             }
-        } else if (!s_lastRecordedYm.empty() && s_lastRecordedYm != currentYm) {
-            std::string prevYm = s_lastRecordedYm;
-            CompactDailyUsage(prevYm);
+            g_lastRecordedYm = currentYm;
         }
-        s_lastRecordedYm = currentYm;
 
         std::tm asLocal = local;
         std::tm asUtc = local;
@@ -1074,7 +1182,22 @@ void RecordLlmUsagePoint(int64_t epochSec, const LlmUsagePoint& point) {
         EnsureDirectoryWide(dailyDir);
         std::wstring dailyPath = GetDailyUsagePathWide(ymBuf);
         std::lock_guard<std::mutex> fileLock(g_usageFileMutex);
-        AppendToLogFileWide(dailyPath, dailyText);
+        if (!g_dailyUsageAppender.IsOpen() || g_dailyUsageAppender.Path() != dailyPath) {
+            g_dailyUsageAppender.Open(dailyPath);
+        }
+        const FileStamp preStamp = GetFileStampWide(dailyPath);
+        if (!g_dailyUsageAppender.Append(dailyText)) {
+            AppendToLogFileWide(dailyPath, dailyText);
+        }
+        const FileStamp postStamp = GetFileStampWide(dailyPath);
+        auto cached = g_dailyMonthCache.find(dailyPath);
+        if (cached != g_dailyMonthCache.end() && cached->second.stamp == preStamp) {
+            AccumulateDailyUsage(cached->second.agg, rec);
+            cached->second.stamp = postStamp;
+        } else if (cached != g_dailyMonthCache.end()) {
+            // The file changed behind the cache's back; force a reload on the next read.
+            g_dailyMonthCache.erase(cached);
+        }
     }
 }
 
@@ -1127,27 +1250,67 @@ std::vector<LlmUsagePoint> GetLlmUsageHistory(int64_t sinceEpochSec) {
 std::vector<LlmUsagePoint> ReadUsageHistoryFile(int64_t sinceEpochSec, int64_t untilEpochSec) {
     std::vector<LlmUsagePoint> out;
     if (untilEpochSec <= sinceEpochSec) return out;
+    RunDeferredUsageMaintenance();
     std::lock_guard<std::mutex> fileLock(g_usageFileMutex);
-    std::ifstream f(UsageHistoryPathWide());
-    if (!f) return out;
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.empty()) continue;
-        auto j = nlohmann::json::parse(line, nullptr, false);
-        if (!j.is_object()) continue;
-        LlmUsagePoint p;
-        p.epochSec = j.value("epochSec", (int64_t)0);
+    const std::wstring path = UsageHistoryPathWide();
+    const FileStamp stamp = GetFileStampWide(path);
+    if (!stamp.exists) {
+        if (g_historyFileCache.path == path) g_historyFileCache = HistoryFileCache{};
+        return out;
+    }
+
+    HistoryFileCache& cache = g_historyFileCache;
+    if (cache.path != path || !cache.valid || stamp.sizeBytes < cache.consumedOffset) {
+        // New path or the file shrank / was rewritten: start over.
+        const std::wstring keepPath = path;
+        cache = HistoryFileCache{};
+        cache.path = keepPath;
+    }
+
+    if (!cache.valid || cache.stamp != stamp) {
+        std::filesystem::path fsPath(path);
+        std::ifstream f(fsPath, std::ios::binary);
+        if (f) {
+            f.seekg(static_cast<std::streamoff>(cache.consumedOffset), std::ios::beg);
+            std::string chunk((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            f.close();
+            size_t pos = 0;
+            while (pos < chunk.size()) {
+                size_t nl = chunk.find('\n', pos);
+                if (nl == std::string::npos) break;  // incomplete trailing line: wait for more bytes
+                size_t len = nl - pos;
+                if (len > 0 && chunk[pos + len - 1] == '\r') --len;
+                if (len > 0) {
+                    auto j = nlohmann::json::parse(chunk.data() + pos, chunk.data() + pos + len, nullptr, false);
+                    if (j.is_object()) {
+                        LlmUsagePoint p;
+                        p.epochSec = j.value("epochSec", (int64_t)0);
+                        if (p.epochSec > 0) {
+                            p.inputTokens = j.value("inputTokens", (uint64_t)0);
+                            p.outputTokens = j.value("outputTokens", (uint64_t)0);
+                            p.thinkingTokens = j.value("thinkingTokens", (uint64_t)0);
+                            p.cacheReadTokens = j.value("cacheReadTokens", (uint64_t)0);
+                            p.cacheWriteTokens = j.value("cacheWriteTokens", (uint64_t)0);
+                            p.totalTokens = j.value("totalTokens", (uint64_t)0);
+                            p.costUsd = j.value("costUsd", 0.0);
+                            p.agentType = j.value("agentType", std::string());
+                            p.model = j.value("model", std::string());
+                            cache.points.push_back(std::move(p));
+                        }
+                    }
+                }
+                pos = nl + 1;
+            }
+            cache.consumedOffset += pos;
+        }
+        cache.valid = true;
+        cache.stamp = GetFileStampWide(path);
+    }
+
+    out.reserve(cache.points.size());
+    for (const auto& p : cache.points) {
         if (p.epochSec < sinceEpochSec || p.epochSec >= untilEpochSec) continue;
-        p.inputTokens = j.value("inputTokens", (uint64_t)0);
-        p.outputTokens = j.value("outputTokens", (uint64_t)0);
-        p.thinkingTokens = j.value("thinkingTokens", (uint64_t)0);
-        p.cacheReadTokens = j.value("cacheReadTokens", (uint64_t)0);
-        p.cacheWriteTokens = j.value("cacheWriteTokens", (uint64_t)0);
-        p.totalTokens = j.value("totalTokens", (uint64_t)0);
-        p.costUsd = j.value("costUsd", 0.0);
-        p.agentType = j.value("agentType", std::string());
-        p.model = j.value("model", std::string());
-        out.push_back(std::move(p));
+        out.push_back(p);
     }
     return out;
 }
@@ -1157,47 +1320,84 @@ static std::string ReadAgyModelFromTranscript(const std::string& conversationId)
     const char* home = std::getenv("USERPROFILE");
     if (!home) home = std::getenv("HOME");
     if (!home) return "";
-    std::string path = std::string(home) + "/.gemini/antigravity-cli/brain/" + conversationId +
-                      "/.system_generated/logs/chunks/transcript/00000000.jsonl";
-    std::ifstream f(path);
-    if (!f) return "";
-    std::string line;
-    while (std::getline(f, line)) {
-        size_t pos = line.find("Model Selection");
-        if (pos == std::string::npos) continue;
-        size_t fromPos = line.find("from ", pos);
-        if (fromPos == std::string::npos) continue;
-        size_t toPos = line.find(" to ", fromPos);
-        if (toPos == std::string::npos) continue;
-        size_t start = toPos + 4;
-        // find ". " after start
-        size_t end = line.find(". ", start);
-        if (end == std::string::npos) end = line.size();
-        std::string model = line.substr(start, end - start);
-        // trim
-        while (!model.empty() && model.back() == ' ') model.pop_back();
-        if (!model.empty()) {
-            return model;
-        }
+    std::string pathStr = std::string(home) + "/.gemini/antigravity-cli/brain/" + conversationId +
+                          "/.system_generated/logs/chunks/transcript/00000000.jsonl";
+    std::filesystem::path path(pathStr);
+#ifdef _WIN32
+    const std::wstring widePath = path.wstring();
+#else
+    const std::wstring widePath = Utf8ToWide(path.string());
+#endif
+    const FileStamp current = GetFileStampWide(widePath);
+    if (!current.exists) return "";
+
+    struct AgyScanCache {
+        FileStamp stamp;
+        uint64_t offset = 0;
+        std::string pending;
+        std::string model;
+        bool valid = false;
+    };
+    static std::mutex cacheMutex;
+    static std::map<std::string, AgyScanCache> caches;
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    AgyScanCache& cache = caches[pathStr];
+    if (!cache.valid || current.sizeBytes < cache.offset) {
+        cache = AgyScanCache{};
+        cache.valid = true;
     }
-    return "";
+    if (cache.stamp != current) {
+        std::ifstream f(path, std::ios::binary);
+        if (f) {
+            f.seekg(static_cast<std::streamoff>(cache.offset), std::ios::beg);
+            std::string chunk((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (!chunk.empty()) {
+                cache.offset += chunk.size();
+                cache.pending += chunk;
+                size_t pos = 0;
+                while (true) {
+                    size_t nl = cache.pending.find('\n', pos);
+                    if (nl == std::string::npos) break;
+                    std::string_view line(cache.pending.data() + pos, nl - pos);
+                    pos = nl + 1;
+                    size_t p = line.find("Model Selection");
+                    if (p == std::string_view::npos) continue;
+                    size_t fromPos = line.find("from ", p);
+                    if (fromPos == std::string_view::npos) continue;
+                    size_t toPos = line.find(" to ", fromPos);
+                    if (toPos == std::string_view::npos) continue;
+                    size_t start = toPos + 4;
+                    size_t end = line.find(". ", start);
+                    if (end == std::string_view::npos) end = line.size();
+                    std::string_view model = line.substr(start, end - start);
+                    while (!model.empty() && model.back() == ' ') model.remove_suffix(1);
+                    if (!model.empty()) cache.model.assign(model.data(), model.size());
+                }
+                if (pos > 0) cache.pending.erase(0, pos);
+            }
+        }
+        cache.stamp = GetFileStampWide(widePath);
+    }
+    return cache.model;
 }
 
 // Value of "key=" up to the next space in a logfmt line (key must start the line or follow a space).
-static std::string LogfmtValue(const std::string& line, const std::string& key) {
-    const std::string needle = key + "=";
+static std::string_view LogfmtValueView(std::string_view line, std::string_view key) {
     size_t pos = 0;
-    while ((pos = line.find(needle, pos)) != std::string::npos) {
-        if (pos == 0 || line[pos - 1] == ' ') break;
-        pos += needle.size();
+    while ((pos = line.find(key, pos)) != std::string_view::npos) {
+        bool boundary = (pos == 0 || line[pos - 1] == ' ');
+        size_t after = pos + key.size();
+        if (boundary && after < line.size() && line[after] == '=') {
+            size_t start = after + 1;
+            size_t end = line.find_first_of(" \r\n", start);
+            if (end == std::string_view::npos) end = line.size();
+            std::string_view v = line.substr(start, end - start);
+            if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+            return v;
+        }
+        pos = after;
     }
-    if (pos == std::string::npos) return "";
-    size_t start = pos + needle.size();
-    size_t end = line.find_first_of(" \r\n", start);
-    if (end == std::string::npos) end = line.size();
-    std::string v = line.substr(start, end - start);
-    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
-    return v;
+    return {};
 }
 
 std::string FindOpenCodeModelInLog(const std::string& logText, const std::string& sessionId) {
@@ -1206,21 +1406,27 @@ std::string FindOpenCodeModelInLog(const std::string& logText, const std::string
     while (start < logText.size()) {
         size_t end = logText.find('\n', start);
         if (end == std::string::npos) end = logText.size();
-        std::string line = logText.substr(start, end - start);
+        std::string_view line(logText.data() + start, end - start);
         start = end + 1;
-        if (line.find("message=stream") == std::string::npos) continue;
-        if (LogfmtValue(line, "message") != "stream") continue;
-        if (LogfmtValue(line, "small") == "true") continue;
-        if (!sessionId.empty() && LogfmtValue(line, "session.id") != sessionId) continue;
-        std::string model = LogfmtValue(line, "modelID");
+        if (line.find("message=stream") == std::string_view::npos) continue;
+        if (LogfmtValueView(line, "message") != "stream") continue;
+        if (LogfmtValueView(line, "small") == "true") continue;
+        if (!sessionId.empty() && LogfmtValueView(line, "session.id") != sessionId) continue;
+        std::string_view model = LogfmtValueView(line, "modelID");
         if (model.empty() || model == "undefined") continue;
-        std::string provider = LogfmtValue(line, "providerID");
-        found = (provider.empty() || provider == "undefined") ? model : provider + "/" + model;
+        std::string_view provider = LogfmtValueView(line, "providerID");
+        if (provider.empty() || provider == "undefined") {
+            found.assign(model.data(), model.size());
+        } else {
+            found.assign(provider.data(), provider.size());
+            found.push_back('/');
+            found.append(model.data(), model.size());
+        }
     }
     return found;
 }
 
-// Reads the tail of opencode's own log and finds the model of sessionId there.
+// Reads opencode's own log incrementally and finds the model of sessionId there.
 static std::string ReadOpenCodeModelFromLog(const std::string& sessionId) {
     if (sessionId.empty()) return "";
     std::filesystem::path logPath;
@@ -1228,6 +1434,7 @@ static std::string ReadOpenCodeModelFromLog(const std::string& sessionId) {
     const wchar_t* home = _wgetenv(L"USERPROFILE");
     if (!home) return "";
     logPath = std::filesystem::path(home) / L".local" / L"share" / L"opencode" / L"log" / L"opencode.log";
+    const std::wstring widePath = logPath.wstring();
 #else
     const char* xdg = std::getenv("XDG_DATA_HOME");
     const char* home = std::getenv("HOME");
@@ -1238,19 +1445,66 @@ static std::string ReadOpenCodeModelFromLog(const std::string& sessionId) {
     } else {
         return "";
     }
+    const std::wstring widePath = Utf8ToWide(logPath.string());
 #endif
-    std::ifstream f(logPath, std::ios::binary);
-    if (!f) return "";
-    constexpr std::streamoff kTailBytes = 4 * 1024 * 1024;
-    f.seekg(0, std::ios::end);
-    std::streamoff size = f.tellg();
-    if (size <= 0) return "";
-    std::streamoff from = size > kTailBytes ? size - kTailBytes : 0;
-    f.seekg(from);
-    std::string text(static_cast<size_t>(size - from), '\0');
-    f.read(text.data(), static_cast<std::streamsize>(text.size()));
-    text.resize(static_cast<size_t>(f.gcount()));
-    return FindOpenCodeModelInLog(text, sessionId);
+    const FileStamp current = GetFileStampWide(widePath);
+    if (!current.exists) return "";
+
+    struct OpenCodeScanCache {
+        FileStamp stamp;
+        uint64_t offset = 0;
+        std::string pending;
+        std::unordered_map<std::string, std::string> models;
+        bool valid = false;
+    };
+    static std::mutex cacheMutex;
+    static std::map<std::string, OpenCodeScanCache> caches;
+    const std::string cacheKey = WideToUtf8(widePath);
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    OpenCodeScanCache& cache = caches[cacheKey];
+    if (!cache.valid || current.sizeBytes < cache.offset) {
+        cache = OpenCodeScanCache{};
+        cache.valid = true;
+    }
+    if (cache.stamp != current) {
+        std::ifstream f(logPath, std::ios::binary);
+        if (f) {
+            f.seekg(static_cast<std::streamoff>(cache.offset), std::ios::beg);
+            std::string chunk((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (!chunk.empty()) {
+                cache.offset += chunk.size();
+                cache.pending += chunk;
+                size_t pos = 0;
+                while (true) {
+                    size_t nl = cache.pending.find('\n', pos);
+                    if (nl == std::string::npos) break;
+                    std::string_view line(cache.pending.data() + pos, nl - pos);
+                    pos = nl + 1;
+                    if (line.find("message=stream") == std::string_view::npos) continue;
+                    if (LogfmtValueView(line, "message") != "stream") continue;
+                    if (LogfmtValueView(line, "small") == "true") continue;
+                    std::string_view sid = LogfmtValueView(line, "session.id");
+                    std::string_view model = LogfmtValueView(line, "modelID");
+                    if (sid.empty() || model.empty() || model == "undefined") continue;
+                    std::string_view provider = LogfmtValueView(line, "providerID");
+                    std::string full;
+                    if (provider.empty() || provider == "undefined") {
+                        full.assign(model.data(), model.size());
+                    } else {
+                        full.assign(provider.data(), provider.size());
+                        full.push_back('/');
+                        full.append(model.data(), model.size());
+                    }
+                    if (cache.models.size() >= 512) cache.models.clear();
+                    cache.models[std::string(sid)] = std::move(full);
+                }
+                if (pos > 0) cache.pending.erase(0, pos);
+            }
+        }
+        cache.stamp = GetFileStampWide(widePath);
+    }
+    auto it = cache.models.find(sessionId);
+    return it == cache.models.end() ? std::string() : it->second;
 }
 
 static std::string MatchAgentKeyword(const std::string& lowerText) {
@@ -1820,9 +2074,17 @@ static std::string ActivityKindForTool(const std::string& toolName) {
     return "tool";
 }
 
-static std::string ActivityTargetFromInput(const std::string& kind, const std::string& input) {
+const nlohmann::json& ParsedLlmToolInput(const LlmStreamEvent& ev) {
+    if (!ev.parsedToolInput_) {
+        ev.parsedToolInput_ = std::make_shared<const nlohmann::json>(
+            nlohmann::json::parse(ev.toolInput, nullptr, false));
+    }
+    return *ev.parsedToolInput_;
+}
+
+static std::string ActivityTargetFromInput(const std::string& kind, const std::string& input,
+                                           const nlohmann::json& j) {
     if (input.empty()) return "";
-    auto j = nlohmann::json::parse(input, nullptr, false);
     if (!j.is_object()) return input;
     static const char* const kFileKeys[] = {"file_path", "filePath", "path", "AbsolutePath", "TargetFile", "file", "filename", "notebook_path"};
     static const char* const kCommandKeys[] = {"command", "CommandLine", "cmd", "script"};
@@ -1878,7 +2140,7 @@ std::string DescribeLlmNote(const LlmStreamEvent& ev) {
     if (ev.type != "tool_call") return "";
     // A subagent's target already is its description.
     if (ActivityKindForTool(ev.toolName) == "subagent") return "";
-    auto j = nlohmann::json::parse(ev.toolInput, nullptr, false);
+    const auto& j = ParsedLlmToolInput(ev);
     if (!j.is_object()) return "";
     auto it = j.find("description");
     if (it == j.end() || !it->is_string()) return "";
@@ -1890,7 +2152,7 @@ bool DescribeLlmActivity(const LlmStreamEvent& ev, std::string& kind, std::strin
     target.clear();
     if (ev.type == "tool_call") {
         kind = ActivityKindForTool(ev.toolName);
-        target = ActivityTargetFromInput(kind, ev.toolInput);
+        target = ActivityTargetFromInput(kind, ev.toolInput, ParsedLlmToolInput(ev));
         if (kind == "tool") target = ev.toolName + (target.empty() ? "" : " " + target);
     } else if (ev.type == "tool_result") {
         kind = "waiting_model";  // the tool is done; the model works on its result
@@ -1916,7 +2178,7 @@ bool DescribeLlmActivity(const LlmStreamEvent& ev, std::string& kind, std::strin
     return true;
 }
 
-std::string LlmSubagentsToJson(const std::vector<LlmSubagentState>& subagents) {
+nlohmann::json LlmSubagentsToJsonObject(const std::vector<LlmSubagentState>& subagents) {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& s : subagents) {
         nlohmann::json item;
@@ -1934,7 +2196,11 @@ std::string LlmSubagentsToJson(const std::vector<LlmSubagentState>& subagents) {
         item["activity_target"] = s.activityTarget;
         arr.push_back(item);
     }
-    return arr.dump();
+    return arr;
+}
+
+std::string LlmSubagentsToJson(const std::vector<LlmSubagentState>& subagents) {
+    return LlmSubagentsToJsonObject(subagents).dump();
 }
 
 std::string LlmEventsToJson(const std::vector<LlmStreamEvent>& events, const LlmAgentState& state) {
@@ -1973,7 +2239,7 @@ std::string LlmEventsToJson(const std::vector<LlmStreamEvent>& events, const Llm
                               {"utilization", state.rateLimitUtilization},
                               {"resets_at_epoch_sec", state.rateLimitResetsAtSec}};
     }
-    if (!state.subagents.empty()) root["subagents"] = nlohmann::json::parse(LlmSubagentsToJson(state.subagents));
+    if (!state.subagents.empty()) root["subagents"] = LlmSubagentsToJsonObject(state.subagents);
 
     nlohmann::json evArr = nlohmann::json::array();
     for (const auto& ev : events) {
@@ -2257,6 +2523,17 @@ LlmStreamTracker::~LlmStreamTracker() {
     StopAdapterProcess();
 }
 
+static void FlushAppenderBytes(BufferedLogAppender& appender, const std::wstring& path,
+                               const std::string& bytes) {
+    if (path.empty() || bytes.empty()) return;
+    if (!appender.IsOpen() || appender.Path() != path) {
+        appender.Open(path);
+    }
+    if (!appender.Append(bytes)) {
+        AppendToLogFileWide(path, bytes);
+    }
+}
+
 void LlmStreamTracker::Init(int processId, const std::string& agentType, const std::string& streamFilePath,
                             const std::string& supervisorNotes, const std::string& supervisorGoal,
                             const std::string& defaultModel, const std::string& jobId, int attempt) {
@@ -2275,6 +2552,13 @@ void LlmStreamTracker::Init(int processId, const std::string& agentType, const s
     }
     if (adapter_ && !adapter_->exec.empty()) {
         StartAdapterProcess();
+    }
+    {
+        std::lock_guard<std::mutex> ioLock(ioMutex_);
+        streamAppender_.Close();
+        eventsAppender_.Close();
+        pendingStreamBytes_.clear();
+        pendingEventsBytes_.clear();
     }
     streamFilePath_ = streamFilePath;
     streamFilePathWide_ = Utf8ToWide(streamFilePath);
@@ -2300,7 +2584,15 @@ void LlmStreamTracker::IngestChunk(const char* data, size_t len) {
     if (!data || len == 0) return;
     std::vector<LlmUsagePoint> usage;
     std::vector<std::string> adapterLines;
+    std::string pendingStream;
+    std::string pendingEvents;
+    std::wstring streamPathW;
+    std::wstring eventsPathW;
     bool tier3 = false;
+    bool agyProbeRequested = false;
+    bool openCodeProbeRequested = false;
+    std::string agyProbeConversation;
+    std::string openCodeProbeSid;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         tier3 = adapter_ && !adapter_->exec.empty() && adapterProcess_ != nullptr;
@@ -2328,10 +2620,73 @@ void LlmStreamTracker::IngestChunk(const char* data, size_t len) {
             discardingLine_ = true;
         }
         usage.swap(pendingUsage_);
+        pendingStream.swap(pendingStreamBytes_);
+        pendingEvents.swap(pendingEventsBytes_);
+        streamPathW = streamFilePathWide_;
+        eventsPathW = eventsFilePathWide_;
+        agyProbeRequested = wantAgyModelProbe_;
+        openCodeProbeRequested = wantOpenCodeModelProbe_;
+        wantAgyModelProbe_ = false;
+        wantOpenCodeModelProbe_ = false;
+        if (agyProbeRequested) agyProbeConversation = conversationId_;
+        if (openCodeProbeRequested) openCodeProbeSid = openCodeProbeSessionId_;
+    }
+
+    // File writes happen after mutex_ is released, one write per buffer.
+    if (!pendingStream.empty() || !pendingEvents.empty()) {
+        std::lock_guard<std::mutex> ioLock(ioMutex_);
+        FlushAppenderBytes(streamAppender_, streamPathW, pendingStream);
+        FlushAppenderBytes(eventsAppender_, eventsPathW, pendingEvents);
     }
 
     if (tier3) {
         for (const auto& line : adapterLines) WriteAdapterLine(line);
+    }
+
+    // Model log probes read files, so they run outside mutex_; re-lock briefly to apply.
+    std::string foundModel;
+    if (agyProbeRequested || openCodeProbeRequested) {
+        std::string agyModel;
+        std::string openCodeModel;
+        if (agyProbeRequested && !agyProbeConversation.empty()) {
+            agyModel = ReadAgyModelFromTranscript(agyProbeConversation);
+        }
+        if (openCodeProbeRequested && !openCodeProbeSid.empty()) {
+            openCodeModel = ReadOpenCodeModelFromLog(openCodeProbeSid);
+        }
+        if (!agyModel.empty()) foundModel = agyModel;
+        if (!openCodeModel.empty()) foundModel = openCodeModel;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (agyProbeRequested) {
+            if (!agyModel.empty()) {
+                if (state_.model.empty()) state_.model = agyModel;
+                agyProbeAttempts_ = 0;
+                agyProbeBackoffMs_ = 1000;
+                agyProbeNotBeforeMs_ = 0;
+            } else {
+                agyProbeAttempts_++;
+                agyProbeNotBeforeMs_ = GetNowTickMs() + agyProbeBackoffMs_;
+                agyProbeBackoffMs_ = (std::min)(agyProbeBackoffMs_ * 2, kModelProbeMaxBackoffMs);
+            }
+        }
+        if (openCodeProbeRequested) {
+            if (!openCodeModel.empty()) {
+                if (state_.model.empty()) state_.model = openCodeModel;
+                openCodeProbeAttempts_ = 0;
+                openCodeProbeBackoffMs_ = 1000;
+                openCodeProbeNotBeforeMs_ = 0;
+            } else {
+                openCodeProbeAttempts_++;
+                openCodeProbeNotBeforeMs_ = GetNowTickMs() + openCodeProbeBackoffMs_;
+                openCodeProbeBackoffMs_ = (std::min)(openCodeProbeBackoffMs_ * 2, kModelProbeMaxBackoffMs);
+            }
+        }
+    }
+    if (!foundModel.empty()) {
+        for (auto& pt : usage) {
+            if (pt.model.empty()) pt.model = foundModel;
+        }
     }
 
     // Recorded outside mutex_: it takes the global history lock and may do file I/O,
@@ -2366,7 +2721,7 @@ void LlmStreamTracker::ProcessLine(const std::string& line) {
         if (!streamFilePathWide_.empty()) {
             std::string writeLine = line;
             if (writeLine.back() != '\n') writeLine += "\r\n";
-            AppendToLogFileWide(streamFilePathWide_, writeLine);
+            pendingStreamBytes_ += writeLine;
         }
         ++streamLineNo_;
         IngestAdapterLine(line, streamLineNo_);
@@ -2383,7 +2738,7 @@ void LlmStreamTracker::ProcessLine(const std::string& line) {
     if (persist && !streamFilePathWide_.empty()) {
         std::string writeLine = line;
         if (writeLine.empty() || writeLine.back() != '\n') writeLine += "\r\n";
-        AppendToLogFileWide(streamFilePathWide_, writeLine);
+        pendingStreamBytes_ += writeLine;
         ++streamLineNo_;
     }
 
@@ -2500,7 +2855,7 @@ void LlmStreamTracker::AppendNormalizedEvent(const LlmStreamEvent& ev) {
     nlohmann::json event = BuildHanchoEventV1(ev, source, parentAgentId, streamFilePath_, streamLineNo_);
     std::string text = event.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     text += "\r\n";
-    AppendToLogFileWide(eventsFilePathWide_, text);
+    pendingEventsBytes_ += text;
 }
 
 void LlmStreamTracker::AppendAdapterEvent(const LlmStreamEvent& ev, const std::string& kind,
@@ -2515,7 +2870,7 @@ void LlmStreamTracker::AppendAdapterEvent(const LlmStreamEvent& ev, const std::s
                                                   std::move(data), streamFilePath_, rawLine);
     std::string text = event.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     text += "\r\n";
-    AppendToLogFileWide(eventsFilePathWide_, text);
+    pendingEventsBytes_ += text;
 }
 
 void LlmStreamTracker::IngestAdapterLine(const std::string& line, uint64_t rawLine) {
@@ -2543,56 +2898,71 @@ void LlmStreamTracker::IngestAdapterLine(const std::string& line, uint64_t rawLi
 }
 
 void LlmStreamTracker::IngestExternalEventLine(const std::string& line) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    nlohmann::json parsed = nlohmann::json::parse(line, nullptr, false);
-    if (!parsed.is_object()) {
-        nlohmann::json data{{"text", line}};
-        LlmStreamEvent ev;
-        ev.type = "raw";
-        ev.agentType = agentType_;
-        ev.seq = nextSeq_++;
-        ev.timestamp = GetCurrentTimestampStr();
-        ev.recvEpochMs = GetNowEpochMs();
-        state_.updatedAt = ev.timestamp;
-        AppendAdapterEvent(ev, "raw", std::move(data), streamLineNo_);
-        return;
+    std::string pendingEvents;
+    std::wstring eventsPathW;
+    std::vector<LlmUsagePoint> usage;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        nlohmann::json parsed = nlohmann::json::parse(line, nullptr, false);
+        bool handled = false;
+        if (!parsed.is_object()) {
+            nlohmann::json data{{"text", line}};
+            LlmStreamEvent ev;
+            ev.type = "raw";
+            ev.agentType = agentType_;
+            ev.seq = nextSeq_++;
+            ev.timestamp = GetCurrentTimestampStr();
+            ev.recvEpochMs = GetNowEpochMs();
+            state_.updatedAt = ev.timestamp;
+            AppendAdapterEvent(ev, "raw", std::move(data), streamLineNo_);
+            handled = true;
+        }
+        if (!handled) {
+            std::string kind = parsed.value("kind", std::string());
+            if (!IsHanchoEventKind(kind)) {
+                nlohmann::json data{{"text", line}};
+                LlmStreamEvent ev;
+                ev.type = "raw";
+                ev.agentType = agentType_;
+                ev.seq = nextSeq_++;
+                ev.timestamp = GetCurrentTimestampStr();
+                ev.recvEpochMs = GetNowEpochMs();
+                state_.updatedAt = ev.timestamp;
+                AppendAdapterEvent(ev, "raw", std::move(data), streamLineNo_);
+            } else {
+                nlohmann::json data = parsed.contains("data") && parsed["data"].is_object()
+                                          ? parsed["data"]
+                                          : nlohmann::json::object();
+                LlmStreamEvent ev = LlmStreamEventFromHanchoV1(parsed);
+                ev.agentType = agentType_;
+                if (ev.model.empty()) ev.model = state_.model;
+                if (ev.sessionId.empty()) ev.sessionId = state_.sessionId;
+                if (kind == "raw") {
+                    ev.seq = nextSeq_++;
+                    ev.timestamp = GetCurrentTimestampStr();
+                    ev.recvEpochMs = GetNowEpochMs();
+                    state_.updatedAt = ev.timestamp;
+                    AppendAdapterEvent(ev, kind, std::move(data), streamLineNo_);
+                } else {
+                    suppressNormalizedWrite_ = true;
+                    ApplyEvent(ev, line);
+                    suppressNormalizedWrite_ = false;
+                    AppendAdapterEvent(ev, kind, std::move(data), streamLineNo_);
+                }
+            }
+        }
+        pendingEvents.swap(pendingEventsBytes_);
+        eventsPathW = eventsFilePathWide_;
+        usage.swap(pendingUsage_);
     }
-
-    std::string kind = parsed.value("kind", std::string());
-    if (!IsHanchoEventKind(kind)) {
-        nlohmann::json data{{"text", line}};
-        LlmStreamEvent ev;
-        ev.type = "raw";
-        ev.agentType = agentType_;
-        ev.seq = nextSeq_++;
-        ev.timestamp = GetCurrentTimestampStr();
-        ev.recvEpochMs = GetNowEpochMs();
-        state_.updatedAt = ev.timestamp;
-        AppendAdapterEvent(ev, "raw", std::move(data), streamLineNo_);
-        return;
+    if (!pendingEvents.empty()) {
+        std::lock_guard<std::mutex> ioLock(ioMutex_);
+        FlushAppenderBytes(eventsAppender_, eventsPathW, pendingEvents);
     }
-
-    nlohmann::json data = parsed.contains("data") && parsed["data"].is_object()
-                              ? parsed["data"]
-                              : nlohmann::json::object();
-    LlmStreamEvent ev = LlmStreamEventFromHanchoV1(parsed);
-    ev.agentType = agentType_;
-    if (ev.model.empty()) ev.model = state_.model;
-    if (ev.sessionId.empty()) ev.sessionId = state_.sessionId;
-
-    if (kind == "raw") {
-        ev.seq = nextSeq_++;
-        ev.timestamp = GetCurrentTimestampStr();
-        ev.recvEpochMs = GetNowEpochMs();
-        state_.updatedAt = ev.timestamp;
-        AppendAdapterEvent(ev, kind, std::move(data), streamLineNo_);
-        return;
+    if (!usage.empty()) {
+        int64_t nowEpoch = GetNowEpochSec();
+        for (const auto& pt : usage) RecordLlmUsagePoint(nowEpoch, pt);
     }
-
-    suppressNormalizedWrite_ = true;
-    ApplyEvent(ev, line);
-    suppressNormalizedWrite_ = false;
-    AppendAdapterEvent(ev, kind, std::move(data), streamLineNo_);
 }
 
 void LlmStreamTracker::ApplyEvent(LlmStreamEvent& ev, const std::string& line) {
@@ -2651,26 +3021,36 @@ void LlmStreamTracker::ApplyEvent(LlmStreamEvent& ev, const std::string& line) {
             }
         }
         uint64_t nowMs = GetNowTickMs();
-        if (!conversationId_.empty() &&
+        if (!conversationId_.empty() && nowMs >= agyProbeNotBeforeMs_ &&
+            agyProbeAttempts_ < kModelProbeMaxAttempts &&
             (lastAgyModelProbeMs_ == 0 || nowMs - lastAgyModelProbeMs_ >= kAgyModelProbeIntervalMs)) {
             lastAgyModelProbeMs_ = nowMs;
-            std::string m = ReadAgyModelFromTranscript(conversationId_);
-            if (!m.empty()) state_.model = m;
+            wantAgyModelProbe_ = true;
         }
     }
     // OpenCode run without --model (its configured default) does not name the model in its
-    // JSON stream either; its own opencode.log does, per session. Probe before the usage of
-    // this event is recorded, and always on a step that carries usage.
+    // JSON stream either; its own opencode.log does, per session. The actual file probe runs
+    // outside mutex_ after IngestChunk unlocks.
     const bool isOpenCode = (ev.agentType == "opencode" || agentType_ == "opencode");
     if (isOpenCode && state_.model.empty()) {
         const std::string& sid = !ev.sessionId.empty() ? ev.sessionId : state_.sessionId;
         const bool hasUsage = ev.totalTokens > 0 || ev.inputTokens > 0 || ev.outputTokens > 0 || ev.costUsd > 0.0;
         uint64_t nowMs = GetNowTickMs();
-        if (!sid.empty() && (hasUsage || lastOpenCodeModelProbeMs_ == 0 ||
-                             nowMs - lastOpenCodeModelProbeMs_ >= kOpenCodeModelProbeIntervalMs)) {
-            lastOpenCodeModelProbeMs_ = nowMs;
-            std::string m = ReadOpenCodeModelFromLog(sid);
-            if (!m.empty()) state_.model = m;
+        if (!sid.empty()) {
+            if (lastOpenCodeProbeSid_ != sid) {
+                lastOpenCodeProbeSid_ = sid;
+                openCodeProbeAttempts_ = 0;
+                openCodeProbeBackoffMs_ = 1000;
+                openCodeProbeNotBeforeMs_ = 0;
+                lastOpenCodeModelProbeMs_ = 0;
+            }
+            if (nowMs >= openCodeProbeNotBeforeMs_ && openCodeProbeAttempts_ < kModelProbeMaxAttempts &&
+                (hasUsage || lastOpenCodeModelProbeMs_ == 0 ||
+                 nowMs - lastOpenCodeModelProbeMs_ >= kOpenCodeModelProbeIntervalMs)) {
+                lastOpenCodeModelProbeMs_ = nowMs;
+                openCodeProbeSessionId_ = sid;
+                wantOpenCodeModelProbe_ = true;
+            }
         }
     }
 
@@ -2928,16 +3308,23 @@ LlmAgentState LlmStreamTracker::GetState() const {
 std::vector<LlmStreamEvent> LlmStreamTracker::GetEvents(int tail, const std::string& typeFilter, uint64_t sinceSeq) const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<LlmStreamEvent> out;
+    if (tail > 0) {
+        out.reserve(static_cast<size_t>(tail));
+        for (auto it = events_.rbegin(); it != events_.rend(); ++it) {
+            if (it->seq <= sinceSeq) break;
+            if (!typeFilter.empty() && it->type != typeFilter) continue;
+            out.push_back(*it);
+            if (static_cast<int>(out.size()) >= tail) break;
+        }
+        std::reverse(out.begin(), out.end());
+        return out;
+    }
     out.reserve(events_.size());
 
     for (const auto& ev : events_) {
         if (ev.seq <= sinceSeq) continue;
         if (!typeFilter.empty() && ev.type != typeFilter) continue;
         out.push_back(ev);
-    }
-
-    if (tail > 0 && out.size() > static_cast<size_t>(tail)) {
-        out.erase(out.begin(), out.begin() + (out.size() - tail));
     }
     return out;
 }

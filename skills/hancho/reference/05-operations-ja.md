@@ -1,6 +1,13 @@
 ### triage（失敗カード）
 
-失敗したキュー・BT escalation・単発プロセス失敗などは1枚のカードになる。原因・候補・決定的な推奨が入る。`triage_mode` は `manual` / `semi`（既定。安全で確度の高い推奨は自動実行）/ `auto`。
+失敗した direction、レガシーのジョブ失敗、BT の escalation / forEach 失敗、古いルーチンの失敗、単発プロセス失敗などはそれぞれ1枚のカードになる。何が起きたか・今すること・候補・決定的な推奨が入る。`triage_mode` は `manual` / `semi`（既定。安全で確度の高い推奨は自動実行）/ `auto`。
+
+人間に見せる状態は次の 4 つで、ダッシュボードのタイル・一覧フィルタ・ガイドバナー・`triage show` が同じ判定を共有する:
+
+1. **要判断** — `pending`（`follow_up` を含む）: 候補を1つ選んで実行する。
+2. **進行中** — 再実行中・分岐/次のカード待ち・バッチ AI 対応中: 待つだけ。
+3. **自動・要確認** — Hancho / LLM が自動処置し、まだ確認していない: 「✓ 確認OK」（`triage ack`）を押す。
+4. **完了** — 成功・キャンセル・無視・自然解消: 履歴閲覧のみ。
 
 ```powershell
 hancho-cli.exe triage list
@@ -8,16 +15,20 @@ hancho-cli.exe triage show <id>
 hancho-cli.exe triage advise <id>
 hancho-cli.exe triage decide <id> <candidate> --reason "why"
 hancho-cli.exe triage decide <id> retry_raise_timeout --reason "..." --multiplier 2
+hancho-cli.exe triage decide <id> retry_with_change --reason "..." --engine <name> --model <name>
+hancho-cli.exe triage decide <id> redo --reason "..." --instructions "use Release config"
 hancho-cli.exe triage ack <id> | --all-auto
 hancho-cli.exe triage handoff --all
 hancho-cli.exe triage manual <id>
 ```
 
-カードを読んで候補を1つ選び、必ず理由を付ける（`ignore` / `cancel` は特に必須）。候補は `retry`、`retry_raise_timeout`、`ignore`、`cancel` など。一覧の「状態」列はカードの状態と決定・結果を合わせて出し、再実行中・処置済み（Handled）・判断待ち・無視などを区別します。再実行して成功したカードが「判断待ち」に見えることはありません。
+カードを読んで候補を1つ選び、必ず理由を付ける（`ignore` / `cancel` / `ack` は理由必須。`bt_resume` は `--answer` も必須）。`triage decide` は `--reason`、`--multiplier`、`--answer`、`--engine`、`--model`、`--command`、`--instructions` を受け付け、後ろ 4 つは `retry_with_change` の params として渡す（`--instructions` は `redo` でも使う）。
 
-- ダッシュボードの操作ペインには「🚫 Ignore」（理由必須。プロセスカードは確認済みとして記録）がある。CLI は `triage decide <id> ignore --reason "..."`。
-- バッチ Supervisor の権限は `triage_supervisor_permissions`（既定 `["use_worker_permissions"]`）。`read_files` だけにすると読み取り専用で提案だけを残す。
-- モデル / provider の変更は人の承認が必要。`taskqueue update --approve-model-change --reason "..."` なしでは拒否される。
+- **`direction_failure` が主軸の種別**（1 direction に1枚、`id = directionId`）。リトライ後に再び失敗すると同じカードが `pending` にリオープンし、直前の decision / outcome を `decisionHistory`（最新 10 件）に残すので再判断できる。`semi` モードで自動リトライされるのは、全失敗ジョブが高確信度の一時的な crash / kill のときだけ。通常のビルド/テスト失敗は人が判断するまで pending のまま。
+- `triage_kinds` の既定は `timing_divergence` と `resource_wait` が **オフ**（明示的に有効化した場合のみ生成）、それ以外はオン。
+- ダッシュボードは 4 状態タイル（要判断 / 進行中 / 自動・要確認 / 完了）、種別フィルタ、6 列一覧、ガイドバナーを持つ。ボタンは「▶ 実行」「🛠 AI に修正＋再実行を任せる（バッチ）」「📋 対話用プロンプトをコピー（自分で直す）」「💡 AI に分析してもらう（読取専用）」「📄 ログを開く」（リソース待ちでは「🔒 保持ジョブを見る」も）、「🚫 対応不要で閉じる」、自動処置カードでは「✓ 確認OK」。CLI は `triage decide <id> ignore --reason "..."`。
+- **AI 分析は読取専用**（既定ではカードもファイルも変更しない）。**バッチ Supervisor** は修正と再実行まで行える。権限は `triage_supervisor_permissions`（既定 `["use_worker_permissions"]`。`read_files` だけなら読み取り専用で提案のみ残す）。「📋 プロンプトをコピー」の経路ではカードが手動対応中になり、自分で直した後に「▶ 実行」か「🚫 対応不要で閉じる」を押す。
+- モデル / provider の変更は人の承認が必要。`taskqueue update --approve-model-change --reason "..."` なしでは拒否される。ダッシュボードからの `retry_with_change` は人間の承認フィールドを付けて実行する。
 
 ### Chat（LAN メッセージ）
 

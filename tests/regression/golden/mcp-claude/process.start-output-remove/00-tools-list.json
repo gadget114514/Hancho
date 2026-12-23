@@ -2843,7 +2843,7 @@
       "name": "triage_get"
     },
     {
-      "description": "Record a supervisor decision on a Hancho-prepared triage card. Read the card first, choose exactly one candidate id from that card and provide a reason. ignore and cancel are allowed only with a reason. Optional multiplier is for retry_raise_timeout; answer is for candidates that require an answer.",
+      "description": "Record a supervisor decision on a Hancho-prepared triage card. Read the card first, choose exactly one candidate id from that card and provide a reason. ignore and cancel are allowed only with a reason. Optional multiplier is for retry_raise_timeout; answer is for candidates that require an answer; engine, model, command and instructions are for retry_with_change (instructions also applies to redo).",
       "inputSchema": {
         "properties": {
           "answer": {
@@ -2852,6 +2852,26 @@
           },
           "candidateId": {
             "description": "Exactly one candidate id listed on this card",
+            "type": "string"
+          },
+          "command": {
+            "description": "Optional replacement command for retry_with_change",
+            "type": "string"
+          },
+          "engine": {
+            "description": "Optional new engine for retry_with_change (rewrites the engine in the job command)",
+            "type": "string"
+          },
+          "id": {
+            "description": "Triage card id",
+            "type": "string"
+          },
+          "instructions": {
+            "description": "Optional updated instructions for retry_with_change, or extra rescue instructions for redo",
+            "type": "string"
+          },
+          "model": {
+            "description": "Optional new model for retry_with_change (rewrites the model in the job command)",
             "type": "string"
           },
           "multiplier": {

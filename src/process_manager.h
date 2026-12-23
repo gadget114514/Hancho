@@ -4,6 +4,8 @@
 #include "llm_stream.h"
 #include "platform/platform.h"
 #include <mutex>
+#include <condition_variable>
+#include <set>
 #include <thread>
 #include <memory>
 #include <atomic>
@@ -217,6 +219,12 @@ public:
     // Wait until a process finishes or maxWaitMs elapses (returns true if finished)
     bool WaitForExit(int id, uint32_t maxWaitMs);
 
+    // Wait until the pipe reader of a process has drained its final bytes.
+    bool WaitForReaderFinished(int id, uint32_t maxWaitMs);
+
+    // Monotonic revision bumped on process start / state change / exit (for polling caches).
+    uint64_t StateRevision() const { return stateRev_.load(); }
+
     // Current byte length of clean output (used as baseline before SendInput + WaitForOutput).
     bool GetCleanOutputLength(int id, size_t& outLen);
 
@@ -294,13 +302,17 @@ private:
         std::atomic<uint64_t> treeMemoryBytes{0};
 
         std::mutex outputMutex;
+        std::condition_variable stateCv;
         std::map<int, std::function<void(const char*, size_t)>> terminalSubscribers;
         int nextTerminalSubId = 0;
         std::string rawOutput;
         std::string cleanOutput;
+        uint64_t cleanOutputGeneration = 0;
+        uint64_t cleanOutputDroppedBytes = 0;
         std::string lastLinePreview;
         std::string logFilePath;
         std::wstring logFilePathWide;
+        BufferedLogAppender logAppender;
         std::string doneFilePath;
         std::wstring doneFilePathWide;
         std::wstring defaultDoneFilePathWide;
@@ -340,6 +352,7 @@ private:
     void UpdateJobMetrics(ManagedProcess& proc);
     void TerminateJobInternal(ManagedProcess& proc, ProcState finalState, const std::string& reasonMsg);
     void NotifyProcessFinished(ManagedProcess& proc, int exitCode, const std::string& endKind);
+    static void NotifyStateCv(ManagedProcess& proc);
 #ifdef _WIN32
     static void WriteDoneFile(ManagedProcess& proc, ProcState finalState, DWORD exitCode, const std::string& endTimeStr, uint64_t elapsedMs, const std::string& reasonMsg);
 #else
@@ -351,6 +364,9 @@ private:
 
     std::mutex mutex_;
     std::vector<std::shared_ptr<ManagedProcess>> processes_;
+    std::set<int> activeProcessIds_;
+    std::condition_variable monitorCv_;
+    std::atomic<uint64_t> stateRev_{1};
     int nextId_ = 1;
     std::atomic<bool> stopMonitor_{false};
     std::thread monitorThread_;

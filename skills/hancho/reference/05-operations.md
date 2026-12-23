@@ -1,6 +1,13 @@
 ### Triage (failure cards)
 
-A failed queue, a BT escalation, a standalone process failure, and similar all become one card. The card contains the cause, candidates, and a deterministic recommendation. `triage_mode` is `manual` / `semi` (default: safe, high-confidence recommendations run automatically) / `auto`.
+A failed direction, a legacy job failure, a BT escalation/forEach failure, a stale routine failure, and a standalone process failure each become one card. The card contains what happened, the next action, candidates, and a deterministic recommendation. `triage_mode` is `manual` / `semi` (default: safe, high-confidence recommendations run automatically) / `auto`.
+
+The human-facing status has four states, shared by the dashboard tiles, list filter, guide banner, and `triage show`:
+
+1. **Action needed** — `pending` cards (including `follow_up`): choose one candidate and run it.
+2. **In progress** — rerunning, waiting on a branch/next card, or handed to the batch AI: just wait.
+3. **Auto, check** — acted on automatically by Hancho/LLM and not reviewed yet: press "✓ Mark reviewed" (`triage ack`).
+4. **Done** — succeeded, cancelled, ignored, or resolved: history only.
 
 ```powershell
 hancho-cli.exe triage list
@@ -8,16 +15,20 @@ hancho-cli.exe triage show <id>
 hancho-cli.exe triage advise <id>
 hancho-cli.exe triage decide <id> <candidate> --reason "why"
 hancho-cli.exe triage decide <id> retry_raise_timeout --reason "..." --multiplier 2
+hancho-cli.exe triage decide <id> retry_with_change --reason "..." --engine <name> --model <name>
+hancho-cli.exe triage decide <id> redo --reason "..." --instructions "use Release config"
 hancho-cli.exe triage ack <id> | --all-auto
 hancho-cli.exe triage handoff --all
 hancho-cli.exe triage manual <id>
 ```
 
-Read the card, choose one candidate, and always give a reason (required especially for `ignore` / `cancel`). Candidates include `retry`, `retry_raise_timeout`, `ignore`, and `cancel`. The "State" column in the list combines the card's state with its decision and result, and distinguishes re-running, handled, awaiting decision, ignored, and so on. A card that succeeded after a re-run never appears as "awaiting decision".
+Read the card, choose one candidate, and always give a reason (`ignore` / `cancel` / `ack` require one; `bt_resume` also needs `--answer`). `triage decide` accepts `--reason`, `--multiplier`, `--answer`, `--engine`, `--model`, `--command`, and `--instructions`; the last four are passed as params to `retry_with_change` (`--instructions` is also used by `redo`).
 
-- The dashboard's operation pane has a "🚫 Ignore" button (reason required; process cards are recorded as acknowledged). In the CLI, use `triage decide <id> ignore --reason "..."`.
-- The permissions of the batch Supervisor are `triage_supervisor_permissions` (default `["use_worker_permissions"]`). If set to `read_files` only, it is read-only and leaves only proposals.
-- Changes to the model / provider require human approval. Without `taskqueue update --approve-model-change --reason "..."` they are rejected.
+- **`direction_failure` is the primary kind** (one card per direction, `id = directionId`). When a retried direction fails again, the same card reopens as `pending` and the previous decision/outcome is kept in `decisionHistory` (last 10), so you can decide again. `semi` mode auto-retries a direction only when every failed job is a high-confidence transient crash/kill; normal build/test failures stay pending for a human.
+- `triage_kinds` defaults: `timing_divergence` and `resource_wait` are **off** unless explicitly enabled; all other kinds are on.
+- The dashboard has 4 status tiles (Action needed / In progress / Auto, check / Done), a kind filter, a 6-column list, and a guide banner. Buttons: "▶ Run", "🛠 Let AI fix and rerun (batch)", "📋 Copy prompt for your chat (fix it yourself)", "💡 Ask AI to analyze (read-only)", "📄 Open log" (and "🔒 View holding job" for resource waits), "🚫 Close as no action needed", and "✓ Mark reviewed" for auto cards. In the CLI, use `triage decide <id> ignore --reason "..."`.
+- **AI analysis is read-only** (does not change the card or files by default). **Batch Supervisor** may fix and rerun; its permissions are `triage_supervisor_permissions` (default `["use_worker_permissions"]`; `read_files` only makes it read-only with proposals). The "📋 Copy prompt" route marks the card as manually handled: after fixing it yourself, press "▶ Run" or "🚫 Close as no action needed".
+- Changes to the model / provider require human approval. Without `taskqueue update --approve-model-change --reason "..."` they are rejected; `retry_with_change` from the dashboard passes the human approval fields.
 
 ### Chat (LAN messages)
 

@@ -3,7 +3,10 @@
 
 #include <cctype>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <string_view>
+#include <unordered_map>
 
 namespace pc {
 
@@ -15,19 +18,6 @@ std::string TrimLine(const std::string& line) {
     size_t last = line.size();
     while (last > first && std::isspace(static_cast<unsigned char>(line[last - 1]))) --last;
     return line.substr(first, last - first);
-}
-
-std::string UnescapeToken(const std::string& token) {
-    std::string out;
-    out.reserve(token.size());
-    for (size_t i = 0; i < token.size(); ++i) {
-        if (token[i] == '~' && i + 1 < token.size()) {
-            if (token[i + 1] == '0') { out.push_back('~'); ++i; continue; }
-            if (token[i + 1] == '1') { out.push_back('/'); ++i; continue; }
-        }
-        out.push_back(token[i]);
-    }
-    return out;
 }
 
 bool Truthy(const nlohmann::json* value) {
@@ -100,13 +90,45 @@ std::string HanchoAdapterPathFor(const std::string& name) {
     return HanchoAdapterDirectory() + "/" + name + ".json";
 }
 
+namespace {
+
+const std::vector<std::string>& SplitJsonPointerCached(const std::string& pointer) {
+    static std::mutex cacheMutex;
+    static std::unordered_map<std::string, std::vector<std::string>> cache;
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    auto it = cache.find(pointer);
+    if (it != cache.end()) return it->second;
+    std::vector<std::string> segments;
+    if (!pointer.empty() && pointer[0] == '/') {
+        size_t i = 1;
+        while (i <= pointer.size()) {
+            size_t slash = pointer.find('/', i);
+            std::string_view token(pointer.data() + i,
+                                   (slash == std::string::npos ? pointer.size() : slash) - i);
+            std::string decoded;
+            decoded.reserve(token.size());
+            for (size_t k = 0; k < token.size(); ++k) {
+                if (token[k] == '~' && k + 1 < token.size()) {
+                    if (token[k + 1] == '0') { decoded.push_back('~'); ++k; continue; }
+                    if (token[k + 1] == '1') { decoded.push_back('/'); ++k; continue; }
+                }
+                decoded.push_back(token[k]);
+            }
+            segments.push_back(std::move(decoded));
+            if (slash == std::string::npos) break;
+            i = slash + 1;
+        }
+    }
+    return cache.emplace(pointer, std::move(segments)).first->second;
+}
+
+} // namespace
+
 const nlohmann::json* ResolveJsonPointer(const nlohmann::json& root, const std::string& pointer) {
     if (pointer.empty() || pointer[0] != '/') return nullptr;
+    const auto& segments = SplitJsonPointerCached(pointer);
     const nlohmann::json* current = &root;
-    size_t i = 1;
-    while (i <= pointer.size()) {
-        size_t slash = pointer.find('/', i);
-        std::string key = UnescapeToken(pointer.substr(i, slash == std::string::npos ? std::string::npos : slash - i));
+    for (const auto& key : segments) {
         if (current->is_object()) {
             auto it = current->find(key);
             if (it == current->end()) return nullptr;
@@ -123,8 +145,6 @@ const nlohmann::json* ResolveJsonPointer(const nlohmann::json& root, const std::
         } else {
             return nullptr;
         }
-        if (slash == std::string::npos) break;
-        i = slash + 1;
     }
     return current;
 }
@@ -326,7 +346,9 @@ LlmStreamEvent LlmStreamEventFromHanchoV1(const nlohmann::json& event) {
     ev.type = "raw";
     ev.transient = false;
     const std::string kind = StringField(event, "kind");
-    const nlohmann::json data = event.contains("data") ? event["data"] : nlohmann::json::object();
+    static const nlohmann::json kEmptyObject = nlohmann::json::object();
+    auto dataIt = event.find("data");
+    const nlohmann::json& data = (dataIt != event.end()) ? *dataIt : kEmptyObject;
 
     if (kind == "tool.call") {
         ev.type = "tool_call";

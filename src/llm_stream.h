@@ -66,6 +66,8 @@ struct LlmStreamEvent {
     uint64_t taskTokens = 0;     // task_notification usage.total_tokens
     uint64_t taskToolUses = 0;   // task_notification usage.tool_uses
     uint64_t taskDurationMs = 0; // task_notification usage.duration_ms
+    // Lazily parsed toolInput JSON shared by DescribeLlmActivity / event normalization.
+    mutable std::shared_ptr<const nlohmann::json> parsedToolInput_;
 };
 
 // One sub-agent of a Claude run, started by an Agent tool call (task_started) and ended by
@@ -144,14 +146,19 @@ bool ParseLlmStreamLines(const std::string& line, const std::string& defaultAgen
 
 // Format events as JSON array or human-readable summary
 std::string LlmEventsToJson(const std::vector<LlmStreamEvent>& events, const LlmAgentState& state);
+nlohmann::json LlmSubagentsToJsonObject(const std::vector<LlmSubagentState>& subagents);
 // The sub-agent list as a JSON array (used by LlmEventsToJson and the IPC agent state).
 std::string LlmSubagentsToJson(const std::vector<LlmSubagentState>& subagents);
+
 std::string LlmEventsToSummary(const std::vector<LlmStreamEvent>& events, const LlmAgentState& state);
 
 // Classify an event into a plain activity kind (see LlmAgentState::activity) and its target
 // (file path, command line, search pattern, URL, ...). Returns false for events that do not
 // start an activity (usage, status, step, other).
 bool DescribeLlmActivity(const LlmStreamEvent& ev, std::string& kind, std::string& target);
+
+// Parsed view of LlmStreamEvent::toolInput, parsed at most once per event.
+const nlohmann::json& ParsedLlmToolInput(const LlmStreamEvent& ev);
 
 // The "description" the agent gave for a tool call, e.g. why a Bash command runs. Empty when none,
 // and for subagents (their target already is the description).
@@ -397,10 +404,25 @@ private:
     std::string conversationId_;
     uint64_t lastAgyModelProbeMs_ = 0;
     uint64_t lastOpenCodeModelProbeMs_ = 0;
+    bool wantAgyModelProbe_ = false;
+    bool wantOpenCodeModelProbe_ = false;
+    std::string openCodeProbeSessionId_;
+    uint64_t agyProbeNotBeforeMs_ = 0;
+    uint64_t openCodeProbeNotBeforeMs_ = 0;
+    uint32_t agyProbeBackoffMs_ = 1000;
+    uint32_t openCodeProbeBackoffMs_ = 1000;
+    int agyProbeAttempts_ = 0;
+    int openCodeProbeAttempts_ = 0;
+    std::string lastOpenCodeProbeSid_;
     std::vector<LlmUsagePoint> pendingUsage_;  // recorded by IngestChunk after releasing mutex_
     std::string streamFilePath_;
     std::wstring streamFilePathWide_;
     std::wstring eventsFilePathWide_;
+    BufferedLogAppender streamAppender_;
+    BufferedLogAppender eventsAppender_;
+    std::mutex ioMutex_;
+    std::string pendingStreamBytes_;
+    std::string pendingEventsBytes_;
     uint64_t streamLineNo_ = 0;
     std::shared_ptr<HanchoAdapter> adapter_;
     std::unique_ptr<AdapterProcess> adapterProcess_;
@@ -437,6 +459,8 @@ private:
     static constexpr size_t kMaxToolUseOwners = 4096;
     static constexpr uint64_t kAgyModelProbeIntervalMs = 5000;
     static constexpr uint64_t kOpenCodeModelProbeIntervalMs = 1000;
+    static constexpr uint32_t kModelProbeMaxBackoffMs = 30000;
+    static constexpr int kModelProbeMaxAttempts = 20;
     // Claude tool_result lines (file contents etc.) routinely exceed 64KB.
     static constexpr size_t kMaxLineBytes = 16 * 1024 * 1024;
 };

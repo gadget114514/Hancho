@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -154,7 +155,8 @@ struct PtySessionManager::ManagedSession {
 
     // Output history + subscribers.
     std::mutex outputMutex;
-    std::string rawOutput;
+    std::deque<std::string> rawChunks;
+    size_t rawTotalBytes = 0;
     size_t maxHistoryBytes = 32ull * 1024 * 1024;
     int nextSubId = 0;
     std::unordered_map<int, Subscriber> subscribers;
@@ -308,16 +310,30 @@ bool PtySessionManager::CreateSession(const PtyCreateOptions& opt,
         if (!sp) return;
 
         std::lock_guard<std::mutex> lock(sp->outputMutex);
-        // Append to bounded raw history buffer.
+        // Append to bounded raw history buffer (O(1) per chunk, no 32 MiB shifts).
         const size_t limit = sp->maxHistoryBytes;
         if (len >= limit) {
-            sp->rawOutput.assign(data + (len - limit), limit);
+            sp->rawChunks.clear();
+            sp->rawChunks.emplace_back(data + (len - limit), limit);
+            sp->rawTotalBytes = limit;
         } else {
-            if (sp->rawOutput.size() + len > limit) {
-                const size_t drop = (sp->rawOutput.size() + len) - limit;
-                sp->rawOutput.erase(0, drop);
+            sp->rawChunks.emplace_back(data, len);
+            sp->rawTotalBytes += len;
+            if (sp->rawTotalBytes > limit) {
+                size_t drop = sp->rawTotalBytes - limit;
+                while (drop > 0 && !sp->rawChunks.empty()) {
+                    std::string& front = sp->rawChunks.front();
+                    if (front.size() <= drop) {
+                        drop -= front.size();
+                        sp->rawTotalBytes -= front.size();
+                        sp->rawChunks.pop_front();
+                    } else {
+                        front.erase(0, drop);
+                        sp->rawTotalBytes -= drop;
+                        drop = 0;
+                    }
+                }
             }
-            sp->rawOutput.append(data, len);
         }
 
         // Keep headless emulator updated.
@@ -458,7 +474,9 @@ int PtySessionManager::AttachSubscriber(uint32_t sessionId,
     int subId = 0;
     {
         std::lock_guard<std::mutex> lock(sess->outputMutex);
-        outReplay = sess->rawOutput;
+        outReplay.clear();
+        outReplay.reserve(sess->rawTotalBytes);
+        for (const auto& chunk : sess->rawChunks) outReplay.append(chunk);
         subId = ++sess->nextSubId;
         sess->subscribers[subId] = ManagedSession::Subscriber{
             std::move(onOutput), std::move(onExit)

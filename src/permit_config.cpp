@@ -151,10 +151,11 @@ std::wstring DefaultPath() {
     return PathJoinWide(GetEffectiveDataDirectoryWide(), L"permits.json");
 }
 
-bool Load(const std::wstring& path, Config& out, std::string& err) {
+namespace {
+
+bool ParseConfig(const std::string& text, Config& out, std::string& err) {
     err.clear();
     out = Config();
-    const std::string text = ReadFileUtf8Wide(path);
     if (text.empty()) return true;
     json root = json::parse(text, nullptr, false);
     if (root.is_discarded() || !root.is_object()) {
@@ -176,14 +177,26 @@ bool Load(const std::wstring& path, Config& out, std::string& err) {
     return true;
 }
 
+CachedJsonFile<Config>& ConfigCache() {
+    static CachedJsonFile<Config> cache;
+    return cache;
+}
+
+} // namespace
+
+bool Load(const std::wstring& path, Config& out, std::string& err) {
+    return ConfigCache().GetOrLoad(path, ParseConfig, out, err);
+}
+
 bool Save(const std::wstring& path, const Config& cfg, std::string& err) {
     err.clear();
     try {
-        WriteFileAtomicWide(path, cfg.ToJson().dump(2));
+        WriteFileAtomicWide(path, cfg.ToJson().dump(2), /*durable=*/true);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
     }
+    ConfigCache().Update(path, cfg);
     return true;
 }
 
@@ -331,10 +344,11 @@ Result Revoke(const std::wstring& path, const std::string& id,
 
 bool IsApproved(const Config& cfg, const std::string& kind, const std::string& target,
                 const std::string& engine, const std::string& scope) {
+    const std::string expandedTarget = Slashify(ExpandTarget(target));
     for (const auto& e : cfg.permits) {
         if (!e.Usable() || e.kind != kind || !e.CoversEngine(engine)) continue;
         if (e.scope != kGlobal && (scope.empty() || e.scope != scope)) continue;
-        if (GlobMatch(Slashify(ExpandTarget(e.target)), Slashify(ExpandTarget(target)))) return true;
+        if (GlobMatch(Slashify(ExpandTarget(e.target)), expandedTarget)) return true;
     }
     return false;
 }
@@ -361,6 +375,7 @@ std::string ExpandTarget(const std::string& target) {
 #endif
     }
 #ifdef _WIN32
+    if (out.find('%') == std::string::npos) return out;
     const int wideLen = MultiByteToWideChar(CP_UTF8, 0, out.c_str(), -1, nullptr, 0);
     if (wideLen > 0) {
         std::wstring wide(static_cast<size_t>(wideLen), L'\0');
