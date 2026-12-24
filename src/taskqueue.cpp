@@ -12983,9 +12983,85 @@ void TaskQueueManager::TaskLog(const std::string& taskId, const std::string& kin
     taskStore_.AppendLog(taskId, entry, err);
 }
 
+namespace {
+
+bool HasTaskDepCycle(const TaskStore& store, const std::string& taskId,
+                     const std::vector<std::string>& after) {
+    std::unordered_map<std::string, std::vector<std::string>> adj;
+    for (const auto& rec : store.All()) {
+        const std::string id = rec.value("id", std::string());
+        if (id.empty()) continue;
+        std::vector<std::string> deps;
+        if (rec.contains("after") && rec["after"].is_array()) {
+            for (const auto& d : rec["after"]) {
+                if (d.is_string()) deps.push_back(d.get<std::string>());
+            }
+        }
+        adj[id] = std::move(deps);
+    }
+    adj[taskId] = after;
+
+    std::unordered_set<std::string> visited;
+    std::vector<std::string> stack = after;
+    while (!stack.empty()) {
+        const std::string cur = stack.back();
+        stack.pop_back();
+        if (cur == taskId) return true;
+        if (!visited.insert(cur).second) continue;
+        auto it = adj.find(cur);
+        if (it == adj.end()) continue;
+        for (const auto& nxt : it->second) {
+            if (nxt == taskId) return true;
+            if (visited.count(nxt) == 0) stack.push_back(nxt);
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool TaskQueueManager::IsTaskSatisfiedForDepLocked(const std::string& depTaskId) const {
+    if (depTaskId.empty()) return false;
+    nlohmann::json depRec;
+    if (!taskStore_.Get(depTaskId, depRec) || !depRec.is_object()) return false;
+    if (depRec.contains("closed") && depRec["closed"].is_object()) {
+        return depRec["closed"].value("result", std::string()) == "succeeded";
+    }
+    return TaskStateLocked(depTaskId).value("state", std::string()) == "succeeded";
+}
+
+std::vector<std::string> TaskQueueManager::TaskWaitingForLocked(const nlohmann::json& taskRec) const {
+    std::vector<std::string> waiting;
+    if (!taskRec.is_object() || !taskRec.contains("after") || !taskRec["after"].is_array()) {
+        return waiting;
+    }
+    for (const auto& dep : taskRec["after"]) {
+        if (!dep.is_string()) continue;
+        const std::string depId = dep.get<std::string>();
+        if (!depId.empty() && !IsTaskSatisfiedForDepLocked(depId)) {
+            waiting.push_back(depId);
+        }
+    }
+    return waiting;
+}
+
+bool TaskQueueManager::IsTaskSatisfiedForDep(const std::string& taskId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return IsTaskSatisfiedForDepLocked(taskId);
+}
+
+std::vector<std::string> TaskQueueManager::GetTaskWaitingFor(const std::string& taskId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    nlohmann::json taskRec;
+    if (taskId.empty() || !taskStore_.Get(taskId, taskRec)) return {};
+    return TaskWaitingForLocked(taskRec);
+}
+
 std::string TaskQueueManager::TaskCreate(const std::string& title, const std::string& intent,
                                          const std::string& id, const std::string& originJson,
-                                         std::string& outError, const std::string& cardDefaultsJson) {
+                                         std::string& outError, const std::string& cardDefaultsJson,
+                                         const std::vector<std::string>& after,
+                                         bool afterAutoRun) {
     outError.clear();
     if (title.empty()) {
         outError = "title is required";
@@ -13008,18 +13084,51 @@ std::string TaskQueueManager::TaskCreate(const std::string& title, const std::st
             return BuildError(outError);
         }
     }
+    std::vector<std::string> dedupAfter;
+    {
+        std::unordered_set<std::string> seen;
+        for (const auto& dep : after) {
+            if (dep.empty()) {
+                outError = "unknown dependency task ''";
+                return BuildError(outError);
+            }
+            if (seen.insert(dep).second) dedupAfter.push_back(dep);
+        }
+    }
     const TaskQueueOrigin origin = ParseOriginJson(originJson);
     nlohmann::json originRecord = nlohmann::json::parse(OriginToJson(origin), nullptr, false);
     if (!originRecord.is_object()) originRecord = nlohmann::json::object();
 
     std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& dep : dedupAfter) {
+        if (!id.empty() && dep == id) {
+            outError = "task '" + id + "' cannot depend on itself";
+            return BuildError(outError);
+        }
+        if (!taskStore_.Exists(dep)) {
+            outError = "unknown dependency task '" + dep + "'";
+            return BuildError(outError);
+        }
+    }
     const std::string newId = id.empty() ? taskStore_.NextId() : id;
+    if (!dedupAfter.empty() && HasTaskDepCycle(taskStore_, newId, dedupAfter)) {
+        outError = "dependency cycle detected involving task '" + newId + "'";
+        return BuildError(outError);
+    }
     const std::string now = GetCurrentTimestampStr();
     nlohmann::json record = {{"id", newId}, {"title", title}, {"intent", intent},
                              {"createdAt", now}, {"updatedAt", now}, {"origin", originRecord},
                              {"closed", nullptr}, {"removedJobs", nlohmann::json::array()}};
     if (cardDefaultsObj.is_object()) {
         record["cardDefaults"] = cardDefaultsObj;
+    }
+    if (!dedupAfter.empty()) {
+        nlohmann::json afterArr = nlohmann::json::array();
+        for (const auto& dep : dedupAfter) afterArr.push_back(dep);
+        record["after"] = afterArr;
+        record["afterAutoRun"] = afterAutoRun;
+    } else if (!afterAutoRun) {
+        record["afterAutoRun"] = false;
     }
     record["rev"] = BumpRevLocked();
     if (!taskStore_.Create(record, outError)) return BuildError(outError);
@@ -13031,7 +13140,9 @@ std::string TaskQueueManager::TaskUpdate(const std::string& id,
                                          bool hasTitle, const std::string& title,
                                          bool hasIntent, const std::string& intent,
                                          bool hasCardDefaults, const std::string& cardDefaultsJson,
-                                         const std::string& session, std::string& outError) {
+                                         const std::string& session, std::string& outError,
+                                         bool hasAfter, const std::vector<std::string>& after,
+                                         bool hasAfterAutoRun, bool afterAutoRun) {
     outError.clear();
     if (id.empty()) {
         outError = "task id is required";
@@ -13063,12 +13174,45 @@ std::string TaskQueueManager::TaskUpdate(const std::string& id,
             return BuildError(outError);
         }
     }
+    std::vector<std::string> dedupAfter;
+    if (hasAfter) {
+        std::unordered_set<std::string> seen;
+        for (const auto& dep : after) {
+            if (dep.empty()) {
+                outError = "unknown dependency task ''";
+                return BuildError(outError);
+            }
+            if (seen.insert(dep).second) dedupAfter.push_back(dep);
+        }
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     nlohmann::json record;
     if (!taskStore_.Get(id, record)) {
         outError = "task not found: " + id;
         return BuildError(outError);
+    }
+    if (hasAfter) {
+        for (const auto& dep : dedupAfter) {
+            if (dep == id) {
+                outError = "task '" + id + "' cannot depend on itself";
+                return BuildError(outError);
+            }
+            if (!taskStore_.Exists(dep)) {
+                outError = "unknown dependency task '" + dep + "'";
+                return BuildError(outError);
+            }
+        }
+        if (!dedupAfter.empty() && HasTaskDepCycle(taskStore_, id, dedupAfter)) {
+            outError = "dependency cycle detected involving task '" + id + "'";
+            return BuildError(outError);
+        }
+        nlohmann::json afterArr = nlohmann::json::array();
+        for (const auto& dep : dedupAfter) afterArr.push_back(dep);
+        record["after"] = afterArr;
+    }
+    if (hasAfterAutoRun) {
+        record["afterAutoRun"] = afterAutoRun;
     }
     if (hasTitle) record["title"] = title;
     if (hasIntent) record["intent"] = intent;
@@ -13108,6 +13252,15 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
         }
         out.push_back(std::move(entry));
     };
+
+    nlohmann::json taskRec;
+    if (taskStore_.Get(taskId, taskRec) && taskRec.is_object()) {
+        for (const std::string& depId : TaskWaitingForLocked(taskRec)) {
+            addEntry("task_waiting_for", depId,
+                     "task " + taskId + " waits for " + depId, "task",
+                     nlohmann::json{{"waitingFor", depId}});
+        }
+    }
 
     std::unordered_map<std::string, std::string> numberToDirId;
     for (const auto& rec : directionStore_.All()) {
@@ -13390,7 +13543,12 @@ std::string TaskQueueManager::TaskShow(const std::string& id, int64_t logLimit, 
     });
     nlohmann::json cards = nlohmann::json::array();
     for (auto& c : cardItems) cards.push_back(std::move(c));
+    nlohmann::json taskAfterArr = nlohmann::json::array();
+    if (record.contains("after") && record["after"].is_array()) taskAfterArr = record["after"];
+    nlohmann::json taskWaitingForArr = nlohmann::json::array();
+    for (const auto& w : TaskWaitingForLocked(record)) taskWaitingForArr.push_back(w);
     return nlohmann::json{{"ok", true}, {"task", record}, {"status", TaskStateLocked(id)},
+                          {"after", taskAfterArr}, {"waitingFor", taskWaitingForArr},
                           {"directions", directions}, {"cards", cards}, {"jobs", jobs}, {"log", log},
                           {"why", TaskOpenWhyLocked(id)},
                           {"repeatedFailures", repeatedFailures}}.dump();
@@ -13482,8 +13640,13 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
         const std::string createdAt = record.value("createdAt", std::string());
         const std::string updatedAt = record.value("updatedAt", std::string());
         const std::string sortTs = !updatedAt.empty() ? updatedAt : createdAt;
+        nlohmann::json afterArr = nlohmann::json::array();
+        if (record.contains("after") && record["after"].is_array()) afterArr = record["after"];
+        nlohmann::json waitingForArr = nlohmann::json::array();
+        for (const auto& w : TaskWaitingForLocked(record)) waitingForArr.push_back(w);
         nlohmann::json item = {{"id", id}, {"title", title}, {"state", state},
-                               {"createdAt", createdAt}, {"updatedAt", updatedAt}};
+                               {"createdAt", createdAt}, {"updatedAt", updatedAt},
+                               {"after", afterArr}, {"waitingFor", waitingForArr}};
         if (IsFinishedTaskState(state)) {
             finished.push_back({id, sortTs, std::move(item)});
         } else {
@@ -14578,6 +14741,11 @@ std::vector<std::string> TaskQueueManager::GetAutoRunReadyCards(const std::strin
     nlohmann::json taskRec;
     if (!taskStore_.Get(taskId, taskRec)) return ready;
     if (!taskRec["closed"].is_null()) return ready;
+    if (!TaskWaitingForLocked(taskRec).empty()) return ready;
+
+    const bool includeTaskChainedRoots =
+        taskRec.contains("after") && taskRec["after"].is_array() && !taskRec["after"].empty() &&
+        taskRec.value("afterAutoRun", true);
 
     std::vector<nlohmann::json> cardRecs;
     std::unordered_map<std::string, std::string> numberToDirId;
@@ -14602,21 +14770,25 @@ std::vector<std::string> TaskQueueManager::GetAutoRunReadyCards(const std::strin
         if (rec.contains("closed") && !rec["closed"].is_null()) continue;
         if (!rec.value("btId", std::string()).empty()) continue;
         if (!rec.value("afterAutoRun", true)) continue;
-        if (!rec.contains("after") || !rec["after"].is_array() || rec["after"].empty()) continue;
+        const bool hasCardAfter =
+            rec.contains("after") && rec["after"].is_array() && !rec["after"].empty();
+        if (!hasCardAfter && !includeTaskChainedRoots) continue;
 
         const std::string dirId = rec.value("id", std::string());
         const nlohmann::json status = DirectionStateLocked(dirId);
         if (status.value("state", std::string("planned")) != "planned") continue;
 
         bool allSatisfied = true;
-        for (const auto& dep : rec["after"]) {
-            if (!dep.is_string()) { allSatisfied = false; break; }
-            auto it = numberToDirId.find(dep.get<std::string>());
-            if (it == numberToDirId.end()) { allSatisfied = false; break; }
-            const nlohmann::json depStatus = DirectionStateLocked(it->second);
-            if (!IsDirectionSatisfiedForCardDep(depStatus)) {
-                allSatisfied = false;
-                break;
+        if (hasCardAfter) {
+            for (const auto& dep : rec["after"]) {
+                if (!dep.is_string()) { allSatisfied = false; break; }
+                auto it = numberToDirId.find(dep.get<std::string>());
+                if (it == numberToDirId.end()) { allSatisfied = false; break; }
+                const nlohmann::json depStatus = DirectionStateLocked(it->second);
+                if (!IsDirectionSatisfiedForCardDep(depStatus)) {
+                    allSatisfied = false;
+                    break;
+                }
             }
         }
         if (allSatisfied) {
@@ -14624,6 +14796,33 @@ std::vector<std::string> TaskQueueManager::GetAutoRunReadyCards(const std::strin
         }
     }
     return ready;
+}
+
+std::vector<std::string> TaskQueueManager::GetDependentAutoRunTasks(
+    const std::string& completedTaskId) const {
+    std::vector<std::string> result;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& rec : taskStore_.All()) {
+        if (!rec.is_object()) continue;
+        if (rec.contains("closed") && !rec["closed"].is_null()) continue;
+        if (!rec.contains("after") || !rec["after"].is_array() || rec["after"].empty()) continue;
+        if (!rec.value("afterAutoRun", true)) continue;
+        if (!completedTaskId.empty()) {
+            bool matchesCompleted = false;
+            for (const auto& dep : rec["after"]) {
+                if (dep.is_string() && dep.get<std::string>() == completedTaskId) {
+                    matchesCompleted = true;
+                    break;
+                }
+            }
+            if (!matchesCompleted) continue;
+        }
+        if (!TaskWaitingForLocked(rec).empty()) continue;
+        const std::string tid = rec.value("id", std::string());
+        if (!tid.empty()) result.push_back(tid);
+    }
+    std::sort(result.begin(), result.end());
+    return result;
 }
 
 std::string TaskQueueManager::CardRedo(const std::string& taskId, const std::string& idOrNumber,

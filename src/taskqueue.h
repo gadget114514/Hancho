@@ -1124,12 +1124,16 @@ public:
     // An empty result or a non-positive limit means the default.
     std::string TaskCreate(const std::string& title, const std::string& intent, const std::string& id,
                            const std::string& originJson, std::string& outError,
-                           const std::string& cardDefaultsJson = "");
+                           const std::string& cardDefaultsJson = "",
+                           const std::vector<std::string>& after = {},
+                           bool afterAutoRun = true);
     std::string TaskUpdate(const std::string& id,
                            bool hasTitle, const std::string& title,
                            bool hasIntent, const std::string& intent,
                            bool hasCardDefaults, const std::string& cardDefaultsJson,
-                           const std::string& session, std::string& outError);
+                           const std::string& session, std::string& outError,
+                           bool hasAfter = false, const std::vector<std::string>& after = {},
+                           bool hasAfterAutoRun = false, bool afterAutoRun = true);
     bool TaskGet(const std::string& id, nlohmann::json& outRecord) const;
     std::string TaskShow(const std::string& id, int64_t logLimit, std::string& outError);
     // Deterministic, read-only reasons why a task is still open. Each entry has kind, id,
@@ -1260,6 +1264,9 @@ public:
                          const std::string& session, std::string& outError,
                          bool hasAfterAutoRun = false, bool afterAutoRun = true);
     std::vector<std::string> GetAutoRunReadyCards(const std::string& taskId);
+    bool IsTaskSatisfiedForDep(const std::string& taskId) const;
+    std::vector<std::string> GetTaskWaitingFor(const std::string& taskId) const;
+    std::vector<std::string> GetDependentAutoRunTasks(const std::string& completedTaskId) const;
     std::string CardRemove(const std::string& taskId, const std::string& number,
                            const std::string& session, std::string& outError);
     std::string CardRedo(const std::string& taskId, const std::string& idOrNumber,
@@ -1445,6 +1452,8 @@ private:
                                           const std::string& excludeDirectionId,
                                           std::set<std::string>& visiting) const;
     nlohmann::json TaskOpenWhyLocked(const std::string& taskId) const;
+    bool IsTaskSatisfiedForDepLocked(const std::string& depTaskId) const;
+    std::vector<std::string> TaskWaitingForLocked(const nlohmann::json& taskRec) const;
     nlohmann::json DirectionStateLocked(const std::string& id) const;
     nlohmann::json DirectionStateLocked(const std::string& id, std::set<std::string>& visiting) const;
     nlohmann::json DirectionStateIndexedLocked(StateEvalIndex& idx, const std::string& id) const;

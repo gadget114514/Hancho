@@ -373,6 +373,9 @@ struct DialogState {
     std::string downloadDir;
     std::string logDir;
     std::wstring currentTitle;
+    std::wstring currentPeerCount;
+    std::wstring currentComposeHint;
+    int64_t lastPollMs = 0;
 
     bool replyActive = false;
     bool peerRefreshActive = false;    // suppress selection events while rebuilding the host list
@@ -1136,7 +1139,11 @@ void UpdatePeerCount(DialogState* st) {
     swprintf_s(buf, T(L"ホスト: %d  未読: %d", L"Peers: %d  Unread: %d",
                       L"Equipos: %d  Sin leer: %d"),
                static_cast<int>(st->peersJson.size()), st->unread);
-    SetWindowTextW(st->peerCount, buf);
+    std::wstring text(buf);
+    if (text != st->currentPeerCount) {
+        st->currentPeerCount = std::move(text);
+        SetWindowTextW(st->peerCount, st->currentPeerCount.c_str());
+    }
 }
 
 void LoadPeers(DialogState* st) {
@@ -1367,16 +1374,16 @@ void PollStatus(DialogState* st) {
         LoadMessages(st);
     }
     if (st->composeHint) {
-        if (!st->running) {
-            SetWindowTextW(st->composeHint,
-                           T(L"チャットは無効です（設定タブで有効にしてください）",
-                             L"Chat is disabled (enable it in Settings)",
-                             L"El chat está desactivado (actívalo en Ajustes)"));
-        } else {
-            SetWindowTextW(st->composeHint,
-                           T(L"Ctrl+Enter で送信 / 宛先は選択中のホスト、未選択ならローカルエージェント",
-                             L"Ctrl+Enter sends / To = selected hosts, or local agents when none",
-                             L"Ctrl+Enter envía / Para = equipos seleccionados o agentes locales"));
+        std::wstring hint = !st->running
+            ? T(L"チャットは無効です（設定タブで有効にしてください）",
+                L"Chat is disabled (enable it in Settings)",
+                L"El chat está desactivado (actívalo en Ajustes)")
+            : T(L"Ctrl+Enter で送信 / 宛先は選択中のホスト、未選択ならローカルエージェント",
+                L"Ctrl+Enter sends / To = selected hosts, or local agents when none",
+                L"Ctrl+Enter envía / Para = equipos seleccionados o agentes locales");
+        if (hint != st->currentComposeHint) {
+            st->currentComposeHint = std::move(hint);
+            SetWindowTextW(st->composeHint, st->currentComposeHint.c_str());
         }
     }
 }
@@ -2182,7 +2189,7 @@ void DoApplySettings(DialogState* st) {
     if (st->setStatus) {
         SetWindowTextW(st->setStatus, T(L"適用しました", L"Applied", L"Aplicado"));
     }
-    SetTimer(st->hwnd, TIMER_POLL, 300, nullptr);
+    SetTimer(st->hwnd, TIMER_RELOAD, 300, nullptr);
 }
 
 
@@ -2630,8 +2637,11 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_TIMER:
             if (!st) return 0;
             if (wParam == TIMER_POLL) {
-                PollStatus(st);
                 const int64_t now = static_cast<int64_t>(GetNowTickMs());
+                if (!IsIconic(hwnd) || st->lastPollMs == 0 || now - st->lastPollMs >= 5000) {
+                    st->lastPollMs = now;
+                    PollStatus(st);
+                }
                 if (st->lastThemeCheckMs == 0 || now - st->lastThemeCheckMs > 5000) {
                     st->lastThemeCheckMs = now;
                     ApplyDialogTheme(st);
@@ -2856,7 +2866,7 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                                            on ? T(L"有効", L"Enabled", L"Activado")
                                               : T(L"無効", L"Disabled", L"Desactivado"));
                         }
-                        SetTimer(hwnd, TIMER_POLL, 300, nullptr);
+                        SetTimer(hwnd, TIMER_RELOAD, 300, nullptr);
                     }
                     break;
                 }

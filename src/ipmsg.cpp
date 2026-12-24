@@ -754,7 +754,7 @@ struct IpmsgNode::Impl {
         root["version"] = 1;
         root["messages"] = arr;
         EnsureDirectoryWide(StoreDir());
-        WriteFileAtomicWide(StorePath(), root.dump(1));
+        WriteFileAtomicWide(StorePath(), root.dump(1), /*durable=*/false);
         dirty = false;
         lastSaveMs = NowMs();
     }
@@ -1065,17 +1065,47 @@ struct IpmsgNode::Impl {
                 if (now - it->second > 10 * 60 * 1000) it = seenPackets.erase(it);
                 else ++it;
             }
-            if (dirty && now - lastSaveMs > 1000) SaveLocked();
+            if (dirty && now - lastSaveMs >= 1500) SaveLocked();
         }
         for (auto& r : resend) SendToKey(r.first, r.second.first, r.second.second);
         for (auto& e : failedEvents) LogEvent("status", e);
         ReapWorkers(false);
     }
 
+    int NextMaintenanceWaitMs() {
+        int64_t waitMs = 4000;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            const int64_t now = NowMs();
+            if (dirty) {
+                const int64_t rem = (lastSaveMs + 1500) - now;
+                waitMs = std::min(waitMs, std::max<int64_t>(50, rem));
+            }
+            for (const auto& m : messages) {
+                if (m.direction != "out" || m.status != "sending" || m.rawPacket.empty()) continue;
+                const int64_t rem = (m.lastSendMs + kRetryIntervalMs) - now;
+                waitMs = std::min(waitMs, std::max<int64_t>(50, rem));
+            }
+            for (const auto& kv : offers) {
+                const int64_t rem = (kv.second.createdMs + kOfferTtlMs) - now;
+                waitMs = std::min(waitMs, std::max<int64_t>(50, rem));
+            }
+            for (const auto& kv : seenPackets) {
+                const int64_t rem = (kv.second + 10 * 60 * 1000) - now;
+                waitMs = std::min(waitMs, std::max<int64_t>(50, rem));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(workersMu);
+            if (!workers.empty()) waitMs = std::min<int64_t>(waitMs, 500);
+        }
+        return static_cast<int>(std::max<int64_t>(50, waitMs));
+    }
+
     void UdpLoop() {
         std::vector<char> buf(kMaxUdpPacket + 1);
         while (!stop.load()) {
-            int r = WaitSock(udp, 300);
+            int r = WaitSock(udp, NextMaintenanceWaitMs());
             if (stop.load()) break;
             if (r > 0) {
                 sockaddr_in from{};
@@ -2039,6 +2069,7 @@ nlohmann::json IpmsgNode::Log(const std::string& since, const std::string& until
     };
     const std::string q = lower(query);
     const std::string lpeer = lower(peer);
+    const bool hasFilter = !q.empty() || !event.empty() || !lpeer.empty() || !agent.empty();
     std::vector<std::wstring> files = ListDirectoryWide(d.LogDir(), L"*.jsonl");
     std::vector<std::string> names;
     for (const auto& f : files) {
@@ -2054,15 +2085,28 @@ nlohmann::json IpmsgNode::Log(const std::string& since, const std::string& until
         if (day < fromDay || day > toDay) continue;
         names.push_back(n);
     }
-    std::sort(names.begin(), names.end());
-    std::deque<nlohmann::json> hits;
+    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+        auto dayKey = [](const std::string& s) {
+            size_t p = (s.rfind("chat-", 0) == 0) ? 5 : 6;
+            return s.substr(p, 10);
+        };
+        const std::string da = dayKey(a);
+        const std::string db = dayKey(b);
+        if (da != db) return da > db;
+        return a > b;
+    });
+    std::vector<nlohmann::json> revHits;
+    revHits.reserve(limit);
     size_t total = 0;
-    for (const auto& n : names) {
+    bool truncated = false;
+    bool probingMore = false;
+    for (size_t fi = 0; fi < names.size(); ++fi) {
         std::string content;
         {
             std::lock_guard<std::mutex> lk(d.logMu);
-            content = ReadFileUtf8Wide(PathJoinWide(d.LogDir(), Utf8ToWide(n)));
+            content = ReadFileUtf8Wide(PathJoinWide(d.LogDir(), Utf8ToWide(names[fi])));
         }
+        std::vector<nlohmann::json> fileHits;
         std::istringstream in(content);
         std::string line;
         while (std::getline(in, line)) {
@@ -2090,17 +2134,56 @@ nlohmann::json IpmsgNode::Log(const std::string& since, const std::string& until
                 j.value("to_agent", std::string()) != agent &&
                 j.value("agent", std::string()) != agent)
                 continue;
-            ++total;
-            hits.push_back(std::move(j));
-            if (hits.size() > limit) hits.pop_front();
+            if (probingMore) {
+                truncated = true;
+                break;
+            }
+            fileHits.push_back(std::move(j));
+        }
+        if (probingMore) {
+            if (truncated) break;
+            continue;
+        }
+        total += fileHits.size();
+        for (auto it = fileHits.rbegin(); it != fileHits.rend(); ++it) {
+            if (revHits.size() < limit) {
+                revHits.push_back(std::move(*it));
+            } else {
+                truncated = true;
+                break;
+            }
+        }
+        if (revHits.size() >= limit) {
+            if (truncated) break;
+            if (!hasFilter) {
+                for (size_t fj = fi + 1; fj < names.size(); ++fj) {
+                    std::error_code ec;
+                    std::uintmax_t sz = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(d.logMu);
+                        sz = std::filesystem::file_size(
+                            std::filesystem::path(PathJoinWide(d.LogDir(), Utf8ToWide(names[fj]))),
+                            ec);
+                    }
+                    if (!ec && sz > 0) {
+                        truncated = true;
+                        break;
+                    }
+                }
+                break;
+            }
+            probingMore = true;
         }
     }
     nlohmann::json out;
     out["ok"] = true;
     out["entries"] = nlohmann::json::array();
-    for (auto& h : hits) out["entries"].push_back(std::move(h));
+    for (auto it = revHits.rbegin(); it != revHits.rend(); ++it) {
+        out["entries"].push_back(std::move(*it));
+    }
+    // Counts only matching entries in the files read up to `limit` (not the full date range).
     out["matched"] = total;
-    out["truncated"] = total > out["entries"].size();
+    out["truncated"] = truncated || (total > out["entries"].size());
     out["from"] = fromDay;
     out["to"] = toDay;
     out["log_dir"] = WideToUtf8(d.LogDir());

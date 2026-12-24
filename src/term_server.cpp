@@ -100,7 +100,17 @@ bool SendAll(SOCKET socket, const uint8_t* data, size_t len) {
     while (sent < len) {
         int n = send(socket, reinterpret_cast<const char*>(data) + sent,
                      static_cast<int>(len - sent), 0);
-        if (n == SOCKET_ERROR || n == 0) return false;
+        if (n == SOCKET_ERROR) {
+            if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                fd_set wfds;
+                FD_ZERO(&wfds);
+                FD_SET(socket, &wfds);
+                timeval tv{5, 0};
+                if (select(0, nullptr, &wfds, nullptr, &tv) > 0) continue;
+            }
+            return false;
+        }
+        if (n == 0) return false;
         sent += static_cast<size_t>(n);
     }
     return true;
@@ -141,10 +151,15 @@ public:
             }
         }
         if (remoteAddr_.empty()) remoteAddr_ = "unknown";
+        wakeEvent_ = WSACreateEvent();
     }
 
     ~TermConnection() {
         JoinWriter();
+        if (wakeEvent_ != WSA_INVALID_EVENT) {
+            WSACloseEvent(wakeEvent_);
+            wakeEvent_ = WSA_INVALID_EVENT;
+        }
         if (socket_ != INVALID_SOCKET) {
             shutdown(socket_, SD_BOTH);
             closesocket(socket_);
@@ -158,6 +173,7 @@ public:
     void Run();
     void RequestStop() {
         stopping_ = true;
+        if (wakeEvent_ != WSA_INVALID_EVENT) WSASetEvent(wakeEvent_);
         ShutdownSocket();
         queueCv_.notify_all();
     }
@@ -207,6 +223,7 @@ private:
     void RunControlSession();
 
     SOCKET socket_ = INVALID_SOCKET;
+    WSAEVENT wakeEvent_ = WSA_INVALID_EVENT;
     std::shared_ptr<TermShared> shared_;
     uint32_t id_ = 0;
 
@@ -726,52 +743,68 @@ void TermConnection::Run() {
         return;
     }
 
-    DWORD timeout = kPollTimeoutMs;
-    setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO,
-               reinterpret_cast<const char*>(&timeout), sizeof(timeout));
     DWORD sendTimeout = 5000;
     setsockopt(socket_, SOL_SOCKET, SO_SNDTIMEO,
                reinterpret_cast<const char*>(&sendTimeout), sizeof(sendTimeout));
+
+    WSAEVENT sockEvent = WSACreateEvent();
+    if (sockEvent != WSA_INVALID_EVENT) {
+        WSAEventSelect(socket_, sockEvent, FD_READ | FD_CLOSE);
+    }
 
     wcs::ExitReason exitReason = wcs::ExitReason::ChildExited;
     bool clientClosed = false;
     int exitCode = 0;
     bool jobEnded = false;
 
-    while (!stopping_) {
-        char buf[16384];
-        int n = recv(socket_, buf, static_cast<int>(sizeof(buf)), 0);
-        if (n > 0) {
-            reader_.Append(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
-            for (;;) {
-                wcs::Frame frame;
-                std::string parseError;
-                wcs::ReadResult rr = reader_.Next(frame, &parseError);
-                if (rr == wcs::ReadResult::NeedMore) break;
-                if (rr == wcs::ReadResult::Error) {
-                    clientClosed = true;
-                    exitReason = wcs::ExitReason::Killed;
-                    stopping_ = true;
-                    break;
-                }
-                if (HandleFrame(frame, exitReason)) {
-                    clientClosed = true;
-                    stopping_ = true;
-                    break;
-                }
+    auto drainReader = [&]() -> bool {
+        for (;;) {
+            wcs::Frame frame;
+            std::string parseError;
+            wcs::ReadResult rr = reader_.Next(frame, &parseError);
+            if (rr == wcs::ReadResult::NeedMore) return true;
+            if (rr == wcs::ReadResult::Error) {
+                clientClosed = true;
+                exitReason = wcs::ExitReason::Killed;
+                stopping_ = true;
+                return false;
             }
-        } else if (n == 0) {
-            clientClosed = true;
-            exitReason = wcs::ExitReason::ClientClose;
-            break;
-        } else {
-            int err = WSAGetLastError();
-            if (err != WSAETIMEDOUT) {
+            if (HandleFrame(frame, exitReason)) {
+                clientClosed = true;
+                stopping_ = true;
+                return false;
+            }
+        }
+    };
+
+    while (!stopping_) {
+        if (!drainReader()) break;
+
+        char buf[16384];
+        bool needBreak = false;
+        for (;;) {
+            int n = recv(socket_, buf, static_cast<int>(sizeof(buf)), 0);
+            if (n > 0) {
+                reader_.Append(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
+                if (!drainReader()) {
+                    needBreak = true;
+                    break;
+                }
+            } else if (n == 0) {
                 clientClosed = true;
                 exitReason = wcs::ExitReason::ClientClose;
+                needBreak = true;
+                break;
+            } else {
+                int err = WSAGetLastError();
+                if (err == WSAEWOULDBLOCK) break;
+                clientClosed = true;
+                exitReason = wcs::ExitReason::ClientClose;
+                needBreak = true;
                 break;
             }
         }
+        if (needBreak) break;
 
         ProcessSnapshot current;
         if (!pm.GetSnapshot(jobId_, current) || current.state != ProcState::Running) {
@@ -781,6 +814,34 @@ void TermConnection::Run() {
                            : 0;
             break;
         }
+
+        if (sockEvent != WSA_INVALID_EVENT) {
+            WSAEVENT events[2] = {sockEvent, wakeEvent_};
+            DWORD count = (wakeEvent_ != WSA_INVALID_EVENT) ? 2 : 1;
+            DWORD wr = WSAWaitForMultipleEvents(count, events, FALSE,
+                                                static_cast<DWORD>(kPollTimeoutMs), FALSE);
+            if (wr == WSA_WAIT_FAILED) break;
+            if (wr == WSA_WAIT_EVENT_0) {
+                WSANETWORKEVENTS ne{};
+                WSAEnumNetworkEvents(socket_, sockEvent, &ne);
+            } else if (wr == WSA_WAIT_EVENT_0 + 1 && wakeEvent_ != WSA_INVALID_EVENT) {
+                WSAResetEvent(wakeEvent_);
+            }
+        } else {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(socket_, &rfds);
+            timeval tv{0, kPollTimeoutMs * 1000};
+            int sel = select(0, &rfds, nullptr, nullptr, &tv);
+            if (sel == SOCKET_ERROR && WSAGetLastError() != WSAEINTR) break;
+        }
+    }
+
+    if (sockEvent != WSA_INVALID_EVENT) {
+        WSAEventSelect(socket_, nullptr, 0);
+        u_long nonBlocking = 0;
+        ioctlsocket(socket_, FIONBIO, &nonBlocking);
+        WSACloseEvent(sockEvent);
     }
 
     if (!jobEnded) {
@@ -800,63 +861,110 @@ void TermConnection::Run() {
 }
 
 void TermConnection::RunControlSession() {
-    DWORD timeout = kPollTimeoutMs;
-    setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO,
-               reinterpret_cast<const char*>(&timeout), sizeof(timeout));
     DWORD sendTimeout = 5000;
     setsockopt(socket_, SOL_SOCKET, SO_SNDTIMEO,
                reinterpret_cast<const char*>(&sendTimeout), sizeof(sendTimeout));
 
-    while (!stopping_) {
-        char buf[16384];
-        int n = recv(socket_, buf, static_cast<int>(sizeof(buf)), 0);
-        if (n > 0) {
-            reader_.Append(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
-            for (;;) {
-                wcs::Frame frame;
-                std::string parseError;
-                wcs::ReadResult rr = reader_.Next(frame, &parseError);
-                if (rr == wcs::ReadResult::NeedMore) break;
-                if (rr == wcs::ReadResult::Error) return;
+    WSAEVENT sockEvent = WSACreateEvent();
+    if (sockEvent != WSA_INVALID_EVENT) {
+        WSAEventSelect(socket_, sockEvent, FD_READ | FD_CLOSE);
+    }
+    auto cleanup = [&]() {
+        if (sockEvent != WSA_INVALID_EVENT) {
+            WSAEventSelect(socket_, nullptr, 0);
+            u_long nonBlocking = 0;
+            ioctlsocket(socket_, FIONBIO, &nonBlocking);
+            WSACloseEvent(sockEvent);
+        }
+    };
 
-                if (frame.type == wcs::FrameType::ListSessions) {
-                    std::vector<wcs::SessionInfo> sessions;
-                    for (const auto& snap : shared_->pm->GetAllSnapshots()) {
-                        if (snap.mode != ExecMode::ConPTY) continue;
-                        wcs::SessionInfo info;
-                        info.id = static_cast<uint32_t>(snap.id);
-                        info.state = static_cast<uint8_t>(snap.state);
-                        info.name = snap.name;
-                        info.command = snap.commandLine;
-                        sessions.push_back(std::move(info));
-                    }
-                    std::stable_sort(sessions.begin(), sessions.end(),
-                                     [](const wcs::SessionInfo& a, const wcs::SessionInfo& b) {
-                                         const bool ar = a.state == 0;
-                                         const bool br = b.state == 0;
-                                         if (ar != br) return ar;
-                                         return a.id < b.id;
-                                     });
-                    wcs::Frame out;
-                    out.type = wcs::FrameType::SessionList;
-                    out.payload = wcs::EncodeSessionList(sessions);
-                    if (!SendFrame(out)) return;
-                } else if (frame.type == wcs::FrameType::Ping) {
-                    wcs::Frame pong;
-                    pong.type = wcs::FrameType::Pong;
-                    pong.payload = frame.payload;
-                    if (!SendFrame(pong)) return;
-                } else if (frame.type == wcs::FrameType::Close) {
-                    return;
+    auto drainReader = [&]() -> bool {
+        for (;;) {
+            wcs::Frame frame;
+            std::string parseError;
+            wcs::ReadResult rr = reader_.Next(frame, &parseError);
+            if (rr == wcs::ReadResult::NeedMore) return true;
+            if (rr == wcs::ReadResult::Error) return false;
+
+            if (frame.type == wcs::FrameType::ListSessions) {
+                std::vector<wcs::SessionInfo> sessions;
+                for (const auto& snap : shared_->pm->GetAllSnapshots()) {
+                    if (snap.mode != ExecMode::ConPTY) continue;
+                    wcs::SessionInfo info;
+                    info.id = static_cast<uint32_t>(snap.id);
+                    info.state = static_cast<uint8_t>(snap.state);
+                    info.name = snap.name;
+                    info.command = snap.commandLine;
+                    sessions.push_back(std::move(info));
                 }
+                std::stable_sort(sessions.begin(), sessions.end(),
+                                 [](const wcs::SessionInfo& a, const wcs::SessionInfo& b) {
+                                     const bool ar = a.state == 0;
+                                     const bool br = b.state == 0;
+                                     if (ar != br) return ar;
+                                     return a.id < b.id;
+                                 });
+                wcs::Frame out;
+                out.type = wcs::FrameType::SessionList;
+                out.payload = wcs::EncodeSessionList(sessions);
+                if (!SendFrame(out)) return false;
+            } else if (frame.type == wcs::FrameType::Ping) {
+                wcs::Frame pong;
+                pong.type = wcs::FrameType::Pong;
+                pong.payload = frame.payload;
+                if (!SendFrame(pong)) return false;
+            } else if (frame.type == wcs::FrameType::Close) {
+                return false;
             }
-        } else if (n == 0) {
-            return;
+        }
+    };
+
+    while (!stopping_) {
+        if (!drainReader()) break;
+
+        char buf[16384];
+        bool needBreak = false;
+        for (;;) {
+            int n = recv(socket_, buf, static_cast<int>(sizeof(buf)), 0);
+            if (n > 0) {
+                reader_.Append(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
+                if (!drainReader()) {
+                    needBreak = true;
+                    break;
+                }
+            } else if (n == 0) {
+                needBreak = true;
+                break;
+            } else {
+                int err = WSAGetLastError();
+                if (err == WSAEWOULDBLOCK) break;
+                needBreak = true;
+                break;
+            }
+        }
+        if (needBreak || stopping_) break;
+
+        if (sockEvent != WSA_INVALID_EVENT) {
+            WSAEVENT events[2] = {sockEvent, wakeEvent_};
+            DWORD count = (wakeEvent_ != WSA_INVALID_EVENT) ? 2 : 1;
+            DWORD wr = WSAWaitForMultipleEvents(count, events, FALSE, WSA_INFINITE, FALSE);
+            if (wr == WSA_WAIT_FAILED) break;
+            if (wr == WSA_WAIT_EVENT_0) {
+                WSANETWORKEVENTS ne{};
+                WSAEnumNetworkEvents(socket_, sockEvent, &ne);
+            } else if (wr == WSA_WAIT_EVENT_0 + 1 && wakeEvent_ != WSA_INVALID_EVENT) {
+                WSAResetEvent(wakeEvent_);
+            }
         } else {
-            int err = WSAGetLastError();
-            if (err != WSAETIMEDOUT) return;
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(socket_, &rfds);
+            timeval tv{0, kPollTimeoutMs * 1000};
+            int sel = select(0, &rfds, nullptr, nullptr, &tv);
+            if (sel == SOCKET_ERROR && WSAGetLastError() != WSAEINTR) break;
         }
     }
+    cleanup();
 }
 
 } // namespace

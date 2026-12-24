@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -1297,6 +1298,83 @@ int main() {
               longGuide.whatHappened.find("…") != std::string::npos &&
               longGuide.nextAction.find("Recommended:") != std::string::npos,
               "TR-06: what happened is capped at 140 characters and English labels are localized");
+    }
+
+    // PF-13: Idle triage refresh stability (resource_wait card does not dirty store) & 100-card/200-job timing.
+    {
+        json store = {{"schema", "hancho.triage/1"}, {"cards", json::array()}, {"autoRetries", json::array()}};
+        const json holderJob = {
+            {"id", "job-holder"}, {"name", "Holder"}, {"summary", "Hold lock"},
+            {"taskqueue", "main"}, {"state", "running"},
+            {"attempts", json::array({json{{"n", 1}, {"start", "2026-11-14 11:55:00"}}})},
+            {"resources", {{"write", json::array({"build_lock"})}}},
+            {"cwd", "C:/work"}, {"host", ""}
+        };
+        const json waiterJob = {
+            {"id", "job-waiter"}, {"name", "Waiter"}, {"summary", "Wait for lock"},
+            {"taskqueue", "main"}, {"state", "pending"},
+            {"created_at", "2026-11-14 11:56:00"},
+            {"resource_wait", "job-holder: build_lock"},
+            {"resources", {{"write", json::array({"build_lock"})}}},
+            {"cwd", "C:/work"}, {"host", ""}
+        };
+        TriageInputs in1;
+        in1.jobs = json::array({holderJob, waiterJob});
+        in1.now = "2026-11-14 12:00:00";
+        const json fresh1 = BuildTriageCandidates(in1);
+        MergeTriageCards(store, fresh1, in1.now);
+
+        bool hasResWait = false;
+        for (const auto& c : store["cards"]) {
+            if (c.value("kind", "") == "resource_wait" && c.value("state", "") == "pending") {
+                hasResWait = true;
+            }
+        }
+        Check(hasResWait, "PF-13: pending resource_wait card is generated");
+
+        const json before = store;
+        TriageInputs in2 = in1;
+        in2.now = "2026-11-14 12:00:05";
+        const json fresh2 = BuildTriageCandidates(in2);
+        MergeTriageCards(store, fresh2, in2.now);
+        Check(store == before,
+              "PF-13: consecutive idle triage merge with pending resource_wait card leaves store unchanged");
+
+        // 100-card / 200-job timing assertion (< 200ms).
+        TriageInputs bulkIn;
+        bulkIn.now = "2026-11-14 12:00:00";
+        bulkIn.jobs = json::array();
+        for (int i = 0; i < 100; ++i) {
+            json fj = TimeoutJob(3, 1);
+            fj["id"] = "job-fail-" + std::to_string(i);
+            fj["name"] = "Fail-" + std::to_string(i);
+            bulkIn.jobs.push_back(std::move(fj));
+
+            json sj = {
+                {"id", "job-ok-" + std::to_string(i)},
+                {"name", "Ok-" + std::to_string(i)},
+                {"summary", "Succeeded job"},
+                {"taskqueue", "main"},
+                {"state", "succeeded"},
+                {"cwd", "C:/work"},
+                {"host", ""}
+            };
+            bulkIn.jobs.push_back(std::move(sj));
+        }
+
+        json bulkStore = {{"schema", "hancho.triage/1"}, {"cards", json::array()}, {"autoRetries", json::array()}};
+        const auto t0 = std::chrono::steady_clock::now();
+        const json bulkFresh = BuildTriageCandidates(bulkIn);
+        MergeTriageCards(bulkStore, bulkFresh, bulkIn.now);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count();
+        Check(bulkStore["cards"].size() >= 100,
+              ("PF-13: 200-job triage build produces >= 100 cards (got " +
+               std::to_string(bulkStore["cards"].size()) + ")").c_str());
+        Check(elapsedMs < 200,
+              ("PF-13: 100-card / 200-job triage build+merge completes in < 200ms (took " +
+               std::to_string(elapsedMs) + "ms)").c_str());
     }
 
     return g_failures == 0 ? 0 : 1;

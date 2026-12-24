@@ -864,6 +864,180 @@ int main() {
               "register: the reused direction runs to success");
     }
 
+    // Cross-task auto-chaining: taskB(after=[taskA], afterAutoRun=true) is blocked while taskA is open,
+    // and automatically launches and succeeds via BtManager::TriggerAutoRun when taskA succeeds.
+    {
+        TestHarness h;
+        std::string err;
+        const json cardDefaults = {
+            {"build", "cmd.exe /c echo BUILD_OK"},
+            {"test", "cmd.exe /c echo TEST_OK"},
+            {"cwd", tempDirUtf8},
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 1}, {"action", "fail"}}}
+        };
+
+        const json tcA = json::parse(
+            h.tqm.TaskCreate("Cross-task A", "Task A", "", "", err, cardDefaults.dump()),
+            nullptr, false);
+        Check(tcA.value("ok", false), "cross-task auto-chain: TaskCreate A succeeds");
+        const std::string taskA = tcA.value("id", std::string());
+
+        const json tcB = json::parse(
+            h.tqm.TaskCreate("Cross-task B", "Task B", "", "", err, cardDefaults.dump(), {taskA}, true),
+            nullptr, false);
+        Check(tcB.value("ok", false), "cross-task auto-chain: TaskCreate B with after=[taskA] succeeds");
+        const std::string taskB = tcB.value("id", std::string());
+
+        const json ca = json::parse(
+            h.tqm.CardAdd(taskA, "a1", "Card A1", "Body A1", {}, "card", "", "", err),
+            nullptr, false);
+        const json cb = json::parse(
+            h.tqm.CardAdd(taskB, "b1", "Card B1", "Body B1", {}, "card", "", "", err),
+            nullptr, false);
+        Check(ca.value("ok", false) && cb.value("ok", false), "cross-task auto-chain: cards added");
+
+        // CardRun on taskB while taskA is open must be refused when force=false.
+        const json blockedB = json::parse(
+            h.btm->CardRun(taskB, "", true, 1, false), nullptr, false);
+        Check(!blockedB.value("ok", true) &&
+                  blockedB.value("error", std::string()).find("waiting for prerequisite task(s)") != std::string::npos,
+              "cross-task auto-chain: CardRun(taskB, ready=true, force=false) refused while taskA is open: " +
+                  blockedB.dump());
+
+        // Run taskA's card; when taskA succeeds, taskB's card must be auto-launched.
+        const json runA = json::parse(
+            h.btm->CardRun(taskA, "a1", false, 1, false), nullptr, false);
+        Check(runA.value("ok", false), "cross-task auto-chain: taskA card started: " + runA.dump());
+        const std::string btA = runA.value("btId", std::string());
+
+        const json waitA = json::parse(h.btm->Wait(btA, 0, 15000), nullptr, false);
+        Check(waitA.value("ok", false) && waitA.value("state", std::string()) == "succeeded",
+              "cross-task auto-chain: taskA card succeeded: " + waitA.dump());
+
+        const std::string btB = "card-" + taskB + "-b1";
+        bool bLaunched = false;
+        for (int i = 0; i < 250; ++i) {
+            const json getB = json::parse(h.btm->Get(btB), nullptr, false);
+            if (getB.value("ok", false)) {
+                bLaunched = true;
+                break;
+            }
+            Sleep(20);
+        }
+        Check(bLaunched, "cross-task auto-chain: taskB card automatically launched via TriggerAutoRun");
+        if (bLaunched) {
+            const json waitB = json::parse(h.btm->Wait(btB, 0, 15000), nullptr, false);
+            Check(waitB.value("ok", false) && waitB.value("state", std::string()) == "succeeded",
+                  "cross-task auto-chain: taskB card succeeded: " + waitB.dump());
+        }
+    }
+
+    // Cross-task failure isolation: when taskA fails, taskB(after=[taskA], afterAutoRun=true) is NOT started.
+    {
+        TestHarness h;
+        std::string err;
+        const json failDefaults = {
+            {"build", "cmd.exe /c exit 1"},
+            {"test", "cmd.exe /c echo TEST_OK"},
+            {"cwd", tempDirUtf8},
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 1}, {"action", "fail"}}}
+        };
+        const json okDefaults = {
+            {"build", "cmd.exe /c echo BUILD_OK"},
+            {"test", "cmd.exe /c echo TEST_OK"},
+            {"cwd", tempDirUtf8},
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 1}, {"action", "fail"}}}
+        };
+
+        const json tcA = json::parse(
+            h.tqm.TaskCreate("Fail A", "Task A fails", "", "", err, failDefaults.dump()),
+            nullptr, false);
+        const std::string taskA = tcA.value("id", std::string());
+        const json tcB = json::parse(
+            h.tqm.TaskCreate("Wait B", "Task B waits", "", "", err, okDefaults.dump(), {taskA}, true),
+            nullptr, false);
+        const std::string taskB = tcB.value("id", std::string());
+
+        const json ca = json::parse(
+            h.tqm.CardAdd(taskA, "a1", "Card A1", "Body A1", {}, "card", "", "", err),
+            nullptr, false);
+        const json cb = json::parse(
+            h.tqm.CardAdd(taskB, "b1", "Card B1", "Body B1", {}, "card", "", "", err),
+            nullptr, false);
+        Check(ca.value("ok", false) && cb.value("ok", false), "cross-task failure isolation: cards added");
+        const std::string dirB = cb.value("directionId", std::string());
+
+        const json runA = json::parse(
+            h.btm->CardRun(taskA, "a1", false, 1, false), nullptr, false);
+        Check(runA.value("ok", false), "cross-task failure isolation: taskA card started");
+        const json waitA = json::parse(h.btm->Wait(runA.value("btId", std::string()), 0, 15000), nullptr, false);
+        Check(waitA.value("ok", false) && waitA.value("state", std::string()) == "failed",
+              "cross-task failure isolation: taskA card failed: " + waitA.dump());
+
+        Sleep(200);
+        Check(h.tqm.DirectionState(dirB).value("state", std::string()) == "planned",
+              "cross-task failure isolation: taskB direction remains planned");
+        Check(!json::parse(h.btm->Get("card-" + taskB + "-b1"), nullptr, false).value("ok", false),
+              "cross-task failure isolation: taskB BT was never started");
+    }
+
+    // Cross-task afterAutoRun=false (--after-planned): taskB is NOT auto-started when taskA succeeds,
+    // and CardRun(taskB, ready=true) succeeds manually afterwards.
+    {
+        TestHarness h;
+        std::string err;
+        const json cardDefaults = {
+            {"build", "cmd.exe /c echo BUILD_OK"},
+            {"test", "cmd.exe /c echo TEST_OK"},
+            {"cwd", tempDirUtf8},
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 1}, {"action", "fail"}}}
+        };
+
+        const json tcA = json::parse(
+            h.tqm.TaskCreate("Planned A", "Task A", "", "", err, cardDefaults.dump()),
+            nullptr, false);
+        const std::string taskA = tcA.value("id", std::string());
+        const json tcB = json::parse(
+            h.tqm.TaskCreate("Planned B", "Task B", "", "", err, cardDefaults.dump(), {taskA}, false),
+            nullptr, false);
+        const std::string taskB = tcB.value("id", std::string());
+
+        const json ca = json::parse(
+            h.tqm.CardAdd(taskA, "a1", "Card A1", "Body A1", {}, "card", "", "", err),
+            nullptr, false);
+        const json cb = json::parse(
+            h.tqm.CardAdd(taskB, "b1", "Card B1", "Body B1", {}, "card", "", "", err),
+            nullptr, false);
+        Check(ca.value("ok", false) && cb.value("ok", false), "cross-task after-planned: cards added");
+        const std::string dirB = cb.value("directionId", std::string());
+
+        const json runA = json::parse(
+            h.btm->CardRun(taskA, "a1", false, 1, false), nullptr, false);
+        Check(runA.value("ok", false), "cross-task after-planned: taskA card started");
+        const json waitA = json::parse(h.btm->Wait(runA.value("btId", std::string()), 0, 15000), nullptr, false);
+        Check(waitA.value("ok", false) && waitA.value("state", std::string()) == "succeeded",
+              "cross-task after-planned: taskA card succeeded");
+
+        Sleep(200);
+        Check(h.tqm.DirectionState(dirB).value("state", std::string()) == "planned",
+              "cross-task after-planned: taskB direction stays planned (not auto-started)");
+
+        const json manualB = json::parse(
+            h.btm->CardRun(taskB, "", true, 1, false), nullptr, false);
+        Check(manualB.value("ok", false) && manualB["started"].is_array() && manualB["started"].size() == 1,
+              "cross-task after-planned: manual CardRun(taskB, ready=true) succeeds: " + manualB.dump());
+        if (manualB.value("ok", false) && manualB["started"].is_array() && !manualB["started"].empty()) {
+            const std::string btB = manualB["started"][0].value("btId", std::string());
+            const json waitB = json::parse(h.btm->Wait(btB, 0, 15000), nullptr, false);
+            Check(waitB.value("ok", false) && waitB.value("state", std::string()) == "succeeded",
+                  "cross-task after-planned: manually started taskB card succeeded");
+        }
+    }
+
     RemoveDirRecursive(tempDirW);
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);
     return g_failures ? 1 : 0;

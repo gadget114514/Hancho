@@ -45,6 +45,7 @@ constexpr UINT WM_CLIENT_SESSION_EXIT = WM_APP + 21;
 constexpr UINT WM_CLIENT_SESSION_ERROR = WM_APP + 22;
 constexpr UINT WM_CLIENT_AUTO_RECONNECT = WM_APP + 23;
 constexpr UINT WM_CLIENT_AUTO_RECONNECT_FAILED = WM_APP + 24;
+constexpr UINT WM_CLIENT_LOCAL_SESSIONS = WM_APP + 25;
 
 constexpr int IDC_CLIENT_TAB = 5001;
 constexpr int IDC_CLIENT_STATUS = 5006;
@@ -197,10 +198,16 @@ struct ClientState {
     bool autoAttach = true;
     bool discoveryInitialized = false;
     bool suppressAutoAttach = false;
-    unsigned autoAttachTicks = 0;
     unsigned themeTicks = 0;
     std::set<int> autoFailedJobs;
     std::set<int> startupIgnoredJobs;
+
+    std::thread localPollThread;
+    std::mutex localPollMu;
+    std::condition_variable localPollCv;
+    bool localPollStop = false;
+    bool localPollPaused = false;
+    bool localPollActive = true;
 
     bool topmost = false;
     bool rememberWindow = true;
@@ -601,6 +608,11 @@ struct AttachItem {
     int id = 0;
     bool running = false;
     std::wstring label;
+};
+
+struct LocalPollResult {
+    RemoteSettings settings;
+    std::vector<AttachItem> items;
 };
 
 struct AttachDlgState {
@@ -1648,19 +1660,18 @@ void ReconnectActive(ClientState* st) {
 }
 
 // Attaches to local ConPTY jobs that have no tab yet. This preserves the old
-// old dashboard behavior where a launched shell immediately showed a terminal.
-void AutoAttachLocalJobs(ClientState* st) {
-    if (!st->autoAttach || st->closing || st->suppressAutoAttach) return;
-    std::wstring error;
-    if (!EnsureLocalEndpoint(st, error)) return;
-
-    std::vector<AttachItem> items;
-    if (!FetchLocalWcsSessions(st, items, error)) return;
+// dashboard behavior where a launched shell immediately showed a terminal.
+void ProcessLocalPollResult(ClientState* st, const LocalPollResult& res) {
+    if (!st || !st->autoAttach || st->closing || st->suppressAutoAttach) return;
+    st->localHost = res.settings.host;
+    st->localPort = res.settings.port;
+    st->localToken = res.settings.token;
+    st->localEndpointKnown = (res.settings.port > 0);
 
     // Sessions that already existed when the client started are offered in the
     // reconnect picker instead of being attached automatically.
     if (!st->discoveryInitialized) {
-        for (const auto& item : items) {
+        for (const auto& item : res.items) {
             if (item.running) st->startupIgnoredJobs.insert(item.id);
         }
         st->discoveryInitialized = true;
@@ -1674,7 +1685,8 @@ void AutoAttachLocalJobs(ClientState* st) {
 
     int opened = 0;
     const int previousActive = st->activeId;
-    for (const auto& item : items) {
+    std::wstring error;
+    for (const auto& item : res.items) {
         if (opened >= 8) break;
         if (!item.running) continue;
         if (known.count(item.id) != 0) continue;
@@ -1682,12 +1694,8 @@ void AutoAttachLocalJobs(ClientState* st) {
         if (st->autoFailedJobs.count(item.id) != 0) continue;
         if (item.label.find(L"wcsp-") != std::wstring::npos) continue;
 
-        RemoteSettings settings;
-        settings.host = st->localHost;
-        settings.port = st->localPort;
-        settings.token = st->localToken;
         std::wstring target = L"attach:" + std::to_wstring(item.id);
-        if (AddSession(st, settings, target, item.label, item.id, error) != 0) {
+        if (AddSession(st, res.settings, target, item.label, item.id, error) != 0) {
             ++opened;
         } else {
             st->autoFailedJobs.insert(item.id);
@@ -1696,6 +1704,253 @@ void AutoAttachLocalJobs(ClientState* st) {
     if (opened > 0 && previousActive != 0 && FindTabIndex(st, previousActive) >= 0) {
         SetActiveTab(st, previousActive);
     }
+}
+
+void SyncLocalPollState(ClientState* st) {
+    if (!st) return;
+    {
+        std::lock_guard<std::mutex> lock(st->localPollMu);
+        st->localPollActive = (st->autoAttach && !st->closing && !st->suppressAutoAttach);
+    }
+    st->localPollCv.notify_one();
+}
+
+void LocalPollWorker(ClientState* st) {
+    if (!st) return;
+    const std::wstring endpointPath = wcs::GetDefaultEndpointPath();
+    FileStamp lastEndpointStamp;
+
+    std::shared_ptr<RemoteSession> ctrl;
+    std::string connectedHost;
+    int connectedPort = 0;
+    std::string connectedToken;
+
+    struct PollMailbox {
+        std::mutex mu;
+        ClientState* st = nullptr;
+        bool ready = false;
+        bool failed = false;
+        std::vector<wcs::SessionInfo> data;
+    };
+    auto mailbox = std::make_shared<PollMailbox>();
+    mailbox->st = st;
+
+    struct StartResult {
+        std::mutex mu;
+        ClientState* st = nullptr;
+        bool done = false;
+        bool ok = false;
+        bool abandoned = false;
+        std::shared_ptr<RemoteSession> session;
+    };
+
+    int backoffMs = 2000;
+    auto resetCtrl = [&]() {
+        if (ctrl) {
+            ctrl->Close();
+            ctrl.reset();
+        }
+        connectedHost.clear();
+        connectedPort = 0;
+        connectedToken.clear();
+    };
+
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(st->localPollMu);
+            if (st->localPollStop) break;
+            if (st->localPollPaused || !st->localPollActive) {
+                st->localPollCv.wait(lock, [&] {
+                    return st->localPollStop || (!st->localPollPaused && st->localPollActive);
+                });
+                if (st->localPollStop) break;
+            }
+        }
+
+        const FileStamp currentStamp = GetFileStampWide(endpointPath);
+        const bool canReuseCtrl =
+            (ctrl && ctrl->IsRunning() && currentStamp.exists && currentStamp == lastEndpointStamp);
+
+        bool stopRequested = false;
+        if (!canReuseCtrl) {
+            wcs::EndpointInfo info;
+            std::string detail;
+            const wcs::EndpointStatus status =
+                wcs::CheckEndpointStatus(endpointPath, info, &detail);
+            if (status == wcs::EndpointStatus::Live && info.port != 0) {
+                lastEndpointStamp = currentStamp;
+                const std::string host = info.host.empty() ? std::string("127.0.0.1") : info.host;
+                if (!ctrl || !ctrl->IsRunning() || connectedHost != host ||
+                    connectedPort != info.port || connectedToken != info.token) {
+                    resetCtrl();
+                    RemoteConfig cfg;
+                    cfg.host = host;
+                    cfg.port = static_cast<uint16_t>(info.port);
+                    cfg.token = info.token;
+
+                    auto candidate = std::make_shared<RemoteSession>(cfg);
+                    candidate->onSessionList = [mailbox](const std::vector<wcs::SessionInfo>& list) {
+                        std::lock_guard<std::mutex> mbLock(mailbox->mu);
+                        if (!mailbox->st) return;
+                        {
+                            std::lock_guard<std::mutex> lk(mailbox->st->localPollMu);
+                            mailbox->data = list;
+                            mailbox->ready = true;
+                        }
+                        mailbox->st->localPollCv.notify_all();
+                    };
+                    candidate->onError = [mailbox](const wcs::ErrorInfo&) {
+                        std::lock_guard<std::mutex> mbLock(mailbox->mu);
+                        if (!mailbox->st) return;
+                        {
+                            std::lock_guard<std::mutex> lk(mailbox->st->localPollMu);
+                            mailbox->failed = true;
+                        }
+                        mailbox->st->localPollCv.notify_all();
+                    };
+
+                    TerminalStartOptions opt;
+                    opt.shell = L"list";
+                    opt.cols = 80;
+                    opt.rows = 25;
+
+                    auto startRes = std::make_shared<StartResult>();
+                    startRes->st = st;
+                    startRes->session = candidate;
+
+                    std::thread startThread([startRes, opt]() {
+                        std::wstring err;
+                        const bool started = startRes->session->Start(opt, &err);
+                        ClientState* notifySt = nullptr;
+                        bool needClose = false;
+                        {
+                            std::lock_guard<std::mutex> slk(startRes->mu);
+                            startRes->ok = started;
+                            startRes->done = true;
+                            needClose = startRes->abandoned;
+                            if (!needClose) notifySt = startRes->st;
+                        }
+                        if (notifySt) {
+                            {
+                                std::lock_guard<std::mutex> lk(notifySt->localPollMu);
+                            }
+                            notifySt->localPollCv.notify_all();
+                        }
+                        if (needClose && started) {
+                            startRes->session->Close();
+                        }
+                    });
+
+                    {
+                        std::unique_lock<std::mutex> lk(st->localPollMu);
+                        st->localPollCv.wait(lk, [&] {
+                            if (st->localPollStop) return true;
+                            std::lock_guard<std::mutex> slk(startRes->mu);
+                            return startRes->done;
+                        });
+                        stopRequested = st->localPollStop;
+                    }
+
+                    bool finished = false;
+                    bool startOk = false;
+                    {
+                        std::lock_guard<std::mutex> slk(startRes->mu);
+                        finished = startRes->done;
+                        startOk = startRes->ok;
+                        if (!finished) {
+                            startRes->abandoned = true;
+                            startRes->st = nullptr;
+                        }
+                    }
+                    if (finished) {
+                        startThread.join();
+                    } else {
+                        startThread.detach();
+                    }
+
+                    if (stopRequested) break;
+
+                    if (startOk) {
+                        ctrl = std::move(startRes->session);
+                        connectedHost = host;
+                        connectedPort = info.port;
+                        connectedToken = info.token;
+                    } else {
+                        lastEndpointStamp = FileStamp{};
+                    }
+                }
+            } else {
+                if (status == wcs::EndpointStatus::StalePidDead ||
+                    status == wcs::EndpointStatus::StaleUnreachable) {
+                    wcs::CleanupStaleEndpointFile(endpointPath, nullptr);
+                }
+                resetCtrl();
+                lastEndpointStamp = FileStamp{};
+            }
+        }
+
+        bool ok = false;
+        if (ctrl && ctrl->IsRunning()) {
+            {
+                std::lock_guard<std::mutex> lk(st->localPollMu);
+                mailbox->ready = false;
+                mailbox->failed = false;
+                mailbox->data.clear();
+            }
+            ctrl->RequestSessionList();
+            std::vector<wcs::SessionInfo> snapshot;
+            {
+                std::unique_lock<std::mutex> lk(st->localPollMu);
+                st->localPollCv.wait_for(lk, std::chrono::seconds(3), [&] {
+                    return mailbox->ready || mailbox->failed || st->localPollStop;
+                });
+                stopRequested = st->localPollStop;
+                if (!stopRequested && mailbox->ready) {
+                    snapshot = std::move(mailbox->data);
+                    ok = true;
+                }
+            }
+            if (stopRequested) break;
+            if (ok) {
+                auto payload = std::make_unique<LocalPollResult>();
+                payload->settings.host = Utf8ToWide(connectedHost);
+                payload->settings.port = connectedPort;
+                payload->settings.token = Utf8ToWide(connectedToken);
+                for (const auto& s : snapshot) {
+                    if (s.id == 0) continue;
+                    const std::string& display = s.name.empty() ? s.command : s.name;
+                    std::wstring label = L"#" + std::to_wstring(s.id) + L"  " + Utf8ToWide(display);
+                    label += (s.state == 0) ? L"  [running]" : L"  [exited]";
+                    AttachItem entry;
+                    entry.id = static_cast<int>(s.id);
+                    entry.running = (s.state == 0);
+                    entry.label = std::move(label);
+                    payload->items.push_back(std::move(entry));
+                }
+                if (st->hwndMain && IsWindow(st->hwndMain)) {
+                    if (PostMessageW(st->hwndMain, WM_CLIENT_LOCAL_SESSIONS, 0,
+                                     reinterpret_cast<LPARAM>(payload.get()))) {
+                        payload.release();
+                    }
+                }
+            } else {
+                resetCtrl();
+                lastEndpointStamp = FileStamp{};
+            }
+        }
+
+        backoffMs = ok ? 2000 : std::min(backoffMs * 2, 30000);
+        std::unique_lock<std::mutex> lock(st->localPollMu);
+        st->localPollCv.wait_for(lock, std::chrono::milliseconds(backoffMs),
+                                 [&] { return st->localPollStop; });
+        if (st->localPollStop) break;
+    }
+
+    {
+        std::lock_guard<std::mutex> mbLock(mailbox->mu);
+        mailbox->st = nullptr;
+    }
+    resetCtrl();
 }
 
 void UpdateTabTitles(ClientState* st) {
@@ -2198,11 +2453,23 @@ LRESULT CALLBACK ClientWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         ApplyClientTheme(st, true);
         SetTimer(hwnd, 1, 1000, nullptr);
         UpdateStatus(st);
+        SyncLocalPollState(st);
+        st->localPollThread = std::thread(LocalPollWorker, st);
         return 0;
     }
 
     case WM_SIZE:
         if (st) {
+            const bool minimized = (wParam == SIZE_MINIMIZED);
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lock(st->localPollMu);
+                if (st->localPollPaused != minimized) {
+                    st->localPollPaused = minimized;
+                    notify = !minimized;
+                }
+            }
+            if (notify) st->localPollCv.notify_one();
             ApplyActiveLayout(st);
             UpdateStatus(st);
         }
@@ -2343,6 +2610,7 @@ LRESULT CALLBACK ClientWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                               MF_BYCOMMAND | (st->autoAttach ? MF_CHECKED : MF_UNCHECKED));
             }
             SaveClientSettings(st);
+            SyncLocalPollState(st);
             return 0;
         case IDM_SET_TOPMOST:
             st->topmost = !st->topmost;
@@ -2518,14 +2786,18 @@ LRESULT CALLBACK ClientWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
     }
 
+    case WM_CLIENT_LOCAL_SESSIONS: {
+        std::unique_ptr<LocalPollResult> res(reinterpret_cast<LocalPollResult*>(lParam));
+        if (st && res) {
+            ProcessLocalPollResult(st, *res);
+        }
+        return 0;
+    }
+
     case WM_TIMER:
         if (st) {
             UpdateTabTitles(st);
             RunAutoReconnects(st);
-            if (++st->autoAttachTicks >= 2) {
-                st->autoAttachTicks = 0;
-                AutoAttachLocalJobs(st);
-            }
             if (++st->themeTicks >= 3) {
                 st->themeTicks = 0;
                 ApplyClientTheme(st, false);
@@ -2554,6 +2826,12 @@ LRESULT CALLBACK ClientWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     case WM_DESTROY:
         if (st) {
             KillTimer(hwnd, 1);
+            {
+                std::lock_guard<std::mutex> lock(st->localPollMu);
+                st->localPollStop = true;
+            }
+            st->localPollCv.notify_all();
+            if (st->localPollThread.joinable()) st->localPollThread.join();
             if (st->hwndTabTip && IsWindow(st->hwndTabTip)) {
                 DestroyWindow(st->hwndTabTip);
             }

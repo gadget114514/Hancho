@@ -334,6 +334,8 @@ struct BehaviorTree::Impl {
 
     // Escalate helpers (behavior_tree_escalate.cpp)
     bool FailIfUnattended(BehaviorTree& bt, BtNode& node, int64_t nowMs, const std::string& detail);
+    void FallbackToSupervisorOrFail(BehaviorTree& bt, BtNode& node, int64_t nowMs,
+                                    const std::string& reason, const std::string& eventName);
     void StartEscalateNode(BehaviorTree& bt, BtNode& node, int64_t nowMs);
     void ApplyDefaultEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs);
     void LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, int64_t nowMs);

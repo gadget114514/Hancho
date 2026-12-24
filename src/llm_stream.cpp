@@ -78,6 +78,7 @@ constexpr size_t kMaxUsagePoints = 200000;
 static std::mutex g_usageHistoryMutex;
 static std::deque<LlmUsagePoint> g_usageHistory;
 static bool g_usageHistoryLoaded = false;
+static std::wstring g_usageHistoryLoadedPath;
 static bool g_usageHistoryPersist = true;
 static bool g_dailyUsagePersist = true;
 static std::mutex g_usageFileMutex;
@@ -151,18 +152,33 @@ static std::wstring UsageHistoryPathWide() {
 }
 
 static void LoadUsageHistoryLocked() {
-    if (g_usageHistoryLoaded) return;
+    const std::wstring currentPath = UsageHistoryPathWide();
+    if (g_usageHistoryLoaded && g_usageHistoryLoadedPath == currentPath) return;
+    const bool pathChanged = (g_usageHistoryLoadedPath != currentPath);
     g_usageHistoryLoaded = true;
-    if (!g_usageHistoryPersist) return;
-    std::ifstream f(UsageHistoryPathWide());
+    g_usageHistoryLoadedPath = currentPath;
+    if (!g_usageHistoryPersist) {
+        if (pathChanged) {
+            g_usageHistory.clear();
+        }
+        return;
+    }
+    // The persisted file is authoritative: any points recorded in memory while
+    // persistence was off are discarded on reload.
+    g_usageHistory.clear();
+    std::ifstream f(currentPath);
     if (!f) return;
+    const int64_t cutoff = GetNowEpochSec() - kUsageRetentionSec;
     std::string line;
+    int64_t prevEpoch = 0;
+    bool outOfOrder = false;
     while (std::getline(f, line)) {
         if (line.empty()) continue;
         auto j = nlohmann::json::parse(line, nullptr, false);
         if (!j.is_object()) continue;
         LlmUsagePoint p;
         p.epochSec = j.value("epochSec", (int64_t)0);
+        if (p.epochSec <= 0 || p.epochSec < cutoff) continue;
         p.inputTokens = j.value("inputTokens", (uint64_t)0);
         p.outputTokens = j.value("outputTokens", (uint64_t)0);
         p.thinkingTokens = j.value("thinkingTokens", (uint64_t)0);
@@ -172,12 +188,16 @@ static void LoadUsageHistoryLocked() {
         p.costUsd = j.value("costUsd", 0.0);
         p.agentType = j.value("agentType", std::string());
         p.model = j.value("model", std::string());
-        if (p.epochSec <= 0) continue;
+        if (p.epochSec < prevEpoch) outOfOrder = true;
+        prevEpoch = p.epochSec;
         g_usageHistory.push_back(std::move(p));
     }
-    int64_t now = GetNowEpochSec();
-    int64_t cutoff = now - kUsageRetentionSec;
-    while (!g_usageHistory.empty() && g_usageHistory.front().epochSec < cutoff) g_usageHistory.pop_front();
+    if (outOfOrder) {
+        std::stable_sort(g_usageHistory.begin(), g_usageHistory.end(),
+                         [](const LlmUsagePoint& a, const LlmUsagePoint& b) {
+                             return a.epochSec < b.epochSec;
+                         });
+    }
     while (g_usageHistory.size() > kMaxUsagePoints) g_usageHistory.pop_front();
 }
 
@@ -1202,15 +1222,24 @@ void RecordLlmUsagePoint(int64_t epochSec, const LlmUsagePoint& point) {
 }
 
 void SetUsageHistoryPersistence(bool enabled) {
+    bool shouldPrune = false;
     {
         std::lock_guard<std::mutex> lock(g_usageHistoryMutex);
+        const std::wstring currentPath = UsageHistoryPathWide();
+        if (enabled == g_usageHistoryPersist &&
+            (!enabled || (g_usageHistoryLoaded && g_usageHistoryLoadedPath == currentPath))) {
+            return;
+        }
         g_usageHistoryPersist = enabled;
         if (enabled) {
+            // Reload from disk so the persisted file remains authoritative; any points
+            // recorded in memory while persistence was off are discarded.
             g_usageHistoryLoaded = false;
             LoadUsageHistoryLocked();
+            shouldPrune = true;
         }
     }
-    if (enabled) {
+    if (shouldPrune) {
         PruneUsageHistory(kUsageDiskRetentionSec);
     }
 }

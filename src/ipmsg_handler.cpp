@@ -288,18 +288,24 @@ IpmsgHandler::~IpmsgHandler() {
 
 void IpmsgHandler::Configure(const IpmsgHandlerConfig& cfg, const std::string& dataDir,
                              const WorkerEngineRegistry* engines) {
+    bool shouldRun = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         cfg_ = cfg;
         dataDir_ = dataDir;
         engines_ = engines ? engines : &fallbackEngines_;
+        shouldRun = cfg_.enabled;
     }
-    Start();
+    if (shouldRun) {
+        Start();
+    } else {
+        Stop();
+    }
 }
 
 void IpmsgHandler::Start() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (started_) return;
+    if (started_ || !cfg_.enabled) return;
     started_ = true;
     stop_ = false;
     thread_ = std::thread(&IpmsgHandler::ThreadLoop, this);
@@ -680,21 +686,29 @@ void IpmsgHandler::ThreadLoop() {
     int64_t lastCheckMs = 0;
     while (true) {
         std::deque<nlohmann::json> batch;
+        bool hasTracked = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (stop_) break;
-            cv_.wait_for(lock, std::chrono::milliseconds(400), [this] {
-                return stop_ || !incoming_.empty();
-            });
+            if (tracked_.empty()) {
+                cv_.wait(lock, [this] {
+                    return stop_ || !incoming_.empty() || !tracked_.empty();
+                });
+            } else {
+                cv_.wait_for(lock, std::chrono::milliseconds(1000), [this] {
+                    return stop_ || !incoming_.empty();
+                });
+            }
             if (stop_) break;
             batch.swap(incoming_);
+            hasTracked = !tracked_.empty();
         }
         for (const auto& message : batch) {
             if (stop_) break;
             ProcessMessage(message);
         }
         const int64_t now = SteadyNowMs();
-        if (now - lastCheckMs >= 1000) {
+        if (!batch.empty() || (hasTracked && now - lastCheckMs >= 1000)) {
             lastCheckMs = now;
             CheckJobs();
         }

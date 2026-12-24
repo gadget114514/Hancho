@@ -68,6 +68,7 @@ private:
 
     void* pipe_ = nullptr;
     void* ioEvent_ = nullptr;
+    std::wstring connectedPipeName_;
     mutable std::mutex mutex_;
 };
 

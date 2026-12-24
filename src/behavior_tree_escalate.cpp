@@ -91,6 +91,22 @@ bool BehaviorTree::Impl::FailIfUnattended(BehaviorTree& bt, BtNode& node, int64_
     return true;
 }
 
+void BehaviorTree::Impl::FallbackToSupervisorOrFail(BehaviorTree& bt, BtNode& node, int64_t nowMs,
+                                                    const std::string& reason,
+                                                    const std::string& eventName) {
+    node.fallbackJobId.clear();
+    node.fallbackLaunched = false;
+    node.fallbackDeadlineMs = 0;
+    node.fallbackCandidates.clear();
+    node.fallbackCandidateIndex = 0;
+    if (FailIfUnattended(bt, node, nowMs, "escalationUnattended: " + reason)) {
+        return;
+    }
+    node.escalateDeadlineMs = 0;
+    bt.EmitEvent(nowMs, eventName, node.nodeKey, kBtWaitLlmSupervisor, reason, node.runs);
+    bt.BumpVersion(nowMs);
+}
+
 void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
     std::string expandedQuestion, expandedGuidance, expandedIntent, undefVar;
     if (!ExpandString(bt, node.question, false, expandedQuestion, undefVar) ||
@@ -435,8 +451,9 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
     node.fallbackLaunched = true;
     node.fallbackDeadlineMs = 0;
     if (!bt.runner_) {
-        FailIfUnattended(bt, node, nowMs,
-                         "escalationUnattended: auto-run card has no runner for fallback LLM");
+        FallbackToSupervisorOrFail(bt, node, nowMs,
+                                   "auto-run card has no runner for fallback LLM",
+                                   "escalationNoFallback");
         return;
     }
 
@@ -490,15 +507,9 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
         addList("consult");
         if (usable.empty()) {
             // Nothing can answer: fail immediately if unattended, else wait for the supervisor.
-            node.fallbackLaunched = false;
-            node.fallbackDeadlineMs = 0;
-            if (FailIfUnattended(bt, node, nowMs,
-                                 "escalationUnattended: all fallback LLM candidates are down")) {
-                return;
-            }
-            node.escalateDeadlineMs = 0;
-            bt.EmitEvent(nowMs, "escalationNoFallback", node.nodeKey, kBtWaitLlmSupervisor,
-                         "no proxy LLM available (card, task, system lists); waiting for an answer", node.runs);
+            FallbackToSupervisorOrFail(bt, node, nowMs,
+                                       "no proxy LLM available (card, task, system lists); waiting for an answer",
+                                       "escalationNoFallback");
             return;
         }
         node.fallbackCandidates = std::move(usable);
@@ -506,13 +517,9 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
     }
     if (node.fallbackCandidateIndex >= node.fallbackCandidates.size()) {
         // Every candidate was tried: fail immediately if unattended, else wait for the supervisor.
-        node.fallbackLaunched = false;
-        node.fallbackDeadlineMs = 0;
-        if (FailIfUnattended(bt, node, nowMs,
-                             "escalationUnattended: no fallback LLM candidate available")) {
-            return;
-        }
-        node.escalateDeadlineMs = 0;
+        FallbackToSupervisorOrFail(bt, node, nowMs,
+                                   "no fallback LLM candidate available",
+                                   "escalationNoFallback");
         return;
     }
     const BtEngineChoice& cand = node.fallbackCandidates[node.fallbackCandidateIndex];
@@ -533,9 +540,10 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
         runningJobs[jobId] = RunningJobInfo{&node, true, true};
         bt.BumpVersion(nowMs);
     } else {
-        // The runner refused to launch the fallback worker: do not claim an Auto wait.
-        node.fallbackLaunched = false;
-        node.fallbackDeadlineMs = 0;
+        // The runner refused to launch the fallback worker: fall back to SV (or fail if unattended).
+        FallbackToSupervisorOrFail(bt, node, nowMs,
+                                   "fallback worker launch refused",
+                                   "escalationFallbackFailed");
     }
 }
 

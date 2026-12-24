@@ -92,6 +92,10 @@ public:
     // file_sent, file_received, plus handler events written through LogEvent.
     // Returns the newest `limit` matching entries, oldest first.
     // since/until: "YYYY-MM-DD", "today" or a duration such as "7d" (default 7d).
+    // Scanning stops once `limit` entries are collected (probing older files
+    // for one extra match when filtered, or checking for a non-empty older file
+    // when unfiltered, to set `truncated`). `matched` therefore counts only the
+    // matching entries in the files read up to that point.
     nlohmann::json Log(const std::string& since, const std::string& until,
                        const std::string& query, const std::string& peer,
                        const std::string& agent, const std::string& event,

@@ -20,6 +20,7 @@
 #include <windows.h>
 
 #include "wcsp/endpoint.h"
+#include "wcsp/frame_reader.h"
 #include "wcsp/protocol.h"
 #include "wcsp/remote_session.h"
 
@@ -607,6 +608,87 @@ int main() {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // 4b. Pipelined Hello (Open) + ListSessions in one packet (NET-01)
+    // -------------------------------------------------------------------------
+    {
+        WSADATA wsaData{};
+        WSAStartup(MAKEWORD(2, 2), &wsaData);
+        SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        bool gotSessionList = false;
+        if (sock != INVALID_SOCKET) {
+            DWORD rcvTimeout = 3000;
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                       reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
+
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(ep1.port);
+            inet_pton(AF_INET, ep1.host.c_str(), &addr.sin_addr);
+
+            if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                wcs::Hello hello;
+                hello.major = wcs::kProtocolMajor;
+                hello.minor = wcs::kProtocolMinor;
+                hello.features = wcs::kDefaultFeatures;
+                hello.cols = 80;
+                hello.rows = 24;
+                hello.token = ep1.token;
+                hello.shell = "list";
+
+                wcs::Frame helloFrame;
+                helloFrame.type = wcs::FrameType::Hello;
+                helloFrame.payload = wcs::EncodeHello(hello);
+
+                wcs::Frame listFrame;
+                listFrame.type = wcs::FrameType::ListSessions;
+
+                std::vector<uint8_t> packet = wcs::EncodeFrame(helloFrame);
+                std::vector<uint8_t> listBytes = wcs::EncodeFrame(listFrame);
+                packet.insert(packet.end(), listBytes.begin(), listBytes.end());
+
+                const int sent = send(sock, reinterpret_cast<const char*>(packet.data()),
+                                      static_cast<int>(packet.size()), 0);
+                if (sent == static_cast<int>(packet.size())) {
+                    wcs::FrameReader reader;
+                    bool gotAck = false;
+                    char buf[8192];
+                    for (int iter = 0; iter < 16 && !gotSessionList; ++iter) {
+                        for (;;) {
+                            wcs::Frame resp;
+                            std::string parseErr;
+                            wcs::ReadResult rr = reader.Next(resp, &parseErr);
+                            if (rr == wcs::ReadResult::NeedMore) break;
+                            if (rr == wcs::ReadResult::Error) {
+                                iter = 16;
+                                break;
+                            }
+                            if (resp.type == wcs::FrameType::HelloAck) {
+                                gotAck = true;
+                            } else if (resp.type == wcs::FrameType::SessionList && gotAck) {
+                                gotSessionList = true;
+                                break;
+                            }
+                        }
+                        if (gotSessionList) break;
+                        int n = recv(sock, buf, static_cast<int>(sizeof(buf)), 0);
+                        if (n <= 0) break;
+                        reader.Append(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
+                    }
+                }
+
+                wcs::Frame closeFrame;
+                closeFrame.type = wcs::FrameType::Close;
+                std::vector<uint8_t> closeBytes = wcs::EncodeFrame(closeFrame);
+                send(sock, reinterpret_cast<const char*>(closeBytes.data()),
+                     static_cast<int>(closeBytes.size()), 0);
+            }
+            closesocket(sock);
+        }
+        WSACleanup();
+        Check(gotSessionList, "NET-01: pipelined Hello + ListSessions in one packet returns SessionList");
+    }
+
     control.Close();
     srv1.StopGracefulOrKill(dataDir1);
     Sleep(200);
@@ -694,8 +776,152 @@ int main() {
         srv2.StopGracefulOrKill(dataDir2);
     }
 
+    // -------------------------------------------------------------------------
+    // 7. PF-13: PtySessionManager chunked history buffer preserves trailing history
+    //    and completes rapidly when output exceeds history_bytes cap.
+    // -------------------------------------------------------------------------
+    const std::wstring dataDir3 = MakeTempDir(L"history_cap");
+    const std::wstring epPath3 = wcs::GetDefaultEndpointPath(dataDir3);
+    {
+        // Configure 64 KiB history_bytes cap in config.json.
+        {
+            const std::wstring cfgPath = dataDir3 + L"\\config.json";
+            HANDLE hf = CreateFileW(cfgPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                const char* body = "{\"history_bytes\":65536}\n";
+                DWORD written = 0;
+                WriteFile(hf, body, static_cast<DWORD>(std::strlen(body)), &written, nullptr);
+                CloseHandle(hf);
+            }
+        }
+
+        ServerProcess srv3;
+        Check(srv3.Start(serverExe,
+                         L"--data-dir \"" + dataDir3 + L"\" --headless --no-single-instance"),
+              "PF-13: WinConsoleServer launches with 64 KiB history_bytes");
+
+        wcs::EndpointInfo ep3;
+        Check(WaitForLiveEndpoint(epPath3, ep3, srv3.pid, 8000),
+              "PF-13: server publishes endpoint.json for history_cap test");
+
+        RemoteConfig cfg3;
+        cfg3.host = "127.0.0.1";
+        cfg3.port = ep3.port;
+        cfg3.token = ep3.token;
+
+        std::mutex m3;
+        std::condition_variable cv3;
+        bool createDone = false;
+        wcs::CreateSessionResult cres3;
+        RemoteSession ctrl3(cfg3);
+        ctrl3.onCreateSessionResult = [&](const wcs::CreateSessionResult& r) {
+            std::lock_guard<std::mutex> lock(m3);
+            cres3 = r;
+            createDone = true;
+            cv3.notify_all();
+        };
+
+        TerminalStartOptions opt3;
+        opt3.shell = L"list";
+        std::wstring err3;
+        Check(ctrl3.Start(opt3, &err3), "PF-13: control session connects");
+
+        wcs::CreateSessionRequest creq3;
+        creq3.shell = "cmd";
+        creq3.name = "hist-cap";
+        ctrl3.RequestCreateSession(creq3);
+        {
+            std::unique_lock<std::mutex> lock(m3);
+            createDone = cv3.wait_for(lock, std::chrono::seconds(8), [&] { return createDone; });
+        }
+        Check(createDone && cres3.ok && cres3.session_id > 0,
+              "PF-13: CreateSession succeeds for history_cap test");
+
+        if (createDone && cres3.ok) {
+            std::mutex outAMutex;
+            std::string outA;
+            RemoteSession clientA(cfg3);
+            clientA.SetOutputSink([&](const char* data, size_t len) {
+                std::lock_guard<std::mutex> lock(outAMutex);
+                outA.append(data, len);
+            });
+            TerminalStartOptions attA;
+            attA.shell = L"attach:" + std::to_wstring(cres3.session_id);
+            Check(clientA.Start(attA, &err3), "PF-13: clientA attaches");
+
+            const auto tStart = std::chrono::steady_clock::now();
+            // Markers are split so the echoed command line cannot match them.
+            const std::string cmd =
+                "powershell -NoProfile -Command \"Write-Output ('HEAD_CAP_' + 'MARKER_0'); "
+                "1..4000 | ForEach-Object { Write-Output ('LINE_' + $_ + '_' + ('X' * 50)) }; "
+                "Write-Output ('TAIL_CAP_' + 'MARKER_END')\"\r\n";
+            clientA.Write(cmd.data(), cmd.size());
+
+            bool sawTail = false;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            while (std::chrono::steady_clock::now() < deadline) {
+                {
+                    std::lock_guard<std::mutex> lock(outAMutex);
+                    if (outA.find("TAIL_CAP_MARKER_END") != std::string::npos) {
+                        sawTail = true;
+                        break;
+                    }
+                }
+                Sleep(50);
+            }
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now() - tStart)
+                                       .count();
+            Check(sawTail && elapsedMs < 15000,
+                  "PF-13: >250 KiB output exceeding 64 KiB cap completed rapidly");
+            clientA.Close();
+
+            // Reattach clientB and verify bounded trailing replay.
+            std::mutex outBMutex;
+            std::string outB;
+            RemoteSession clientB(cfg3);
+            clientB.SetOutputSink([&](const char* data, size_t len) {
+                std::lock_guard<std::mutex> lock(outBMutex);
+                outB.append(data, len);
+            });
+            TerminalStartOptions attB;
+            attB.shell = L"attach:" + std::to_wstring(cres3.session_id);
+            Check(clientB.Start(attB, &err3), "PF-13: clientB reattaches for replay");
+
+            bool replayTail = false;
+            const auto bDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+            while (std::chrono::steady_clock::now() < bDeadline) {
+                {
+                    std::lock_guard<std::mutex> lock(outBMutex);
+                    if (outB.find("TAIL_CAP_MARKER_END") != std::string::npos) {
+                        replayTail = true;
+                        break;
+                    }
+                }
+                Sleep(50);
+            }
+            Sleep(150);
+            std::string replaySnapshot;
+            {
+                std::lock_guard<std::mutex> lock(outBMutex);
+                replaySnapshot = outB;
+            }
+            Check(replayTail, "PF-13: reattach replay preserves exact trailing TAIL_CAP_MARKER_END");
+            Check(replaySnapshot.find("HEAD_CAP_MARKER_0") == std::string::npos,
+                  "PF-13: reattach replay evicted earliest HEAD_CAP_MARKER_0 beyond 64 KiB cap");
+            Check(replaySnapshot.size() <= 65536 + 4096,
+                  "PF-13: reattach replay size is bounded by 64 KiB history cap");
+            clientB.Close();
+        }
+
+        ctrl3.Close();
+        srv3.StopGracefulOrKill(dataDir3);
+    }
+
     RemoveDirectoryRecursive(dataDir1);
     RemoveDirectoryRecursive(dataDir2);
+    RemoveDirectoryRecursive(dataDir3);
 
     std::printf("\nWinConsoleServer tests: %d passed, %d failed\n", g_passes, g_failures);
     return g_failures == 0 ? 0 : 1;

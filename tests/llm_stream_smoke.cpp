@@ -682,6 +682,126 @@ int main() {
               "102-1: a bare string error has no structured class");
     }
 
+    // PF-13: ReadDailyUsageSummary / QueryUsageStats monthly pruning & in-memory cache consistency.
+    {
+        std::filesystem::path pfUsageDir =
+            std::filesystem::temp_directory_path() /
+            (L"hancho_usage_pf13_" + std::to_wstring(GetCurrentProcessId()));
+        std::filesystem::remove_all(pfUsageDir, ec);
+        std::filesystem::path dailyDir = pfUsageDir / L"usage" / L"daily";
+        std::filesystem::create_directories(dailyDir, ec);
+        SetDataDirectoryOverride(pfUsageDir.wstring());
+
+        auto writeDailyLine = [](const std::filesystem::path& p, const std::string& date,
+                                 const std::string& engine, uint64_t tokens, uint64_t runs, double cost) {
+            nlohmann::json j = {
+                {"schema", "hancho.usage.day/1"},
+                {"date", date},
+                {"tzOffsetMin", 540},
+                {"engine", engine},
+                {"model", "test-model"},
+                {"inputTokens", tokens / 2},
+                {"outputTokens", tokens - (tokens / 2)},
+                {"cacheReadTokens", 0},
+                {"cacheWriteTokens", 0},
+                {"reasoningTokens", 0},
+                {"totalTokens", tokens},
+                {"costUsd", cost},
+                {"costKnown", true},
+                {"runs", runs}
+            };
+            std::ofstream out(p, std::ios::binary | std::ios::app);
+            out << j.dump() << "\n";
+        };
+
+        writeDailyLine(dailyDir / L"2025-01.jsonl", "2025-01-15", "claude", 9999, 1, 0.99);
+        writeDailyLine(dailyDir / L"2026-10.jsonl", "2026-10-15", "claude", 1000, 1, 0.01);
+        writeDailyLine(dailyDir / L"2026-11.jsonl", "2026-11-10", "codex", 2000, 2, 0.02);
+        writeDailyLine(dailyDir / L"2026-12.jsonl", "2026-12-05", "claude", 8888, 1, 0.88);
+
+        auto sum1 = ReadDailyUsageSummary("2026-10", "2026-11");
+        auto sum2 = ReadDailyUsageSummary("2026-10", "2026-11");
+        uint64_t sumTokens1 = 0, sumTokens2 = 0;
+        for (const auto& r : sum1) sumTokens1 += r.totalTokens;
+        for (const auto& r : sum2) sumTokens2 += r.totalTokens;
+        Check(sum1.size() == 2 && sumTokens1 == 3000,
+              "PF-13: ReadDailyUsageSummary prunes out-of-range monthly files (2025-01, 2026-12)");
+        Check(sum2.size() == 2 && sumTokens2 == 3000,
+              "PF-13: ReadDailyUsageSummary returns consistent cached results on repeat call");
+
+        LlmUsageStatsOptions opts;
+        opts.since = "2026-10";
+        opts.until = "2026-11";
+        auto q1 = QueryUsageStats(opts);
+        auto q2 = QueryUsageStats(opts);
+        Check(q1.ok && q1.records.size() == 2 && q1.totalTokens == 3000 && q1.totalRuns == 3,
+              "PF-13: QueryUsageStats prunes out-of-range monthly files");
+        Check(q2.ok && q2.records.size() == 2 && q2.totalTokens == 3000 && q2.totalRuns == 3,
+              "PF-13: QueryUsageStats returns consistent cached results on repeat call");
+
+        // External append to an in-range month file invalidates only that month's cache entry.
+        writeDailyLine(dailyDir / L"2026-11.jsonl", "2026-11-11", "codex", 500, 1, 0.005);
+        auto q3 = QueryUsageStats(opts);
+        Check(q3.ok && q3.records.size() == 3 && q3.totalTokens == 3500 && q3.totalRuns == 4,
+              "PF-13: QueryUsageStats detects external append to in-range monthly file");
+
+        SetDataDirectoryOverride(origDataDir);
+        std::filesystem::remove_all(pfUsageDir, ec);
+    }
+
+    // UH-01: repeated SetUsageHistoryPersistence(true) and false->true toggles must not duplicate points.
+    {
+        std::filesystem::path uh01Dir =
+            std::filesystem::temp_directory_path() /
+            (L"hancho_usage_uh01_" + std::to_wstring(GetCurrentProcessId()));
+        std::filesystem::remove_all(uh01Dir, ec);
+        std::filesystem::create_directories(uh01Dir, ec);
+        SetDataDirectoryOverride(uh01Dir.wstring());
+        SetUsageHistoryPersistence(false);
+
+        const int64_t nowSec = GetNowEpochSec();
+        {
+            std::ofstream out(uh01Dir / L"usage_history.jsonl", std::ios::binary | std::ios::trunc);
+            nlohmann::json expired = {
+                {"epochSec", nowSec - 90000},
+                {"inputTokens", 500000},
+                {"outputTokens", 499999},
+                {"totalTokens", 999999},
+                {"agentType", "claude"},
+                {"model", "test-model"}
+            };
+            nlohmann::json recent = {
+                {"epochSec", nowSec - 60},
+                {"inputTokens", 100000},
+                {"outputTokens", 23456},
+                {"totalTokens", 123456},
+                {"agentType", "claude"},
+                {"model", "test-model"}
+            };
+            out << expired.dump() << "\n" << recent.dump() << "\n";
+        }
+
+        for (int i = 0; i < 5; ++i) {
+            SetUsageHistoryPersistence(true);
+        }
+
+        auto hist1 = GetLlmUsageHistory(nowSec - 86400);
+        Check(hist1.size() == 1 && hist1[0].totalTokens == 123456,
+              "UH-01: repeated SetUsageHistoryPersistence(true) keeps recent point once and skips >24h point");
+
+        SetUsageHistoryPersistence(false);
+        SetUsageHistoryPersistence(true);
+        SetUsageHistoryPersistence(true);
+
+        auto hist2 = GetLlmUsageHistory(nowSec - 86400);
+        Check(hist2.size() == 1 && hist2[0].totalTokens == 123456,
+              "UH-01: toggling SetUsageHistoryPersistence(false -> true) does not duplicate points");
+
+        SetUsageHistoryPersistence(false);
+        SetDataDirectoryOverride(origDataDir);
+        std::filesystem::remove_all(uh01Dir, ec);
+    }
+
     if (g_failures == 0) std::printf("ALL PASS\n");
     else std::printf("%d check(s) failed\n", g_failures);
     return g_failures == 0 ? 0 : 1;

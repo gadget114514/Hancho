@@ -1399,6 +1399,18 @@ std::string BtManager::CardRun(const std::string& taskId,
     if (!tqm_.TaskGet(taskId, taskRec)) {
         return MakeErrorJson("task not found: " + taskId);
     }
+    if (!force) {
+        const auto waiting = tqm_.GetTaskWaitingFor(taskId);
+        if (!waiting.empty()) {
+            std::string deps;
+            for (size_t i = 0; i < waiting.size(); ++i) {
+                if (i > 0) deps += ", ";
+                deps += waiting[i];
+            }
+            return MakeErrorJson("task '" + taskId + "' is waiting for prerequisite task(s): " + deps +
+                                 " (pass --force to run anyway)");
+        }
+    }
     const nlohmann::json cardDefaults =
         (taskRec.contains("cardDefaults") && taskRec["cardDefaults"].is_object())
             ? taskRec["cardDefaults"]

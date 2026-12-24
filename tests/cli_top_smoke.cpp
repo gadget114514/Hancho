@@ -880,6 +880,117 @@ void TestRenderingDisplayLanguage() {
     Check(recorded, "TUI records the untranslated text so the fetch can ask the core for it");
 }
 
+void TestProcessListDelta() {
+    uint64_t rev = 0;
+    nlohmann::json localProcs = nlohmann::json::array();
+    nlohmann::json procData = nlohmann::json::object();
+
+    // 1. Initial full response (with full=true fields like command_line)
+    nlohmann::json initial = {
+        {"ok", true},
+        {"revision", 10},
+        {"full", true},
+        {"processes", {
+            {{"id", 1}, {"name", "worker-1"}, {"state", "running"}, {"command_line", "codex --full"}, {"output_version", 3}, {"cpu_percent", 12.5}},
+            {{"id", 2}, {"name", "worker-2"}, {"state", "running"}, {"command_line", "claude -p"}, {"output_version", 7}, {"cpu_percent", 1.0}}
+        }}
+    };
+    Check(ApplyProcessListResponse(initial, rev, localProcs, procData), "Initial full list response succeeds");
+    Check(rev == 10, "Initial listRevision updated to 10");
+    Check(procData["processes"].size() == 2, "Initial process count is 2");
+
+    // 2. Subsequent delta response: only volatile fields for id=1 change, command_line is preserved
+    nlohmann::json delta = {
+        {"ok", true},
+        {"revision", 14},
+        {"delta", true},
+        {"changed", {
+            {{"id", 1}, {"fields", {{"output_version", 9}, {"cpu_percent", 45.2}, {"state", "exited"}}}}
+        }}
+    };
+    Check(ApplyProcessListResponse(delta, rev, localProcs, procData), "Delta list response succeeds");
+    Check(rev == 14, "Delta listRevision updated to 14");
+    Check(procData["processes"].size() == 2, "Delta preserves process count");
+    Check(procData["processes"][0]["output_version"] == 9, "Delta updates volatile output_version");
+    Check(procData["processes"][0]["state"] == "exited", "Delta updates volatile state");
+    Check(procData["processes"][0]["command_line"] == "codex --full", "Delta preserves non-volatile command_line");
+    Check(procData["processes"][1]["output_version"] == 7, "Unchanged process keeps its output_version");
+
+    // 3. Structural change fallback: full array replaces localProcs
+    nlohmann::json structural = {
+        {"ok", true},
+        {"revision", 20},
+        {"full", true},
+        {"processes", {
+            {{"id", 3}, {"name", "worker-3"}, {"state", "running"}, {"command_line", "gemini"}, {"output_version", 1}}
+        }}
+    };
+    Check(ApplyProcessListResponse(structural, rev, localProcs, procData), "Structural full list response succeeds");
+    Check(rev == 20 && procData["processes"].size() == 1 && procData["processes"][0]["id"] == 3,
+          "Structural fallback replaces process list");
+}
+
+void TestTaskQueueChangesDelta() {
+    TaskQueueDeltaState tqState;
+    nlohmann::json queueData = nlohmann::json::object();
+    bool bootChanged = false;
+
+    // 1. Initial taskqueue_changes response with real job + virtual row
+    nlohmann::json initial = {
+        {"ok", true},
+        {"rev", 5},
+        {"boot", "boot-1"},
+        {"jobs", {
+            {{"id", "job-1"}, {"state", "running"}, {"summary", "Build"}}
+        }},
+        {"removed", nlohmann::json::array()},
+        {"virtual", {
+            {"rev", 2},
+            {"reset", true},
+            {"rows", {
+                {{"id", "dir_1"}, {"kind", "direction"}, {"state", "running"}}
+            }},
+            {"removed", nlohmann::json::array()}
+        }}
+    };
+    Check(ApplyTaskQueueChangesResponse(initial, tqState, queueData, bootChanged), "Initial taskqueue_changes succeeds");
+    Check(!bootChanged && tqState.since == 5 && tqState.virtualSince == 2, "Cursors updated after initial taskqueue_changes");
+    Check(queueData["jobs"].size() == 2, "Queue data merges real and virtual rows");
+
+    // 2. Incremental delta: add job-2, remove virtual dir_1
+    nlohmann::json delta = {
+        {"ok", true},
+        {"rev", 8},
+        {"boot", "boot-1"},
+        {"jobs", {
+            {{"id", "job-2"}, {"state", "queued"}, {"summary", "Test"}}
+        }},
+        {"removed", nlohmann::json::array()},
+        {"virtual", {
+            {"rev", 3},
+            {"reset", false},
+            {"rows", nlohmann::json::array()},
+            {"removed", {"dir_1"}}
+        }}
+    };
+    Check(ApplyTaskQueueChangesResponse(delta, tqState, queueData, bootChanged), "Incremental taskqueue_changes succeeds");
+    Check(tqState.since == 8 && tqState.virtualSince == 3, "Cursors updated after delta");
+    Check(queueData["jobs"].size() == 2, "Queue data has job-1 and job-2 after virtual removal");
+
+    // 3. Boot change resets cursors and signals re-fetch
+    nlohmann::json reboot = {
+        {"ok", true},
+        {"rev", 1},
+        {"boot", "boot-2"},
+        {"jobs", nlohmann::json::array()},
+        {"removed", nlohmann::json::array()}
+    };
+    Check(!ApplyTaskQueueChangesResponse(reboot, tqState, queueData, bootChanged) && bootChanged,
+          "Boot change resets delta state and requests re-fetch");
+    Check(tqState.since == 0 && tqState.virtualSince == 0 && !tqState.initialized,
+          "Cursors cleared on boot change");
+}
+
 } // namespace
 
 int main() {
@@ -907,6 +1018,8 @@ int main() {
     TestDisplayLanguage();
     TestCachedAndJsonDisplay();
     TestRenderingDisplayLanguage();
+    TestProcessListDelta();
+    TestTaskQueueChangesDelta();
     std::printf("=== Results: %d passed, %d failed ===\n", g_passes, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

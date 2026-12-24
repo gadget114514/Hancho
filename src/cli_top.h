@@ -434,33 +434,50 @@ public:
     TopKey PollKey(int timeoutMs) {
         if (!active_) return TopKey::None;
 #ifdef _WIN32
-        int elapsed = 0;
-        while (elapsed < timeoutMs) {
-            if (_kbhit()) {
-                int ch = _getch();
-                if (ch == 0 || ch == 0xE0) {
-                    int ext = _getch();
-                    switch (ext) {
-                        case 72: return TopKey::Up;
-                        case 80: return TopKey::Down;
-                        case 75: return TopKey::Left;
-                        case 77: return TopKey::Right;
-                        case 15: return TopKey::PrevTab; // Shift+Tab
-                        case 73: return TopKey::PageUp;
-                        case 81: return TopKey::PageDown;
-                        case 71: return TopKey::Home;
-                        case 79: return TopKey::End;
-                        default: return TopKey::Unknown;
-                    }
-                }
-                std::string s(1, static_cast<char>(ch));
+        HANDLE hIn = (hIn_ != INVALID_HANDLE_VALUE) ? hIn_ : GetStdHandle(STD_INPUT_HANDLE);
+        if (hIn == INVALID_HANDLE_VALUE || hIn == nullptr) return TopKey::None;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (true) {
+            auto now = std::chrono::steady_clock::now();
+            int remMs = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (remMs < 0) remMs = 0;
+            DWORD wr = WaitForSingleObject(hIn, static_cast<DWORD>(remMs));
+            if (wr != WAIT_OBJECT_0) return TopKey::None;
+
+            INPUT_RECORD rec{};
+            DWORD nRead = 0;
+            if (!PeekConsoleInputW(hIn, &rec, 1, &nRead) || nRead == 0) {
+                return TopKey::None;
+            }
+            if (!ReadConsoleInputW(hIn, &rec, 1, &nRead) || nRead == 0) {
+                return TopKey::None;
+            }
+            if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) {
+                if (remMs == 0) return TopKey::None;
+                continue;
+            }
+            const KEY_EVENT_RECORD& ke = rec.Event.KeyEvent;
+            switch (ke.wVirtualKeyCode) {
+                case VK_UP: return TopKey::Up;
+                case VK_DOWN: return TopKey::Down;
+                case VK_LEFT: return TopKey::Left;
+                case VK_RIGHT: return TopKey::Right;
+                case VK_PRIOR: return TopKey::PageUp;
+                case VK_NEXT: return TopKey::PageDown;
+                case VK_HOME: return TopKey::Home;
+                case VK_END: return TopKey::End;
+                case VK_TAB:
+                    if (ke.dwControlKeyState & SHIFT_PRESSED) return TopKey::PrevTab;
+                    break;
+                default: break;
+            }
+            if (ke.uChar.UnicodeChar != 0 && ke.uChar.UnicodeChar < 128) {
+                std::string s(1, static_cast<char>(ke.uChar.UnicodeChar));
                 return ParseKeySequence(s);
             }
-            int step = std::min(25, timeoutMs - elapsed);
-            SleepMs(static_cast<uint32_t>(step));
-            elapsed += step;
+            if (remMs == 0) return TopKey::None;
         }
-        return TopKey::None;
 #else
         struct pollfd pfd;
         pfd.fd = STDIN_FILENO;
@@ -860,9 +877,21 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
     auto dispDirectionState = [](const pc::TaskDisplayRow& r) -> std::string {
         return pc::DirectionDisplayState(r);
     };
-    const std::string cfgText = ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"));
-    const nlohmann::json cfgDoc = cfgText.empty() ? nlohmann::json::object()
-                                                  : nlohmann::json::parse(cfgText, nullptr, false);
+    static CachedJsonFile<nlohmann::json> cfgCache;
+    nlohmann::json cfgDoc = nlohmann::json::object();
+    std::string cfgErr;
+    cfgCache.GetOrLoad(
+        PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"),
+        [](const std::string& content, nlohmann::json& out, std::string&) {
+            if (content.empty()) {
+                out = nlohmann::json::object();
+                return true;
+            }
+            nlohmann::json parsed = nlohmann::json::parse(content, nullptr, false);
+            out = parsed.is_object() ? std::move(parsed) : nlohmann::json::object();
+            return true;
+        },
+        cfgDoc, cfgErr);
     const pc::UiTerms effTerms = pc::EffectiveUiTerms(
         pc::ParseUiTermsFromConfigJson(cfgDoc), pc::ParseLlmUiTermsFromConfigJson(cfgDoc));
     const std::string taskTermCap = pc::FormatUiTerm(pc::UiTermSlot::Task, effTerms.task, "en", true);
@@ -1755,6 +1784,165 @@ inline void FetchDisplayTranslations(TopState& state) {
     }
 }
 
+/// Applies a `list` IPC response (full or volatile-only `delta`) to `localProcesses` and `outProcessData`.
+inline bool ApplyProcessListResponse(const nlohmann::json& parsed,
+                                     uint64_t& listRevision,
+                                     nlohmann::json& localProcesses,
+                                     nlohmann::json& outProcessData) {
+    if (!parsed.is_object() || !parsed.value("ok", false)) {
+        listRevision = 0;
+        localProcesses = nlohmann::json::array();
+        return false;
+    }
+    listRevision = parsed.value("revision", listRevision);
+    if (parsed.value("delta", false) && parsed.contains("changed") &&
+        parsed["changed"].is_array()) {
+        for (const auto& ch : parsed["changed"]) {
+            const int chId = ch.value("id", 0);
+            if (chId <= 0 || !ch.contains("fields") || !ch["fields"].is_object()) continue;
+            for (auto& proc : localProcesses) {
+                if (proc.value("id", 0) == chId) {
+                    for (auto it = ch["fields"].begin(); it != ch["fields"].end(); ++it) {
+                        proc[it.key()] = it.value();
+                    }
+                    break;
+                }
+            }
+        }
+        outProcessData["ok"] = true;
+        outProcessData["processes"] = localProcesses;
+    } else {
+        outProcessData = parsed;
+        localProcesses = outProcessData.contains("processes") &&
+                                 outProcessData["processes"].is_array()
+                             ? outProcessData["processes"]
+                             : nlohmann::json::array();
+    }
+    return true;
+}
+
+/// Incremental cursor state for `taskqueue_changes` polling in `hancho-cli top`.
+struct TaskQueueDeltaState {
+    uint64_t since = 0;
+    uint64_t virtualSince = 0;
+    bool initialized = false;
+    std::string bootId;
+    std::map<std::string, nlohmann::json> realJobsById;
+    std::map<std::string, nlohmann::json> virtualJobsById;
+    nlohmann::json localJobs = nlohmann::json::array();
+
+    void Reset() {
+        since = 0;
+        virtualSince = 0;
+        initialized = false;
+        bootId.clear();
+        realJobsById.clear();
+        virtualJobsById.clear();
+        localJobs = nlohmann::json::array();
+    }
+};
+
+/// Applies a `taskqueue_changes` IPC response (real jobs + virtual rows) to `tqState` and `outQueueData`.
+inline bool ApplyTaskQueueChangesResponse(const nlohmann::json& parsed,
+                                          TaskQueueDeltaState& tqState,
+                                          nlohmann::json& outQueueData,
+                                          bool& outBootChanged) {
+    outBootChanged = false;
+    if (!parsed.is_object() || !parsed.value("ok", false)) {
+        return false;
+    }
+    const std::string boot = parsed.value("boot", std::string());
+    if (!boot.empty() && !tqState.bootId.empty() && boot != tqState.bootId) {
+        tqState.Reset();
+        tqState.bootId = boot;
+        outBootChanged = true;
+        return false;
+    }
+    if (!boot.empty()) {
+        tqState.bootId = boot;
+    }
+
+    const bool wasInitial = !tqState.initialized;
+    tqState.initialized = true;
+    if (parsed.contains("rev") && parsed["rev"].is_number_unsigned()) {
+        tqState.since = parsed["rev"].get<uint64_t>();
+    } else if (parsed.contains("rev") && parsed["rev"].is_number_integer()) {
+        const int64_t v = parsed["rev"].get<int64_t>();
+        if (v >= 0) tqState.since = static_cast<uint64_t>(v);
+    }
+
+    const bool hasVirtual = parsed.contains("virtual") && parsed["virtual"].is_object();
+    const nlohmann::json* vObj = hasVirtual ? &parsed["virtual"] : nullptr;
+    if (vObj) {
+        if (vObj->contains("rev") && (*vObj)["rev"].is_number_unsigned()) {
+            tqState.virtualSince = (*vObj)["rev"].get<uint64_t>();
+        } else if (vObj->contains("rev") && (*vObj)["rev"].is_number_integer()) {
+            const int64_t v = (*vObj)["rev"].get<int64_t>();
+            if (v >= 0) tqState.virtualSince = static_cast<uint64_t>(v);
+        }
+    }
+
+    const bool realReset = parsed.value("reset", false);
+    const bool hasRealJobs = parsed.contains("jobs") && parsed["jobs"].is_array();
+    const bool hasRealRemoved = parsed.contains("removed") && parsed["removed"].is_array();
+    const bool hasRealDelta = realReset ||
+                              (hasRealJobs && !parsed["jobs"].empty()) ||
+                              (hasRealRemoved && !parsed["removed"].empty());
+
+    const bool virtReset = vObj && vObj->value("reset", false);
+    const bool hasVirtRows = vObj && vObj->contains("rows") && (*vObj)["rows"].is_array();
+    const bool hasVirtRemoved = vObj && vObj->contains("removed") && (*vObj)["removed"].is_array();
+    const bool hasVirtDelta = virtReset ||
+                              (hasVirtRows && !(*vObj)["rows"].empty()) ||
+                              (hasVirtRemoved && !(*vObj)["removed"].empty());
+
+    if (hasRealDelta || hasVirtDelta || wasInitial) {
+        if (realReset) tqState.realJobsById.clear();
+        if (hasRealJobs) {
+            for (const auto& j : parsed["jobs"]) {
+                if (!j.is_object()) continue;
+                const std::string id = j.value("id", j.value("key", std::string()));
+                if (!id.empty()) tqState.realJobsById[id] = j;
+            }
+        }
+        if (hasRealRemoved) {
+            for (const auto& idVal : parsed["removed"]) {
+                if (idVal.is_string()) tqState.realJobsById.erase(idVal.get<std::string>());
+            }
+        }
+
+        if (vObj) {
+            if (virtReset) tqState.virtualJobsById.clear();
+            if (hasVirtRows) {
+                for (const auto& row : (*vObj)["rows"]) {
+                    if (!row.is_object()) continue;
+                    const std::string id = row.value("id", row.value("key", std::string()));
+                    if (!id.empty()) tqState.virtualJobsById[id] = row;
+                }
+            }
+            if (hasVirtRemoved) {
+                for (const auto& idVal : (*vObj)["removed"]) {
+                    if (idVal.is_string()) tqState.virtualJobsById.erase(idVal.get<std::string>());
+                }
+            }
+        }
+
+        tqState.localJobs = nlohmann::json::array();
+        for (const auto& [id, job] : tqState.realJobsById) {
+            (void)id;
+            tqState.localJobs.push_back(job);
+        }
+        for (const auto& [id, row] : tqState.virtualJobsById) {
+            (void)id;
+            tqState.localJobs.push_back(row);
+        }
+    }
+
+    outQueueData["ok"] = true;
+    outQueueData["jobs"] = tqState.localJobs;
+    return true;
+}
+
 inline int RunTopLoop(const std::vector<std::string>& args, bool jsonOutput) {
     int intervalMs = 1000;
     bool once = false;
@@ -1777,34 +1965,59 @@ inline int RunTopLoop(const std::vector<std::string>& args, bool jsonOutput) {
     state.intervalMs = intervalMs;
     state.lang = DisplayLangSetting();
 
+    IpcPersistentClient ipcClient;
+    uint64_t listRevision = 0;
+    nlohmann::json localProcesses = nlohmann::json::array();
+    TaskQueueDeltaState tqDelta;
+    nlohmann::json cachedRemoteProcs = nlohmann::json::object();
+    nlohmann::json cachedRemoteJobs = nlohmann::json::object();
+    nlohmann::json cachedRemoteFailedJobs = nlohmann::json::object();
+    int64_t tasksVersion = -1;
+    int64_t directionsVersion = -1;
+    std::chrono::steady_clock::time_point lastRemoteProcsAt{};
+    std::chrono::steady_clock::time_point lastRemoteJobsAt{};
+    std::chrono::steady_clock::time_point lastRemoteFailedAt{};
+    std::chrono::steady_clock::time_point lastMemStatsAt{};
+    constexpr auto kSlowPollInterval = std::chrono::seconds(8);
+
     auto fetchState = [&]() {
         state.timestamp = GetCurrentTimestampStr();
+        const auto nowSteady = std::chrono::steady_clock::now();
 
-        // 1. Process list (always fetch)
+        // 1. Process list (always fetch, incremental via since_revision)
         std::string respList, errList;
-        if (SendIpcRequest("{\"action\":\"list\"}", respList, errList, false)) {
-            state.coreConnected = true;
-            state.processData = nlohmann::json::parse(respList, nullptr, false);
-            if (state.processData.is_discarded() || !state.processData.value("ok", false)) {
-                state.coreConnected = false;
-            }
+        nlohmann::json listReq = {{"action", "list"}, {"full", true}};
+        if (listRevision > 0) listReq["since_revision"] = listRevision;
+        if (ipcClient.Send(listReq.dump(), respList, errList, false)) {
+            nlohmann::json parsed = nlohmann::json::parse(respList, nullptr, false);
+            state.coreConnected = ApplyProcessListResponse(parsed, listRevision, localProcesses, state.processData);
         } else {
             state.coreConnected = false;
+            listRevision = 0;
+            localProcesses = nlohmann::json::array();
             state.processData = nlohmann::json::object();
+            tqDelta.Reset();
+            tasksVersion = -1;
+            directionsVersion = -1;
         }
 
-        // Merge remote processes from registered hosts
+        // Merge remote processes from registered hosts (throttled to 8s)
         if (state.coreConnected) {
-            std::string respRemP, errRemP;
-            if (SendIpcRequest("{\"action\":\"remote_processes\"}", respRemP, errRemP, false)) {
-                nlohmann::json remData = nlohmann::json::parse(respRemP, nullptr, false);
-                MergeRemoteProcesses(state.processData["processes"], remData);
+            if (lastRemoteProcsAt.time_since_epoch().count() == 0 ||
+                nowSteady - lastRemoteProcsAt >= kSlowPollInterval) {
+                lastRemoteProcsAt = nowSteady;
+                std::string respRemP, errRemP;
+                if (ipcClient.Send("{\"action\":\"remote_processes\"}", respRemP, errRemP, false)) {
+                    nlohmann::json remData = nlohmann::json::parse(respRemP, nullptr, false);
+                    if (remData.is_object()) cachedRemoteProcs = std::move(remData);
+                }
             }
+            MergeRemoteProcesses(state.processData["processes"], cachedRemoteProcs);
         }
 
         // 2. Taskqueue counts (fast summary)
         std::string respCounts, errCounts;
-        if (SendIpcRequest("{\"action\":\"taskqueue_counts\"}", respCounts, errCounts, false)) {
+        if (ipcClient.Send("{\"action\":\"taskqueue_counts\"}", respCounts, errCounts, false)) {
             state.countsData = nlohmann::json::parse(respCounts, nullptr, false);
         }
 
@@ -1816,22 +2029,67 @@ inline int RunTopLoop(const std::vector<std::string>& args, bool jsonOutput) {
         // Tab-specific fetches:
         if (state.activeTab == TopTab::Queue) {
             std::string respQ, errQ;
-            if (SendIpcRequest("{\"action\":\"taskqueue_list\",\"include_planned\":true}", respQ, errQ, false)) {
-                state.queueData = nlohmann::json::parse(respQ, nullptr, false);
+            nlohmann::json tqReq = {
+                {"action", "taskqueue_changes"},
+                {"since", tqDelta.since},
+                {"virtual_since", tqDelta.virtualSince}
+            };
+            if (ipcClient.Send(tqReq.dump(), respQ, errQ, false)) {
+                nlohmann::json parsed = nlohmann::json::parse(respQ, nullptr, false);
+                bool bootChanged = false;
+                if (!ApplyTaskQueueChangesResponse(parsed, tqDelta, state.queueData, bootChanged) && bootChanged) {
+                    tasksVersion = -1;
+                    directionsVersion = -1;
+                    nlohmann::json retryReq = {
+                        {"action", "taskqueue_changes"},
+                        {"since", tqDelta.since},
+                        {"virtual_since", tqDelta.virtualSince}
+                    };
+                    if (ipcClient.Send(retryReq.dump(), respQ, errQ, false)) {
+                        nlohmann::json retryParsed = nlohmann::json::parse(respQ, nullptr, false);
+                        bool ignoreBoot = false;
+                        ApplyTaskQueueChangesResponse(retryParsed, tqDelta, state.queueData, ignoreBoot);
+                    }
+                }
             }
             std::string respT, errT;
-            if (SendIpcRequest("{\"action\":\"task_list\"}", respT, errT, false)) {
-                state.tasksData = nlohmann::json::parse(respT, nullptr, false);
+            nlohmann::json taskReq = {{"action", "task_list"}};
+            if (tasksVersion >= 0) taskReq["since_version"] = tasksVersion;
+            if (ipcClient.Send(taskReq.dump(), respT, errT, false)) {
+                nlohmann::json parsed = nlohmann::json::parse(respT, nullptr, false);
+                if (parsed.is_object()) {
+                    if (parsed.contains("version") && parsed["version"].is_number_integer()) {
+                        tasksVersion = parsed["version"].get<int64_t>();
+                    }
+                    if (!parsed.value("unchanged", false)) {
+                        state.tasksData = std::move(parsed);
+                    }
+                }
             }
             std::string respD, errD;
-            if (SendIpcRequest("{\"action\":\"direction_list\"}", respD, errD, false)) {
-                state.directionsData = nlohmann::json::parse(respD, nullptr, false);
+            nlohmann::json dirReq = {{"action", "direction_list"}};
+            if (directionsVersion >= 0) dirReq["since_version"] = directionsVersion;
+            if (ipcClient.Send(dirReq.dump(), respD, errD, false)) {
+                nlohmann::json parsed = nlohmann::json::parse(respD, nullptr, false);
+                if (parsed.is_object()) {
+                    if (parsed.contains("version") && parsed["version"].is_number_integer()) {
+                        directionsVersion = parsed["version"].get<int64_t>();
+                    }
+                    if (!parsed.value("unchanged", false)) {
+                        state.directionsData = std::move(parsed);
+                    }
+                }
             }
-            std::string respRemQ, errRemQ;
-            if (SendIpcRequest("{\"action\":\"remote_taskqueues\"}", respRemQ, errRemQ, false)) {
-                nlohmann::json remData = nlohmann::json::parse(respRemQ, nullptr, false);
-                MergeRemoteJobs(state.queueData["jobs"], remData);
+            if (lastRemoteJobsAt.time_since_epoch().count() == 0 ||
+                nowSteady - lastRemoteJobsAt >= kSlowPollInterval) {
+                lastRemoteJobsAt = nowSteady;
+                std::string respRemQ, errRemQ;
+                if (ipcClient.Send("{\"action\":\"remote_taskqueues\"}", respRemQ, errRemQ, false)) {
+                    nlohmann::json remData = nlohmann::json::parse(respRemQ, nullptr, false);
+                    if (remData.is_object()) cachedRemoteJobs = std::move(remData);
+                }
             }
+            MergeRemoteJobs(state.queueData["jobs"], cachedRemoteJobs);
         } else if (state.activeTab == TopTab::Monitor) {
             int monId = 0;
             if (state.processData.contains("processes") && state.processData["processes"].is_array() &&
@@ -1846,37 +2104,42 @@ inline int RunTopLoop(const std::vector<std::string>& args, bool jsonOutput) {
             if (monId > 0) {
                 std::string respState, errState;
                 std::string stReq = "{\"action\":\"get_agent_state\",\"id\":" + std::to_string(monId) + "}";
-                if (SendIpcRequest(stReq, respState, errState, false)) {
+                if (ipcClient.Send(stReq, respState, errState, false)) {
                     state.monitorState = nlohmann::json::parse(respState, nullptr, false);
                 }
                 std::string respStream, errStream;
                 std::string streamReq = "{\"action\":\"get_agent_stream\",\"id\":" + std::to_string(monId) + ",\"schema\":\"v1\",\"tail\":25}";
-                if (SendIpcRequest(streamReq, respStream, errStream, false)) {
+                if (ipcClient.Send(streamReq, respStream, errStream, false)) {
                     state.monitorStream = nlohmann::json::parse(respStream, nullptr, false);
                 }
                 if (!state.monitorStream.is_object() || !state.monitorStream.value("ok", false) ||
                     !state.monitorStream.contains("events") || state.monitorStream["events"].empty()) {
                     std::string respLogs, errLogs;
                     std::string logReq = "{\"action\":\"logs\",\"id\":" + std::to_string(monId) + ",\"tail\":25}";
-                    if (SendIpcRequest(logReq, respLogs, errLogs, false)) {
+                    if (ipcClient.Send(logReq, respLogs, errLogs, false)) {
                         state.monitorStream = nlohmann::json::parse(respLogs, nullptr, false);
                     }
                 }
             }
         } else if (state.activeTab == TopTab::Diagnostics) {
             std::string respBreak, errBreak;
-            if (SendIpcRequest("{\"action\":\"taskqueue_diagnose\",\"breakdown\":true}", respBreak, errBreak, false)) {
+            if (ipcClient.Send("{\"action\":\"taskqueue_diagnose\",\"breakdown\":true}", respBreak, errBreak, false)) {
                 state.diagBreakdown = nlohmann::json::parse(respBreak, nullptr, false);
             }
             std::string respFailed, errFailed;
-            if (SendIpcRequest("{\"action\":\"taskqueue_list\",\"state\":\"failed\"}", respFailed, errFailed, false)) {
+            if (ipcClient.Send("{\"action\":\"taskqueue_list\",\"state\":\"failed\"}", respFailed, errFailed, false)) {
                 state.failedJobsData = nlohmann::json::parse(respFailed, nullptr, false);
             }
-            std::string respRemF, errRemF;
-            if (SendIpcRequest("{\"action\":\"remote_taskqueues\",\"state\":\"failed\"}", respRemF, errRemF, false)) {
-                nlohmann::json remData = nlohmann::json::parse(respRemF, nullptr, false);
-                MergeRemoteJobs(state.failedJobsData["jobs"], remData);
+            if (lastRemoteFailedAt.time_since_epoch().count() == 0 ||
+                nowSteady - lastRemoteFailedAt >= kSlowPollInterval) {
+                lastRemoteFailedAt = nowSteady;
+                std::string respRemF, errRemF;
+                if (ipcClient.Send("{\"action\":\"remote_taskqueues\",\"state\":\"failed\"}", respRemF, errRemF, false)) {
+                    nlohmann::json remData = nlohmann::json::parse(respRemF, nullptr, false);
+                    if (remData.is_object()) cachedRemoteFailedJobs = std::move(remData);
+                }
             }
+            MergeRemoteJobs(state.failedJobsData["jobs"], cachedRemoteFailedJobs);
             std::string selJobId;
             if (state.failedJobsData.contains("jobs") && state.failedJobsData["jobs"].is_array() &&
                 !state.failedJobsData["jobs"].empty()) {
@@ -1891,17 +2154,21 @@ inline int RunTopLoop(const std::vector<std::string>& args, bool jsonOutput) {
                 req["id"] = selJobId;
                 req["include_instructions"] = false;
                 std::string respWhy, errWhy;
-                if (SendIpcRequest(req.dump(), respWhy, errWhy, false)) {
+                if (ipcClient.Send(req.dump(), respWhy, errWhy, false)) {
                     state.diagJobDetail = nlohmann::json::parse(respWhy, nullptr, false);
                 }
             }
         } else if (state.activeTab == TopTab::Memory) {
-            std::string respStats, errStats;
-            if (SendIpcRequest("{\"action\":\"memory_storage_stats\"}", respStats, errStats, false)) {
-                state.memoryStats = nlohmann::json::parse(respStats, nullptr, false);
+            if (lastMemStatsAt.time_since_epoch().count() == 0 ||
+                nowSteady - lastMemStatsAt >= kSlowPollInterval) {
+                lastMemStatsAt = nowSteady;
+                std::string respStats, errStats;
+                if (ipcClient.Send("{\"action\":\"memory_storage_stats\"}", respStats, errStats, false)) {
+                    state.memoryStats = nlohmann::json::parse(respStats, nullptr, false);
+                }
             }
             std::string respSearch, errSearch;
-            if (SendIpcRequest("{\"action\":\"memory_search\",\"text\":\"\",\"kinds\":[\"l1\",\"l2\",\"l3\"],\"limit\":30}", respSearch, errSearch, false)) {
+            if (ipcClient.Send("{\"action\":\"memory_search\",\"text\":\"\",\"kinds\":[\"l1\",\"l2\",\"l3\"],\"limit\":30}", respSearch, errSearch, false)) {
                 state.memoryRecords = nlohmann::json::parse(respSearch, nullptr, false);
             }
         }

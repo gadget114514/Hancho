@@ -8993,6 +8993,363 @@ int main() {
         SetDataDirectoryOverride(dir);
     }
 
+    // --- 2026-12-24 TD-01: Native task-to-task dependencies (after / afterAutoRun) ---
+    {
+        auto parse = [](const std::string& s) {
+            return nlohmann::json::parse(s, nullptr, false);
+        };
+        const std::wstring tdDir = dir + L"_td01_task_deps";
+        std::filesystem::remove_all(tdDir);
+        std::filesystem::create_directories(tdDir);
+        SetDataDirectoryOverride(tdDir);
+
+        TaskQueueManager tdTm;
+        std::string err;
+
+        const std::string tA = "task_td_a";
+        const std::string tB = "task_td_b";
+        const std::string tC = "task_td_c";
+        const std::string tD = "task_td_d";
+        const std::string tX = "task_td_x";
+
+        Check(parse(tdTm.TaskCreate("TD-01 A", "prereq", tA, "{}", err, kFallbackParams)).value("ok", false),
+              "TD-01: create task A");
+        Check(parse(tdTm.TaskCreate("TD-01 X", "second prereq", tX, "{}", err, kFallbackParams)).value("ok", false),
+              "TD-01: create task X");
+
+        // Unknown, empty, and self-dependency rejection on TaskCreate.
+        Check(!parse(tdTm.TaskCreate("bad unknown", "", "", "{}", err, kFallbackParams, {"task_missing"})).value("ok", true),
+              "TD-01: TaskCreate rejects unknown dependency task");
+        Check(!parse(tdTm.TaskCreate("bad empty", "", "", "{}", err, kFallbackParams, {""})).value("ok", true),
+              "TD-01: TaskCreate rejects empty dependency task");
+        Check(!parse(tdTm.TaskCreate("bad self", "", "task_td_self", "{}", err, kFallbackParams, {"task_td_self"})).value("ok", true),
+              "TD-01: TaskCreate rejects self-dependency");
+
+        // Valid TaskCreate with after / afterAutoRun.
+        Check(parse(tdTm.TaskCreate("TD-01 B", "auto chained", tB, "{}", err, kFallbackParams, {tA, tA}, true)).value("ok", false),
+              "TD-01: create task B after A (autoRun=true, deduplicated)");
+        Check(parse(tdTm.TaskCreate("TD-01 C", "manual chained", tC, "{}", err, kFallbackParams, {tA}, false)).value("ok", false),
+              "TD-01: create task C after A (autoRun=false)");
+        Check(parse(tdTm.TaskCreate("TD-01 D", "multi prereq", tD, "{}", err, kFallbackParams, {tA, tX}, true)).value("ok", false),
+              "TD-01: create task D after A and X");
+
+        // TaskUpdate validation: unknown, self, 2-node cycle (A -> B -> A), 3-node cycle (A -> E -> B -> A).
+        Check(!parse(tdTm.TaskUpdate(tA, false, "", false, "", false, "", "", err, true, {"task_missing"})).value("ok", true),
+              "TD-01: TaskUpdate rejects unknown dependency task");
+        Check(!parse(tdTm.TaskUpdate(tA, false, "", false, "", false, "", "", err, true, {tA})).value("ok", true),
+              "TD-01: TaskUpdate rejects self-dependency");
+        Check(!parse(tdTm.TaskUpdate(tA, false, "", false, "", false, "", "", err, true, {tB})).value("ok", true),
+              "TD-01: TaskUpdate rejects 2-node cycle A -> B -> A");
+        const std::string tE = "task_td_e";
+        Check(parse(tdTm.TaskCreate("TD-01 E", "chain", tE, "{}", err, kFallbackParams, {tB}, true)).value("ok", false),
+              "TD-01: create task E after B");
+        Check(!parse(tdTm.TaskUpdate(tA, false, "", false, "", false, "", "", err, true, {tE})).value("ok", true),
+              "TD-01: TaskUpdate rejects 3-node cycle A -> E -> B -> A");
+
+        // Clear E's after via TaskUpdate with empty vector.
+        Check(parse(tdTm.TaskUpdate(tE, false, "", false, "", false, "", "", err, true, {})).value("ok", false),
+              "TD-01: TaskUpdate clears after with empty vector");
+        Check(tdTm.GetTaskWaitingFor(tE).empty(),
+              "TD-01: GetTaskWaitingFor is empty after clearing after");
+
+        // Add planned cards to task B: root 1-1 (empty after) and child 1-2 (after 1-1).
+        Check(parse(tdTm.CardAdd(tB, "1-1", "Root card", "## root\n", {}, "", kFallbackParams, "{}", err)).value("ok", false),
+              "TD-01: add root card 1-1 to B");
+        Check(parse(tdTm.CardAdd(tB, "1-2", "Child card", "## child\n", {"1-1"}, "", kFallbackParams, "{}", err)).value("ok", false),
+              "TD-01: add child card 1-2 to B");
+
+        // While A is open: TaskOpenWhy, TaskShow, TaskList report task_waiting_for; GetAutoRunReadyCards(B) is empty.
+        auto hasTaskWaitingFor = [](const nlohmann::json& whyArr, const std::string& depId) {
+            if (!whyArr.is_array()) return false;
+            for (const auto& w : whyArr) {
+                if (w.value("kind", std::string()) == "task_waiting_for" &&
+                    w.value("id", std::string()) == depId &&
+                    w.value("waitingFor", std::string()) == depId &&
+                    w.value("source", std::string()) == "task") {
+                    return true;
+                }
+            }
+            return false;
+        };
+        Check(hasTaskWaitingFor(tdTm.TaskOpenWhy(tB), tA),
+              "TD-01: TaskOpenWhy(B) reports task_waiting_for A while A is open");
+        const nlohmann::json showBOpen = parse(tdTm.TaskShow(tB, 10, err));
+        Check(showBOpen.value("ok", false) &&
+                  showBOpen.value("after", nlohmann::json::array()) == nlohmann::json::array({tA}) &&
+                  showBOpen.value("waitingFor", nlohmann::json::array()) == nlohmann::json::array({tA}),
+              "TD-01: TaskShow(B) exposes after and waitingFor while A is open");
+        Check(tdTm.GetAutoRunReadyCards(tB).empty(),
+              "TD-01: GetAutoRunReadyCards(B) is empty while A is open");
+        Check(tdTm.GetDependentAutoRunTasks(tA).empty(),
+              "TD-01: GetDependentAutoRunTasks(A) is empty while A is open");
+
+        // Close A as failed -> still unsatisfied!
+        Check(parse(tdTm.TaskClose(tA, "failed", "boom", err)).value("ok", false),
+              "TD-01: close A as failed");
+        Check(!tdTm.IsTaskSatisfiedForDep(tA),
+              "TD-01: failed task does not satisfy dependency");
+        Check(hasTaskWaitingFor(tdTm.TaskOpenWhy(tB), tA),
+              "TD-01: TaskOpenWhy(B) still reports task_waiting_for A when A failed");
+        Check(tdTm.GetAutoRunReadyCards(tB).empty(),
+              "TD-01: GetAutoRunReadyCards(B) stays empty when A failed");
+
+        // Reopen A and close as succeeded -> satisfies B and C, leaves D waiting on X.
+        Check(parse(tdTm.TaskReopen(tA, "retry", err)).value("ok", false),
+              "TD-01: reopen A");
+        Check(parse(tdTm.TaskClose(tA, "succeeded", "done", err)).value("ok", false),
+              "TD-01: close A as succeeded");
+        Check(tdTm.IsTaskSatisfiedForDep(tA),
+              "TD-01: succeeded task satisfies dependency");
+        Check(!hasTaskWaitingFor(tdTm.TaskOpenWhy(tB), tA),
+              "TD-01: TaskOpenWhy(B) clears task_waiting_for A after A succeeds");
+
+        const nlohmann::json showBAfter = parse(tdTm.TaskShow(tB, 10, err));
+        Check(showBAfter.value("ok", false) &&
+                  showBAfter.value("waitingFor", nlohmann::json::array()).empty(),
+              "TD-01: TaskShow(B) waitingFor is empty after A succeeds");
+
+        const nlohmann::json listAfter = parse(tdTm.TaskList("", 0, err));
+        bool listBMatched = false;
+        bool listDMatched = false;
+        for (const auto& item : listAfter.value("tasks", nlohmann::json::array())) {
+            if (item.value("id", std::string()) == tB) {
+                listBMatched = item.value("after", nlohmann::json::array()) == nlohmann::json::array({tA}) &&
+                               item.value("waitingFor", nlohmann::json::array()).empty();
+            } else if (item.value("id", std::string()) == tD) {
+                listDMatched = item.value("after", nlohmann::json::array()) == nlohmann::json::array({tA, tX}) &&
+                               item.value("waitingFor", nlohmann::json::array()) == nlohmann::json::array({tX});
+            }
+        }
+        Check(listBMatched && listDMatched,
+              "TD-01: TaskList exposes after and waitingFor on task items");
+
+        const std::vector<std::string> readyB = tdTm.GetAutoRunReadyCards(tB);
+        Check(readyB.size() == 1 && readyB[0] == "1-1",
+              "TD-01: GetAutoRunReadyCards(B) returns root planned card 1-1 once A succeeds");
+
+        const std::vector<std::string> depTasksA = tdTm.GetDependentAutoRunTasks(tA);
+        Check(depTasksA.size() == 1 && depTasksA[0] == tB,
+              "TD-01: GetDependentAutoRunTasks(A) returns B and omits C (afterAutoRun=false) and D (X open)");
+        const std::vector<std::string> depTasksAll = tdTm.GetDependentAutoRunTasks("");
+        Check(depTasksAll.size() == 1 && depTasksAll[0] == tB,
+              "TD-01: GetDependentAutoRunTasks(\"\") returns B on startup recovery");
+
+        // Close X as succeeded -> now D becomes ready!
+        Check(parse(tdTm.TaskClose(tX, "succeeded", "done", err)).value("ok", false),
+              "TD-01: close X as succeeded");
+        const std::vector<std::string> depTasksX = tdTm.GetDependentAutoRunTasks(tX);
+        Check(depTasksX.size() == 1 && depTasksX[0] == tD,
+              "TD-01: GetDependentAutoRunTasks(X) returns D once both A and X succeed");
+
+        tdTm.ShutdownTaskQueueManager();
+        SetDataDirectoryOverride(dir);
+    }
+
+    // ---- PF-13: Performance & caching regression coverage ----
+    {
+        std::wstring pfDir = std::wstring(tmp) + L"pc_tq_pf13_" + std::to_wstring(GetCurrentProcessId());
+        RemoveDirRecursive(pfDir);
+        CreateDirectoryW(pfDir.c_str(), nullptr);
+        SetDataDirectoryOverride(pfDir);
+
+        // 1. CachedJsonFile / engine_health::Load / permit::Load / llm::Load
+        {
+            const std::wstring cjPath = PathJoinWide(pfDir, L"cached_test.json");
+            WriteFileAtomicWide(cjPath, "{\"v\":1}");
+            CachedJsonFile<int> cache;
+            int parseCalls = 0;
+            auto parser = [&parseCalls](const std::string& content, int& outVal, std::string& outErr) -> bool {
+                ++parseCalls;
+                auto j = nlohmann::json::parse(content, nullptr, false);
+                if (!j.is_object() || !j.contains("v")) {
+                    outErr = "bad";
+                    return false;
+                }
+                outVal = j["v"].get<int>();
+                return true;
+            };
+            int val = 0;
+            std::string cErr;
+            Check(cache.GetOrLoad(cjPath, parser, val, cErr) && val == 1 && parseCalls == 1,
+                  "PF-13: CachedJsonFile parses on first load");
+            Check(cache.GetOrLoad(cjPath, parser, val, cErr) && val == 1 && parseCalls == 1,
+                  "PF-13: CachedJsonFile returns cached value without re-parsing");
+            WriteFileAtomicWide(cjPath, "{\"v\":12345}");
+            Check(cache.GetOrLoad(cjPath, parser, val, cErr) && val == 12345 && parseCalls == 2,
+                  "PF-13: CachedJsonFile detects external file update");
+
+            // engine_health::Load
+            const std::wstring ehPath = engine_health::DefaultPath();
+            engine_health::Store ehStore;
+            ehStore.entries["claude/"] = engine_health::Entry::FromJson(
+                {{"status", "down"}, {"reason", "rate_limited"}}, "claude", "");
+            Check(engine_health::Save(ehPath, ehStore, cErr), "PF-13: engine_health::Save ok");
+            engine_health::Store ehLoaded1, ehLoaded2;
+            Check(engine_health::Load(ehPath, ehLoaded1, cErr) &&
+                      engine_health::IsDown(ehLoaded1, "claude", ""),
+                  "PF-13: engine_health::Load returns saved state");
+            Check(engine_health::Load(ehPath, ehLoaded2, cErr) &&
+                      engine_health::IsDown(ehLoaded2, "claude", ""),
+                  "PF-13: engine_health::Load returns cached state when unchanged");
+            ehStore.entries["codex/"] = engine_health::Entry::FromJson(
+                {{"status", "down"}, {"reason", "provider_down"}}, "codex", "");
+            WriteFileAtomicWide(ehPath, ehStore.ToJson().dump(2));
+            engine_health::Store ehLoaded3;
+            Check(engine_health::Load(ehPath, ehLoaded3, cErr) &&
+                      engine_health::IsDown(ehLoaded3, "codex", ""),
+                  "PF-13: engine_health::Load immediately detects external update");
+
+            // permit::Load
+            const std::wstring permPath = permit::DefaultPath();
+            permit::Config permCfg;
+            permit::Entry p1;
+            p1.id = "perm_1";
+            p1.kind = "network";
+            p1.target = "example.com";
+            p1.status = permit::kApproved;
+            permCfg.permits.push_back(p1);
+            Check(permit::Save(permPath, permCfg, cErr), "PF-13: permit::Save ok");
+            permit::Config perm1, perm2;
+            Check(permit::Load(permPath, perm1, cErr) && perm1.permits.size() == 1,
+                  "PF-13: permit::Load returns saved config");
+            Check(permit::Load(permPath, perm2, cErr) && perm2.permits.size() == 1,
+                  "PF-13: permit::Load returns cached config when unchanged");
+            permit::Entry p2 = p1;
+            p2.id = "perm_2";
+            p2.target = "example.org";
+            permCfg.permits.push_back(p2);
+            WriteFileAtomicWide(permPath, permCfg.ToJson().dump(2));
+            permit::Config perm3;
+            Check(permit::Load(permPath, perm3, cErr) && perm3.permits.size() == 2,
+                  "PF-13: permit::Load immediately detects external update");
+
+            // llm::Load
+            const std::wstring llmPath = llm::DefaultPath();
+            llm::Config llmCfg;
+            llm::Entry le1;
+            le1.engine = "claude";
+            le1.model = "claude-sonnet";
+            le1.status = "approved";
+            le1.enabled = true;
+            llmCfg.worker.push_back(le1);
+            Check(llm::Save(llmPath, llmCfg, cErr), "PF-13: llm::Save ok");
+            llm::Config llm1, llm2;
+            Check(llm::Load(llmPath, llm1, cErr) && llm1.worker.size() == 1,
+                  "PF-13: llm::Load returns saved config");
+            Check(llm::Load(llmPath, llm2, cErr) && llm2.worker.size() == 1,
+                  "PF-13: llm::Load returns cached config when unchanged");
+            llm::Entry le2 = le1;
+            le2.engine = "codex";
+            le2.model = "gpt-5-codex";
+            llmCfg.worker.push_back(le2);
+            WriteFileAtomicWide(llmPath, llmCfg.ToJson().dump(2));
+            llm::Config llm3;
+            Check(llm::Load(llmPath, llm3, cErr) && llm3.worker.size() == 2,
+                  "PF-13: llm::Load immediately detects external update");
+        }
+
+        // 2. Dirty-queue-only save & JobToJson completed / engine-down caching
+        {
+            TaskQueueManager pfTqm;
+            std::string err;
+            nlohmann::json addA = {
+                {"taskqueue", "pf_alpha"},
+                {"name", "job-alpha"},
+                {"command", "claude -p \"alpha\""},
+                {"paused", true}
+            };
+            nlohmann::json addB = {
+                {"taskqueue", "pf_beta"},
+                {"name", "job-beta"},
+                {"command", "echo beta"},
+                {"paused", true}
+            };
+            std::string respA = pfTqm.TaskQueueAdd(addA.dump(), err);
+            std::string respB = pfTqm.TaskQueueAdd(addB.dump(), err);
+            std::string idA = JsonGetString(respA, "id", "");
+            std::string idB = JsonGetString(respB, "id", "");
+            Check(!idA.empty() && !idB.empty(), "PF-13: added jobs to pf_alpha and pf_beta");
+
+            const std::wstring betaPath = GetTaskQueueFileWide("pf_beta");
+            const FileStamp betaBefore = GetFileStampWide(betaPath);
+            Check(betaBefore.exists, "PF-13: pf_beta.json exists before mutation");
+
+            // Mutate only job-alpha (cancel it -> terminal state, no hold_reason).
+            std::string cancelResp = pfTqm.TaskQueueCancel(idA, "pf13 test", err);
+            Check(JsonGetBool(cancelResp, "ok", false), "PF-13: TaskQueueCancel on pf_alpha ok");
+
+            const FileStamp betaAfter = GetFileStampWide(betaPath);
+            Check(betaAfter == betaBefore,
+                  "PF-13: mutating job in pf_alpha leaves pf_beta.json mtime/size untouched");
+
+            // Verify JobToJson does not attach hold_reason to completed/cancelled job and preserves cache
+            // even when its engine ("claude") is marked down in engine-health.json.
+            std::string got1 = pfTqm.TaskQueueGet(idA, true, 0, err);
+            std::string got2 = pfTqm.TaskQueueGet(idA, true, 0, err);
+            nlohmann::json jA = ParseJobJson(got1);
+            Check(jA.value("state", "") == "cancelled" && !jA.contains("hold_reason"),
+                  "PF-13: JobToJson does not attach hold_reason to completed/cancelled job when engine is down");
+            Check(!got1.empty() && got1 == got2,
+                  "PF-13: JobToJson preserves cached JSON across repeated reads when engine is down");
+
+            pfTqm.ShutdownTaskQueueManager();
+        }
+
+        // 3. DirectionStore / TaskStore internal saves do not trigger redundant external reload
+        {
+            const std::wstring dsDir = PathJoinWide(pfDir, L"directions");
+            DirectionStore ds;
+            ds.Open(dsDir);
+            std::string err;
+            nlohmann::json dRec = {{"id", "dir_pf13"}, {"title", "Initial"}, {"rev", 1}};
+            Check(ds.Create(dRec, err), "PF-13: DirectionStore::Create ok");
+            dRec["title"] = "Updated internally";
+            dRec["rev"] = 2;
+            Check(ds.Save(dRec, err), "PF-13: DirectionStore::Save ok");
+            Check(!ds.ReloadExternal() && !ds.TakeExternalAnyChange() && ds.TakeExternalChangedIds().empty(),
+                  "PF-13: DirectionStore internal saves do not trigger redundant external reload");
+
+            // External edit must still be detected immediately.
+            nlohmann::json dExt = dRec;
+            dExt["title"] = "Updated externally with longer title";
+            WriteFileAtomicWide(PathJoinWide(dsDir, L"dir_pf13.json"), dExt.dump(2));
+            Check(ds.ReloadExternal(), "PF-13: DirectionStore detects external edit");
+            const std::vector<std::string> dIds = ds.TakeExternalChangedIds();
+            Check(ds.TakeExternalAnyChange() && dIds.size() == 1 && dIds[0] == "dir_pf13",
+                  "PF-13: DirectionStore reports external changed id");
+            nlohmann::json dGot;
+            Check(ds.Get("dir_pf13", dGot) && dGot.value("title", "") == "Updated externally with longer title",
+                  "PF-13: DirectionStore::Get reflects external edit");
+
+            const std::wstring tsDir = PathJoinWide(pfDir, L"tasks");
+            TaskStore ts;
+            ts.Open(tsDir);
+            nlohmann::json tRec = {{"id", "task_pf13"}, {"title", "Initial task"}, {"rev", 1}};
+            Check(ts.Create(tRec, err), "PF-13: TaskStore::Create ok");
+            tRec["title"] = "Updated task internally";
+            tRec["rev"] = 2;
+            Check(ts.Save(tRec, err), "PF-13: TaskStore::Save ok");
+            Check(ts.AppendLog("task_pf13", {{"kind", "note"}, {"text", "internal log"}}, err),
+                  "PF-13: TaskStore::AppendLog ok");
+            Check(!ts.ReloadExternal() && !ts.TakeExternalAnyChange() && ts.TakeExternalChangedIds().empty(),
+                  "PF-13: TaskStore internal saves/logs do not trigger redundant external reload");
+
+            nlohmann::json tExt = tRec;
+            tExt["title"] = "Updated task externally with longer title";
+            WriteFileAtomicWide(PathJoinWide(tsDir, L"task_pf13.json"), tExt.dump(2));
+            Check(ts.ReloadExternal(), "PF-13: TaskStore detects external edit");
+            const std::vector<std::string> tIds = ts.TakeExternalChangedIds();
+            Check(ts.TakeExternalAnyChange() && tIds.size() == 1 && tIds[0] == "task_pf13",
+                  "PF-13: TaskStore reports external changed id");
+            nlohmann::json tGot;
+            Check(ts.Get("task_pf13", tGot) && tGot.value("title", "") == "Updated task externally with longer title",
+                  "PF-13: TaskStore::Get reflects external edit");
+        }
+
+        SetDataDirectoryOverride(dir);
+        RemoveDirRecursive(pfDir);
+    }
+
     std::printf("%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILURES", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

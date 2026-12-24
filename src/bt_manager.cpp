@@ -953,13 +953,33 @@ void BtManager::LoadPersistedTrees() {
         BumpStateRev();
     }
     RefreshActiveTreeIdsLocked();
+
+    const std::vector<std::string> readyDependentTasks = tqm_.GetDependentAutoRunTasks("");
+    if (!readyDependentTasks.empty()) {
+        for (const std::string& depTask : readyDependentTasks) {
+            pendingAutoRunTasks_.insert(depTask);
+        }
+        timerCv_.notify_all();
+    }
 }
 
 void BtManager::TriggerAutoRun(const std::string& taskId) {
     if (taskId.empty()) return;
-    const std::vector<std::string> readyCards = tqm_.GetAutoRunReadyCards(taskId);
-    for (const std::string& cardNum : readyCards) {
-        CardRun(taskId, cardNum, false, 0, false, "", true);
+    std::vector<std::string> queue = {taskId};
+    std::set<std::string> visited;
+    for (size_t i = 0; i < queue.size(); ++i) {
+        if (stopped_.load()) break;
+        const std::string cur = queue[i];
+        if (!visited.insert(cur).second) continue;
+        const std::vector<std::string> readyCards = tqm_.GetAutoRunReadyCards(cur);
+        for (const std::string& cardNum : readyCards) {
+            CardRun(cur, cardNum, false, 0, false, "", true);
+        }
+        if (tqm_.IsTaskSatisfiedForDep(cur)) {
+            for (const std::string& depTask : tqm_.GetDependentAutoRunTasks(cur)) {
+                queue.push_back(depTask);
+            }
+        }
     }
 }
 

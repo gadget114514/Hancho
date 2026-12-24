@@ -573,16 +573,14 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
                 }
                 std::string err;
                 if (!impl_->ApplyEscalateAnswer(*this, node, ans, rat, extraVars, nowMs, err)) {
-                    node.state = "failed";
-                    node.detail = err.empty() ? "outputInvalid" : err;
-                    node.escalateDeadlineMs = 0;
-                    EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+                    impl_->FallbackToSupervisorOrFail(*this, node, nowMs,
+                                                      err.empty() ? "outputInvalid" : err,
+                                                      "escalationFallbackFailed");
                 }
             } else {
-                node.state = "failed";
-                node.detail = "outputInvalid";
-                node.escalateDeadlineMs = 0;
-                EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+                impl_->FallbackToSupervisorOrFail(*this, node, nowMs,
+                                                  "outputInvalid",
+                                                  "escalationFallbackFailed");
             }
         } else {
             // 091-6: a down proxy worker is recorded and the next approved consult row is tried.
@@ -601,10 +599,9 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
                           "consult fallback: " + proxyClass + ", next candidate", node.runs);
                 return;  // escalation stays active while another proxy answer is tried
             }
-            node.state = "failed";
-            node.detail = !failDetail.empty() ? failDetail : "fallbackFailed";
-            node.escalateDeadlineMs = 0;
-            EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
+            impl_->FallbackToSupervisorOrFail(*this, node, nowMs,
+                                              !failDetail.empty() ? failDetail : "fallbackFailed",
+                                              "escalationFallbackFailed");
         }
         if (IsWaitDecisionState(state_)) state_ = "running";
         Tick(nowMs);

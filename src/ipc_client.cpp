@@ -718,6 +718,7 @@ void IpcPersistentClient::CloseLocked() {
         pipe_ = nullptr;
         CloseHandle(hPipe);
     }
+    connectedPipeName_.clear();
 }
 
 void IpcPersistentClient::Close() {
@@ -733,6 +734,7 @@ bool IpcPersistentClient::IsConnected() const {
 }
 
 bool IpcPersistentClient::ConnectLocked(std::string& outError, bool autoStartGui, int timeoutMs, bool recover) {
+    const std::wstring pipeName = GetPipeNameWide();
     HANDLE hPipe = INVALID_HANDLE_VALUE;
     const DWORD openFlags = FILE_FLAG_OVERLAPPED;
     bool connected = TryConnectPipe(hPipe, openFlags);
@@ -755,6 +757,7 @@ bool IpcPersistentClient::ConnectLocked(std::string& outError, bool autoStartGui
         return false;
     }
     pipe_ = static_cast<void*>(hPipe);
+    connectedPipeName_ = pipeName;
     return true;
 }
 
@@ -867,6 +870,10 @@ bool IpcPersistentClient::Send(const std::string& reqJson, std::string& outRespJ
     if (!ioEvent_) {
         outError = "CreateEventW for persistent Named Pipe failed.";
         return false;
+    }
+    const std::wstring pipeName = GetPipeNameWide();
+    if (pipe_ && connectedPipeName_ != pipeName) {
+        CloseLocked();
     }
     if (!pipe_) {
         if (!ConnectLocked(outError, autoStartGui, timeoutMs, false)) return false;

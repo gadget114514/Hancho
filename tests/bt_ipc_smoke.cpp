@@ -1866,6 +1866,58 @@ int main() {
         }
     }
 
+    // 16. PF-13: TryFastUnchangedVirtual hits on 2nd consecutive taskqueue_changes even with 0 BTs,
+    //     and high-frequency polling actions do not grow the audit log per call.
+    {
+        IpcTestHarness h;
+
+        json r1 = h.Call({{"action", "taskqueue_changes"}, {"since", 0}, {"virtual_since", 0}});
+        Check(r1.value("ok", false) && r1.contains("virtual") && r1["virtual"].is_object(),
+              "PF-13: 1st taskqueue_changes with virtual_since returns virtual block (0 BTs)");
+        const uint64_t rev1 = r1.value("rev", uint64_t{0});
+        const uint64_t vRev1 = r1["virtual"].value("rev", uint64_t{0});
+        Check(vRev1 >= 1, "PF-13: virtual rev is >= 1 even when 0 BTs exist");
+
+        json r2 = h.Call({{"action", "taskqueue_changes"}, {"since", rev1}, {"virtual_since", vRev1}});
+        Check(r2.value("ok", false) && r2.contains("virtual") &&
+                  r2["virtual"].value("rev", uint64_t{0}) == vRev1 &&
+                  !r2["virtual"].value("reset", true) &&
+                  r2["virtual"].value("rows", json::array()).empty() &&
+                  r2["virtual"].value("removed", json::array()).empty(),
+              "PF-13: 2nd consecutive taskqueue_changes hits TryFastUnchangedVirtual fast path with 0 BTs");
+
+        json r3 = h.Call({{"action", "taskqueue_changes"}, {"since", rev1}, {"virtual_since", vRev1}});
+        Check(r3.value("ok", false) && r3["virtual"].value("rev", uint64_t{0}) == vRev1 &&
+                  !r3["virtual"].value("reset", true),
+              "PF-13: 3rd consecutive taskqueue_changes stays on virtual fast path");
+
+        // Audit log growth check for high-frequency polling actions.
+        SYSTEMTIME st = {};
+        GetLocalTime(&st);
+        char dateBuf[32] = {};
+        std::snprintf(dateBuf, sizeof(dateBuf), "%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+        const std::wstring auditPath = GetLogsDirectoryWide() + L"\\hancho_" + Utf8ToWide(dateBuf) + L".log";
+
+        // Warm up once so any one-time initialization or periodic summary is settled.
+        Check(h.Call({{"action", "get_usage_history"}}).value("ok", false), "PF-13: get_usage_history ok");
+        Check(h.Call({{"action", "get_usage_daily"}}).value("ok", false), "PF-13: get_usage_daily ok");
+        Check(h.Call({{"action", "config_get"}}).value("ok", false), "PF-13: config_get ok");
+
+        const FileStamp auditBefore = GetFileStampWide(auditPath);
+        const uint64_t sizeBefore = auditBefore.exists ? auditBefore.sizeBytes : 0;
+
+        for (int i = 0; i < 20; ++i) {
+            (void)h.Call({{"action", "get_usage_history"}});
+            (void)h.Call({{"action", "get_usage_daily"}});
+            (void)h.Call({{"action", "config_get"}});
+        }
+
+        const FileStamp auditAfter = GetFileStampWide(auditPath);
+        const uint64_t sizeAfter = auditAfter.exists ? auditAfter.sizeBytes : 0;
+        Check(sizeAfter == sizeBefore,
+              "PF-13: high-freq polling (get_usage_history, get_usage_daily, config_get) does not grow audit log");
+    }
+
     RemoveDirRecursive(tempDirW);
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);
     return g_failures ? 1 : 0;

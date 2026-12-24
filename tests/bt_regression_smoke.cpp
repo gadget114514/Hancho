@@ -163,7 +163,8 @@ int main() {
               "R6 fallback skips the down engine and uses codex");
     }
 
-    // R7. A failed consult candidate advances to the next one; when none remain, the gate fails.
+    // R7. A failed consult candidate advances to the next one; when none remain, it falls back
+    // to waitForLLM(SV) so the supervisor can intervene (while unattended trees still fail).
     {
         FakeHealth health;
         health.consult = {{"claude", "opus"}, {"codex", "gpt"}};
@@ -191,8 +192,28 @@ int main() {
         Check(bt.State() == "waitForLLM(Auto)",
               "R7 remains waitForLLM(Auto) with the second fallback candidate running");
         bt.OnJobFinished(runner.startedWorkers[1].proposedJobId, false, 1, "", "boom", 12300);
-        Check(bt.State() == "failed" && bt.NodeState("ask") == "failed",
-              "R7 last candidate failing fails the escalation");
+        Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("ask") == "running",
+              "R7 last candidate failing falls back to waitForLLM(SV)");
+        Check(bt.Resume("ask", "approve", "SV intervened after Auto fallback failed", {}, 12400, err),
+              "R7 supervisor Resume succeeds after Auto fallback exhaustion: " + err);
+        bt.OnJobFinished("rg-chain-deploy-1", true, 0, "", "ok", 12500);
+        Check(bt.State() == "succeeded", "R7 succeeds after SV Resume");
+
+        // Also verify invalid output from Auto fallback falls back to waitForLLM(SV).
+        FakeHealth healthInv;
+        healthInv.consult = {{"claude", "opus"}};
+        FakeJobRunner runnerInv;
+        BehaviorTree btInv;
+        Check(btInv.LoadDefinition(EscalateDef("rg-inv"), &catalog, err), "R7-inv load: " + err);
+        btInv.SetJobRunner(&runnerInv);
+        btInv.SetEngineHealth(&healthInv);
+        btInv.Start(1000);
+        btInv.OnJobFinished("rg-inv-prep-1", true, 0, "", "ok", 1100);
+        btInv.OnTimer(11100);
+        Check(btInv.State() == "waitForLLM(Auto)", "R7-inv enters waitForLLM(Auto)");
+        btInv.OnJobFinished(runnerInv.startedWorkers[0].proposedJobId, true, 0, "", "not-json", 11200);
+        Check(btInv.State() == "waitForLLM(SV)" && btInv.NodeState("ask") == "running",
+              "R7-inv invalid Auto output falls back to waitForLLM(SV)");
     }
 
     // R8. When every consult candidate is down and no fallback engine is authored, the gate
@@ -214,14 +235,19 @@ int main() {
               "R8 all consult candidates down: no down proxy launched, stays waitForLLM(SV)");
     }
 
-    // R9. Retrying an exhausted escalation must start its proxy chain from the first candidate.
+    // R9. Retrying an exhausted unattended escalation must start its proxy chain from the first candidate.
     {
         FakeHealth health;
         health.consult = {{"claude", "opus"}, {"codex", "gpt"}};
         FakeJobRunner runner;
         BehaviorTree bt;
         std::string err;
-        Check(bt.LoadDefinition(EscalateDef("rg-reesc"), &catalog, err), "R9 load: " + err);
+        const std::string unattendedDef =
+            R"({"id":"rg-reesc","vars":{"bt.unattended":"1"},"root":{"type":"sequence","children":[)"
+            R"({"type":"job","id":"prep","summary":"prep","command":"prep","timeoutSec":30},)"
+            R"({"type":"escalate","id":"ask","question":"Ship?","expect":["approve","reject"],)"
+            R"("timeoutSec":500,"fallback":{"afterSec":10}}]}})";
+        Check(bt.LoadDefinition(unattendedDef, &catalog, err), "R9 load: " + err);
         bt.SetJobRunner(&runner);
         bt.SetEngineHealth(&health);
         bt.Start(1000);
@@ -230,7 +256,7 @@ int main() {
         bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, 1, "", "boom", 11200);
         bt.OnTimer(12200);
         bt.OnJobFinished(runner.startedWorkers[1].proposedJobId, false, 1, "", "boom", 12300);
-        Check(bt.State() == "failed", "R9 chain exhausted");
+        Check(bt.State() == "failed", "R9 unattended chain exhausted fails");
 
         Check(bt.Retry("", true, 20000, err), "R9 retry: " + err);
         bt.OnTimer(30000);

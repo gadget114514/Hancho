@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -989,6 +990,84 @@ int main() {
         }
         Check(foundWorkerCodex, "search result for L3 knowledge contains approvedBy worker:codex");
         Check(foundWorkerReviewer, "search result for L3 knowledge contains approvedBy worker:reviewer");
+    }
+
+    // PF-13: BM25 search over 2,000 indexed documents returns expected ranking in < 200ms
+    // and reuses the cached Index on repeated queries.
+    {
+        fs::path tempPerf = fs::temp_directory_path() /
+                            ("hancho_memory_perf_smoke_" + std::to_string(GetCurrentProcessId()));
+        fs::remove_all(tempPerf, ec);
+        fs::create_directories(tempPerf / "memory" / "records", ec);
+        SetDataDirectoryOverride(tempPerf.wstring());
+
+        std::string batch;
+        batch.reserve(2000 * 260);
+        for (int i = 0; i < 2000; ++i) {
+            std::string goal = "Routine build verification step " + std::to_string(i);
+            std::vector<std::string> errors;
+            if (i == 42) {
+                goal = "Calibrate quantum_flux_capacitor with quantum_flux_capacitor";
+                errors.push_back("quantum_flux_capacitor resonance drift");
+            } else if (i == 99) {
+                goal = "Check quantum_flux_capacitor baseline";
+            }
+            json rec = {
+                {"schema", "hancho.memory.run/1"},
+                {"id", "rr_perf_" + std::to_string(i)},
+                {"jobName", "perfjob"},
+                {"taskqueue", "main"},
+                {"engine", "codex"},
+                {"model", "gpt-5-codex"},
+                {"goal", goal},
+                {"outcome", (i == 42) ? "failed" : "success"},
+                {"start", "2026-10-10T09:00:00Z"},
+                {"end", "2026-10-10T09:01:00Z"},
+                {"durationSec", 60},
+                {"exitCode", 0}
+            };
+            if (!errors.empty()) rec["errors"] = errors;
+            batch += rec.dump();
+            batch.push_back('\n');
+        }
+        WriteText(tempPerf / "memory" / "records" / "2026-10.jsonl", batch);
+
+        json rebuildRes = Parse(memory::RebuildJson());
+        Check(rebuildRes.value("ok", false), "PF-13: rebuild 2000-doc memory index ok");
+
+        memory::Query q;
+        q.text = "quantum_flux_capacitor";
+        q.limit = 10;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        json r1 = Parse(memory::SearchJson(q));
+        const auto ms1 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+        Check(r1.value("ok", false) && FirstId(r1) == "rr_perf_42",
+              "PF-13: BM25 over 2000 docs ranks higher-TF rr_perf_42 first");
+        bool has99 = false;
+        for (const auto& hit : r1.value("results", json::array())) {
+            if (hit.value("id", "") == "rr_perf_99") has99 = true;
+        }
+        Check(has99, "PF-13: BM25 over 2000 docs also returns rr_perf_99");
+        Check(ms1 < 200, "PF-13: first 2000-doc BM25 query completes in < 200ms (took " +
+                             std::to_string(ms1) + "ms)");
+
+        const auto t1 = std::chrono::steady_clock::now();
+        json r2 = Parse(memory::SearchJson(q));
+        const auto ms2 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t1)
+                             .count();
+        Check(r2.value("ok", false) && !r2.value("indexRebuilt", true) &&
+                  FirstId(r2) == "rr_perf_42" &&
+                  r2.value("results", json::array()).size() == r1.value("results", json::array()).size(),
+              "PF-13: repeated query reuses cached Index with identical ranking");
+        Check(ms2 < 200, "PF-13: cached 2000-doc BM25 query completes in < 200ms (took " +
+                             std::to_string(ms2) + "ms)");
+
+        SetDataDirectoryOverride(temp.wstring());
+        fs::remove_all(tempPerf, ec);
     }
 
     fs::remove_all(temp, ec);

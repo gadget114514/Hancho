@@ -1846,6 +1846,21 @@ const char kAppJs_0[] = R"JS_0(/**
     selectedProcId: null,
     procLogsInterval: null,
 
+    // Incremental polling & throttling state
+    bootId: null,
+    tqInitialized: false,
+    tqSince: 0,
+    tqVirtualSince: 0,
+    taskListVersion: -1,
+    directionListVersion: -1,
+    realJobsById: new Map(),
+    virtualJobsById: new Map(),
+    tqDataRev: 0,
+    tqFinishedLimit: 30,
+    lastTqRenderSig: '',
+    lastUsageDailyFetchMs: 0,
+    lastMemoryStatsFetchMs: 0,
+
     // Task Queue
     jobs: [],
     tasks: [],
@@ -2008,8 +2023,7 @@ const char kAppJs_0[] = R"JS_0(/**
   const elModalMemPrune = document.getElementById('modal-mem-prune');
   const elInputPruneDays = document.getElementById('input-prune-days');
   const elChkPruneDryRun = document.getElementById('chk-prune-dry-run');
-)JS_0";
-const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementById('btn-submit-prune');
+  const elBtnSubmitPrune = document.getElementById('btn-submit-prune');
   const elPruneResultBox = document.getElementById('prune-result-box');
 
   // --- WebSocket Connection ---
@@ -2059,9 +2073,17 @@ const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementByI
 
       ws.onopen = function() {
         setConnectionState('connected');
+        state.tqInitialized = false;
+        state.tqSince = 0;
+        state.tqVirtualSince = 0;
+        state.taskListVersion = -1;
+        state.directionListVersion = -1;
+        state.realJobsById.clear();
+        state.virtualJobsById.clear();
         if (sessionToken) {
           ws.send(JSON.stringify({ action: 'auth', token: sessionToken }));
         }
+        sendWsRequest({ action: 'config_get' });
         refreshCurrentTab();
       };
 
@@ -2084,7 +2106,9 @@ const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementByI
         try { ws.close(); } catch (e) {}
       };
     } catch (e) {
-      console.error('WebSocket connection error:', e);
+)JS_0";
+
+const char kAppJs_1[] = R"JS_1(      console.error('WebSocket connection error:', e);
       setConnectionState('disconnected');
       scheduleReconnect();
     }
@@ -2109,12 +2133,53 @@ const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementByI
   }
 
   // --- Message Handling ---
+  let tqRenderRafId = null;
+  function scheduleRenderTaskQueue() {
+    if (tqRenderRafId !== null) return;
+    tqRenderRafId = requestAnimationFrame(() => {
+      tqRenderRafId = null;
+      renderTaskQueueTable();
+    });
+  }
+
+  function resetIncrementalCursors() {
+    state.tqInitialized = false;
+    state.tqSince = 0;
+    state.tqVirtualSince = 0;
+    state.taskListVersion = -1;
+    state.directionListVersion = -1;
+    state.realJobsById.clear();
+    state.virtualJobsById.clear();
+  }
+
+  function isTerminalProcState(st) {
+    const s = (st || '').toLowerCase();
+    return s === 'exited' || s === 'killed' || s === 'failed' ||
+           s === 'succeeded' || s === 'completed' || s === 'cancelled' ||
+           s === 'timed_out' || s === 'idle_timed_out' || s === 'startup_timed_out';
+  }
+
   function handleWsMessage(data) {
     if (!data) return;
+
+    if (typeof data.boot === 'string' && data.boot) {
+      if (state.bootId && state.bootId !== data.boot) {
+        state.bootId = data.boot;
+        resetIncrementalCursors();
+        refreshCurrentTab();
+        return;
+      }
+      state.bootId = data.boot;
+    }
 
     // translate_get answer (card 106-4)
     if (data.ok === true && Array.isArray(data.items) && typeof data.lang === 'string' && 'revision' in data) {
       handleTranslateResponse(data);
+      return;
+    }
+
+    // Unchanged incremental response (task_list / direction_list)
+    if (data.ok && data.unchanged === true && typeof data.version === 'number') {
       return;
     }
 
@@ -2124,14 +2189,74 @@ const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementByI
       elBadgeProcCount.textContent = state.processes.length;
       renderProcessesTable();
       updateMonitorAgentOptions();
+      if (state.selectedProcId && state.procLogsInterval) {
+        const inspected = state.processes.find(p => p.id === state.selectedProcId);
+        if (inspected && isTerminalProcState(inspected.state)) {
+          clearInterval(state.procLogsInterval);
+          state.procLogsInterval = null;
+        }
+      }
       return;
     }
 
-    // Task queue jobs list response
-    if (data.jobs && Array.isArray(data.jobs) && !data.task) {
-      state.jobs = data.jobs;
+    // Incremental taskqueue_changes response
+    if (data.ok && typeof data.rev === 'number' && Array.isArray(data.jobs) && Array.isArray(data.removed)) {
+      const wasInitial = !state.tqInitialized;
+      const v = data.virtual && typeof data.virtual === 'object' ? data.virtual : null;
+      const vRows = v && Array.isArray(v.rows) ? v.rows : [];
+      const vRem = v && Array.isArray(v.removed) ? v.removed : [];
+      const hasRealDelta = !!data.reset || data.jobs.length > 0 || data.removed.length > 0;
+      const hasVirtDelta = !!(v && (v.reset || vRows.length > 0 || vRem.length > 0));
+
+      state.tqSince = data.rev;
+      if (v && typeof v.rev === 'number') {
+        state.tqVirtualSince = v.rev;
+      }
+      state.tqInitialized = true;
+
+      if (!hasRealDelta && !hasVirtDelta && !wasInitial) {
+        return;
+      }
+
+      if (data.reset) state.realJobsById.clear();
+      for (const j of data.jobs) {
+        const id = j && (j.id || j.key);
+        if (id) state.realJobsById.set(id, j);
+      }
+      for (const id of data.removed) {
+        state.realJobsById.delete(id);
+      }
+
+      if (v) {
+        if (v.reset) state.virtualJobsById.clear();
+        for (const row of vRows) {
+          const id = row && (row.id || row.key);
+          if (id) state.virtualJobsById.set(id, row);
+        }
+        for (const id of vRem) {
+          state.virtualJobsById.delete(id);
+        }
+      }
+
+      state.jobs = [...state.realJobsById.values(), ...state.virtualJobsById.values()];
+      state.tqDataRev++;
       elBadgeTqCount.textContent = state.jobs.length;
-      renderTaskQueueTable();
+      if (state.activeTab === 'taskqueue') {
+        scheduleRenderTaskQueue();
+      }
+      checkFailuresFromJobs();
+      return;
+    }
+
+    // Full task queue jobs list response (e.g. from diagnosis or explicit taskqueue_list)
+    if (data.jobs && Array.isArray(data.jobs) && !data.task) {
+      resetIncrementalCursors();
+      state.jobs = data.jobs;
+      state.tqDataRev++;
+      elBadgeTqCount.textContent = state.jobs.length;
+      if (state.activeTab === 'taskqueue') {
+        scheduleRenderTaskQueue();
+      }
       checkFailuresFromJobs();
       return;
     }
@@ -2139,8 +2264,12 @@ const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementByI
     // Task list response
     if (data.tasks && Array.isArray(data.tasks)) {
       state.tasks = data.tasks;
+      if (typeof data.version === 'number') {
+        state.taskListVersion = data.version;
+      }
+      state.tqDataRev++;
       if (state.activeTab === 'taskqueue') {
-        renderTaskQueueTable();
+        scheduleRenderTaskQueue();
       }
       return;
     }
@@ -2172,7 +2301,8 @@ const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementByI
           (prev.card_prefix || '') !== next.card_prefix ||
           (prev.job_prefix || '') !== next.job_prefix) {
         state.uiTerms = next;
-        if (state.activeTab === 'taskqueue') renderTaskQueueTable();
+        state.tqDataRev++;
+        if (state.activeTab === 'taskqueue') scheduleRenderTaskQueue();
       }
       return;
     }
@@ -2180,8 +2310,12 @@ const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementByI
     // Direction list response
     if (data.directions && Array.isArray(data.directions) && !data.task) {
       state.directions = data.directions;
+      if (typeof data.version === 'number') {
+        state.directionListVersion = data.version;
+      }
+      state.tqDataRev++;
       if (state.activeTab === 'taskqueue') {
-        renderTaskQueueTable();
+        scheduleRenderTaskQueue();
       }
       return;
     }
@@ -2313,7 +2447,9 @@ const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementByI
       sendWsRequest({ action: 'routine_list' });
       return;
     }
-    if (data.runId && data.taskqueue && data.inputsState) {
+)JS_1";
+
+const char kAppJs_2[] = R"JS_2(    if (data.runId && data.taskqueue && data.inputsState) {
       const failed = data.waited && data.state !== 'succeeded';
       elRoutineStatus.textContent = (data.inputsState === 'stale' ? 'STALE inputs - ' : '') +
         `run ${data.runId}: ${data.state || 'running'}`;
@@ -2334,8 +2470,7 @@ const char kAppJs_1[] = R"JS_1(  const elBtnSubmitPrune = document.getElementByI
       if (tab.getAttribute('data-tab') === tabName) {
         tab.classList.add('active');
       } else {
-)JS_1";
-const char kAppJs_2[] = R"JS_2(        tab.classList.remove('active');
+        tab.classList.remove('active');
       }
     });
 
@@ -2351,7 +2486,9 @@ const char kAppJs_2[] = R"JS_2(        tab.classList.remove('active');
   }
 
   function refreshCurrentTab() {
-    if (!state.connected) return;
+    if (!state.connected || document.hidden) return;
+
+    const now = Date.now();
 
     // Always keep counts fresh
     sendWsRequest({ action: 'taskqueue_counts' });
@@ -2359,26 +2496,30 @@ const char kAppJs_2[] = R"JS_2(        tab.classList.remove('active');
     if (state.activeTab === 'processes') {
       sendWsRequest({ action: 'list' });
     } else if (state.activeTab === 'taskqueue') {
-      sendWsRequest({ action: 'taskqueue_list', include_planned: true });
-      sendWsRequest({ action: 'task_list' });
-      sendWsRequest({ action: 'direction_list' });
+      sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince });
+      sendWsRequest({ action: 'task_list', since_version: state.taskListVersion, finished_limit: 0 });
+      sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion });
       sendWsRequest({ action: 'taskqueue_resource_locks' });
-      sendWsRequest({ action: 'config_get' });
     } else if (state.activeTab === 'monitor') {
       sendWsRequest({ action: 'list' });
       sendWsRequest({ action: 'get_usage_history', since_sec: 86400 });
-      sendWsRequest({ action: 'get_usage_daily' });
+      if (now - state.lastUsageDailyFetchMs >= 30000) {
+        state.lastUsageDailyFetchMs = now;
+        sendWsRequest({ action: 'get_usage_daily' });
+      }
       if (state.monitorAgentId) {
         sendWsRequest({ action: 'get_agent_state', id: state.monitorAgentId });
         sendWsRequest({ action: 'get_agent_stream', id: state.monitorAgentId, schema: 'v1', tail: 50 });
       }
     } else if (state.activeTab === 'diagnosis') {
       sendWsRequest({ action: 'taskqueue_diagnose', breakdown: true });
-      // Keep the canonical (unfiltered) list fresh here too. A state:'failed' reply would
-      // replace state.jobs with a partial list and hide a waitingForLlm task group.
-      sendWsRequest({ action: 'taskqueue_list', include_planned: true });
+      // Keep the canonical (unfiltered) list fresh here too via incremental changes.
+      sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince });
     } else if (state.activeTab === 'memory') {
-      sendWsRequest({ action: 'memory_storage_stats' });
+      if (now - state.lastMemoryStatsFetchMs >= 15000) {
+        state.lastMemoryStatsFetchMs = now;
+        sendWsRequest({ action: 'memory_storage_stats' });
+      }
       searchMemory();
     } else if (state.activeTab === 'routines') {
       sendWsRequest({ action: 'routine_list' });
@@ -2522,14 +2663,44 @@ const char kAppJs_2[] = R"JS_2(        tab.classList.remove('active');
       clearInterval(state.refreshIntervalId);
       state.refreshIntervalId = null;
     }
-    if (state.autoRefresh) {
+    if (state.autoRefresh && !document.hidden) {
       state.refreshIntervalId = setInterval(function() {
-        if (state.connected) {
+        if (state.connected && !document.hidden) {
           refreshCurrentTab();
         }
       }, 3000);
     }
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (state.refreshIntervalId) {
+        clearInterval(state.refreshIntervalId);
+        state.refreshIntervalId = null;
+      }
+      if (state.procLogsInterval) {
+        clearInterval(state.procLogsInterval);
+        state.procLogsInterval = null;
+      }
+    } else {
+      if (state.connected) {
+        refreshCurrentTab();
+        if (state.selectedProcId && !elModalProcLogs.classList.contains('hidden')) {
+          sendWsRequest({ action: 'logs', id: state.selectedProcId, tail: 200 });
+          const inspected = state.processes.find(p => p.id === state.selectedProcId);
+          if (!inspected || !isTerminalProcState(inspected.state)) {
+            if (state.procLogsInterval) clearInterval(state.procLogsInterval);
+            state.procLogsInterval = setInterval(() => {
+              if (state.selectedProcId && !document.hidden) {
+                sendWsRequest({ action: 'logs', id: state.selectedProcId, tail: 200 });
+              }
+            }, 1500);
+          }
+        }
+      }
+      setupAutoRefresh();
+    }
+  });
 
   // --- Utility Helpers ---
   function escapeHtml(str) {
@@ -2546,8 +2717,7 @@ const char kAppJs_2[] = R"JS_2(        tab.classList.remove('active');
     if (sec === undefined || sec === null || isNaN(sec) || sec < 0) return '-';
     if (sec < 60) return sec.toFixed(1) + 's';
     const m = Math.floor(sec / 60);
-)JS_2";
-const char kAppJs_3[] = R"JS_3(    const s = Math.floor(sec % 60);
+    const s = Math.floor(sec % 60);
     return `${m}m ${s}s`;
   }
 
@@ -2571,7 +2741,9 @@ const char kAppJs_3[] = R"JS_3(    const s = Math.floor(sec % 60);
     if (!value) return null;
     if (typeof value === 'number') return new Date(value * 1000);
     const text = String(value);
-    const d = new Date(text.includes('T') ? text : text.replace(' ', 'T'));
+)JS_2";
+
+const char kAppJs_3[] = R"JS_3(    const d = new Date(text.includes('T') ? text : text.replace(' ', 'T'));
     return isNaN(d.getTime()) ? null : d;
   }
 
@@ -2603,10 +2775,16 @@ const char kAppJs_3[] = R"JS_3(    const s = Math.floor(sec % 60);
     return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
   }
 
+  function isWaitDecisionState(stateStr) {
+    const s = (stateStr || '').toLowerCase();
+    return s === 'waitforllm(sv)' || s === 'waitforllm(auto)' ||
+           s === 'waitingforllm' || s === 'waitingforuser';
+  }
+
   function getBadgeClass(stateStr) {
     const s = (stateStr || '').toLowerCase();
     if (s === 'running') return 'badge badge-running';
-    if (s === 'pending' || s === 'queued' || s === 'waiting' || s === 'planned' || s === 'standby' || s === 'waitingforllm' || s === 'paused') return 'badge badge-planned';
+    if (s === 'pending' || s === 'queued' || s === 'waiting' || s === 'planned' || s === 'standby' || isWaitDecisionState(s) || s === 'paused') return 'badge badge-planned';
     if (s === 'blocked') return 'badge badge-blocked';
     if (s === 'completed' || s === 'succeeded') return 'badge badge-completed';
     if (s === 'failed' || s === 'timed_out' || s === 'idle_timed_out' || s === 'startup_timed_out') return 'badge badge-failed';
@@ -2728,13 +2906,18 @@ const char kAppJs_3[] = R"JS_3(    const s = Math.floor(sec % 60);
     // Request logs immediately
     sendWsRequest({ action: 'logs', id: procId, tail: 200 });
 
-    // Poll logs while open
-    if (state.procLogsInterval) clearInterval(state.procLogsInterval);
-    state.procLogsInterval = setInterval(() => {
-      if (state.selectedProcId) {
-        sendWsRequest({ action: 'logs', id: state.selectedProcId, tail: 200 });
-      }
-    }, 1500);
+    // Poll logs while open and process is not in a terminal state
+    if (state.procLogsInterval) {
+      clearInterval(state.procLogsInterval);
+      state.procLogsInterval = null;
+    }
+    if (!document.hidden && (!proc || !isTerminalProcState(proc.state))) {
+      state.procLogsInterval = setInterval(() => {
+        if (state.selectedProcId && !document.hidden) {
+          sendWsRequest({ action: 'logs', id: state.selectedProcId, tail: 200 });
+        }
+      }, 1500);
+    }
   }
 
   function closeProcessLogs() {
@@ -2774,8 +2957,7 @@ const char kAppJs_3[] = R"JS_3(    const s = Math.floor(sec % 60);
         id: id,
         title: job.task.title || (rec ? rec.title : '') || '',
         state: job.task.state || (rec ? rec.state : '') || '',
-)JS_3";
-const char kAppJs_4[] = R"JS_4(        hasRecord: !!(job.task.title || rec)
+        hasRecord: !!(job.task.title || rec)
       };
     }
     const id = job.task_id || job.taskId || '';
@@ -2792,7 +2974,7 @@ const char kAppJs_4[] = R"JS_4(        hasRecord: !!(job.task.title || rec)
     const s = (st || '').toLowerCase();
     if (s === 'succeeded' || s === 'completed') return '✓';
     if (s === 'failed' || s === 'blocked' || s === 'timed_out' || s === 'idle_timed_out' || s === 'startup_timed_out') return '✗';
-    if (s === 'running' || s === 'waitingforllm' || s === 'paused') return '▶';
+    if (s === 'running' || isWaitDecisionState(s) || s === 'paused') return '▶';
     if (s === 'cancelled' || s === 'closed' || s === 'takenover' || s === 'killed') return '−';
     return '·';
   }
@@ -2846,7 +3028,9 @@ const char kAppJs_4[] = R"JS_4(        hasRecord: !!(job.task.title || rec)
       : (job.elapsed_sec !== undefined ? job.elapsed_sec : job.elapsedSec));
     if (durationSec === undefined && startAt && endAt) {
       const startDate = parseTimestamp(startAt);
-      const endDate = parseTimestamp(endAt);
+)JS_3";
+
+const char kAppJs_4[] = R"JS_4(      const endDate = parseTimestamp(endAt);
       if (startDate && endDate) {
         durationSec = Math.max(0, (endDate.getTime() - startDate.getTime()) / 1000);
       }
@@ -2897,9 +3081,135 @@ const char kAppJs_4[] = R"JS_4(        hasRecord: !!(job.task.title || rec)
     </tr>`;
   }
 
+  function isFinishedState(st) {
+    const s = (st || '').toLowerCase();
+    return s === 'succeeded' || s === 'completed' || s === 'failed' ||
+           s === 'timed_out' || s === 'idle_timed_out' || s === 'startup_timed_out' ||
+           s === 'cancelled' || s === 'killed' || s === 'closed' ||
+           s === 'done' || s === 'abandoned' || s === 'superseded';
+  }
+
+  function ensureTqTbodyDelegatedListeners() {
+    if (!elTqTbody || elTqTbody.dataset.delegatedBound) return;
+    elTqTbody.dataset.delegatedBound = '1';
+
+    elTqTbody.addEventListener('click', function(e) {
+      const target = e.target;
+      if (!target || !target.closest) return;
+
+      const showMoreBtn = target.closest('.btn-tq-show-more');
+      if (showMoreBtn) {
+        e.stopPropagation();
+        state.tqFinishedLimit += 20;
+        renderTaskQueueTable();
+        return;
+      }
+
+      const taskDetailsEl = target.closest('.btn-task-details, .task-link');
+      if (taskDetailsEl) {
+        e.stopPropagation();
+        const tid = taskDetailsEl.getAttribute('data-task-id');
+        if (tid) openTaskDetails(tid);
+        return;
+      }
+
+      const cardDetailsEl = target.closest('.btn-card-details');
+      if (cardDetailsEl) {
+        e.stopPropagation();
+        const did = cardDetailsEl.getAttribute('data-dir-id');
+        const tid = cardDetailsEl.getAttribute('data-task-id');
+        if (did) openCardDetails(did, tid);
+        return;
+      }
+
+      const jobDetailsBtn = target.closest('.btn-job-details');
+      if (jobDetailsBtn) {
+        e.stopPropagation();
+        openJobDetailsModal(jobDetailsBtn.getAttribute('data-key'));
+        return;
+      }
+
+      const jobRetryBtn = target.closest('.btn-job-retry');
+      if (jobRetryBtn) {
+        e.stopPropagation();
+        const key = jobRetryBtn.getAttribute('data-key');
+        sendWsRequest({ action: 'taskqueue_retry', id: key });
+        setTimeout(() => {
+          sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince });
+          sendWsRequest({ action: 'task_list', since_version: state.taskListVersion, finished_limit: 0 });
+          sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion });
+        }, 200);
+        return;
+      }
+
+      const jobCancelBtn = target.closest('.btn-job-cancel');
+      if (jobCancelBtn) {
+        e.stopPropagation();
+        const key = jobCancelBtn.getAttribute('data-key');
+        sendWsRequest({ action: 'taskqueue_cancel', id: key });
+        setTimeout(() => {
+          sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince });
+          sendWsRequest({ action: 'task_list', since_version: state.taskListVersion, finished_limit: 0 });
+          sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion });
+        }, 200);
+        return;
+      }
+
+      const taskRow = target.closest('.task-heading-row');
+      if (taskRow) {
+        const tid = taskRow.getAttribute('data-task-id');
+        if (!tid) return;
+        const cur = state.expandedTasks[tid];
+        const gRowState = (taskRow.querySelector('.badge') ? taskRow.querySelector('.badge').textContent : '').toLowerCase();
+        const defExp = gRowState === 'running' || gRowState === 'failed' || gRowState === 'open';
+        state.expandedTasks[tid] = cur !== undefined ? !cur : !defExp;
+        renderTaskQueueTable();
+        return;
+      }
+
+      const dirRow = target.closest('.direction-heading-row');
+      if (dirRow) {
+        const did = dirRow.getAttribute('data-direction-id');
+        if (!did) return;
+        const cur = state.expandedTasks[did];
+        const dRowState = (dirRow.querySelector('.badge') ? dirRow.querySelector('.badge').textContent : '').toLowerCase();
+        const defExp = dRowState === 'running' || dRowState === 'failed' || dRowState === 'open' ||
+                       isWaitDecisionState(dRowState) || dRowState === 'paused';
+        state.expandedTasks[did] = cur !== undefined ? !cur : !defExp;
+        renderTaskQueueTable();
+      }
+    });
+
+    elTqTbody.addEventListener('contextmenu', function(e) {
+      const cardRow = e.target && e.target.closest ? e.target.closest('.card-direction-row') : null;
+      if (!cardRow) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const info = cardInfoOf(cardRow);
+      if (!cardSelection.has(cardKey(info))) {
+        // Right-clicking an unselected card selects just that card.
+        cardSelection.clear();
+        cardSelection.set(cardKey(info), info);
+      }
+      refreshCardSelectionMarks();
+      showCardContextMenu(e.clientX, e.clientY, info, [...cardSelection.values()]);
+    });
+  }
+
   function renderTaskQueueTable() {
+    ensureTqTbodyDelegatedListeners();
+
     const q = state.tqSearch.toLowerCase().trim();
     const filter = state.tqFilter.toLowerCase();
+    const expandedKey = Object.keys(state.expandedTasks)
+      .sort()
+      .map(k => k + ':' + (state.expandedTasks[k] ? '1' : '0'))
+      .join(',');
+    const renderSig = `${state.tqDataRev}|${state.tqViewMode}|${filter}|${q}|${state.tqFinishedLimit}|${uiState.lang}|${expandedKey}`;
+    if (renderSig === state.lastTqRenderSig) {
+      return;
+    }
+    state.lastTqRenderSig = renderSig;
 
     const filtered = state.jobs.filter(job => {
       const st = (job.state || '').toLowerCase();
@@ -2907,7 +3217,7 @@ const char kAppJs_4[] = R"JS_4(        hasRecord: !!(job.task.title || rec)
         if (filter === 'succeeded' && st !== 'succeeded' && st !== 'completed') return false;
         if (filter === 'failed' && st !== 'failed' && st !== 'timed_out' && st !== 'idle_timed_out' && st !== 'startup_timed_out') return false;
         if (filter === 'pending' && st !== 'pending' && st !== 'queued' && st !== 'waiting' &&
-            st !== 'planned' && st !== 'waitingforllm' && st !== 'paused') return false;
+            st !== 'planned' && !isWaitDecisionState(st) && st !== 'paused') return false;
         if (filter === 'running' && st !== 'running') return false;
         if (filter === 'cancelled' && st !== 'cancelled' && st !== 'killed') return false;
       }
@@ -2992,8 +3302,7 @@ const char kAppJs_4[] = R"JS_4(        hasRecord: !!(job.task.title || rec)
         const g = ensureGroup(tid);
         const info = getJobTaskInfo(job);
         if (!g.title && info.title) g.title = info.title;
-)JS_4";
-const char kAppJs_5[] = R"JS_5(        if (!g.state && info.state) g.state = info.state;
+        if (!g.state && info.state) g.state = info.state;
         if (info.hasRecord) g.hasRecord = true;
         g.jobs.push(job);
       }
@@ -3004,7 +3313,9 @@ const char kAppJs_5[] = R"JS_5(        if (!g.state && info.state) g.state = inf
           const da = a[ia] >= '0' && a[ia] <= '9';
           const db = b[ib] >= '0' && b[ib] <= '9';
           if (da && db) {
-            let za = ia; while (za < a.length && a[za] === '0') za++;
+)JS_4";
+
+const char kAppJs_5[] = R"JS_5(            let za = ia; while (za < a.length && a[za] === '0') za++;
             let ea = za; while (ea < a.length && a[ea] >= '0' && a[ea] <= '9') ea++;
             let zb = ib; while (zb < b.length && b[zb] === '0') zb++;
             let eb = zb; while (eb < b.length && b[eb] >= '0' && b[eb] <= '9') eb++;
@@ -3028,8 +3339,20 @@ const char kAppJs_5[] = R"JS_5(        if (!g.state && info.state) g.state = inf
         return;
       }
 
+      let finishedShown = 0;
+      let hiddenFinishedCount = 0;
+
       for (const gid of groupOrder) {
         const g = groupMap[gid];
+        const gState = g.state || (g.jobs.length ? (g.jobs[g.jobs.length - 1].state || 'open') : 'open');
+        const gIsFinished = isFinishedState(gState) && (!g.jobs.length || g.jobs.every(j => isFinishedState(j.state)));
+        if (gIsFinished) {
+          if (finishedShown >= state.tqFinishedLimit) {
+            hiddenFinishedCount++;
+            continue;
+          }
+          finishedShown++;
+        }
         const dirMap = {};
         const dirOrder = [];
         const taskDirs = dirsByTask[gid] || [];
@@ -3064,10 +3387,10 @@ const char kAppJs_5[] = R"JS_5(        if (!g.state && info.state) g.state = inf
             else if (jid.startsWith('group:')) did = jid;
             else did = 'job:' + jid;
           }
-          if (!dirMap[did]) {
-            dirMap[did] = { id: did, kind: 'jobs', title: '', state: '', isVirtualBt: false, isLegacyGroup: false, isCard: false, cardNumber: '', waitingFor: [], supersedes: '', supersededBy: '', sortTs: '', realJobs: [], virtualJob: null };
-            dirOrder.push(did);
-          }
+            if (!dirMap[did]) {
+              dirMap[did] = { id: did, kind: 'jobs', title: '', state: '', isVirtualBt: false, isLegacyGroup: false, isCard: false, cardNumber: '', waitingFor: [], supersedes: '', supersededBy: '', sortTs: '', realJobs: [], virtualJob: null };
+              dirOrder.push(did);
+            }
           const d = dirMap[did];
           if (jid.startsWith('direction:') || jid.startsWith('group:')) {
             d.isVirtualBt = true;
@@ -3156,7 +3479,7 @@ const char kAppJs_5[] = R"JS_5(        if (!g.state && info.state) g.state = inf
             }
             const dirKey = 'direction:' + d.id;
             const dExpDef = d.state === 'running' || d.state === 'failed' || d.state === 'open' ||
-                            (d.state === 'waitForLLM(SV)' || d.state === 'waitForLLM(Auto)' || d.state === 'waitingForLlm' || d.state === 'waitingForUser') || d.state === 'paused';
+                            isWaitDecisionState(d.state) || d.state === 'paused';
             const dExpanded = state.expandedTasks[dirKey] !== undefined ? state.expandedTasks[dirKey] : dExpDef;
             const dArrow = dExpanded ? '▾' : '▸';
             const dCompact = formatTaskResultsCompact(d.realJobs);
@@ -3188,8 +3511,7 @@ const char kAppJs_5[] = R"JS_5(        if (!g.state && info.state) g.state = inf
               const cBtn = `<button class="btn btn-sm btn-card-details" data-dir-id="${escapeHtml(d.id)}" data-task-id="${escapeHtml(gid)}">${escapeHtml(cardTermLabel(true))}</button>`;
               html += `<tr class="direction-heading-row card-direction-row" data-direction-id="${escapeHtml(dirKey)}" data-card-id="${escapeHtml(d.id)}" data-task-id="${escapeHtml(gid)}" data-card-number="${escapeHtml(d.cardNumber)}" data-card-state="${escapeHtml(dStLower)}"${dimStyle}>
                 <td>${cBadge}</td>
-)JS_5";
-const char kAppJs_6[] = R"JS_6(                <td class="font-mono" colspan="2"${dPad}><strong>${cArrow} ${escapeHtml(cTitle)}</strong></td>
+                <td class="font-mono" colspan="2"${dPad}><strong>${cArrow} ${escapeHtml(cTitle)}</strong></td>
                 <td colspan="3">${waitTxt}<span class="font-mono">${escapeHtml(dCompact)}</span> <span class="text-muted">(${d.realJobs.length} ${escapeHtml(uiTermLabel('job', false))}${uiLang === 'ja' || d.realJobs.length === 1 ? '' : 's'})</span></td>
                 <td colspan="5"></td>
                 <td style="text-align: center;">${cBtn}</td>
@@ -3197,7 +3519,7 @@ const char kAppJs_6[] = R"JS_6(                <td class="font-mono" colspan="2"
             } else {
               const dRetryBtn = dStLower === 'failed'
                 ? `<button class="btn btn-sm btn-primary btn-job-retry" data-key="${escapeHtml(dirKey)}">Retry</button>` : '';
-              const dCancelBtn = (dStLower === 'running' || dStLower === 'waitingforllm' || dStLower === 'paused')
+              const dCancelBtn = (dStLower === 'running' || isWaitDecisionState(dStLower) || dStLower === 'paused')
                 ? `<button class="btn btn-sm btn-danger btn-job-cancel" data-key="${escapeHtml(dirKey)}">Cancel</button>` : '';
 
               html += `<tr class="direction-heading-row" data-direction-id="${escapeHtml(dirKey)}">
@@ -3217,61 +3539,35 @@ const char kAppJs_6[] = R"JS_6(                <td class="font-mono" colspan="2"
           }
         }
       }
+)JS_5";
+
+const char kAppJs_6[] = R"JS_6(      if (hiddenFinishedCount > 0) {
+        html += `<tr class="tq-show-more-row"><td colspan="12" style="text-align: center; padding: 8px;"><button class="btn btn-sm btn-tq-show-more">Show 20 more (${hiddenFinishedCount} hidden)</button></td></tr>`;
+      }
     } else {
       if (filtered.length === 0) {
         const msg = state.jobs.length === 0 ? 'No jobs in queue.' : 'No jobs match current filter.';
         elTqTbody.innerHTML = `<tr class="empty-row"><td colspan="12">${escapeHtml(msg)}</td></tr>`;
         return;
       }
+      let finishedShown = 0;
+      let hiddenFinishedCount = 0;
       for (const job of filtered) {
+        if (isFinishedState(job.state)) {
+          if (finishedShown >= state.tqFinishedLimit) {
+            hiddenFinishedCount++;
+            continue;
+          }
+          finishedShown++;
+        }
         html += buildJobRowHtml(job, false);
+      }
+      if (hiddenFinishedCount > 0) {
+        html += `<tr class="tq-show-more-row"><td colspan="12" style="text-align: center; padding: 8px;"><button class="btn btn-sm btn-tq-show-more">Show 20 more (${hiddenFinishedCount} hidden)</button></td></tr>`;
       }
     }
 
     elTqTbody.innerHTML = html;
-
-    // Attach listeners
-    elTqTbody.querySelectorAll('.task-heading-row').forEach(row => {
-      row.addEventListener('click', function() {
-        const tid = this.getAttribute('data-task-id');
-        if (!tid) return;
-        const cur = state.expandedTasks[tid];
-        const gRowState = (this.querySelector('.badge') ? this.querySelector('.badge').textContent : '').toLowerCase();
-        const defExp = gRowState === 'running' || gRowState === 'failed' || gRowState === 'open';
-        state.expandedTasks[tid] = cur !== undefined ? !cur : !defExp;
-        renderTaskQueueTable();
-      });
-    });
-
-    elTqTbody.querySelectorAll('.direction-heading-row').forEach(row => {
-      row.addEventListener('click', function() {
-        const did = this.getAttribute('data-direction-id');
-        if (!did) return;
-        const cur = state.expandedTasks[did];
-        const dRowState = (this.querySelector('.badge') ? this.querySelector('.badge').textContent : '').toLowerCase();
-        const defExp = dRowState === 'running' || dRowState === 'failed' || dRowState === 'open' ||
-                       dRowState === 'waitingforllm' || dRowState === 'paused';
-        state.expandedTasks[did] = cur !== undefined ? !cur : !defExp;
-        renderTaskQueueTable();
-      });
-    });
-
-    elTqTbody.querySelectorAll('.btn-task-details, .task-link').forEach(el => {
-      el.addEventListener('click', function(e) {
-        e.stopPropagation();
-        const tid = this.getAttribute('data-task-id');
-        if (tid) openTaskDetails(tid);
-      });
-    });
-
-    elTqTbody.querySelectorAll('.btn-card-details').forEach(el => {
-      el.addEventListener('click', function(e) {
-        e.stopPropagation();
-        const did = this.getAttribute('data-dir-id');
-        const tid = this.getAttribute('data-task-id');
-        if (did) openCardDetails(did, tid);
-      });
-    });
 
     // Ctrl/Cmd+click toggles a card row in the selection (used by the card context menu).
     // Bound once on the tbody in the capture phase, so it runs before the row's own click.
@@ -3290,52 +3586,7 @@ const char kAppJs_6[] = R"JS_6(                <td class="font-mono" colspan="2"
       }, true);
     }
 
-    elTqTbody.querySelectorAll('.card-direction-row').forEach(row => {
-      row.addEventListener('contextmenu', function(e) {
-        e.preventDefault();
-        e.stopPropagation();
-        const info = cardInfoOf(this);
-        if (!cardSelection.has(cardKey(info))) {
-          // Right-clicking an unselected card selects just that card.
-          cardSelection.clear();
-          cardSelection.set(cardKey(info), info);
-        }
-        refreshCardSelectionMarks();
-        showCardContextMenu(e.clientX, e.clientY, info, [...cardSelection.values()]);
-      });
-    });
     refreshCardSelectionMarks();
-
-    elTqTbody.querySelectorAll('.btn-job-details').forEach(btn => {
-      btn.addEventListener('click', function(e) {
-        e.stopPropagation();
-        openJobDetailsModal(this.getAttribute('data-key'));
-      });
-    });
-
-    elTqTbody.querySelectorAll('.btn-job-retry').forEach(btn => {
-      btn.addEventListener('click', function(e) {
-        e.stopPropagation();
-        const key = this.getAttribute('data-key');
-        sendWsRequest({ action: 'taskqueue_retry', id: key });
-        setTimeout(() => {
-          sendWsRequest({ action: 'taskqueue_list', include_planned: true });
-          sendWsRequest({ action: 'task_list' });
-        }, 200);
-      });
-    });
-
-    elTqTbody.querySelectorAll('.btn-job-cancel').forEach(btn => {
-      btn.addEventListener('click', function(e) {
-        e.stopPropagation();
-        const key = this.getAttribute('data-key');
-        sendWsRequest({ action: 'taskqueue_cancel', id: key });
-        setTimeout(() => {
-          sendWsRequest({ action: 'taskqueue_list', include_planned: true });
-          sendWsRequest({ action: 'task_list' });
-        }, 200);
-      });
-    });
   }
 
   function openTaskDetails(taskId) {
@@ -3481,8 +3732,7 @@ const char kAppJs_6[] = R"JS_6(                <td class="font-mono" colspan="2"
   function cardTermLabel(capitalized = true) {
     return uiTermLabel('card', capitalized);
   }
-)JS_6";
-const char kAppJs_6b[] = R"JS_6B(
+
   function formatUiId(rawId) {
     if (!rawId || typeof rawId !== 'string') return rawId || '';
     const t = state.uiTerms || { task: 'task', direction: 'direction', card: 'card', job: 'job', priority: 'llm' };
@@ -3543,7 +3793,9 @@ const char kAppJs_6b[] = R"JS_6B(
   }
 
   function cardTitleOf(data) {
-    const dir = data.direction || {};
+)JS_6";
+
+const char kAppJs_7[] = R"JS_7(    const dir = data.direction || {};
     const card = data.card || {};
     return `${cardTermLabel(true)} ${card.number || dir.id || '-'}: ${D(card.title || '', 'card.title')}`;
   }
@@ -3593,30 +3845,29 @@ const char kAppJs_6b[] = R"JS_6B(
     if (card.state === 'planned') {
       addItem(`Run ${termLow}`, () => {
         sendWsRequest({ action: 'direction_run', taskId: card.taskId, number: card.number });
-        setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
+        setTimeout(() => { sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion }); sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince }); }, 250);
       });
       addItem(`Take over ${termLow} (do it myself)`, () => {
         sendWsRequest({ action: 'direction_takeover', id: card.id, taskId: card.taskId, reason: 'taken over from web UI' });
-        setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
+        setTimeout(() => { sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion }); sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince }); }, 250);
       });
     }
     if (card.state === 'running' && card.takeover && card.takeover.state === 'working') {
       addItem(`Complete ${termLow} (succeeded)`, () => {
         sendWsRequest({ action: 'direction_close', id: card.id, taskId: card.taskId, result: 'succeeded', reason: 'completed from web UI' });
-        setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
+        setTimeout(() => { sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion }); sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince }); }, 250);
       });
     }
     if (card.state === 'failed' || card.state === 'closed' || card.state === 'cancelled' || card.state === 'succeeded') {
       addItem(`Redo ${termLow} (rescue)`, () => {
-)JS_6B";
-const char kAppJs_7[] = R"JS_7(        sendWsRequest({ action: 'direction_redo', taskId: card.taskId, number: card.number, run: true });
-        setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
+        sendWsRequest({ action: 'direction_redo', taskId: card.taskId, number: card.number, run: true });
+        setTimeout(() => { sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion }); sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince }); }, 250);
       });
     }
     if (card.state !== 'closed') {
       addItem(`Close ${uiTermLabel('direction', false)}`, () => {
         sendWsRequest({ action: 'direction_close', id: card.id, result: 'ignored', reason: 'closed from webui' });
-        setTimeout(() => { sendWsRequest({ action: 'direction_list' }); sendWsRequest({ action: 'taskqueue_list', include_planned: true }); }, 250);
+        setTimeout(() => { sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion }); sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince }); }, 250);
       });
     }
     const many = Array.isArray(selectedCards) && selectedCards.length > 1;
@@ -3786,7 +4037,9 @@ const char kAppJs_7[] = R"JS_7(        sendWsRequest({ action: 'direction_redo',
     elMonitorAgentStatus.textContent = agentData.status || agentData.engine || agentData.agent_type || 'Active';
     elMonitorAgentStatus.className = 'badge ' + getBadgeClass(agentData.status);
     elInputAgentGoal.value = agentData.supervisor_goal || agentData.goal || '';
-    elInputAgentNotes.value = agentData.supervisor_notes || agentData.notes || '';
+)JS_7";
+
+const char kAppJs_8[] = R"JS_8(    elInputAgentNotes.value = agentData.supervisor_notes || agentData.notes || '';
   }
 
   function renderMonitorEvents() {
@@ -3818,8 +4071,7 @@ const char kAppJs_7[] = R"JS_7(        sendWsRequest({ action: 'direction_redo',
           <span class="text-muted font-mono" style="font-size:0.75rem;">${timeStr}</span>
         </div>
         <div class="event-card-body">${escapeHtml(payloadStr)}</div>
-)JS_7";
-const char kAppJs_8[] = R"JS_8(      </div>`;
+      </div>`;
     }
 
     elMonitorEventsList.innerHTML = html;
@@ -4070,8 +4322,7 @@ const char kAppJs_8[] = R"JS_8(      </div>`;
         <td>${job}</td>
         <td>${outcome}</td>
         <td class="job-cmd" title="${summary}">${summary}</td>
-)JS_8";
-const char kAppJs_9[] = R"JS_9(        <td>${created}</td>
+        <td>${created}</td>
         <td style="text-align: center;">
           <button class="btn btn-sm btn-mem-view" data-id="${id}">View</button>
           ${isL2 ? `
@@ -4106,7 +4357,9 @@ const char kAppJs_9[] = R"JS_9(        <td>${created}</td>
     elMemTbody.querySelectorAll('.btn-mem-retract').forEach(btn => {
       btn.addEventListener('click', function(e) {
         e.stopPropagation();
-        const id = this.getAttribute('data-id');
+)JS_8";
+
+const char kAppJs_9[] = R"JS_9(        const id = this.getAttribute('data-id');
         const reason = prompt(`Enter retraction reason for note ${id}:`, 'Outdated or superseded');
         if (reason) {
           sendWsRequest({ action: 'memory_retract', id: id, reason: reason, retracted_by: 'webui:human' });
@@ -4322,10 +4575,9 @@ const char kAppJs_9[] = R"JS_9(        <td>${created}</td>
   });
 
   elBtnTqPurge.addEventListener('click', () => {
-)JS_9";
-const char kAppJs_10[] = R"JS_10(    if (confirm('Purge completed, failed, and cancelled jobs from queue?')) {
+    if (confirm('Purge completed, failed, and cancelled jobs from queue?')) {
       sendWsRequest({ action: 'taskqueue_purge', taskqueue: '', states: ['completed', 'failed', 'cancelled'] });
-      setTimeout(() => sendWsRequest({ action: 'taskqueue_list', include_planned: true }), 300);
+      setTimeout(() => sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince }), 300);
     }
   });
 
@@ -4337,7 +4589,10 @@ const char kAppJs_10[] = R"JS_10(    if (confirm('Purge completed, failed, and c
     if (state.selectedJob) {
       sendWsRequest({ action: 'taskqueue_retry', id: state.selectedJob.key || state.selectedJob.id });
       elModalJobDetails.classList.add('hidden');
-      setTimeout(() => sendWsRequest({ action: 'taskqueue_list', include_planned: true }), 300);
+      setTimeout(() => {
+        sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince });
+        sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion });
+      }, 300);
     }
   });
 
@@ -4345,7 +4600,10 @@ const char kAppJs_10[] = R"JS_10(    if (confirm('Purge completed, failed, and c
     if (state.selectedJob) {
       sendWsRequest({ action: 'taskqueue_cancel', id: state.selectedJob.key || state.selectedJob.id });
       elModalJobDetails.classList.add('hidden');
-      setTimeout(() => sendWsRequest({ action: 'taskqueue_list', include_planned: true }), 300);
+      setTimeout(() => {
+        sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince });
+        sendWsRequest({ action: 'direction_list', since_version: state.directionListVersion });
+      }, 300);
     }
   });
 
@@ -4381,7 +4639,7 @@ const char kAppJs_10[] = R"JS_10(    if (confirm('Purge completed, failed, and c
   // Failure Diagnosis Actions
   elBtnRefreshDiag.addEventListener('click', () => {
     sendWsRequest({ action: 'taskqueue_diagnose', breakdown: true });
-    sendWsRequest({ action: 'taskqueue_list', include_planned: true });
+    sendWsRequest({ action: 'taskqueue_changes', since: state.tqSince, virtual_since: state.tqVirtualSince });
   });
 
   elInputDiagSearch.addEventListener('input', (e) => {
@@ -4438,7 +4696,9 @@ const char kAppJs_10[] = R"JS_10(    if (confirm('Purge completed, failed, and c
         m.classList.add('hidden');
       });
       if (state.selectedProcId) closeProcessLogs();
-    }
+)JS_9";
+
+const char kAppJs_10[] = R"JS_10(    }
   });
 
   // --- Display language (card 106-4) ---
@@ -4554,8 +4814,7 @@ const char kAppJs_10[] = R"JS_10(    if (confirm('Purge completed, failed, and c
       'Reset IDs': 'ID を振り直す',
       'Resource Locks': 'リソースロック',
       'Resume Queue': 'キューを再開',
-)JS_10";
-const char kAppJs_11[] = R"JS_11(      'Retention (days)': '保持期間（日）',
+      'Retention (days)': '保持期間（日）',
       'Retry': '再試行',
       'Routines': 'ルーチン',
       'Running': '実行中',
@@ -4718,7 +4977,9 @@ const char kAppJs_11[] = R"JS_11(      'Retention (days)': '保持期間（日�
       'Task ID': 'ID de tarea',
       'Task Queue': 'Cola de tareas',
       'Tasks': 'Tareas',
-      'Template': 'Plantilla',
+)JS_10";
+
+const char kAppJs_11[] = R"JS_11(      'Template': 'Plantilla',
       'Thinking': 'Razonamiento',
       'Timeout (seconds)': 'Tiempo límite (segundos)',
       'Title': 'Título',
@@ -4782,8 +5043,7 @@ const char kAppJs_11[] = R"JS_11(      'Retention (days)': '保持期間（日�
   // Each node keeps its English original, so switching back to English restores it.
   function applyFixedI18n() {
     const root = document.body;
-)JS_11";
-const char kAppJs_12[] = R"JS_12(    if (!root) return;
+    if (!root) return;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const p = node.parentNode;
@@ -4954,7 +5214,10 @@ const char kAppJs_12[] = R"JS_12(    if (!root) return;
       trCache.set(key, shown);
       if (shown !== item.text) changed = true;
     }
-    if (changed) refreshTranslatedViews();
+    if (changed) {
+      state.tqDataRev++;
+      refreshTranslatedViews();
+    }
   }
 
   // Redraws the visible tab so that cached translations appear.
@@ -4973,10 +5236,10 @@ const char kAppJs_12[] = R"JS_12(    if (!root) return;
   setupAutoRefresh();
   connectWs();
 })();
-)JS_12";
+)JS_11";
 
 static const std::string& GetAppJs() {
-    static const std::string s = std::string(kAppJs_0) + kAppJs_1 + kAppJs_2 + kAppJs_3 + kAppJs_4 + kAppJs_5 + kAppJs_6 + kAppJs_6b + kAppJs_7 + kAppJs_8 + kAppJs_9 + kAppJs_10 + kAppJs_11 + kAppJs_12;
+    static const std::string s = std::string(kAppJs_0) + kAppJs_1 + kAppJs_2 + kAppJs_3 + kAppJs_4 + kAppJs_5 + kAppJs_6 + kAppJs_7 + kAppJs_8 + kAppJs_9 + kAppJs_10 + kAppJs_11;
     return s;
 }
 
