@@ -532,6 +532,248 @@ int main() {
         Check(BehaviorTree::ValidateJson(exp2.dump(), &catalog, errs), "R18 sweep-and-report passes ValidateJson");
     }
 
+    // R19. When catch exceeds maxRetries and enters otherwise(escalate), it goes straight to
+    // waitForLLM(SV) without launching Auto fallback (and preserves this across save/restore).
+    {
+        const std::string catchEscDef = R"({
+            "id": "rg-catch-sv",
+            "root": {
+                "type": "catch",
+                "id": "guard",
+                "maxRetries": 1,
+                "child": { "type": "job", "id": "work", "summary": "work", "command": "work", "timeoutSec": 60 },
+                "handlers": [
+                    { "class": "startup_hang", "do": { "type": "set", "id": "mark", "var": "retried", "value": "1" }, "thenRetry": true }
+                ],
+                "otherwise": {
+                    "type": "escalate",
+                    "id": "gate",
+                    "question": "Retries exhausted. Decide.",
+                    "expect": ["continue", "stop"],
+                    "timeoutSec": 500,
+                    "fallback": { "afterSec": 10 }
+                }
+            }
+        })";
+
+        FakeHealth health;
+        health.consult = {{"claude", "opus"}};
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(catchEscDef, &catalog, err), "R19 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.SetEngineHealth(&health);
+        bt.Start(1000);
+        Check(runner.startedJobs.size() == 1, "R19 attempt 1 started");
+
+        // 1st startup_hang -> catch retries (catchRetries becomes 1)
+        bt.OnJobFinished("rg-catch-sv-work-1", false, -1, "", "", 1100, "", "", "hang",
+                         R"({"class":"startup_hang"})");
+        Check(bt.State() == "running" && runner.startedJobs.size() == 2,
+              "R19 1st startup_hang triggers catch retry");
+
+        // 2nd startup_hang -> maxRetries exceeded -> otherwise(escalate) straight to waitForLLM(SV)
+        bt.OnJobFinished("rg-catch-sv-work-2", false, -1, "", "", 1200, "", "", "hang2",
+                         R"({"class":"startup_hang"})");
+        Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("gate") == "running",
+              "R19 catch maxRetries exceeded enters waitForLLM(SV)");
+        bt.OnTimer(100000);
+        Check(runner.startedWorkers.empty() && bt.State() == "waitForLLM(SV)",
+              "R19 OnTimer does not launch Auto fallback or timeout after catch maxRetries exceeded");
+
+        // Save and restore preserves direct waitForLLM(SV) without scheduling Auto fallback.
+        const std::string saved = bt.ToStateJson();
+        FakeJobRunner runner2;
+        BehaviorTree restored;
+        Check(restored.LoadFromStateJson(saved, &catalog, 100500, err), "R19 restore: " + err);
+        restored.SetJobRunner(&runner2);
+        restored.SetEngineHealth(&health);
+        restored.OnTimer(200000);
+        Check(runner2.startedWorkers.empty() && restored.State() == "waitForLLM(SV)",
+              "R19 restored tree stays waitForLLM(SV) without launching Auto fallback");
+        Check(restored.Resume("gate", "stop", "SV handled maxRetries exhaustion", {}, 200100, err),
+              "R19 SV Resume succeeds: " + err);
+    }
+
+    // R20. When Auto fallback times out (escalateDeadlineMs expires while Auto is running),
+    // it falls back to waitForLLM(SV) instead of failing/stopping the tree.
+    {
+        FakeHealth health;
+        health.consult = {{"claude", "opus"}};
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(EscalateDef("rg-autoto"), &catalog, err), "R20 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.SetEngineHealth(&health);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-autoto-prep-1", true, 0, "", "ok", 1100);
+        bt.OnTimer(11100);
+        Check(bt.State() == "waitForLLM(Auto)" && runner.startedWorkers.size() == 1,
+              "R20 Auto fallback launched");
+        // Timeout expires at 1100 + 500*1000 = 501100 while Auto is still running.
+        bt.OnTimer(501100);
+        Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("ask") == "running",
+              "R20 Auto timeout falls back to waitForLLM(SV) instead of stopping");
+        Check(runner.WasCancelled(runner.startedWorkers[0].proposedJobId),
+              "R20 timed-out Auto fallback worker is cancelled");
+    }
+
+    // R21. When a catch handler's `do` node fails and `otherwise` is an escalate node,
+    // it goes straight to waitForLLM(SV) without launching Auto fallback.
+    {
+        const std::string doFailDef = R"({
+            "id": "rg-do-fail",
+            "root": {
+                "type": "catch",
+                "id": "guard",
+                "maxRetries": 1,
+                "child": { "type": "job", "id": "work", "summary": "work", "command": "work", "timeoutSec": 60 },
+                "handlers": [
+                    { "class": "startup_hang", "do": { "type": "fail", "id": "bad_fix", "detail": "fix_broken" }, "thenRetry": true }
+                ],
+                "otherwise": {
+                    "type": "escalate",
+                    "id": "gate",
+                    "question": "Handler failed. Decide.",
+                    "expect": ["continue", "stop"],
+                    "timeoutSec": 500,
+                    "fallback": { "afterSec": 10 }
+                }
+            }
+        })";
+
+        FakeHealth health;
+        health.consult = {{"claude", "opus"}};
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(doFailDef, &catalog, err), "R21 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.SetEngineHealth(&health);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-do-fail-work-1", false, -1, "", "", 1100, "", "", "hang",
+                         R"({"class":"startup_hang"})");
+        Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("gate") == "running",
+              "R21 handler do failure enters waitForLLM(SV)");
+        bt.OnTimer(50000);
+        Check(runner.startedWorkers.empty() && bt.State() == "waitForLLM(SV)",
+              "R21 OnTimer does not launch Auto fallback after handler do failure");
+    }
+
+    // R22. When StartWorker refuses (returns empty jobId) for Auto fallback,
+    // the escalation returns to waitForLLM(SV) rather than sticking in waitForLLM(Auto).
+    {
+        class RefusingWorkerRunner : public FakeJobRunner {
+        public:
+            std::string StartWorker(const BtWorkerSpec&) override { return ""; }
+        };
+        FakeHealth health;
+        health.consult = {{"claude", "opus"}};
+        RefusingWorkerRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(EscalateDef("rg-refuse"), &catalog, err), "R22 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.SetEngineHealth(&health);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-refuse-prep-1", true, 0, "", "ok", 1100);
+        Check(bt.State() == "waitForLLM(SV)", "R22 waits in waitForLLM(SV) initially");
+        bt.OnTimer(11100);
+        Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("ask") == "running",
+              "R22 StartWorker refusal returns straight to waitForLLM(SV)");
+        Check(bt.Resume("ask", "approve", "SV answered after StartWorker refusal", {}, 11200, err),
+              "R22 SV Resume succeeds: " + err);
+    }
+
+    // R23. When catch exceeds maxRetries under bt.unattended == "1", it fails with escalationUnattended
+    // instead of waiting in waitForLLM(SV).
+    {
+        const std::string unattendedCatchDef = R"({
+            "id": "rg-catch-unatt",
+            "vars": { "bt.unattended": "1" },
+            "root": {
+                "type": "catch",
+                "id": "guard",
+                "maxRetries": 1,
+                "child": { "type": "job", "id": "work", "summary": "work", "command": "work", "timeoutSec": 60 },
+                "handlers": [
+                    { "class": "startup_hang", "do": { "type": "set", "id": "mark", "var": "retried", "value": "1" }, "thenRetry": true }
+                ],
+                "otherwise": {
+                    "type": "escalate",
+                    "id": "gate",
+                    "question": "Retries exhausted.",
+                    "expect": ["continue", "stop"],
+                    "timeoutSec": 500,
+                    "fallback": { "afterSec": 10 }
+                }
+            }
+        })";
+
+        FakeHealth health;
+        health.consult = {{"claude", "opus"}};
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(unattendedCatchDef, &catalog, err), "R23 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.SetEngineHealth(&health);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-catch-unatt-work-1", false, -1, "", "", 1100, "", "", "hang",
+                         R"({"class":"startup_hang"})");
+        Check(bt.State() == "running", "R23 1st startup_hang retries");
+        bt.OnJobFinished("rg-catch-unatt-work-2", false, -1, "", "", 1200, "", "", "hang2",
+                         R"({"class":"startup_hang"})");
+        Check(bt.State() == "failed" && bt.NodeDetail("gate").find("escalationUnattended") != std::string::npos,
+              "R23 unattended catch maxRetries exceeded fails with escalationUnattended");
+    }
+
+    // R24. When catch has an unmatched failure (maxRetries not exceeded), otherwise(escalate)
+    // still uses Auto fallback after afterSec, and falls back to waitForLLM(SV) if Auto fails.
+    {
+        const std::string unmatchedDef = R"({
+            "id": "rg-unmatched",
+            "root": {
+                "type": "catch",
+                "id": "guard",
+                "maxRetries": 1,
+                "child": { "type": "job", "id": "work", "summary": "work", "command": "work", "timeoutSec": 60 },
+                "handlers": [
+                    { "class": "startup_hang", "do": { "type": "set", "id": "mark", "var": "retried", "value": "1" }, "thenRetry": true }
+                ],
+                "otherwise": {
+                    "type": "escalate",
+                    "id": "gate",
+                    "question": "Unmatched failure. Decide.",
+                    "expect": ["continue", "stop"],
+                    "timeoutSec": 500,
+                    "fallback": { "afterSec": 10 }
+                }
+            }
+        })";
+
+        FakeHealth health;
+        health.consult = {{"claude", "opus"}};
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(unmatchedDef, &catalog, err), "R24 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.SetEngineHealth(&health);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-unmatched-work-1", false, 1, "", "compile error", 1100, "", "", "exit 1",
+                         R"({"class":"exit_nonzero"})");
+        Check(bt.State() == "waitForLLM(SV)", "R24 unmatched failure starts in waitForLLM(SV)");
+        bt.OnTimer(11100);
+        Check(bt.State() == "waitForLLM(Auto)" && runner.startedWorkers.size() == 1,
+              "R24 unmatched failure triggers Auto fallback after afterSec");
+        bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, 1, "", "boom", 11200);
+        Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("gate") == "running",
+              "R24 Auto fallback failure returns to waitForLLM(SV)");
+    }
+
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);
     return g_failures ? 1 : 0;
 }

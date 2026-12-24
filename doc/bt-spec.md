@@ -124,13 +124,13 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 
 - `engines`: `[{"engine":"agy","model":"..."}, ...]` の承認済み候補。
 - `switchEngineOn`: `startup_hang`, `auth_error`, `probe_failed`, または `{"class":"fix_no_progress","after":1}` のような閾値付きクラス。
-- `escalate.fallback`: `{"afterSec": 900, "engine": "...", "model": "..."}`。consult リストの承認済み行を順番に代理回答させ、全員 down の場合は実装側で停止する。
+- `escalate.fallback`: `{"afterSec": 900, "engine": "...", "model": "..."}`。`consult` リスト等の承認済み候補を順番に代理回答させ、全候補が失敗・出力不正・起動拒否・全員 down の場合は `bt.unattended == "1"` を除き `waitForLLM(SV)` へ戻って supervisor の判断を待つ。
 
 ### 4.3 escalate
 
 `escalate` だけが判断を待つ。待つ相手は `responder` で決まる。
 - `responder` 未指定、または `"llm"`: 通常は状態 `waitForLLM(SV)`。supervisor LLM が `bt resume` で回答する（旧 `waitingForLlm` は互換エイリアス）。
-- 同じ `responder: "llm"` でも、Hancho が `escalateFallback` / consult リストの LLM を起動して回答を待っている間は状態 `waitForLLM(Auto)` になる。
+- 同じ `responder: "llm"` でも、Hancho が `escalateFallback` / `consult` リストの代理 LLM を起動して回答を待っている間は状態 `waitForLLM(Auto)` になる。代理 LLM が全候補失敗・出力不正・起動拒否等で完了できなかった場合は、`bt.unattended == "1"` のときだけノードを失敗させ、それ以外は `waitForLLM(SV)` にフォールバックする（`escalateDeadlineMs` は解除され、supervisor 待ちを維持する）。
 - `responder: "user"`: 状態は `waitingForUser`。LLM が人の判断が必要と指定した枝だけがこの状態になる。人が承認または回答して再開する。
 - どちらの状態でも、人はダッシュボードの「手動で回答」からいつでも割り込める。
 - 不明な値は読み込みエラーになる。

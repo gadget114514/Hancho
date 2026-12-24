@@ -79,7 +79,7 @@ A `routine ask` request is registered as a worker job in the `routine-ask` queue
 
 ### `escalate` (the only place the supervisor is called)
 
-It stops the branch, moves to `waitingForLlm`, and returns a self-contained decision packet (`intent`, question, guidance, expect, node position, and logs, variables, or files specified with `include`). When you answer with `bt resume`, the answer and reason are recorded on the node.
+It stops the branch, enters `waitForLLM(SV)` (or `waitForLLM(Auto)` while Hancho waits on a fallback/consult proxy LLM; legacy alias: `waitingForLlm`), and returns a self-contained decision packet (`intent`, question, guidance, expect, node position, and logs, variables, or files specified with `include`). If all `waitForLLM(Auto)` proxy candidates fail, return invalid output, or cannot be launched, the node falls back to `waitForLLM(SV)` (unless `bt.unattended` is `"1"`) so the supervisor can intervene. When you answer with `bt resume`, the answer and reason are recorded on the node.
 
 ```json
 { "type": "escalate", "id": "pick-fix",
@@ -92,7 +92,7 @@ It stops the branch, moves to `waitingForLlm`, and returns a self-contained deci
 ```
 
 ```powershell
-hancho-cli.exe bt wait --id <btid> --timeout-ms 600000   # waitingForLlm + escalation packet
+hancho-cli.exe bt wait --id <btid> --timeout-ms 600000   # waitForLLM(SV) / waitForLLM(Auto) + escalation packet
 hancho-cli.exe bt resume --id <btid> --node pick-fix --answer "pin-dependency" --rationale "Keeps API, isolates the regression."
 ```
 

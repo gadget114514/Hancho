@@ -1452,8 +1452,12 @@ private:
                                           const std::string& excludeDirectionId,
                                           std::set<std::string>& visiting) const;
     nlohmann::json TaskOpenWhyLocked(const std::string& taskId) const;
+    nlohmann::json TaskOpenWhyIndexedLocked(StateEvalIndex& idx, const std::string& taskId) const;
     bool IsTaskSatisfiedForDepLocked(const std::string& depTaskId) const;
+    bool IsTaskSatisfiedForDepIndexedLocked(StateEvalIndex& idx, const std::string& depTaskId) const;
     std::vector<std::string> TaskWaitingForLocked(const nlohmann::json& taskRec) const;
+    std::vector<std::string> TaskWaitingForIndexedLocked(StateEvalIndex& idx,
+                                                         const nlohmann::json& taskRec) const;
     nlohmann::json DirectionStateLocked(const std::string& id) const;
     nlohmann::json DirectionStateLocked(const std::string& id, std::set<std::string>& visiting) const;
     nlohmann::json DirectionStateIndexedLocked(StateEvalIndex& idx, const std::string& id) const;

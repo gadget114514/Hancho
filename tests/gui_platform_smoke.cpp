@@ -5,7 +5,10 @@
 // triggering native OS GUI popups or requiring an active desktop session.
 
 #include "gui_platform.h"
+#include "gui_shell_config.h"
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -161,6 +164,94 @@ int main() {
     // 9. Reset restores default
     ResetGuiPlatform();
     Check(GetGuiPlatform() != mock.get(), "ResetGuiPlatform restored default instance");
+
+    // 10. GUI-01: window_placement and *_column_widths persistence round-trip
+    {
+        nlohmann::json cfgJson = {
+            {"default_shell", "powershell"},
+            {"hide_ended", false}
+        };
+        WINDOWPLACEMENT wpIn = {};
+        wpIn.length = sizeof(wpIn);
+        wpIn.flags = WPF_RESTORETOMAXIMIZED;
+        wpIn.showCmd = SW_SHOWMAXIMIZED;
+        wpIn.ptMinPosition = {10, 20};
+        wpIn.ptMaxPosition = {-4, -4};
+        wpIn.rcNormalPosition = {120, 80, 1480, 960};
+
+        const int procIn[14] = {60, 140, 90, 85, 110, 95, 70, 75, 80, 100, 130, 150, 170, 210};
+        const int taskIn[14] = {155, 325, 108, 102, 152, 107, 118, 195, 112, 84, 154, 245, 185, 165};
+
+        ApplyShellLayoutToConfig(cfgJson, &wpIn, procIn, 14, taskIn, 14);
+
+        // Verify the config_set IPC payload includes all layout keys (GUI-01 regression check).
+        nlohmann::json ipcReq = {{"action", "config_set"}, {"config", cfgJson}};
+        Check(ipcReq["config"].contains("window_placement") &&
+                  ipcReq["config"].contains("process_list_column_widths") &&
+                  ipcReq["config"].contains("task_list_column_widths"),
+              "GUI-01: config_set payload contains window_placement and *_column_widths");
+
+        // Round-trip through a temporary config.json file.
+        std::error_code ec;
+        const std::filesystem::path tmpDir =
+            std::filesystem::temp_directory_path() /
+            (L"hancho_gui_layout_" + std::to_wstring(GetCurrentProcessId()));
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir, ec);
+        const std::filesystem::path cfgPath = tmpDir / L"config.json";
+        {
+            std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
+            out << cfgJson.dump(2);
+        }
+        std::string loadedStr;
+        {
+            std::ifstream in(cfgPath, std::ios::binary);
+            loadedStr.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        nlohmann::json parsed = nlohmann::json::parse(loadedStr, nullptr, false);
+
+        WINDOWPLACEMENT wpOut = {};
+        bool hasWp = false;
+        int procOut[14] = {};
+        int taskOut[14] = {};
+        bool taskCustomized = false;
+        LoadShellLayoutFromConfig(parsed, wpOut, hasWp, procOut, 14, taskOut, 14, taskCustomized);
+
+        Check(hasWp &&
+                  wpOut.flags == wpIn.flags &&
+                  wpOut.showCmd == wpIn.showCmd &&
+                  wpOut.ptMinPosition.x == 10 && wpOut.ptMinPosition.y == 20 &&
+                  wpOut.ptMaxPosition.x == -4 && wpOut.ptMaxPosition.y == -4 &&
+                  wpOut.rcNormalPosition.left == 120 && wpOut.rcNormalPosition.top == 80 &&
+                  wpOut.rcNormalPosition.right == 1480 && wpOut.rcNormalPosition.bottom == 960,
+              "GUI-01: window_placement round-trips through config.json");
+
+        bool procMatch = true;
+        bool taskMatch = true;
+        for (int i = 0; i < 14; ++i) {
+            if (procOut[i] != procIn[i]) procMatch = false;
+            if (taskOut[i] != taskIn[i]) taskMatch = false;
+        }
+        Check(procMatch && taskMatch && taskCustomized,
+              "GUI-01: process_list_column_widths and task_list_column_widths round-trip through config.json");
+
+        // Minimized showCmd normalizes to SW_SHOWNORMAL and non-positive widths are ignored.
+        nlohmann::json edgeJson = {
+            {"window_placement", {{"show_cmd", SW_SHOWMINIMIZED}}},
+            {"process_list_column_widths", {0, -5, 222}}
+        };
+        WINDOWPLACEMENT wpEdge = {};
+        bool hasEdgeWp = false;
+        int procEdge[14] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140};
+        int taskEdge[14] = {};
+        bool taskEdgeCustom = false;
+        LoadShellLayoutFromConfig(edgeJson, wpEdge, hasEdgeWp, procEdge, 14, taskEdge, 14, taskEdgeCustom);
+        Check(hasEdgeWp && wpEdge.showCmd == SW_SHOWNORMAL &&
+                  procEdge[0] == 10 && procEdge[1] == 20 && procEdge[2] == 222 && !taskEdgeCustom,
+              "GUI-01: minimized show_cmd normalizes to SW_SHOWNORMAL and invalid widths are ignored");
+
+        std::filesystem::remove_all(tmpDir, ec);
+    }
 
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED",
                 g_passes, g_failures);

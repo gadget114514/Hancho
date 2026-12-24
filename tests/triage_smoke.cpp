@@ -1,6 +1,9 @@
 #include "../src/triage.h"
 #include "../src/triage_text.h"
 #include "../src/triage_manager.h"
+#include "../src/bt_manager.h"
+#include "../src/process_manager.h"
+#include "../src/taskqueue.h"
 #include "../src/common.h"
 
 #include <windows.h>
@@ -1375,6 +1378,86 @@ int main() {
         Check(elapsedMs < 200,
               ("PF-13: 100-card / 200-job triage build+merge completes in < 200ms (took " +
                std::to_string(elapsedMs) + "ms)").c_str());
+    }
+
+    // PF-13 (TEST-01): TriageManager::Refresh() leaves storeRev_ and cards.json mtime unchanged when nothing changed.
+    {
+        wchar_t tempBase[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempBase);
+        const std::wstring tempDir =
+            std::wstring(tempBase) + L"pc_triage_refresh_smoke_" + std::to_wstring(GetCurrentProcessId());
+        auto removeDirRecursive = [](auto& self, const std::wstring& dir) -> void {
+            WIN32_FIND_DATAW fd = {};
+            HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    const std::wstring name = fd.cFileName;
+                    if (name == L"." || name == L"..") continue;
+                    const std::wstring full = dir + L"\\" + name;
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                        self(self, full);
+                    } else {
+                        DeleteFileW(full.c_str());
+                    }
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            RemoveDirectoryW(dir.c_str());
+        };
+        removeDirRecursive(removeDirRecursive, tempDir);
+        CreateDirectoryW(tempDir.c_str(), nullptr);
+        SetDataDirectoryOverride(tempDir);
+
+        {
+            ProcessManager pm;
+            TaskQueueManager tqm;
+            tqm.SetProcessManager(&pm);
+            BtManager btm(pm, tqm);
+            TriageManager tm(pm, tqm, &btm);
+
+            // Seed cards.json via AddCard so the file exists on disk with a measurable mtime.
+            const std::string addedId = tm.AddCard({
+                {"key", "test:noop-refresh"},
+                {"id", "card-noop-refresh"},
+                {"kind", "job_failure"},
+                {"state", "pending"},
+                {"target", {{"jobId", "nonexistent-job"}}},
+                {"candidates", json::array()}
+            });
+            Check(!addedId.empty(), "PF-13: TriageManager::AddCard seeds cards.json");
+
+            // First List() triggers Refresh() and settles any initial state.
+            const json firstList = json::parse(tm.List("all", -1, true), nullptr, false);
+            const uint64_t rev1 = firstList.value("version", uint64_t{0});
+            const std::wstring cardsPath = tempDir + L"\\triage\\cards.json";
+            WIN32_FILE_ATTRIBUTE_DATA attr1 = {};
+            const bool gotAttr1 = GetFileAttributesExW(cardsPath.c_str(), GetFileExInfoStandard, &attr1) != 0;
+            Check(firstList.value("ok", false) && rev1 > 0 && gotAttr1,
+                  "PF-13: initial TriageManager::List returns version and writes cards.json");
+
+            // Wait past the 1000ms RefreshIfStale() throttle so the second List() actually runs Refresh().
+            Sleep(1100);
+            const json secondList = json::parse(tm.List("all", -1, true), nullptr, false);
+            const uint64_t rev2 = secondList.value("version", uint64_t{0});
+            WIN32_FILE_ATTRIBUTE_DATA attr2 = {};
+            const bool gotAttr2 = GetFileAttributesExW(cardsPath.c_str(), GetFileExInfoStandard, &attr2) != 0;
+            const bool mtimeUnchanged = gotAttr1 && gotAttr2 &&
+                attr1.ftLastWriteTime.dwLowDateTime == attr2.ftLastWriteTime.dwLowDateTime &&
+                attr1.ftLastWriteTime.dwHighDateTime == attr2.ftLastWriteTime.dwHighDateTime;
+            Check(rev2 == rev1 && mtimeUnchanged,
+                  "PF-13: TriageManager::Refresh() leaves storeRev_ and cards.json mtime unchanged when nothing changed");
+
+            const json sinceResp = json::parse(tm.List("all", static_cast<int64_t>(rev1), true), nullptr, false);
+            Check(sinceResp.value("ok", false) && sinceResp.value("unchanged", false) &&
+                  sinceResp.value("version", uint64_t{0}) == rev1,
+                  "PF-13: TriageManager::List(sinceVersion) reports unchanged");
+
+            btm.Shutdown();
+            tqm.ShutdownTaskQueueManager();
+        }
+
+        SetDataDirectoryOverride(L"");
+        removeDirRecursive(removeDirRecursive, tempDir);
     }
 
     return g_failures == 0 ? 0 : 1;

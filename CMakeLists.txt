@@ -579,6 +579,8 @@ add_custom_command(TARGET taskqueue_smoke POST_BUILD
 # Headless smoke test for the LLM stream tracker (Claude sub-agent events, token accounting).
 add_executable(llm_stream_smoke
     tests/llm_stream_smoke.cpp
+    src/process_manager.cpp
+    src/platform/platform_windows.cpp
     src/llm_stream.cpp
     src/llm_stream_claude.cpp
     src/llm_stream_opencode.cpp
@@ -587,6 +589,43 @@ add_executable(llm_stream_smoke
     src/event_schema.cpp
     src/event_adapter.cpp
     src/common.cpp
+    src/Terminal/src/ConPtySession.cpp
+    src/Terminal/src/ImageManager.cpp
+    src/Terminal/src/TerminalBuffer.cpp
+    src/Terminal/src/TerminalEmulator.cpp
+    src/Terminal/src/TerminalView.cpp
+    ${WCSP_SOURCES}
+)
+
+target_include_directories(llm_stream_smoke PRIVATE
+    src
+    include
+    src/Terminal/include
+    src/Terminal/src
+    src/wcsp
+)
+
+if(MSVC)
+    target_compile_options(llm_stream_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(llm_stream_smoke PRIVATE
+    user32
+    gdi32
+    comctl32
+    shell32
+    advapi32
+    psapi
+    ole32
+    shlwapi
+    imm32
+    winmm
+    d2d1
+    dwrite
+    dwmapi
+    windowscodecs
+    ws2_32
+    "${CMAKE_CURRENT_SOURCE_DIR}/lib/libsixel.lib"
 )
 
 target_compile_definitions(llm_stream_smoke PRIVATE PC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -886,21 +925,59 @@ target_link_libraries(worker_engines_smoke PRIVATE
     crypt32
 )
 
-# Headless test for the pure triage card logic and LLM advice validation (src/triage.cpp).
+# Headless test for the pure triage card logic, LLM advice validation, and TriageManager::Refresh().
 add_executable(triage_smoke
     tests/triage_smoke.cpp
     src/triage.cpp
+    src/triage_manager.cpp
     src/triage_text.cpp
+    src/bt_manager.cpp
+    src/bt_manager_api.cpp
+    src/behavior_tree.cpp
+    src/behavior_tree_parse.cpp
+    src/behavior_tree_vars.cpp
+    src/behavior_tree_cond.cpp
+    src/behavior_tree_exec.cpp
+    src/behavior_tree_escalate.cpp
+    src/behavior_tree_state.cpp
+    src/behavior_tree_runtime.cpp
     src/output_digest.cpp
     src/worker_engines.cpp
+    src/llm_config.cpp
     src/permit_config.cpp
+    src/worker_probe.cpp
+    src/engine_health.cpp
     src/platform/platform_windows.cpp
+    src/taskqueue.cpp
+    src/translation_store.cpp
+    src/task_store.cpp
+    src/direction_store.cpp
+    src/memory_record.cpp
+    src/memory_search.cpp
+    src/chain_guard.cpp
+    src/process_manager.cpp
+    src/llm_stream.cpp
+    src/llm_stream_claude.cpp
+    src/llm_stream_opencode.cpp
+    src/llm_stream_agy.cpp
+    src/llm_stream_codex.cpp
+    src/event_schema.cpp
+    src/event_adapter.cpp
     src/common.cpp
+    src/Terminal/src/ConPtySession.cpp
+    src/Terminal/src/ImageManager.cpp
+    src/Terminal/src/TerminalBuffer.cpp
+    src/Terminal/src/TerminalEmulator.cpp
+    src/Terminal/src/TerminalView.cpp
+    ${WCSP_SOURCES}
 )
 
 target_include_directories(triage_smoke PRIVATE
     src
     include
+    src/Terminal/include
+    src/Terminal/src
+    src/wcsp
 )
 
 if(MSVC)
@@ -909,10 +986,22 @@ endif()
 
 target_link_libraries(triage_smoke PRIVATE
     user32
+    gdi32
+    comctl32
     shell32
     advapi32
     psapi
+    ole32
+    shlwapi
+    imm32
+    winmm
+    d2d1
+    dwrite
+    dwmapi
+    windowscodecs
     crypt32
+    ws2_32
+    "${CMAKE_CURRENT_SOURCE_DIR}/lib/libsixel.lib"
 )
 
 # Headless smoke test for the translation cache and the translate-llm batch worker (src/translation_store.cpp).

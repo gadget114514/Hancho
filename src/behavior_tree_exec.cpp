@@ -1459,10 +1459,14 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
             node.detail = detail;
             bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
         };
-        auto startOtherwise = [&]() -> bool {
+        auto startOtherwise = [&](bool maxRetriesExceeded) -> bool {
             if (!node.otherwiseChild) return false;
             node.catchPhase = 3;
             ResetSubtreeForRun(bt, *node.otherwiseChild, false);
+            if (maxRetriesExceeded && node.otherwiseChild->type == "escalate" &&
+                !node.otherwiseChild->responderUser) {
+                node.otherwiseChild->escalateDirectToSv = true;
+            }
             return true;
         };
         while (node.state == "running") {
@@ -1484,7 +1488,7 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                     ResetSubtreeForRun(bt, *node.catchHandlers[static_cast<size_t>(idx)].doNode, false);
                     continue;
                 }
-                if (startOtherwise()) continue;
+                if (startOtherwise(false)) continue;
                 finishCatch(false, node.singleChild->detail);
                 return;
             }
@@ -1499,6 +1503,7 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                 TickNode(bt, *h.doNode, nowMs);
                 if (bt.state_ == "failed" || bt.state_ == "cancelled" || h.doNode->state == "running") return;
                 if (h.doNode->state == "failed") {
+                    if (startOtherwise(true)) continue;
                     finishCatch(false, node.catchHandler + " do failed: " + h.doNode->detail);
                     return;
                 }
@@ -1507,7 +1512,7 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                     return;
                 }
                 if (node.catchRetries >= node.catchMaxRetries) {
-                    if (startOtherwise()) continue;
+                    if (startOtherwise(true)) continue;
                     finishCatch(false, node.catchHandler + " maxRetries exceeded");
                     return;
                 }

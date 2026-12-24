@@ -13045,6 +13045,34 @@ std::vector<std::string> TaskQueueManager::TaskWaitingForLocked(const nlohmann::
     return waiting;
 }
 
+bool TaskQueueManager::IsTaskSatisfiedForDepIndexedLocked(StateEvalIndex& idx,
+                                                          const std::string& depTaskId) const {
+    if (depTaskId.empty()) return false;
+    auto it = idx.taskById.find(depTaskId);
+    if (it == idx.taskById.end() || !it->second.is_object()) return false;
+    const nlohmann::json& depRec = it->second;
+    if (depRec.contains("closed") && depRec["closed"].is_object()) {
+        return depRec["closed"].value("result", std::string()) == "succeeded";
+    }
+    return TaskStateIndexedLocked(idx, depTaskId).value("state", std::string()) == "succeeded";
+}
+
+std::vector<std::string> TaskQueueManager::TaskWaitingForIndexedLocked(
+    StateEvalIndex& idx, const nlohmann::json& taskRec) const {
+    std::vector<std::string> waiting;
+    if (!taskRec.is_object() || !taskRec.contains("after") || !taskRec["after"].is_array()) {
+        return waiting;
+    }
+    for (const auto& dep : taskRec["after"]) {
+        if (!dep.is_string()) continue;
+        const std::string depId = dep.get<std::string>();
+        if (!depId.empty() && !IsTaskSatisfiedForDepIndexedLocked(idx, depId)) {
+            waiting.push_back(depId);
+        }
+    }
+    return waiting;
+}
+
 bool TaskQueueManager::IsTaskSatisfiedForDep(const std::string& taskId) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return IsTaskSatisfiedForDepLocked(taskId);
@@ -13242,6 +13270,12 @@ nlohmann::json TaskQueueManager::TaskOpenWhy(const std::string& taskId) const {
 }
 
 nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) const {
+    StateEvalIndex idx = BuildStateEvalIndexLocked();
+    return TaskOpenWhyIndexedLocked(idx, taskId);
+}
+
+nlohmann::json TaskQueueManager::TaskOpenWhyIndexedLocked(StateEvalIndex& idx,
+                                                          const std::string& taskId) const {
     nlohmann::json out = nlohmann::json::array();
     auto addEntry = [&out](const std::string& kind, const std::string& id,
                            const std::string& detail, const std::string& source,
@@ -13253,9 +13287,9 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
         out.push_back(std::move(entry));
     };
 
-    nlohmann::json taskRec;
-    if (taskStore_.Get(taskId, taskRec) && taskRec.is_object()) {
-        for (const std::string& depId : TaskWaitingForLocked(taskRec)) {
+    auto taskIt = idx.taskById.find(taskId);
+    if (taskIt != idx.taskById.end() && taskIt->second.is_object()) {
+        for (const std::string& depId : TaskWaitingForIndexedLocked(idx, taskIt->second)) {
             addEntry("task_waiting_for", depId,
                      "task " + taskId + " waits for " + depId, "task",
                      nlohmann::json{{"waitingFor", depId}});
@@ -13313,7 +13347,7 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
                      "direction " + dirId + " superseded by " + supersededBy, "direction", extra);
             continue;
         }
-        const std::string state = DirectionStateLocked(dirId).value("state", std::string("open"));
+        const std::string state = DirectionStateIndexedLocked(idx, dirId).value("state", std::string("open"));
         if (state == "planned" || state == "open") {
             const std::string whyKind = (state == "planned") ? "planned_direction" : "open_direction";
             const std::string detail = "direction " + dirId +
@@ -13338,7 +13372,7 @@ nlohmann::json TaskQueueManager::TaskOpenWhyLocked(const std::string& taskId) co
                 const std::string depNum = dep.get<std::string>();
                 auto it = numberToDirId.find(depNum);
                 if (it != numberToDirId.end() &&
-                    IsDirectionSatisfiedForCardDep(DirectionStateLocked(it->second))) continue;
+                    IsDirectionSatisfiedForCardDep(DirectionStateIndexedLocked(idx, it->second))) continue;
                 addEntry("card_waiting_for", cardNumber,
                          "card " + cardNumber + " waits for " + depNum, "card",
                          nlohmann::json{{"waitingFor", depNum}, {"directionId", dirId}});
@@ -13432,6 +13466,7 @@ std::string TaskQueueManager::TaskShow(const std::string& id, int64_t logLimit, 
         outError = "task not found: " + id;
         return BuildError(outError);
     }
+    StateEvalIndex idx = BuildStateEvalIndexLocked();
     nlohmann::json jobs = nlohmann::json::array();
     for (const auto& [name, tq] : queues_) {
         (void)name;
@@ -13467,7 +13502,7 @@ std::string TaskQueueManager::TaskShow(const std::string& id, int64_t logLimit, 
     nlohmann::json directions = nlohmann::json::array();
     std::vector<nlohmann::json> cardItems;
     for (const std::string& dirId : CollectTaskDirectionIds(queues_, directionStore_, id)) {
-        const nlohmann::json ds = DirectionStateLocked(dirId);
+        const nlohmann::json ds = DirectionStateIndexedLocked(idx, dirId);
         std::string kind;
         std::string title;
         std::string cardNumber;
@@ -13501,7 +13536,7 @@ std::string TaskQueueManager::TaskShow(const std::string& id, int64_t logLimit, 
                                 waitingFor.push_back(depNum);
                                 continue;
                             }
-                            const nlohmann::json depStatus = DirectionStateLocked(it->second);
+                            const nlohmann::json depStatus = DirectionStateIndexedLocked(idx, it->second);
                             if (!IsDirectionSatisfiedForCardDep(depStatus)) {
                                 waitingFor.push_back(depNum);
                             }
@@ -13546,11 +13581,11 @@ std::string TaskQueueManager::TaskShow(const std::string& id, int64_t logLimit, 
     nlohmann::json taskAfterArr = nlohmann::json::array();
     if (record.contains("after") && record["after"].is_array()) taskAfterArr = record["after"];
     nlohmann::json taskWaitingForArr = nlohmann::json::array();
-    for (const auto& w : TaskWaitingForLocked(record)) taskWaitingForArr.push_back(w);
-    return nlohmann::json{{"ok", true}, {"task", record}, {"status", TaskStateLocked(id)},
+    for (const auto& w : TaskWaitingForIndexedLocked(idx, record)) taskWaitingForArr.push_back(w);
+    return nlohmann::json{{"ok", true}, {"task", record}, {"status", TaskStateIndexedLocked(idx, id)},
                           {"after", taskAfterArr}, {"waitingFor", taskWaitingForArr},
                           {"directions", directions}, {"cards", cards}, {"jobs", jobs}, {"log", log},
-                          {"why", TaskOpenWhyLocked(id)},
+                          {"why", TaskOpenWhyIndexedLocked(idx, id)},
                           {"repeatedFailures", repeatedFailures}}.dump();
 }
 
@@ -13643,7 +13678,7 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
         nlohmann::json afterArr = nlohmann::json::array();
         if (record.contains("after") && record["after"].is_array()) afterArr = record["after"];
         nlohmann::json waitingForArr = nlohmann::json::array();
-        for (const auto& w : TaskWaitingForLocked(record)) waitingForArr.push_back(w);
+        for (const auto& w : TaskWaitingForIndexedLocked(idx, record)) waitingForArr.push_back(w);
         nlohmann::json item = {{"id", id}, {"title", title}, {"state", state},
                                {"createdAt", createdAt}, {"updatedAt", updatedAt},
                                {"after", afterArr}, {"waitingFor", waitingForArr}};
@@ -13844,6 +13879,7 @@ std::string TaskQueueManager::TaskWait(const std::string& id, int timeoutMs, int
         outError = "task not found: " + id;
         return BuildError(outError);
     }
+    StateEvalIndex idx = BuildStateEvalIndexLocked();
     uint64_t start = GetNowTickMs();
     bool timedOut = false;
     {
@@ -14802,6 +14838,8 @@ std::vector<std::string> TaskQueueManager::GetDependentAutoRunTasks(
     const std::string& completedTaskId) const {
     std::vector<std::string> result;
     std::lock_guard<std::mutex> lock(mutex_);
+    StateEvalIndex idx;
+    bool idxBuilt = false;
     for (const auto& rec : taskStore_.All()) {
         if (!rec.is_object()) continue;
         if (rec.contains("closed") && !rec["closed"].is_null()) continue;
@@ -14817,7 +14855,11 @@ std::vector<std::string> TaskQueueManager::GetDependentAutoRunTasks(
             }
             if (!matchesCompleted) continue;
         }
-        if (!TaskWaitingForLocked(rec).empty()) continue;
+        if (!idxBuilt) {
+            idx = BuildStateEvalIndexLocked();
+            idxBuilt = true;
+        }
+        if (!TaskWaitingForIndexedLocked(idx, rec).empty()) continue;
         const std::string tid = rec.value("id", std::string());
         if (!tid.empty()) result.push_back(tid);
     }

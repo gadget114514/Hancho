@@ -4,6 +4,7 @@
 #include "../src/common.h"
 #include "../src/llm_stream.h"
 #include "../src/llm_config.h"
+#include "../src/permit_config.h"
 #include "../src/memory_search.h"
 #include "../src/card_markdown.h"
 #include "../src/bt_templates.h"
@@ -2746,6 +2747,7 @@ int main() {
                 nullptr);
             Check(GetState(restarted, "REM5") == "running",
                   "reconnected remote job that is still running remains running");
+            Sleep(800);
             restarted.PollRemoteJobs();
             Check(GetState(restarted, "REM5") == "succeeded",
                   "reconnected job marked succeeded after completing on subsequent poll");
@@ -3836,6 +3838,7 @@ int main() {
         RemoveFileWide(healthPath);
         RemoveFileWide(eh::EventsPath());
         RemoveFileWide(PathJoinWide(dataDir, L"probes.json"));
+        RemoveFileWide(PathJoinWide(dataDir, L"llms.json"));
         RemoveFileWide(PathJoinWide(PathJoinWide(dataDir, L"taskqueues"), L"eh.json"));
         const eh::Settings settings = eh::LoadSettings();
         Check(settings.probeInitialSec == 1 && settings.probeMaxSec == 2 &&
@@ -9148,7 +9151,8 @@ int main() {
     // ---- PF-13: Performance & caching regression coverage ----
     {
         std::wstring pfDir = std::wstring(tmp) + L"pc_tq_pf13_" + std::to_wstring(GetCurrentProcessId());
-        RemoveDirRecursive(pfDir);
+        std::error_code pfEc;
+        std::filesystem::remove_all(pfDir, pfEc);
         CreateDirectoryW(pfDir.c_str(), nullptr);
         SetDataDirectoryOverride(pfDir);
 
@@ -9253,29 +9257,34 @@ int main() {
             TaskQueueManager pfTqm;
             std::string err;
             nlohmann::json addA = {
-                {"taskqueue", "pf_alpha"},
+                {"id", "job-alpha"},
                 {"name", "job-alpha"},
+                {"summary", "alpha job"},
                 {"command", "claude -p \"alpha\""},
+                {"timeout_sec", 30},
                 {"paused", true}
             };
             nlohmann::json addB = {
-                {"taskqueue", "pf_beta"},
+                {"id", "job-beta"},
                 {"name", "job-beta"},
+                {"summary", "beta job"},
                 {"command", "echo beta"},
+                {"timeout_sec", 30},
                 {"paused", true}
             };
-            std::string respA = pfTqm.TaskQueueAdd(addA.dump(), err);
-            std::string respB = pfTqm.TaskQueueAdd(addB.dump(), err);
-            std::string idA = JsonGetString(respA, "id", "");
-            std::string idB = JsonGetString(respB, "id", "");
-            Check(!idA.empty() && !idB.empty(), "PF-13: added jobs to pf_alpha and pf_beta");
+            std::string respA = pfTqm.TaskQueueAdd("pf_alpha", nlohmann::json::array({addA}).dump(), 0, "", err);
+            std::string respB = pfTqm.TaskQueueAdd("pf_beta", nlohmann::json::array({addB}).dump(), 0, "", err);
+            std::string idA = "job-alpha";
+            std::string idB = "job-beta";
+            Check(JsonGetBool(respA, "ok", false) && JsonGetBool(respB, "ok", false),
+                  "PF-13: added jobs to pf_alpha and pf_beta");
 
-            const std::wstring betaPath = GetTaskQueueFileWide("pf_beta");
+            const std::wstring betaPath = PathJoinWide(PathJoinWide(pfDir, L"taskqueues"), L"pf_beta.json");
             const FileStamp betaBefore = GetFileStampWide(betaPath);
             Check(betaBefore.exists, "PF-13: pf_beta.json exists before mutation");
 
             // Mutate only job-alpha (cancel it -> terminal state, no hold_reason).
-            std::string cancelResp = pfTqm.TaskQueueCancel(idA, "pf13 test", err);
+            std::string cancelResp = pfTqm.TaskQueueCancel(idA, err, "pf13 test");
             Check(JsonGetBool(cancelResp, "ok", false), "PF-13: TaskQueueCancel on pf_alpha ok");
 
             const FileStamp betaAfter = GetFileStampWide(betaPath);
@@ -9284,6 +9293,14 @@ int main() {
 
             // Verify JobToJson does not attach hold_reason to completed/cancelled job and preserves cache
             // even when its engine ("claude") is marked down in engine-health.json.
+            // Explicitly mark "claude" down here rather than relying on block 1's engine-health.json.
+            const std::wstring ehPath2 = engine_health::DefaultPath();
+            std::string ehErr2;
+            engine_health::Store ehStore2;
+            ehStore2.entries["claude/"] = engine_health::Entry::FromJson(
+                {{"status", "down"}, {"reason", "rate_limited"}}, "claude", "");
+            Check(engine_health::Save(ehPath2, ehStore2, ehErr2),
+                  "PF-13: explicitly mark claude down for JobToJson cache test");
             std::string got1 = pfTqm.TaskQueueGet(idA, true, 0, err);
             std::string got2 = pfTqm.TaskQueueGet(idA, true, 0, err);
             nlohmann::json jA = ParseJobJson(got1);
@@ -9347,7 +9364,7 @@ int main() {
         }
 
         SetDataDirectoryOverride(dir);
-        RemoveDirRecursive(pfDir);
+        std::filesystem::remove_all(pfDir, pfEc);
     }
 
     std::printf("%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILURES", g_failures);

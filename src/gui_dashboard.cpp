@@ -3,6 +3,7 @@
 #include "gui_dashboard.h"
 #include "task_lineage_view.h"
 #include "gui_theme.h"
+#include "gui_shell_config.h"
 #include "gui_ipmsg.h"
 #include "term_client.h"
 #include "common.h"
@@ -99,6 +100,7 @@ constexpr UINT_PTR TIMER_REFRESH_ID   = 1;
 constexpr bool kUseIncrementalTaskChanges = true;
 // Refresh period while nothing is running (settings: idle_refresh_interval_ms).
 constexpr int kDefaultIdleRefreshIntervalMs = 60000;
+constexpr int kIdleRefreshMultiplier = 4;
 constexpr int kMinIdleRefreshIntervalMs = 1000;
 constexpr int kMaxIdleRefreshIntervalMs = 600000;
 static int ClampIdleRefreshIntervalMs(int ms) {
@@ -1956,12 +1958,20 @@ static std::wstring ResolveCoreExecutablePathForWatchdog() {
     return current;
 }
 
+static int EffectiveIdleRefreshIntervalMs(const DashboardState* st) {
+    const int baseMs = (std::max)(100, st->refreshIntervalMs.load());
+    const int configuredIdleMs = st->idleRefreshIntervalMs.load();
+    return configuredIdleMs > 0 ? (std::max)(100, configuredIdleMs) : baseMs * kIdleRefreshMultiplier;
+}
+
 static void StartCoreWatchdogTick(DashboardState* st, HWND hwnd) {
     if (!st || st->ipc || st->waitingForCoreExit || st->allowExit) return;
     if (st->coreWatchdogStop.load(std::memory_order_acquire)) return;
     if (st->coreWatchdogInFlight.load(std::memory_order_acquire)) return;
+    const uint64_t idleMs = static_cast<uint64_t>(EffectiveIdleRefreshIntervalMs(st));
+    const uint64_t skipThresholdMs = (std::max)(uint64_t{15000}, idleMs + 5000);
     const uint64_t lastFetchMs = st->lastSuccessfulFetchTickMs.load(std::memory_order_relaxed);
-    if (lastFetchMs != 0 && GetNowTickMs() - lastFetchMs <= 15000 &&
+    if (lastFetchMs != 0 && GetNowTickMs() - lastFetchMs <= skipThresholdMs &&
         st->coreWatchdogProcessHandle &&
         WaitForSingleObject(st->coreWatchdogProcessHandle, 0) != WAIT_OBJECT_0) {
         return;
@@ -2680,7 +2690,8 @@ static bool DashboardApplyVirtualChanges(DashboardState* st, const nlohmann::jso
     return changed;
 }
 
-static bool DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp) {
+static bool DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp,
+                                  bool* revIncreased = nullptr) {
     bool changed = false;
     if (resp.contains("virtual")) changed |= DashboardApplyVirtualChanges(st, resp["virtual"]);
     if (resp.value("reset", false)) {
@@ -2734,11 +2745,11 @@ static bool DashboardApplyChanges(DashboardState* st, const nlohmann::json& resp
             }
         }
     }
-    st->changesRev = resp.value("rev", st->changesRev);
+    const uint64_t nextRev = resp.value("rev", st->changesRev);
+    if (revIncreased) *revIncreased = (nextRev > st->changesRev);
+    st->changesRev = nextRev;
     return changed;
 }
-
-constexpr int kIdleRefreshMultiplier = 4;
 
 // The incremental cursors (changesRev, since_version, virtual_since) only mean something within
 // one core run: the counters behind them start over with every core. A cursor kept from the
@@ -2840,8 +2851,7 @@ static pc::memory::StorageStats GetMemoryStorageStatsIpc(DashboardState* st); st
         // The idle interval is the user's setting (already clamped to 1000..600000 ms) and is used as is.
         // Only a missing value (<= 0) falls back to the multiple of the active interval.
         const int baseMs = (std::max)(100, st->refreshIntervalMs.load());
-        const int configuredIdleMs = st->idleRefreshIntervalMs.load();
-        const int idleMs = configuredIdleMs > 0 ? (std::max)(100, configuredIdleMs) : baseMs * kIdleRefreshMultiplier;
+        const int idleMs = EffectiveIdleRefreshIntervalMs(st);
         const bool windowVisible = hwnd && IsWindow(hwnd) && IsWindowVisible(hwnd) && !IsIconic(hwnd);
         // When nothing is live, back off to idleMs even if the window is visible; user actions
         // still wake the worker immediately via WakeDashboardDataFetch.
@@ -2922,6 +2932,7 @@ static pc::memory::StorageStats GetMemoryStorageStatsIpc(DashboardState* st); st
         bool changesUnsupported = false;
         bool coreRestarted = false;
         bool jobsChanged = false;
+        bool changesRevIncreased = false;
         if (kUseIncrementalTaskChanges && st->changesSupported) {
             nlohmann::json req = {
                 {"action", "taskqueue_changes"},
@@ -2935,7 +2946,7 @@ static pc::memory::StorageStats GetMemoryStorageStatsIpc(DashboardState* st); st
                 coreRestarted = NoteDashboardCoreBoot(resp, coreBoot, st, workerTasksVersion,
                                                       workerDirectionsVersion, workerTriageVersion);
                 // A changes answer built against another core's rev would apply the wrong rows.
-                if (!coreRestarted) jobsChanged = DashboardApplyChanges(st, resp);
+                if (!coreRestarted) jobsChanged = DashboardApplyChanges(st, resp, &changesRevIncreased);
                 usedChanges = true;
             } else if (changesUnsupported) {
                 st->changesSupported = false;  // older core explicitly reported unknown action
@@ -3007,7 +3018,8 @@ static pc::memory::StorageStats GetMemoryStorageStatsIpc(DashboardState* st); st
                     }
                 }
             }
-            const bool forceTaskRefresh = (lastWasLive && !liveNow) || jobsChanged || republishJobs;
+            const bool forceTaskRefresh = (lastWasLive && !liveNow) || jobsChanged ||
+                                          changesRevIncreased || republishJobs;
             const bool needTaskDirPoll = !usedChanges || forceTaskRefresh ||
                                          workerTasksVersion < 0 || workerDirectionsVersion < 0 ||
                                          lastPublishedSeq == 0 || periodicTaskDirDue;
@@ -3035,7 +3047,8 @@ static pc::memory::StorageStats GetMemoryStorageStatsIpc(DashboardState* st); st
             continue;
         }
         {
-            const bool forceDirRefresh = (lastWasLive && !liveNow) || jobsChanged || republishJobs;
+            const bool forceDirRefresh = (lastWasLive && !liveNow) || jobsChanged ||
+                                         changesRevIncreased || republishJobs;
             const bool needDirPoll = !usedChanges || forceDirRefresh ||
                                      workerDirectionsVersion < 0 || lastPublishedSeq == 0 ||
                                      periodicTaskDirDue;
@@ -17731,48 +17744,11 @@ static void LoadShellConfig(DashboardState* st) {
 
     nlohmann::json configJson = nlohmann::json::parse(content, nullptr, false);
     if (configJson.is_object()) {
-        auto placementIt = configJson.find("window_placement");
-        if (placementIt != configJson.end() && placementIt->is_object()) {
-            const auto readPlacementInt = [&](const char* key, int fallback) {
-                auto it = placementIt->find(key);
-                if (it == placementIt->end() || !it->is_number_integer()) return fallback;
-                int64_t value = it->get<int64_t>();
-                if (value < INT_MIN || value > INT_MAX) return fallback;
-                return static_cast<int>(value);
-            };
-            WINDOWPLACEMENT& wp = st->windowPlacement;
-            wp.length = sizeof(wp);
-            wp.flags = static_cast<UINT>(readPlacementInt("flags", 0));
-            wp.showCmd = static_cast<UINT>(readPlacementInt("show_cmd", SW_SHOW));
-            wp.ptMinPosition.x = readPlacementInt("min_x", -1);
-            wp.ptMinPosition.y = readPlacementInt("min_y", -1);
-            wp.ptMaxPosition.x = readPlacementInt("max_x", -1);
-            wp.ptMaxPosition.y = readPlacementInt("max_y", -1);
-            wp.rcNormalPosition.left = readPlacementInt("left", 100);
-            wp.rcNormalPosition.top = readPlacementInt("top", 100);
-            wp.rcNormalPosition.right = readPlacementInt("right", 1560);
-            wp.rcNormalPosition.bottom = readPlacementInt("bottom", 1040);
-            if (wp.showCmd == SW_SHOWMINIMIZED || wp.showCmd == SW_MINIMIZE) {
-                wp.showCmd = SW_SHOWNORMAL;
-            }
-            st->hasWindowPlacement = true;
-        }
-
-        const auto loadColumnWidths = [&configJson](const char* key, int* widths, size_t count) {
-            auto it = configJson.find(key);
-            if (it == configJson.end() || !it->is_array()) return;
-            for (size_t i = 0; i < count && i < it->size(); ++i) {
-                const auto& value = (*it)[i];
-                if (!value.is_number_integer()) continue;
-                int64_t width = value.get<int64_t>();
-                if (width > 0 && width <= INT_MAX) widths[i] = static_cast<int>(width);
-            }
-        };
-        loadColumnWidths("process_list_column_widths", st->processListColumnWidths, 14);
-        if (configJson.contains("task_list_column_widths")) {
-            loadColumnWidths("task_list_column_widths", st->taskListColumnWidths, kTaskListColumns);
-            st->taskListWidthsCustomized = true;
-        }
+        pc::LoadShellLayoutFromConfig(configJson,
+                                      st->windowPlacement, st->hasWindowPlacement,
+                                      st->processListColumnWidths, 14,
+                                      st->taskListColumnWidths, kTaskListColumns,
+                                      st->taskListWidthsCustomized);
     }
 
     std::string defShell = JsonGetString(content, "default_shell", "powershell");
@@ -18098,33 +18074,24 @@ static void SaveShellConfig(const DashboardState* st) {
     std::string serialized = ss.str();
     nlohmann::json cfgJson = nlohmann::json::parse(serialized, nullptr, false);
     if (!cfgJson.is_discarded()) {
-        if (st->hwndMain && IsWindow(st->hwndMain)) {
-            WINDOWPLACEMENT wp = {sizeof(wp)};
-            if (GetWindowPlacement(st->hwndMain, &wp)) {
-                cfgJson["window_placement"] = {
-                    {"flags", wp.flags},
-                    {"show_cmd", wp.showCmd},
-                    {"min_x", wp.ptMinPosition.x},
-                    {"min_y", wp.ptMinPosition.y},
-                    {"max_x", wp.ptMaxPosition.x},
-                    {"max_y", wp.ptMaxPosition.y},
-                    {"left", wp.rcNormalPosition.left},
-                    {"top", wp.rcNormalPosition.top},
-                    {"right", wp.rcNormalPosition.right},
-                    {"bottom", wp.rcNormalPosition.bottom}
-                };
-            }
+        WINDOWPLACEMENT wp = {sizeof(wp)};
+        const WINDOWPLACEMENT* wpPtr = nullptr;
+        if (st->hwndMain && IsWindow(st->hwndMain) && GetWindowPlacement(st->hwndMain, &wp)) {
+            wpPtr = &wp;
         }
+        int procWidths[14] = {};
+        const int* procWidthsPtr = nullptr;
         if (st->hwndList && IsWindow(st->hwndList)) {
-            nlohmann::json widths = nlohmann::json::array();
-            for (int i = 0; i < 14; ++i) widths.push_back(ListView_GetColumnWidth(st->hwndList, i));
-            cfgJson["process_list_column_widths"] = std::move(widths);
+            for (int i = 0; i < 14; ++i) procWidths[i] = ListView_GetColumnWidth(st->hwndList, i);
+            procWidthsPtr = procWidths;
         }
+        int taskWidths[kTaskListColumns] = {};
+        const int* taskWidthsPtr = nullptr;
         if (st->hwndTaskList && IsWindow(st->hwndTaskList)) {
-            nlohmann::json widths = nlohmann::json::array();
-            for (int i = 0; i < kTaskListColumns; ++i) widths.push_back(ListView_GetColumnWidth(st->hwndTaskList, i));
-            cfgJson["task_list_column_widths"] = std::move(widths);
+            for (int i = 0; i < kTaskListColumns; ++i) taskWidths[i] = ListView_GetColumnWidth(st->hwndTaskList, i);
+            taskWidthsPtr = taskWidths;
         }
+        pc::ApplyShellLayoutToConfig(cfgJson, wpPtr, procWidthsPtr, 14, taskWidthsPtr, kTaskListColumns);
         // Only the keys the dashboard owns are sent to the core. Sending the merged
         // file back made every save carry the "chat" and "terminal" blocks, which
         // restarted those servers each time the Settings dialog was closed.

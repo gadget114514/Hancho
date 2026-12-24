@@ -6,8 +6,10 @@
 //  - a result line does not mark the run completed while a sub-agent is still running.
 
 #include "../src/llm_stream.h"
+#include "../src/process_manager.h"
 #include "../src/common.h"
 #include <windows.h>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <filesystem>
@@ -800,6 +802,74 @@ int main() {
         SetUsageHistoryPersistence(false);
         SetDataDirectoryOverride(origDataDir);
         std::filesystem::remove_all(uh01Dir, ec);
+    }
+
+    // PF-13 (TEST-01): ProcessManager buffering is correct and fast with 3 MiB of continuous output.
+    {
+        std::filesystem::path pmDir =
+            std::filesystem::temp_directory_path() /
+            (L"hancho_pm_3mib_" + std::to_wstring(GetCurrentProcessId()));
+        std::filesystem::remove_all(pmDir, ec);
+        std::filesystem::create_directories(pmDir, ec);
+        SetDataDirectoryOverride(pmDir.wstring());
+
+        const std::filesystem::path payloadPath = pmDir / L"payload_3mib.txt";
+        constexpr size_t kTargetBytes = 3 * 1024 * 1024;
+        const std::string endMarker = "END_MARKER_3MIB_TEST\r\n";
+        {
+            std::ofstream out(payloadPath, std::ios::binary | std::ios::trunc);
+            const std::string line(62, 'X');
+            const std::string fullLine = line + "\r\n";
+            size_t written = 0;
+            while (written + fullLine.size() + endMarker.size() <= kTargetBytes) {
+                out.write(fullLine.data(), static_cast<std::streamsize>(fullLine.size()));
+                written += fullLine.size();
+            }
+            if (written + endMarker.size() < kTargetBytes) {
+                const std::string pad(kTargetBytes - written - endMarker.size(), 'P');
+                out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            }
+            out.write(endMarker.data(), static_cast<std::streamsize>(endMarker.size()));
+        }
+
+        ProcessManager pm;
+        StartProcessRequest req;
+        req.name = "pf13-3mib";
+        req.commandLine = "cmd.exe /c type \"" + WideToUtf8(payloadPath.wstring()) + "\"";
+        req.workingDir = WideToUtf8(pmDir.wstring());
+        req.mode = ExecMode::Pipe;
+
+        std::string startErr;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int pid = pm.StartProcess(req, startErr);
+        const bool exited = pid > 0 && pm.WaitForExit(pid, 15000);
+        const bool drained = exited && pm.WaitForReaderFinished(pid, 5000);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count();
+
+        ProcessSnapshot snap;
+        const bool gotSnap = pid > 0 && pm.GetSnapshot(pid, snap);
+        std::string outText;
+        const bool gotOut = pid > 0 && pm.GetOutput(pid, false, 0, outText);
+
+        constexpr size_t kMaxLogBytes = 2 * 1024 * 1024;
+        constexpr size_t kTrimHighWater = kMaxLogBytes + 512 * 1024;
+        const bool hasTailMarker = outText.size() >= endMarker.size() &&
+            outText.compare(outText.size() - endMarker.size(), endMarker.size(), endMarker) == 0;
+
+        Check(pid > 0 && exited && drained && gotSnap && gotOut,
+              "PF-13: ProcessManager 3 MiB continuous output completes cleanly");
+        Check(snap.totalBytesRead == kTargetBytes,
+              "PF-13: ProcessManager reads all 3 MiB (" + std::to_string(snap.totalBytesRead) + " bytes)");
+        Check(outText.size() >= kMaxLogBytes && outText.size() <= kTrimHighWater && hasTailMarker,
+              "PF-13: ProcessManager hysteresis trim bounds buffer to [2 MiB, 2.5 MiB] and preserves tail");
+        Check(elapsedMs < 5000,
+              "PF-13: ProcessManager 3 MiB continuous output completes in < 5000ms (took " +
+              std::to_string(elapsedMs) + "ms)");
+
+        SetDataDirectoryOverride(origDataDir);
+        std::filesystem::remove_all(pmDir, ec);
     }
 
     if (g_failures == 0) std::printf("ALL PASS\n");

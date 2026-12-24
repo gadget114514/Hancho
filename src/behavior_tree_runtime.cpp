@@ -411,7 +411,15 @@ void BehaviorTree::Impl::CheckTimers(BehaviorTree& bt, BtNode& node, int64_t now
     if (node.type == "escalate") {
         if (node.escalateDeadlineMs > 0 && nowMs >= node.escalateDeadlineMs) {
             node.escalateDeadlineMs = 0;
+            const bool waitingOnAuto = node.fallbackLaunched || !node.fallbackJobId.empty();
             CancelSubtreeJobs(bt, node, false);
+            if (waitingOnAuto && !node.responderUser) {
+                FallbackToSupervisorOrFail(bt, node, nowMs,
+                                           "escalationAutoTimeout: proxy LLM timed out",
+                                           "escalationFallbackFailed");
+                anyFired = true;
+                return;
+            }
             // A supervisor answer must not be the only way out of an escalation. When the
             // deadline passes, default to "stop" when the node allows that answer; a proxy
             // fallback (when configured) may still answer earlier via fallback.afterSec.

@@ -4,6 +4,7 @@
 
 #include "bt_manager.h"
 #include "common.h"
+#include "engine_health.h"
 #include "event_schema.h"
 #include "ipc_server.h"
 #include "ipmsg.h"
@@ -1916,6 +1917,84 @@ int main() {
         const uint64_t sizeAfter = auditAfter.exists ? auditAfter.sizeBytes : 0;
         Check(sizeAfter == sizeBefore,
               "PF-13: high-freq polling (get_usage_history, get_usage_daily, config_get) does not grow audit log");
+    }
+
+    // 17. PF-13 (TEST-01): BtManager::TimerLoop does not keep reading/probing from disk when only finished BTs exist.
+    {
+        IpcTestHarness h;
+
+        json quickBt = {
+            {"id", "ipc-timerloop-finished"},
+            {"summary", "Quick finished BT for TimerLoop idle check"},
+            {"cwd", tempDirUtf8},
+            {"root", {
+                {"type", "job"},
+                {"id", "done_job"},
+                {"summary", "Exit 0"},
+                {"command", "cmd /c exit 0"},
+                {"timeoutSec", 30}
+            }}
+        };
+        Check(h.Call({{"action", "bt_start"}, {"bt", quickBt}}).value("ok", false),
+              "PF-13: bt_start quick finished BT ok");
+        json rWait = h.Call({{"action", "bt_wait"}, {"id", "ipc-timerloop-finished"},
+                             {"sinceVersion", 0}, {"timeoutMs", 15000}});
+        Check(rWait.value("ok", false) && rWait.value("state", "") == "succeeded",
+              "PF-13: quick BT finishes with state=succeeded");
+
+        // Mark an engine down with an immediately-due probe deadline (probeInitialSec=0).
+        // If TimerLoop were scanning disk when only finished BTs exist, it would call
+        // RunDueHealthProbes and rewrite engine-health.json.
+        const std::wstring ehPath = engine_health::DefaultPath();
+        engine_health::Settings probeDueSettings;
+        probeDueSettings.probeInitialSec = 0;
+        const int64_t nowMs = engine_health::NowEpochMs();
+        Check(engine_health::MarkDown(ehPath, "claude", "", "rate_limit", "synthetic down",
+                                      nowMs - 5000, 0, probeDueSettings),
+              "PF-13: engine_health::MarkDown seeds engine-health.json");
+
+        const FileStamp ehBefore = GetFileStampWide(ehPath);
+        const std::wstring btFile =
+            PathJoinWide(GetLogsDirectoryWide(), L"behaviortrees\\ipc-timerloop-finished.json");
+        const FileStamp btBefore = GetFileStampWide(btFile);
+
+        Sleep(400);
+
+        const FileStamp ehAfter = GetFileStampWide(ehPath);
+        const FileStamp btAfter = GetFileStampWide(btFile);
+        Check(ehBefore.exists && ehAfter.exists &&
+                  ehBefore.mtime100ns == ehAfter.mtime100ns &&
+                  ehBefore.sizeBytes == ehAfter.sizeBytes,
+              "PF-13: TimerLoop does not read/probe engine-health.json when only finished BTs exist");
+        Check(btBefore.exists && btAfter.exists &&
+                  btBefore.mtime100ns == btAfter.mtime100ns &&
+                  btBefore.sizeBytes == btAfter.sizeBytes,
+              "PF-13: TimerLoop does not rewrite finished BT file on disk while idle");
+
+        engine_health::MarkHealthy(ehPath, "claude", "", "test cleanup", engine_health::NowEpochMs());
+
+        // GUI-01 (TEST-01): config_set persists window_placement and *_column_widths through Core IPC.
+        json layoutCfg = {
+            {"window_placement", {
+                {"flags", 0}, {"show_cmd", 1},
+                {"min_x", -1}, {"min_y", -1},
+                {"max_x", -1}, {"max_y", -1},
+                {"left", 150}, {"top", 90}, {"right", 1450}, {"bottom", 950}
+            }},
+            {"process_list_column_widths", {60, 140, 90, 85, 110, 95, 70, 75, 80, 100, 130, 150, 170, 210}},
+            {"task_list_column_widths", {155, 325, 108, 102, 152, 107, 118, 195, 112, 84, 154, 245, 185, 165}}
+        };
+        json setResp = h.Call({{"action", "config_set"}, {"config", layoutCfg}});
+        Check(setResp.value("ok", false), "GUI-01: config_set with window_placement and *_column_widths ok");
+        json getResp = h.Call({{"action", "config_get"}});
+        Check(getResp.value("ok", false) && getResp.contains("config") &&
+                  getResp["config"].contains("window_placement") &&
+                  getResp["config"]["window_placement"].value("left", 0) == 150 &&
+                  getResp["config"].contains("process_list_column_widths") &&
+                  getResp["config"]["process_list_column_widths"].size() == 14 &&
+                  getResp["config"].contains("task_list_column_widths") &&
+                  getResp["config"]["task_list_column_widths"].size() == 14,
+              "GUI-01: config_get returns persisted window_placement and *_column_widths");
     }
 
     RemoveDirRecursive(tempDirW);

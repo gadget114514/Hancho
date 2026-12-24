@@ -371,6 +371,7 @@ void BehaviorTree::Impl::ResetSubtreeForRun(BehaviorTree& bt, BtNode& node, bool
     node.escalateDeadlineMs = 0;
     node.fallbackDeadlineMs = 0;
     node.fallbackLaunched = false;
+    node.escalateDirectToSv = false;
     node.waitingForEngine = false;
     node.engineWaitUntilMs = 0;
     node.ifBranch = 0;

@@ -286,6 +286,7 @@ struct BtNode {
     int64_t escalateDeadlineMs = 0;
     int64_t fallbackDeadlineMs = 0;
     bool fallbackLaunched = false;
+    bool escalateDirectToSv = false;
     int ifBranch = 0; // 0 = not evaluated, 1 = then, 2 = else
     bool repeatWaitingUntil = false;
     BtEscalationPacket currentPacket;

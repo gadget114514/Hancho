@@ -129,14 +129,25 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
     node.lastStartTimestamp = FormatEpochMsIso(nowMs);
     node.escalateDeadlineMs = nowMs + static_cast<int64_t>(node.escalateTimeoutSec) * 1000;
     node.fallbackLaunched = false;
-    // If the definition did not name a fallback, use the configured supervisor LLM list
-    // (escalate_fallback_list / escalate_fallback_after_sec in config.json) so an LLM can
-    // answer instead of leaving the tree parked until someone calls bt_resume.
-    ApplyDefaultEscalateFallback(bt, node, nowMs);
-    if (node.fallback.enabled && node.fallback.afterSec > 0) {
-        node.fallbackDeadlineMs = nowMs + static_cast<int64_t>(node.fallback.afterSec) * 1000;
-    } else {
+    if (node.escalateDirectToSv) {
+        // When catch exceeds maxRetries and enters otherwise(escalate), skip Auto fallback
+        // and wait directly for the supervisor (or fail if unattended).
+        if (FailIfUnattended(bt, node, nowMs,
+                             "escalationUnattended: catch maxRetries exceeded")) {
+            return;
+        }
         node.fallbackDeadlineMs = 0;
+        node.escalateDeadlineMs = 0;
+    } else {
+        // If the definition did not name a fallback, use the configured supervisor LLM list
+        // (escalate_fallback_list / escalate_fallback_after_sec in config.json) so an LLM can
+        // answer instead of leaving the tree parked until someone calls bt_resume.
+        ApplyDefaultEscalateFallback(bt, node, nowMs);
+        if (node.fallback.enabled && node.fallback.afterSec > 0) {
+            node.fallbackDeadlineMs = nowMs + static_cast<int64_t>(node.fallback.afterSec) * 1000;
+        } else {
+            node.fallbackDeadlineMs = 0;
+        }
     }
 
     // Build decision packet (section 5.6)

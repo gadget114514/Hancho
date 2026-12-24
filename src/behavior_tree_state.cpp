@@ -94,6 +94,9 @@ json NodeToJson(const BtNode& node, bool forceQueue = false) {
             st["catchHandlerIndex"] = node.catchHandlerIndex;
             if (!node.catchHandler.empty()) st["catchHandler"] = node.catchHandler;
         }
+        if (node.type == "escalate" && node.escalateDirectToSv) {
+            st["escalateDirectToSv"] = true;
+        }
         if (node.type == "foreach" && node.foreachExpanded) st["foreachExpanded"] = true;
         if (forceQueue && !node.queueName.empty()) st["queueName"] = node.queueName;
         j["status"] = std::move(st);
@@ -284,6 +287,9 @@ void BehaviorTree::Impl::RestoreNodeStatus(BehaviorTree& bt,
             node.catchHandlerIndex = st.value("catchHandlerIndex", -1);
             node.catchHandler = st.value("catchHandler", std::string());
         }
+        if (node.type == "escalate") {
+            node.escalateDirectToSv = st.value("escalateDirectToSv", false);
+        }
         if (!node.answer.empty()) {
             std::string ansKey = (!node.id.empty() ? node.id : node.nodeKey) + ".answer";
             vars[ansKey] = node.answer;
@@ -374,13 +380,18 @@ void BehaviorTree::Impl::RestoreNodeStatus(BehaviorTree& bt,
             if (node.thenChild && node.thenChild->hasStatus) node.ifBranch = 1;
             else if (node.elseChild && node.elseChild->hasStatus) node.ifBranch = 2;
         } else if (node.type == "escalate") {
-            node.escalateDeadlineMs = baseMs + static_cast<int64_t>(node.escalateTimeoutSec) * 1000;
-            if (!node.jobs.empty()) {
-                node.fallbackJobId = node.jobs.back();
-                node.fallbackLaunched = true;
-                runningJobs[node.fallbackJobId] = RunningJobInfo{&node, true, true};
-            } else if (node.fallback.enabled && node.fallback.afterSec > 0) {
-                node.fallbackDeadlineMs = baseMs + static_cast<int64_t>(node.fallback.afterSec) * 1000;
+            if (node.escalateDirectToSv) {
+                node.escalateDeadlineMs = 0;
+                node.fallbackDeadlineMs = 0;
+            } else {
+                node.escalateDeadlineMs = baseMs + static_cast<int64_t>(node.escalateTimeoutSec) * 1000;
+                if (!node.jobs.empty()) {
+                    node.fallbackJobId = node.jobs.back();
+                    node.fallbackLaunched = true;
+                    runningJobs[node.fallbackJobId] = RunningJobInfo{&node, true, true};
+                } else if (node.fallback.enabled && node.fallback.afterSec > 0) {
+                    node.fallbackDeadlineMs = baseMs + static_cast<int64_t>(node.fallback.afterSec) * 1000;
+                }
             }
             // Populate packet so GetEscalationPacket works after reload
             BtEscalationPacket pkt;

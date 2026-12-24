@@ -79,7 +79,7 @@ hancho-cli.exe routine save --name from-past --from-bt <btId>
 
 ### `escalate`（supervisor が呼ばれる唯一の場所）
 
-枝を止め、`waitingForLlm` にして自己完結の判断パケットを返す（`intent`、question、guidance、expect、ノード位置、`include` で指定したログ・変数・ファイル）。`bt_resume` で答えると、回答と理由がノードに記録される。
+枝を止め、`waitForLLM(SV)`（`fallback` / `consult` 代理 LLM の応答待ち中は `waitForLLM(Auto)`。旧表記 `waitingForLlm` は互換エイリアス）にして自己完結の判断パケットを返す（`intent`、question、guidance、expect、ノード位置、`include` で指定したログ・変数・ファイル）。`waitForLLM(Auto)` の代理 LLM が全候補失敗・出力不正・起動拒否等で完了できなかった場合は、`bt.unattended == "1"` でない限り `waitForLLM(SV)` にフォールバックして supervisor の介入を待つ。`bt resume` で答えると、回答と理由がノードに記録される。
 
 ```json
 { "type": "escalate", "id": "pick-fix",
@@ -92,7 +92,7 @@ hancho-cli.exe routine save --name from-past --from-bt <btId>
 ```
 
 ```powershell
-hancho-cli.exe bt wait --id <btid> --timeout-ms 600000   # waitingForLlm + escalation packet
+hancho-cli.exe bt wait --id <btid> --timeout-ms 600000   # waitForLLM(SV) / waitForLLM(Auto) + escalation packet
 hancho-cli.exe bt resume --id <btid> --node pick-fix --answer "pin-dependency" --rationale "Keeps API, isolates the regression."
 ```
 
