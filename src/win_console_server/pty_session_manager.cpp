@@ -9,8 +9,8 @@
 #include <windows.h>
 
 #include "ConPtySession.h"
-#include "Terminal/include/TerminalBuffer.h"
-#include "Terminal/include/TerminalEmulator.h"
+#include "TerminalBuffer.h"
+#include "TerminalEmulator.h"
 
 #include <algorithm>
 #include <atomic>
