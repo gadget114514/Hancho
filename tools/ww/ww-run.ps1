@@ -100,13 +100,15 @@ HANCHO-CLI JOBS (-Jobs)
   -Verify      add job ww-verify running this command after all cards are done, locking
                the whole checkout (build + tests)
   -TimeoutSec  timeoutSec of every job (default 7200)
-  -HanchoTask  Hancho task id (from hancho-cli task create): -Queue adds the jobs with --task <id>,
-               and a last job ww-close closes the task as succeeded once every card (and
-               ww-verify) is done. A failed card blocks ww-close, so the task stays open.
+  -HanchoTask  Hancho task id (from hancho-cli task create): -Queue adds the jobs with --task <id>.
+               Without it, -Queue creates a task for these cards and prints its id. A last job
+               ww-close closes the task as succeeded once every card (and ww-verify) is done.
+               A failed card blocks ww-close, so the task stays open.
   Card dependencies: a card line 'Depends on: 012, 013' (or 'Requires:', '依存:', '前提:')
                makes the job wait for ww-012 and ww-013. Each listed card must be in -Jobs.
   Without -Queue:  hancho-cli.exe taskqueue add --file <file> --taskqueue ww --concurrency 3
   Watch:           hancho-cli.exe taskqueue graph ww   (resource_wait shows who holds what)
+                   hancho-cli.exe task show <taskId> --why   (what is left, and why it waits)
 
 SUPERVISOR LLM: run cards in parallel with -Shared
   1. Split the work into cards whose files do not overlap. In each card list every file it
@@ -115,7 +117,12 @@ SUPERVISOR LLM: run cards in parallel with -Shared
   2. ww-run.cmd -Jobs 012,013,014 -Queue ww -Verify "<build and test command>" -Engine claude
   3. hancho-cli.exe taskqueue wait ww   (or taskqueue_wait over MCP); read ww-data\reports\<id>.md
      and check EditViolations in ww-data\running\<id>.last.json.
-  4. If ww-verify fails, fix it with one more card (or by hand) and taskqueue retry.
+  4. If ww-verify fails, fix it with one more card (or by hand) and run
+     hancho-cli.exe taskqueue retry ww-verify. If it ran out of time (class timeout), only give it
+     more time: hancho-cli.exe triage decide <id> retry_raise_timeout --reason "..."; the finished
+     cards are not run again.
+  5. A job that does not start says why: hold_reason in hancho-cli.exe taskqueue get <jobId>.
+     Do not add it again.
   Do not build or test while card jobs run; ww-verify does that last. Check a card's plan
   with: ww-run.cmd <id> -DryRun
 
@@ -212,6 +219,32 @@ if ($Jobs) {
         $list.Add((New-HanchoCliVerifyJob -Command $Verify -Root $root -After @($list | ForEach-Object { $_.id }) -TimeoutSec $TimeoutSec))
     }
     $hanchoCli = if ($env:HANCHO_CLI) { $env:HANCHO_CLI } else { (Get-Command hancho-cli.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+    # Keep the dashboard and hancho-cli on the same data directory. Pass -HanchoDataDir
+    # (or set HANCHO_LOG_DIR) when the dashboard uses a project-local --data-dir.
+    $hanchoDataArgs = @()
+    if ($HanchoDataDir) { $hanchoDataArgs = @('--data-dir', $HanchoDataDir) }
+    if ($Queue -and -not $HanchoTask -and $hanchoCli) {
+        # Work never goes to a queue without a task. Check the jobs first, so that a bad plan leaves
+        # no empty task behind, then create the task they belong to.
+        $checkFile = [System.IO.Path]::GetTempFileName()
+        try {
+            [System.IO.File]::WriteAllText($checkFile, (ConvertTo-Json -InputObject $list.ToArray() -Depth 6 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+            $preflight = & $hanchoCli @hanchoDataArgs taskqueue add --file $checkFile --taskqueue $Queue --concurrency ([string]$Concurrency) --dry-run --json 2>&1
+            $checkExit = $LASTEXITCODE
+        } finally { Remove-Item -LiteralPath $checkFile -Force -ErrorAction SilentlyContinue }
+        if ($checkExit -ne 0) {
+            [Console]::Error.WriteLine("[ww-run] taskqueue add --dry-run rejected the jobs; nothing was queued:")
+            foreach ($line in @($preflight)) { [Console]::Error.WriteLine([string]$line) }
+            exit 1
+        }
+        $reply = (& $hanchoCli @hanchoDataArgs task create --title "ww cards $($ids -join ', ')" --intent "Run the ww cards $($ids -join ', ') in $root" --json 2>$null) -join "`n"
+        if ($LASTEXITCODE -eq 0) { $HanchoTask = Get-CreatedTaskId $reply }
+        if (-not $HanchoTask) {
+            [Console]::Error.WriteLine("[ww-run] could not create a Hancho task for the jobs; nothing was queued. Create one with 'hancho-cli task create' and pass -HanchoTask <taskId>. Reply: $reply")
+            exit 1
+        }
+        Write-Host "[ww-run] created $HanchoTask for the cards (pass -HanchoTask <taskId> to use an existing task)"
+    }
     if ($HanchoTask) {
         if (-not $hanchoCli) {
             [Console]::Error.WriteLine("[ww-run] -HanchoTask needs hancho-cli.exe (set HANCHO_CLI or add it to PATH)")
@@ -227,7 +260,9 @@ if ($Jobs) {
     if (-not $Out) { Write-Output $json; exit 0 }
     $outPath = [System.IO.Path]::GetFullPath($(if ([System.IO.Path]::IsPathRooted($Out)) { $Out } else { Join-Path (Get-Location).Path $Out }))
     New-Item -ItemType Directory -Force (Split-Path -Parent $outPath) | Out-Null
-    [System.IO.File]::WriteAllText($outPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+    # One line: hancho-cli 0.12.6 refuses a jobs file that contains line breaks.
+    $fileJson = ConvertTo-Json -InputObject $list.ToArray() -Depth 6 -Compress
+    [System.IO.File]::WriteAllText($outPath, $fileJson, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "[ww-run] wrote $($list.Count) job(s) to $outPath"
     $taskArgs = @()
     if ($HanchoTask) { $taskArgs = @('--task', $HanchoTask) }
@@ -240,10 +275,6 @@ if ($Jobs) {
         Write-Host "[ww-run] hancho-cli.exe not found (set HANCHO_CLI or add it to PATH); add the file by hand" -ForegroundColor Red
         exit 1
     }
-    # Keep the dashboard and hancho-cli on the same data directory. Pass -HanchoDataDir
-    # (or set HANCHO_LOG_DIR) when the dashboard uses a project-local --data-dir.
-    $hanchoDataArgs = @()
-    if ($HanchoDataDir) { $hanchoDataArgs = @('--data-dir', $HanchoDataDir) }
     # 0.11 preflight: validate the generated jobs without registering anything.
     $dryArgs = @('taskqueue', 'add', '--file', $outPath, '--taskqueue', $Queue, '--concurrency', [string]$Concurrency, '--dry-run', '--json')
     if ($HanchoTask) { $dryArgs += $taskArgs }
@@ -255,7 +286,7 @@ if ($Jobs) {
     }
     & $hanchoCli @hanchoDataArgs taskqueue add --file $outPath --taskqueue $Queue --concurrency $Concurrency @taskArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Write-Host "[ww-run] queued in '$Queue'. Wait: hancho-cli.exe taskqueue wait $Queue   Graph: hancho-cli.exe taskqueue graph $Queue"
+    Write-Host "[ww-run] queued in '$Queue'. Wait: hancho-cli.exe taskqueue wait $Queue   Graph: hancho-cli.exe taskqueue graph $Queue   What is left: hancho-cli.exe task show $HanchoTask --why"
     exit 0
 }
 

@@ -33,7 +33,7 @@ Hand Hancho one command, a queue of ordered jobs, or a whole behavior tree. It r
 
 ### Execution Model: task → direction (指示) → job → attempt
 
-In Hancho 0.10.0, work is organized in four distinct hierarchical layers:
+Work is organized in four distinct hierarchical layers:
 1. **`task`**: High-level goal or user request grouping multiple directions, jobs, and execution logs (`task create/update/show/list/note/close/reopen/delete/purge/wait`, MCP `task_*`).
 2. **`direction` (`指示`)**: Work packages within a task, including behavior trees and planned task cards (`direction create/add/list/show/update/edit/delete/remove/move/run/redo/import/export/translate/takeover/force-state/close/reopen/purge`, MCP `direction_*`). All CRUD mutations are recorded in both the task log and audit log, and automatic IDs (`task_<N>`, `dir_<N>`) are persisted monotonically so deleted IDs are never reused. UI display labels and ID prefixes are configurable with `term`.
 3. **`job`**: A concrete, single command queued in a task queue with strict timeouts, retry limits, success checks, and resource locks (`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`, MCP `taskqueue_*`). Validate a queue without registering it with `taskqueue add --dry-run`.
@@ -82,6 +82,16 @@ Large tasks are split into cards (planned directions) inside a task:
 - **Force State / Fix a Wrong Result**: `hancho-cli direction force-state <num|dir_id> [--task <id>] --state <state> [--result succeeded|failed|ignored] [--reason "..."] [--clear]` overrides a direction's computed state when an old job or a leftover failed BT row hides the real outcome. Closed directions show their final result, and a closed or forced direction no longer exposes the leftover BT row; `--clear` returns to the computed state.
 - **Export & Translate**: Export task cards back to Markdown with `direction export --task <id> [--lang <en|ja|es>]`, and translate stored non-English cards with `direction translate --task <id>`.
 - **UI Technical Terms (`term`) & Authoritative ID Prefixes**: Display labels and optional UI ID prefixes (any JSON-safe UTF-8 including emojis) for `task`, `direction`, `card`, and `job` can be customized on the UI only via Settings → Terms, `hancho-cli term [show|set|reset]`, or MCP `term` (detail views always show both the display ID and canonical ID). Separately, Settings → ID Prefixes (`config.json` `id_prefixes`) lets you configure the authoritative stored ASCII prefixes (`task_` / `dir_` / `card-` / `job_`) for newly created records without affecting existing IDs. All APIs stay strictly canonical, reserved Hancho terms cannot override a different slot, and Supervisor LLM notifications (`llm_ui_terms`) are preserved separately from manual Settings (`ui_terms`) with configurable priority (`hancho` / `manual` / `llm`).
+
+### Recovery: What Hancho Decides and What It Asks
+
+Hancho handles what it can decide from its own records. The supervisor LLM decides what needs the goal.
+
+- **Every waiting job has a reason.** A job that cannot start shows `hold_reason` (paused or full queue, engine limit, held resource, dependency, scheduled retry) in `taskqueue get` / `list`, `task show <id> --why`, `bt get --compact`, the dashboard and the Web UI. A card whose jobs are all held shows `waiting`, not `running`.
+- **Stopped work does not stay "running".** When a running tree cannot move for 60 seconds, Hancho fails the step once as `stalled` with the reason, and the card's gate asks the supervisor. Work that somebody paused is never escalated.
+- **A timeout is not a success.** A build or test that runs out of time is `timeout`, and the card goes to its gate. Set the limits with `buildTimeoutSec` / `testTimeoutSec` in `task create --card-defaults` or in a card's `--params`, and repeat only that step with `bt retry --id <id> --from build|test`.
+- **Bounded automatic retries.** A locked build output repeats only the build, once. A build or test error goes back to the agent once; the same failure twice ends the card.
+- **Pause and resume match.** `bt pause` also pauses the tree's queue. `bt retry`, `bt resume` and `direction run` resume it only when that tree's own pause stopped it; otherwise they are refused with the command to use.
 
 ### Modernized Behavior Tree Nodes (exec & agent)
 

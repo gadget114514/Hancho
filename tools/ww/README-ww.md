@@ -59,8 +59,10 @@ Steps for the agent (or a person) setting up a project:
      writes cards differently.
 4. **Check** the copy: run `tools\ww\ww-run.selftest.ps1`, `tools\ww\ww-watch.selftest.ps1`
    and `tools\ww\tests\ww-watch.tests.ps1`, and fix or update the tests for the changes made.
-5. **Use** it from the project root: `tools\ww\ww-run.cmd 012 -Engine claude`,
-   `tools\ww\ww-watch.cmd 012`, `tools\ww\ww-status.cmd`.
+5. **Use** it through Hancho (see [Using it from Hancho](#using-it-from-hancho)):
+   `tools\ww\ww-run.cmd -Jobs 012 -Engine claude -Queue ww`. Without Hancho, from the project root:
+   `tools\ww\ww-run.cmd 012 -Engine claude -Standalone`, `tools\ww\ww-watch.cmd 012 -Standalone`.
+   `tools\ww\ww-status.cmd` works either way.
 
 The scripts find the project from the **current directory** (its git top level, then
 `<root>\ww-data`). `-Root <project>` (all three scripts) or `WW_ROOT` overrides that, e.g. when
@@ -71,8 +73,11 @@ Hancho starts them from elsewhere.
 `tools/ww` is an **independent tool** whose template happens to live in this repository. It is
 optional:
 
-- It does not need Hancho. The scripts only need PowerShell, git and an agent
-  (`agy`, `opencode`, `claude` or `codex`).
+- It runs under Hancho by default. Started from a plain shell, `ww-run` and `ww-watch` refuse with
+  `REFUSED: ww runs must be launched via Hancho`, so that no run goes unwatched. Pass
+  `-Standalone` (or set `WW_STANDALONE=1`) to run without Hancho; the scripts then only need
+  PowerShell, git and an agent (`agy`, `opencode`, `claude` or `codex`). `-DryRun` and `-Jobs`
+  work anywhere.
 - Hancho does not need it. Nothing in `Hancho.exe` / `hancho-cli.exe` calls or
   expects these scripts; you can use Hancho without ever touching `tools/ww`.
 - They can be combined if you want: start `ww-run` / `ww-watch` from Hancho like any
@@ -115,9 +120,9 @@ Several cards in order (task queue), e.g. 013 only after 012 succeeded:
 
 ```json
 [
-  {"id": "ww-012", "summary": "card 012", "timeoutSec": 7200,
+  {"id": "ww-012", "summary": "card 012", "timeoutSec": 7200, "role": "agent",
    "command": "C:\\path\\to\\project\\tools\\ww\\ww-run.cmd 012 -Engine claude -Root C:\\path\\to\\project"},
-  {"id": "ww-013", "summary": "card 013", "timeoutSec": 7200, "dependsOn": ["ww-012"],
+  {"id": "ww-013", "summary": "card 013", "timeoutSec": 7200, "role": "agent", "dependsOn": ["ww-012"],
    "command": "C:\\path\\to\\project\\tools\\ww\\ww-run.cmd 013 -Engine claude -Root C:\\path\\to\\project"}
 ]
 ```
@@ -157,8 +162,9 @@ do not overlap (design: [doc/obsoleted/resource-locks.md](../../doc/obsoleted/re
   `ww-data\logs\refused.log`.
 - A refused run exits with **75** (nothing ran, try again later), so a caller can tell it from a
   setup error (1) or an engine failure. `-DryRun` also exits 75 when the run would be refused.
-  A hancho-cli task queue defers such a job by default: it starts again after 60 s without using up
-  `maxAttempts` (job field `defer`).
+  A hancho-cli task queue starts such a job again after 60 s without using up `maxAttempts` (job
+  field `defer`). Jobs written by `-Jobs` do this at most 3 times and then fail, so that the
+  supervisor decides instead of waiting without an end. (The queue's own default is 60 times.)
 
 `ww-run.cmd -Help` prints all options and the steps for a supervisor LLM.
 
@@ -191,7 +197,9 @@ directory in the dashboard title when a job does not appear.
 (`dependsOn` with `on: success`). Every card it names must be in the same `-Jobs` list. Without it,
 cards that touch the same files only run one at a time, in no guaranteed order.
 
-**Hancho task (`-HanchoTask <taskId>`).** Create the task first, then pass its id:
+**Hancho task (`-HanchoTask <taskId>`).** Queued work always belongs to a task. `-Queue` without
+`-HanchoTask` creates one (`ww cards 012, 013`) after the jobs have passed the check, and prints its
+id. To give the task your own title and intent, create it first and pass its id:
 
 ```powershell
 hancho-cli.exe task create --title "Text stats" --intent "Cards 901-902" --json   # -> task_7
@@ -202,6 +210,21 @@ The jobs are added with `--task <id>` (so they appear under that task, not as lo
 and a last job `ww-close` runs `hancho-cli task close <id> --result succeeded` once every card
 and `ww-verify` are done. A failed card blocks `ww-close`, so the task stays open for whoever
 designed the cards to look at (`taskqueue why <jobId>`, the card's report and stall file).
+`hancho-cli task show <id> --why` lists what is left. If you fix a card by hand, close the task
+yourself: `hancho-cli task close <id> --result succeeded|failed --reason "..."`.
+
+#### When a ww job waits, fails or runs out of time
+
+| What you see | What it means | What to do |
+|---|---|---|
+| The job is `pending` | `hold_reason` in `taskqueue get <jobId>` says why: the queue is paused or full, the engine is at its limit, another job holds the files, or a dependency is not done | Resume a paused queue with `taskqueue resume ww`. Otherwise wait. Do not add the job again |
+| Class `startup_hang` | The agent printed nothing after the start. Only LLM jobs get this class; `-Jobs` marks card jobs with `"role": "agent"`, so add that field to jobs written by hand | Follow `nextSteps` in `taskqueue why <jobId>` |
+| Class `timeout` on `ww-verify` | The build and tests ran out of time | Repeat only this job with more time: `triage decide <id> retry_raise_timeout --reason "..."`. The finished cards are kept |
+| Failed after 3 refusals (exit 75) | A run that Hancho did not start holds the files | Wait for that run or stop it, then `taskqueue retry <jobId>` |
+
+A run is repeated automatically at most 3 times, whoever does it: one engine switch in `ww-run`,
+`-MaxRetries` (0 to 3, default 2) in `ww-watch`, and the 3 refusals above. After that a person or
+the supervisor decides: change the engine, split the card, or stop.
 
 The hand-written equivalent; hancho-cli never starts jobs whose `resources` overlap (on by default;
 Settings checkbox):
@@ -209,10 +232,10 @@ Settings checkbox):
 ```json
 [
   {"id": "ww-012", "summary": "card 012", "timeoutSec": 7200, "cwd": "C:\\path\\to\\project",
-   "resources": {"write": ["src/a.cpp"], "read": ["src/common.h"]},
+   "role": "agent", "resources": {"write": ["src/a.cpp"], "read": ["src/common.h"]},
    "command": "C:\\path\\to\\project\\tools\\ww\\ww-run.cmd 012 -Shared -Engine claude -Root C:\\path\\to\\project"},
   {"id": "ww-013", "summary": "card 013", "timeoutSec": 7200, "cwd": "C:\\path\\to\\project",
-   "resources": {"write": ["src/b.cpp"], "read": ["src/common.h"]},
+   "role": "agent", "resources": {"write": ["src/b.cpp"], "read": ["src/common.h"]},
    "command": "C:\\path\\to\\project\\tools\\ww\\ww-run.cmd 013 -Shared -Engine claude -Root C:\\path\\to\\project"},
   {"id": "verify", "summary": "build + tests", "timeoutSec": 3600, "cwd": "C:\\path\\to\\project",
    "resources": {"write": ["**"]}, "dependsOn": [{"id": "ww-012", "on": "done"}, {"id": "ww-013", "on": "done"}],
@@ -287,7 +310,7 @@ Cons:
 ## Usage
 
 ```
-Tools\ww\ww-watch.cmd <card-id> [-Engine agy|opencode|claude|codex] [-Model <model>] [-Root <project>] [-StallMinutes 8] [-PollSeconds 30] [-MaxRetries 2] [-DryRun]
+Tools\ww\ww-watch.cmd <card-id> [-Engine agy|opencode|claude|codex] [-Model <model>] [-Root <project>] [-StallMinutes 8] [-PollSeconds 30] [-MaxRetries 2] [-Standalone] [-DryRun]
 ```
 
 - `<card-id>` — card id such as `038-2`. If the id is an **index card** (has `NNN-n-*.md`

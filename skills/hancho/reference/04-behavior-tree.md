@@ -38,6 +38,13 @@ Example: test → on failure, fix → rebuild → re-test:
 
 Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."}, ...]` with optional `maxConcurrency` default 4 and `failFast` default `false`, running all commands in one job/attempt and exposing per-command results in `${<node>.result}`) / `agent` / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`. Composites: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`** (expands `do` for each file matching a glob, with `exclude` support). Decorators: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`. Conditions: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`. Variables: `${name}`, `${<node>.state|exitCode|logFile|jobId|runs}`, `${<agent>.result}`, `${<escalate>.answer}`, and the failure diagnostics `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`. For details see `doc/bt-spec.md`.
 
+#### Failures, retries and pauses in a tree
+
+- `bt retry --id <btid> --from <node>` repeats that node and what follows it. It is refused while the tree runs or waits for an answer.
+- Each `catch` handler can have its own `maxRetries`, and `onExhausted: "fail"` to end there instead of going to `otherwise`. A handler that matches but only sets a variable ends as **succeeded**: end it with a `fail` node when the work was not recovered. The `card`, `card-sequence` and `resilient-agent` templates do this for hangs and permission failures, so check your own copies of older templates.
+- Class `stalled`: Hancho sends it when a running tree could not move for 60 s. Handlers do not retry it, not even `"class": "*"`; it goes to the gate, straight to the supervisor. With `bt.unattended` set to `"1"`, or without a gate, the tree fails with the reason.
+- `bt pause` stops the tree and its queue, and records who paused it. See "Pausing does not fix the cause" in `02-supervisor-rules.md` for the resume rule.
+
 #### Build in hang guards from the start when writing a BT
 
 Do not notice a hang only after it happens; build monitoring, fallback, and escalation into the BT when you write it. Steps:

@@ -582,6 +582,12 @@ function New-HanchoCliJob {
         cwd           = $Root
         command       = ($parts -join ' ')
         engine_switch = $true
+        # An LLM job even when the command names no model: Hancho then reports a silent start as
+        # startup_hang and a run out of time as timeout, and counts the usage under "agent".
+        role          = "agent"
+        # Exit 75 (refused: another run holds the paths): try again after 60 s, at most 3 times.
+        # Hancho does not wait longer on its own; the job then fails and the supervisor decides.
+        defer         = [pscustomobject][ordered]@{ exitCodes = @($WwExitRefused); delaySec = 60; limit = 3 }
     }
     if ($EstimateSec -gt 0) { $job.estimateSec = $EstimateSec }
     $deps = @(@($DependsOn) | Where-Object { $_ })
@@ -613,6 +619,17 @@ function Get-CardDependsOn {
         }
     }
     return @($out)
+}
+
+# The task id in the reply of 'hancho-cli task create --json' ("" when there is none).
+function Get-CreatedTaskId {
+    param([string]$Json)
+    if ([string]::IsNullOrWhiteSpace($Json)) { return "" }
+    try { $o = $Json | ConvertFrom-Json -ErrorAction Stop } catch { return "" }
+    foreach ($v in @($o.taskId, $o.id, $o.task.id, $o.task.taskId)) {
+        if ($v -and [string]$v -match '^[A-Za-z0-9._-]+$') { return [string]$v }
+    }
+    return ""
 }
 
 # The last job when the jobs belong to a Hancho task: closes the task as succeeded once every

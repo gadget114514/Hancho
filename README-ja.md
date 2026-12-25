@@ -30,7 +30,7 @@ Hancho には、1 コマンドだけ、順番のあるジョブのキュー、�
 
 ### 実行モデル: task → direction (指示) → job → attempt
 
-Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
+作業は 4 つの明確な階層で管理されます:
 1. **`task`**: 複数の direction、ジョブ、進捗ログを束ねる上位の依頼・目標（`task create/update/show/list/note/close/reopen/delete/purge/wait`、MCP `task_*`）。
 2. **`direction`（`指示`）**: タスク内の作業パッケージ、ビヘイビアツリー計画、またはタスクカード（`direction create/add/list/show/update/edit/delete/remove/move/run/redo/import/export/translate/takeover/force-state/close/reopen/purge`、MCP `direction_*`）。全 CRUD 操作はタスクログ・監査ログの両方に記録され、自動採番 ID（`task_<N>` / `dir_<N>`）は永続カウンタで単調増加するため削除済み ID は再利用されません。UI 表示名や ID 接頭語は `term` で設定できます。
 3. **`job`**: 依存関係・タイムアウト・リトライ上限・成功判定・リソースロックを持つキュー内の個別のコマンド（`taskqueue add/list/get/retry/supersede/cancel/takeover/complete/pause/resume/graph/wait/purge/update`、MCP `taskqueue_*`）。登録せずに検証するときは `taskqueue add --dry-run` を使います。
@@ -67,6 +67,16 @@ Hancho 0.10.0 では、作業は 4 つの明確な階層で管理されます:
 - **状態の強制 / 誤表示の修正**: `hancho-cli direction force-state <num|dir_id> [--task <id>] --state <state> [--result succeeded|failed|ignored] [--reason "..."] [--clear]` で、古いジョブや残骸の失敗 BT 行が実際の結果を隠しているときの計算状態を上書きできます。閉じた direction は最終結果で表示され、閉じた／強制した direction では残骸の BT 行を出しません。`--clear` で計算状態に戻ります。
 - **エクスポートと翻訳**: `direction export --task <id> [--lang <en|ja|es>]` で Markdown に書き出し、`direction translate --task <id>` で非英語カードを英語に翻訳。
 - **UI テクニカルターム（`term`）＆ 正の ID 接頭語**: `task` / `direction` / `card` / `job` の UI 表示名と UI 表示用 ID 接頭語（絵文字含む UTF-8 可）は、設定ダイアログ（用語タブ）、`hancho-cli term [show|set|reset]`、または MCP `term` で UI 上だけ差し替え可能（各詳細画面には表示名と本名の両方を表示）。これとは別に、設定ダイアログ（ID接頭語タブ / `config.json` の `id_prefixes`）では新規作成される「正の ID」の ASCII 接頭語（`task_` / `dir_` / `card-` / `job_`）自体を変更できます（既存 ID は維持）。API は常に正規語固定で、Hancho 予約語のクロス上書きや重複は拒否され、Supervisor LLM からの通知（`llm_ui_terms`）と手動設定（`ui_terms`）は独立して保存されます。
+
+### リカバリ: Hancho が決めること、supervisor に聞くこと
+
+自分の記録だけで判断できることは Hancho が処理し、目的に照らした判断は supervisor LLM が行います。
+
+- **待っているジョブには必ず理由が付きます。** 始められないジョブは `hold_reason`（キューの一時停止・満杯、エンジンの上限、リソースの使用中、依存先、再試行の予定）を、`taskqueue get` / `list`、`task show <id> --why`、`bt get --compact`、ダッシュボード、Web UI に表示します。ジョブがすべて待たされているカードは、`running` ではなく `waiting` と表示します。
+- **止まった作業を「実行中」のままにしません。** 実行中のツリーが 60 秒間進めないときは、そのステップを理由付きの `stalled` で一度だけ失敗させ、カードの gate が supervisor に聞きます。誰かが一時停止した作業はエスカレーションしません。
+- **時間切れは成功になりません。** ビルドやテストの時間切れは `timeout` となり、カードは gate に進みます。制限時間は `task create --card-defaults` かカードの `--params` の `buildTimeoutSec` / `testTimeoutSec` で決め、`bt retry --id <id> --from build|test` でそのステップだけをやり直せます。
+- **自動の再試行には上限があります。** ビルド出力のロックでは、ビルドだけを 1 回やり直します。ビルドやテストの誤りは agent に 1 回だけ戻し、同じ失敗が 2 回続くとカードは失敗で終わります。
+- **一時停止と再開が対応します。** `bt pause` はツリーのキューも止めます。`bt retry`・`bt resume`・`direction run` は、そのツリー自身が止めたキューだけを再開し、それ以外は使うべきコマンドを示して拒否します。
 
 ### 刷新されたビヘイビアツリーノード（exec / agent）
 

@@ -57,6 +57,8 @@ worker                      … 実際に手を動かす子プロセス
 | 毎回同じ定型作業（ビルド＋全スモークなど） | `routine run <name>`（BT を書き直さない）。実行は `--task <id>` の下に 1 つの direction として載り、省略時はタスクを自動生成する（MCP `routine_run` の `task`）。 |
 | 定型作業を言葉で作らせたい／古くなったルーチンを直させたい | `routine ask "..."` → `routine show` → `routine approve`（提案は承認まで run 不可） |
 | 実行を一時的に止めたい（原因は直さない） | `taskqueue pause-job <id>` / `taskqueue pause <name>` / `bt pause --id <id>`（再開は resume） |
+| 始まらない、何を待っているのか知りたい | `task show <id> --why` / `taskqueue get <id>`（`hold_reason`）/ `bt get --id <id> --compact`（`waiting:` の行） |
+| カードの失敗したステップだけをやり直す | `bt retry --id <id> --from build\|test`（agent が終えた作業は残る） |
 | worker LLM に1件任せて最終結果だけ欲しい | MCP `run_worker` |
 | 対話 TUI（opencode / claude を `run` なしで） | `WinConsoleServer.exe`（`--headless` / `--gui`）+ `HanchoTerm.exe` / `wct.exe`（`start --pty` は廃止） |
 | 夜間バッチの後に PC をスリープ / シャットダウン | `power suspend` / `power shutdown --after-job <id>` |

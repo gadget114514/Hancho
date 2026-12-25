@@ -1,11 +1,11 @@
 ﻿# ww-watch.ps1 — run a task card with stall detection and the split-first retry policy.
-# Usage: Tools\ww\ww-watch.cmd 038-2   [-StallMinutes 8] [-PollSeconds 30] [-MaxRetries 2] [-MinCpuDelta 2.0] [-DryRun]
+# Usage: Tools\ww\ww-watch.cmd 038-2   [-StallMinutes 8] [-PollSeconds 30] [-MaxRetries 2 (0-3)] [-MinCpuDelta 2.0] [-DryRun]
 # Exit: 0 ok | 1 pre-flight/ambiguous card | 2 other failure | 3 human decision required | 4 split required
 param(
     [Parameter(Mandatory = $true)][string]$Task,
     [double]$StallMinutes = 8,
     [int]$PollSeconds = 30,
-    [int]$MaxRetries = 2,
+    [ValidateRange(0, 3)][int]$MaxRetries = 2,   # more than 3 automatic re-runs is a decision for a person
     [double]$MinCpuDelta = 2.0,
     [ValidateSet("agy", "opencode", "claude", "codex")][string]$Engine = $(if ($env:WW_ENGINE) { $env:WW_ENGINE } else { "agy" }),
     [string]$Provider = $env:WW_PROVIDER,

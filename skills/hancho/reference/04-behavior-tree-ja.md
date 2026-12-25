@@ -38,6 +38,13 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 
 ノード: `exec`（旧名 `job`。単一 `command` または `batch: [{"id":"a","command":"..."}, ...]`（任意で `maxConcurrency` 既定 4・`failFast` 既定 `false`）で 1 ジョブ・1 試行の並列実行に対応し、各結果を `${<node>.result}` で参照可能） / `agent`（旧名 `worker`） / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`。複合: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`**（glob のファイルごとに `do` を展開、`exclude` 対応）。装飾: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`。条件: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`。変数: `${name}`、`${<node>.state|exitCode|logFile|jobId|runs}`、`${<worker>.result}`、`${<escalate>.answer}`、失敗診断の `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`。詳細は `doc/bt-spec.md`。
 
+#### ツリーの失敗・やり直し・一時停止
+
+- `bt retry --id <btid> --from <node>` は、そのノードと後続をやり直す。ツリーが実行中か回答待ちの間は拒否される。
+- `catch` の handler ごとに `maxRetries` を指定でき、`onExhausted: "fail"` を付けると `otherwise` に進まずそこで失敗する。一致した handler が変数を設定するだけだと **成功** で終わる。回復していないなら `fail` ノードで終える。`card`・`card-sequence`・`resilient-agent` テンプレートは、ハングと権限の失敗でそうしている。古いテンプレートから作った自分の BT も確認する。
+- クラス `stalled`: 実行中のツリーが 60 秒間進めなかったときに Hancho が送る。handler は `"class": "*"` でも再試行せず、gate から直接 supervisor に渡る。`bt.unattended` が `"1"` か、gate がないツリーは、理由付きで失敗する。
+- `bt pause` はツリーとそのキューを止め、誰が止めたかを記録する。再開の規則は `02-supervisor-rules-ja.md` の「一時停止は原因を直さない」を参照。
+
 #### BT を書くときはハング対策を最初から入れる
 
 ハングしてから気付くのではなく、BT を書く時点で監視・退避・エスカレーションを組み込む。手順:

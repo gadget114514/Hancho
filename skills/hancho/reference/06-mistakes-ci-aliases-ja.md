@@ -8,6 +8,9 @@
 - exit 0 だけで成果物があると決めつける → `success.filesNewer` を足す。
 - キュー実行を止めたいのに `kill_process` → `taskqueue_cancel` を使う。
 - LLM 応答待ちを pause で直そうとする → pause は実行を止めるだけ。escalate は回答か `bt retry`、LLM 側の失敗は原因を直して `taskqueue retry`、無理なら cancel。resume しても同じリクエストが続く。
+- 始まらないからとジョブやカードをもう一度登録する → 先に `hold_reason`（`taskqueue get <id>`）か `task show <taskId> --why` を読む。たいていはキューの一時停止か満杯。
+- ビルドやテストの時間切れのあと、カードを最初からやり直す → `buildTimeoutSec` / `testTimeoutSec` を延ばし、`bt retry --id <btid> --from build`（または `test`）を使う。
+- 回答待ちのツリーに `bt retry` を使う → 拒否される。`bt resume` で答える。
 - `start` で `opencode run` が終わらない → `--close-stdin` を付ける。
 - 1文字修正なのにコーディングエージェントを起動して数十分待つ → `quickfix` を使う。
 - 監督に直接ファイルを編集させる → 置換・パッチ・ジョブを出させ、適用は Hancho に任せる。

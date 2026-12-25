@@ -466,6 +466,44 @@ Check ([bool]($closeJob.command -match '^"C:\\Program Files\\Hancho\\hancho-cli\
 Check ((@($closeJob.dependsOn | ForEach-Object { $_.id }) -join ',') -eq 'ww-912,ww-verify') "close job waits for every card and ww-verify"
 Check ((@($closeJob.dependsOn | ForEach-Object { $_.on }) | Select-Object -Unique) -join ',' -eq 'success') "close job dependsOn uses on=success"
 
+Check ($noDepJob.role -eq 'agent') "a card job is marked as an LLM job (role agent), also without -Model"
+Check ($noDepJob.defer.exitCodes[0] -eq 75 -and $noDepJob.defer.delaySec -eq 60 -and $noDepJob.defer.limit -eq 3) "a refused card (exit 75) is tried again after 60 s, at most 3 times"
+Check ((Get-CreatedTaskId '{"ok":true,"id":"task_7"}') -eq 'task_7' -and (Get-CreatedTaskId '{"ok":true,"task":{"id":"task_8"}}') -eq 'task_8') "the task id is read from the task create reply"
+Check ((Get-CreatedTaskId 'Error: no core') -eq '' -and (Get-CreatedTaskId '') -eq '') "a failed task create gives no task id"
+
+Write-Host "`n== 7c. -Jobs -Queue with a fake hancho-cli ==" -ForegroundColor Cyan
+$qRoot = Join-Path $base "queue-proj"
+New-Item -ItemType Directory -Force (Join-Path $qRoot "ww-data\tasks") | Out-Null
+Set-Content -LiteralPath (Join-Path $qRoot "ww-data\tasks\921-a.md") -Value "# 921`n`n## Authorised edits`n`n- ``src/a.txt```n" -Encoding UTF8
+$cliLog = Join-Path $base "fake-cli.log"
+$fakeCli = Join-Path $base "fake-hancho-cli.ps1"
+Set-Content -LiteralPath $fakeCli -Encoding UTF8 -Value @'
+[System.IO.File]::AppendAllText($env:WW_FAKE_CLI_LOG, ($args -join ' ') + "`n")
+if ($args -contains 'create') { '{"ok":true,"id":"task_77"}'; exit 0 }
+if ($args -contains '--dry-run' -and $env:WW_FAKE_CLI_REJECT -eq '1') { 'rejected by the fake'; exit 1 }
+'{"ok":true}'; exit 0
+'@
+$oldCli = $env:HANCHO_CLI; $env:HANCHO_CLI = $fakeCli; $env:WW_FAKE_CLI_LOG = $cliLog
+function Invoke-QueueRun([string[]]$more) {
+    $ErrorActionPreference = 'Continue'   # stderr of the child is expected here
+    Remove-Item -LiteralPath $cliLog -Force -ErrorAction SilentlyContinue
+    $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "ww-run.ps1") -Jobs 921 -Queue wwq -Engine claude -Model m1 -Root $qRoot @more 2>&1
+    $script:queueExit = $LASTEXITCODE
+    return @(Get-Content -LiteralPath $cliLog -ErrorAction SilentlyContinue)
+}
+try {
+    $calls = @(Invoke-QueueRun @())
+    Check ($queueExit -eq 0 -and @($calls | Where-Object { $_ -match 'task create --title ww cards 921' }).Count -eq 1) "-Queue without -HanchoTask creates one task"
+    Check ([bool]($calls[-1] -match 'taskqueue add .*--taskqueue wwq .*--task task_77' -and $calls[-1] -notmatch '--dry-run')) "the jobs are added to the created task"
+    $calls = @(Invoke-QueueRun @('-HanchoTask', 'task_5'))
+    Check ($queueExit -eq 0 -and @($calls | Where-Object { $_ -match 'task create' }).Count -eq 0 -and $calls[-1] -match '--task task_5') "-HanchoTask uses the given task and creates none"
+    $env:WW_FAKE_CLI_REJECT = '1'
+    $calls = @(Invoke-QueueRun @())
+    Check ($queueExit -eq 1 -and @($calls | Where-Object { $_ -match 'task create' }).Count -eq 0) "rejected jobs create no task and queue nothing"
+} finally {
+    $env:HANCHO_CLI = $oldCli; $env:WW_FAKE_CLI_LOG = $null; $env:WW_FAKE_CLI_REJECT = $null
+}
+
 Write-Host "`n== 8. dead-run-record cleanup ==" -ForegroundColor Cyan
 $cleanData = Join-Path $base "clean"
 $cleanRun = Join-Path $cleanData "running"

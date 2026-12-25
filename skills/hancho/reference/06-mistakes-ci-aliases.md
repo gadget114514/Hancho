@@ -8,6 +8,9 @@
 - Deciding that exit 0 alone means the artifact exists → add `success.filesNewer`.
 - Using `kill_process` to stop a queue run → use `taskqueue_cancel`.
 - Trying to fix an LLM response wait with pause → pause only stops execution. For an escalate, answer it or use `bt retry`; for an LLM-side failure, fix the cause and use `taskqueue retry`, or cancel if that is not possible. Resuming continues the same request.
+- Adding a job or card again because it does not start → read `hold_reason` (`taskqueue get <id>`) or `task show <taskId> --why` first. Usually a queue is paused or full.
+- Running the whole card again after a build or test timeout → raise `buildTimeoutSec` / `testTimeoutSec`, then `bt retry --id <btid> --from build` (or `test`).
+- Calling `bt retry` on a tree that waits for an answer → refused. Answer with `bt resume`.
 - Using `start` for `opencode run` that never finishes → add `--close-stdin`.
 - Starting a coding agent and waiting tens of minutes for a one-character fix → use `quickfix`.
 - Having the supervisor edit files directly → have it issue replacements, patches, or jobs, and leave application to Hancho.

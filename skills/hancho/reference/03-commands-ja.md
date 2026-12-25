@@ -29,7 +29,7 @@ hancho-cli.exe quickfix --file src/Foo.cs --find "old" --replace "new" --all --c
 ### タスク（作業単位・経過ログ）
 
 ```powershell
-hancho-cli.exe task create --title "Fix auth bug" --intent "..." --card-defaults '{"build":"cmake --build build","test":"ctest --test-dir build"}' --json
+hancho-cli.exe task create --title "Fix auth bug" --intent "..." --card-defaults '{"build":"cmake --build build","test":"ctest --test-dir build","buildTimeoutSec":1800,"testTimeoutSec":1200}' --json
 hancho-cli.exe task update <taskId> --card-defaults '{"build":"...","test":"..."}'
 hancho-cli.exe taskqueue add --file jobs.json --taskqueue main --task <taskId>
 hancho-cli.exe bt start --file plan.json --task <taskId>
@@ -43,6 +43,8 @@ hancho-cli.exe task close <taskId> --result succeeded --reason "..."
 - 作業を始める前に `task create` でタスクを作り、以降の `taskqueue add` / `bt start` には `--task <taskId>` を付ける（MCP は `task_create` / `task_note` / `task_close`、`taskqueue_add` / `bt_start` の `task`）。
 - 方針の切り替えや調査結果など、判断と理由は `task note` に書く（セッションが消えてもタスクの経過ログに残る）。
 - タスクがなぜ `open` のままかは `task show <taskId> --why` で調べる。ブロッカーを `kind` / `id` / `detail` の機械的な一覧で表示し、`task_` の id は `taskId`、それ以外は `jobId` として出す（LLM は呼ばない）。同じ一覧は `--json`、MCP `task_show`、`task_wait` の `why` 配列にも入る。状況の解釈を LLM に頼む前にまずこれを見る。
+- この一覧の `pending_job` には、ジョブが始まらない理由も出る（`holdReason`: キューの一時停止・満杯、エンジンの上限、リソースの使用中、依存先、再試行の予定）。
+- ほかのサブコマンド: `task list [--state ...]`、`task reopen <id> --reason "..."`、`task delete <id>`、`task purge --older-than <sec>`。`task delete` は元に戻せないので、先に `task show` で id を確かめる。
 - 失敗ジョブを**同じ内容**で再実行するときは `taskqueue retry <id>`、**内容を変えて**やり直すときは `taskqueue supersede <id> --reason "..."`（MCP `taskqueue_supersede`）を使う。
 - 作業が終わったら `task close` で結果（`succeeded` / `failed`）と理由を記録する。
 
@@ -72,6 +74,7 @@ hancho-cli.exe term set --task epic --direction workflow --card ticket --job ste
 - カードは `card` テンプレート（`hancho-cli.exe bt template card --json`）で BT（agent → build → test → 失敗なら fix ループ）に展開される。`build` / `test` / `engines` は `--params` またはタスクの `--card-defaults` から補われる。
 - `--card-defaults` または `--params` に `"escalateFallback": {"afterSec": 300, "engine": "<e>", "model": "<m>"}`（engine/model は `llm list --list consult` から）を入れると、誰も答えない escalate を時間切れの `stop` ではなくその LLM が判断する。escalate ノードのないテンプレートや、形式の誤った `escalateFallback` のカードは、add / edit / run の時点で差し戻される。
 - `--card-defaults` または `--params` に `"buildResource": "<name>"`（名前の配列も可）を入れると、カードの `build` / `test` ステップに `resources.write` のロックが付き、同じビルドディレクトリを共有するカードを並列実行しても衝突しない。カードの値は task の値より優先される。未指定なら各ステップは変わらない。文字列でも配列でもない値、または配列に文字列以外が入っている場合は、add / edit の時点で差し戻される。
+- `--card-defaults` または `--params` に `"buildTimeoutSec"` と `"testTimeoutSec"`（正の整数、秒）を入れると、カードの `build` / `test` ステップの制限時間を決められる。カードの値は task の値より優先される。未指定なら各ステップは 900 秒。最初からのビルドとテスト全体にかかる時間の約 2 倍を目安にする。誤った値は `task create` / `task update`、`direction add` / `edit`、カードの開始時に拒否される。ビルドやテストのコマンドがテンプレートの仮の値のままのカードも拒否される。
 - `direction move` は指示（id またはカード番号）とそのジョブをすべて指定タスクへ移す。実行中のジョブも一緒に移り、BT の状態ファイルの `taskId` が更新され、両タスクに `direction_moved` ログが残る。暗黙の `job:<id>` 指示は移動できない。
 - `hancho-cli.exe taskqueue move <jobId> --to <taskId>`（MCP は `taskqueue_move`、`id` と `task` を指定）は、`--task` なしで投入したジョブや別タスクに属するジョブを open なタスクへ移す。ジョブの状態・キュー・依存・系譜・試行履歴は変わらず、タスクの所属だけが変わる。BT 管理のジョブは拒否されるので、その場合は `direction move` を使う。移動先タスクには `job_moved` ログが残り、同じタスクへの移動は何もしない。
 - `direction takeover <number|dir_id> [--task <id>] --reason "..."` は、BT を流さず supervisor がカードを自分でやるために引き取る。カードはダッシュボードで `running`（実行中）として見え、終わったら `direction close`（カード番号でも dir id でもよい）で実際の結果を記録し、依存するカードが先へ進める。`taskqueue takeover` のカード版。
@@ -120,7 +123,9 @@ hancho-cli.exe taskqueue cancel build
 
 便利なジョブ項目: `dependsOn`、`batch`（`[{"id":"a","command":"..."}, ...]`、任意で `maxConcurrency` 既定 4・`failFast` 既定 `false` — 細かい独立コマンドを 1 ジョブ・1 試行の中で並列実行し、ログをコマンド別セクションに分け、各結果を `batch_results` に記録）、`maxAttempts`、`retryDelaySec`、`idle`、`resources`（write/read ロック）、`defer`（exit 75 =「何も実行できず後で再試行」）、`priority`、`instructionsFile`、`memory`。
 
-状態: `waiting`（実行可能・空き待ち）、`pending`（依存未達）、`blocked`（依存失敗）、`running`、`planned`（BT の暫定行）、`succeeded`、`failed`、`cancelled`。ジョブの `paused: true` は待機中なら起動しない、実行中ならプロセスツリーを suspend して timeout / idle の時計を凍結する（`taskqueue pause-job` / `resume-job`）。タスクグループは `bt pause --id <id> [--paused true|false]`（実行中の葉は止まらない）、停止は `bt cancel --id <id>`。
+状態: `waiting`（実行可能・空き待ち）、`pending`（まだ始められない。理由は `hold_reason`）、`blocked`（依存失敗）、`running`、`planned`（BT の暫定行）、`succeeded`、`failed`、`cancelled`。ジョブの `paused: true` は待機中なら起動しない、実行中ならプロセスツリーを suspend して timeout / idle の時計を凍結する（`taskqueue pause-job` / `resume-job`）。タスクグループは `bt pause --id <id> [--paused true|false]`（実行中の葉は止まらない）、停止は `bt cancel --id <id>`。
+
+動ける状態のジョブがすべて待たされているカードやツリーは、実行中ではなく待ちとして表示される。カードは `state: "waiting"` と `waitingReason` になる。`bt get` は `state: "running"` のまま `displayState: "waiting"` と `waitingReason` が付き、compact の本文に `waiting: <理由>` の行が出る。待ちのカードは動いている作業として扱い、もう一度登録しない。
 
 `taskqueue list` は既定で `planned` 行（実行中の BT が後で起動する未起動葉）と `group:<id>` のタスクグループ行を含み、`--no-planned` で両方外せます（MCP は `includePlanned: false`）。タスクグループの状態は `running` / `waitingForLlm` / `paused`。どちらも保存されたジョブではないので、`taskqueue get` せず `bt_get` / `bt_resume` を使います。待機中のグループはダッシュボードのタスク一覧で右クリック →「回答して進める」からも再開できます。
 

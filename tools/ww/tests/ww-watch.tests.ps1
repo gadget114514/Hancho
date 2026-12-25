@@ -11,6 +11,7 @@
 # during a test can still mask a stall — keep the working tree still while running.
 
 $ErrorActionPreference = "Stop"
+$env:WW_STANDALONE = "1"   # the tests start ww-watch without Hancho; its launch guard would refuse
 $watch = Join-Path (Split-Path -Parent $PSScriptRoot) "ww-watch.ps1"
 $base  = Join-Path $env:TEMP "ww-watch-tests"
 Remove-Item -Recurse -Force $base -ErrorAction SilentlyContinue

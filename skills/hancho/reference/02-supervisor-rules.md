@@ -7,7 +7,7 @@
 - **Do not fake success.** Hancho verifies with `success.exitCode` (default 0) and `filesNewer` / `outputRegex` / `testReport` / `contentFile` + `contentRegex`. For a report, `contentFile` requires `contentRegex` (for example a completion marker); `contentFile` without `contentRegex` is refused unless `content_file_only: true`, which judges by the file alone. When exit 0 alone cannot guarantee the artifact, add `filesNewer`.
 - **Wait; do not poll.** Use `taskqueue wait` / `bt wait` / `wait_process`.
 - **Make routine work a routine. Do not write a BT every time.** Run a named BT with `routine run <name>`. A run is one direction under a task: pass `--task <id>` (MCP `routine_run`: `task`) to add it to an existing open task, or omit it and Hancho creates a new task (`Routine: <name>`) automatically. Only when it fails with `stale`, look at `routine show` and the differences, then fix it. If an LLM created it, always check the `routine ask` result with `routine show`, then approve it with the user's words via `routine approve` before running (a proposal is not executed until approved). If a person fixes it by hand, use `routine save --reason "..."` (saving without a reason is not allowed).
-- **Pausing does not fix the cause.** `taskqueue pause-job` / `taskqueue pause` / `bt pause` only stop execution (and the clock of locally running jobs). LLM response waits (`waitingForLlm`, rate limits, auth, provider outages, hangs) are not resolved by pausing. For an escalate, answer with `bt resume` or use `bt retry`. For an LLM-side failure, fix the cause and use `taskqueue retry`. If that is not possible, use `taskqueue cancel` / `bt cancel`. Resuming a paused running job continues the same request.
+- **Pausing does not fix the cause.** `taskqueue pause-job` / `taskqueue pause` / `bt pause` only stop execution (and the clock of locally running jobs). LLM response waits (`waitingForLlm`, rate limits, auth, provider outages, hangs) are not resolved by pausing. For an escalate, answer with `bt resume` or use `bt retry`. For an LLM-side failure, fix the cause and use `taskqueue retry`. If that is not possible, use `taskqueue cancel` / `bt cancel`. Resuming a paused running job continues the same request. `bt pause` also pauses the tree's queue. `bt retry`, `bt resume`, `direction run` and `direction redo --run` resume that queue themselves when the tree's own `bt pause` stopped it (the reply has `resumedQueue`). A queue that somebody else paused is left alone: the command is refused, and the error names the queue and the `taskqueue resume <name>` command.
 - **Keep the supervisor's context small.** Pass the detailed instructions to the worker, and read only the artifacts and the end of the log.
 - **Do not start a coding agent for a one-character fix.** Use `quickfix --file <path> --find <text> --replace <text>`. It is deterministic and finishes in seconds to tens of seconds.
 - **The supervisor does not write code itself.** The supervisor issues patches, replacements, or jobs. Application is done by `quickfix` or a worker job.
@@ -17,11 +17,29 @@
 - **Do not change the model / provider on your own.** To change `--model` with `taskqueue update`, `--approve-model-change --reason "..."` is required. The supervisor does not change it; it leaves the card waiting for a decision.
 - **Fix one data-dir.** For example, `<project>/.hancho`. Pass `--data-dir` every time, or embed it with `hancho-cli.exe mcp install --data-dir .hancho`. Without an explicit `--data-dir` or `HANCHO_LOG_DIR`, Hancho uses `.hancho` in the current (project) folder only; parent folders are not searched. A running core publishes its data directory; a later CLI or dashboard adopts it, so a headless core started by an LLM and a dashboard opened later stay on the same instance. Use `hancho-cli dashboard [show|status]` to ask the core to open its own dashboard; when several cores are running, pass `--data-dir` explicitly.
 
+## What Hancho recovers by itself, and what it asks you
+
+Hancho decides everything it can decide from its own records. You decide what needs the goal: go on, stop, change the model, or take the work over.
+
+| What happened | What Hancho does | What you do |
+| :--- | :--- | :--- |
+| A job cannot start yet | Shows why: `hold_reason` on the job (`queue paused: <name>`, queue full, engine limit, resource held by a job, `waits for <job>`, `retry scheduled`) | Nothing, unless the reason is a pause: resume it |
+| A running tree cannot move at all (no running job, no timer, no reason to wait) for 60 s | Fails that step once with class `stalled` and the reason. It is not retried; the gate asks you | Fix the cause it names, then answer the gate |
+| Work is paused on purpose | Leaves it alone, and never escalates it | Resume it when you want |
+| A build or test runs out of time | Class `timeout` (not `startup_hang`), and the card goes to its gate. It never ends as succeeded | Raise the step limit if it was simply too short, then repeat only that step |
+| An LLM worker prints nothing at the start | Class `startup_hang`, for LLM jobs only | Follow `nextSteps` in `taskqueue why <id>` |
+| A build output is locked by another process (`build_collision`) | Waits 60 s and repeats only the build, once | Set `buildResource` so that it cannot happen again |
+| A build or test finds an error in the code | Gives the error to the `impl` agent once and runs it again. The same failure twice ends the card as failed | Read the error, then `direction redo` with better instructions |
+
+- **Repeat only the step that failed.** `bt retry --id <btid> --from build` (or `test`) keeps the finished work of the agent. Without `--from`, the tree continues from the failed leaf.
+- **A tree that waits for your answer refuses `bt retry`.** Answer it with `bt resume`. An unanswered gate ends by itself (600 s in the `card` template), so read `bt wait` in time.
+- **Check that a retry really started.** `ok` means that the request was accepted. `bt get --id <btid> --compact` shows either a running step or a `waiting: <reason>` line.
+
 ## When a worker fails or hangs
 
 **This is an after-the-fact procedure.** It is for handling a case where the hang guard could not be set up in advance. For the steps that should be built in when writing the BT, see "Build in hang guards from the start when writing a BT" below.
 
-A hang before the first normalized event is stopped early by the worker job's first-event watch (`idle.firstEventSec`, default 180 seconds) and the idle watch, and remains on the job as `class: "startup_hang"` (end reason `startup_timed_out`). A process tree snapshot taken just before the kill is in `detail.processTree`. Handle it in this order:
+A hang before the first normalized event is stopped early by the worker job's first-event watch (`idle.firstEventSec`, default 180 seconds) and the idle watch, and remains on the job as `class: "startup_hang"` (end reason `startup_timed_out`). `startup_hang` is only for jobs that run an LLM: a job with `role` `agent` or `consult`, a command that starts an LLM CLI directly, or a wrapper with explicit `-Engine` and `-Model`. For your own wrapper script, set `"role": "agent"` on the job. A process tree snapshot taken just before the kill is in `detail.processTree`. Handle it in this order:
 
 1. **Do not kill it with your own shell timeout.** Leave it to Hancho's first-event watch and idle watch.
 2. Read `taskqueue why <id>` and check `likelyCauses` (`[{id, why}]`; for example `no_model`, `same_engine_nesting`, `waiting_for_input`) and `nextSteps` (`[{action, change?, needsApproval?, question?}]`). The same failure record is also in `failure` in `taskqueue get --json`.

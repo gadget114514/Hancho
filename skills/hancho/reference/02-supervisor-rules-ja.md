@@ -7,7 +7,7 @@
 - **成功を偽装しない。** Hancho が `success.exitCode`（既定 0）と `filesNewer` / `outputRegex` / `testReport` / `contentFile` + `contentRegex` で検証する。報告ファイル（`contentFile`）には `contentRegex`（完了マーカーなど）が必須で、`contentRegex` なしの `contentFile` は `content_file_only: true` を付けない限り登録時に拒否される（付けると存在と更新時刻だけで判定）。exit 0 だけでは成果物を保証できないときは `filesNewer` を足す。
 - **待つ。ポーリングしない。** `taskqueue wait` / `bt wait` / `wait_process` を使う。
 - **定型作業はルーチンにする。毎回 BT を書かない。** `routine run <name>` で名前付き BT を実行する。実行は 1 つの direction で、`--task <id>`（MCP `routine_run` の `task`）を付けると既存のオープンタスクに追加し、省略すると Hancho が `Routine: <name>` というタスクを自動生成する。`stale` で失敗したときだけ `routine show` と差分を見て直す。LLM に作らせてもよいが、その場合は `routine ask` の結果を必ず `routine show` で確認し、ユーザーの言葉を付けて `routine approve` してから `run` する（提案は承認まで実行されない）。人手で直すなら `routine save --reason "..."`（理由なしの保存はしない）。
-- **一時停止は原因を直さない。** `taskqueue pause-job` / `taskqueue pause` / `bt pause` は実行（とローカル実行中ジョブの時計）を止めるだけ。LLM 応答待ち（`waitingForLlm`、rate limit、auth、provider 障害、ハング）は pause では解消しない。escalate は `bt resume` で回答するか `bt retry`、LLM 側の失敗は原因を直して `taskqueue retry`、無理なら `taskqueue cancel` / `bt cancel`。pause した実行中ジョブを resume しても同じリクエストが続く。
+- **一時停止は原因を直さない。** `taskqueue pause-job` / `taskqueue pause` / `bt pause` は実行（とローカル実行中ジョブの時計）を止めるだけ。LLM 応答待ち（`waitingForLlm`、rate limit、auth、provider 障害、ハング）は pause では解消しない。escalate は `bt resume` で回答するか `bt retry`、LLM 側の失敗は原因を直して `taskqueue retry`、無理なら `taskqueue cancel` / `bt cancel`。pause した実行中ジョブを resume しても同じリクエストが続く。`bt pause` はツリーのキューも止める。そのキューを止めたのがツリー自身の `bt pause` なら、`bt retry`・`bt resume`・`direction run`・`direction redo --run` がキューも再開する（応答に `resumedQueue`）。ほかの誰かが止めたキューには触れず、コマンドを拒否し、エラーにキュー名と `taskqueue resume <name>` を示す。
 - **supervisor の文脈を小さく保つ。** 詳細な指示は worker に渡し、成果物とログの末尾だけ読む。
 - **1文字修正にコーディングエージェントを起動しない。** `quickfix --file <path> --find <text> --replace <text>` を使う。決定的で数秒〜数十秒で終わる。
 - **supervisor 自身にコードを書かせない。** 監督はパッチ/置換/ジョブを出す。適用は `quickfix` か worker ジョブにやらせる。
@@ -17,11 +17,29 @@
 - **モデル / provider を勝手に変えない。** `taskqueue update` で `--model` を変えるには `--approve-model-change --reason "..."` が必要。監督は変更せず、カードを判断待ちに残す。
 - **data-dir を1つに固定する。** 例: `<project>/.hancho`。毎回 `--data-dir` を付けるか、`hancho-cli.exe mcp install --data-dir .hancho` で埋め込む。`--data-dir` と `HANCHO_LOG_DIR` が無い場合は、カレント（プロジェクト）フォルダの `.hancho` だけを使う。親フォルダは遡らない。稼働中の core は自分の data-dir を公開し、後から起きた CLI やダッシュボードがそれを採用する。LLM が headless で起動した core と、後で開いたダッシュボードは同じインスタンスにつながる。`hancho-cli dashboard [show|status]` で core にダッシュボードを表示させられる。複数の core が動いているときは `--data-dir` を明示する。
 
+## Hancho が自分で回復すること、あなたに聞くこと
+
+自分の記録だけで判断できることは Hancho が決める。目的に照らした判断（続ける、やめる、モデルを変える、引き取る）はあなたが決める。
+
+| 起きたこと | Hancho がすること | あなたがすること |
+| :--- | :--- | :--- |
+| ジョブがまだ始められない | 理由を表示する。ジョブの `hold_reason`（`queue paused: <名前>`、キューが満杯、エンジンの同時実行数の上限、ほかのジョブがリソースを使用中、`waits for <job>`、`retry scheduled`） | 何もしない。理由が一時停止なら再開する |
+| 実行中のツリーが 60 秒間まったく進めない（動くジョブも、時刻待ちも、待つ理由もない） | そのステップを理由付きの `stalled` で一度だけ失敗させる。再試行はせず、gate があなたに聞く | 示された原因を直してから gate に答える |
+| 意図して一時停止している | そのままにする。エスカレーションもしない | 続けたいときに再開する |
+| ビルドやテストが時間切れになった | クラスは `timeout`（`startup_hang` ではない）。カードは gate に進み、成功では終わらない | 時間が短すぎただけなら上限を延ばし、そのステップだけをやり直す |
+| LLM ワーカーが起動直後に何も出さない | クラスは `startup_hang`（LLM のジョブだけ） | `taskqueue why <id>` の `nextSteps` に従う |
+| ビルドの出力をほかのプロセスがつかんでいる（`build_collision`） | 60 秒待ち、ビルドだけを 1 回やり直す | 再発しないように `buildResource` を設定する |
+| ビルドやテストでコードの誤りが見つかった | 誤りを `impl` agent に 1 回だけ渡してやり直す。同じ失敗が 2 回続くとカードは失敗で終わる | 誤りを読み、指示を直して `direction redo` する |
+
+- **失敗したステップだけをやり直す。** `bt retry --id <btid> --from build`（または `test`）なら、agent が終えた作業は残る。`--from` を省くと、失敗した末端から続ける。
+- **回答待ちのツリーは `bt retry` を拒否する。** `bt resume` で答える。答えのない gate は自動で終わる（`card` テンプレートでは 600 秒）ので、`bt wait` の結果は早めに読む。
+- **やり直しが本当に始まったか確かめる。** `ok` は受け付けたという意味。`bt get --id <btid> --compact` に、動いているステップか `waiting: <理由>` の行が出る。
+
 ## ワーカーが失敗・ハングしたとき
 
 **これは事後の手順。** あらかじめハング対策を組めなかったときの対処法で、BT を書く段階で入れるべき手順は下の「BT を書くときはハング対策を最初から入れる」を参照。
 
-最初の正規化イベントが出ないハングは、worker ジョブの初回イベント監視（`idle.firstEventSec`、既定 180 秒）と idle 監視で早期に止まり、`class: "startup_hang"`（終了理由 `startup_timed_out`）としてジョブに残る。kill の直前に採取されたプロセストリースナップショットは `detail.processTree` にある。次の順で対処する。
+最初の正規化イベントが出ないハングは、worker ジョブの初回イベント監視（`idle.firstEventSec`、既定 180 秒）と idle 監視で早期に止まり、`class: "startup_hang"`（終了理由 `startup_timed_out`）としてジョブに残る。`startup_hang` は LLM を動かすジョブだけに付く。`role` が `agent` / `consult` のジョブ、LLM CLI を直接起動するコマンド、`-Engine` と `-Model` を明示したラッパーが対象。自作のラッパースクリプトには、ジョブに `"role": "agent"` を付ける。kill の直前に採取されたプロセストリースナップショットは `detail.processTree` にある。次の順で対処する。
 
 1. **自分のシェルのタイムアウトで kill しない。** Hancho の初回イベント監視・idle 監視に任せる。
 2. `taskqueue why <id>` を読み、`likelyCauses`（`[{id, why}]`。例: `no_model`、`same_engine_nesting`、`waiting_for_input`）と `nextSteps`（`[{action, change?, needsApproval?, question?}]`）を確認する。同じ失敗レコードは `taskqueue get --json` の `failure` にもある。

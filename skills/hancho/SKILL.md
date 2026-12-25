@@ -57,6 +57,8 @@ worker                      … the child process that does the actual work
 | The same routine work every time (build plus full smoke test, etc.) | `routine run <name>` (no need to rewrite the BT). It becomes one direction under `--task <id>`, or under a new task created automatically when omitted (MCP `routine_run`: `task`). |
 | Have an LLM create a routine from words / have an outdated routine fixed | `routine ask "..."` → `routine show` → `routine approve` (a proposal cannot run until approved) |
 | Temporarily stop execution (without fixing the cause) | `taskqueue pause-job <id>` / `taskqueue pause <name>` / `bt pause --id <id>` (resume with resume) |
+| Something does not start, or you want to know what it waits for | `task show <id> --why` / `taskqueue get <id>` (`hold_reason`) / `bt get --id <id> --compact` (`waiting:` line) |
+| Repeat only the failed step of a card | `bt retry --id <id> --from build\|test` (the agent's finished work is kept) |
 | Have a worker LLM do one task and get only the final result | MCP `run_agent` |
 | An interactive TUI (opencode / claude without `run`) | `WinConsoleServer.exe` (`--headless` / `--gui`) + `HanchoTerm.exe` / `wct.exe` (`start --pty` was removed) |
 | Sleep / shut down the PC after a night batch | `power suspend` / `power shutdown --after-job <id>` |
