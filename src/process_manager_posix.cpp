@@ -70,6 +70,13 @@ int DecodeExit(int status) {
 
 } // namespace
 
+// The last thread that holds the process runs its destructor; it must not join itself.
+static void EndProcessThread(std::thread& thread) {
+    if (!thread.joinable()) return;
+    if (thread.get_id() == std::this_thread::get_id()) thread.detach();
+    else thread.join();
+}
+
 ProcessManager::ManagedProcess::~ManagedProcess() {
     if (stdinFd >= 0) {
         ::close(stdinFd);
@@ -81,9 +88,9 @@ ProcessManager::ManagedProcess::~ManagedProcess() {
     }
     eventPipeStop = true;
     if (eventServer) eventServer->Stop();
-    if (eventPipeThread.joinable()) eventPipeThread.join();
+    EndProcessThread(eventPipeThread);
     eventTracker.store(nullptr);
-    if (readerThread.joinable()) readerThread.join();
+    EndProcessThread(readerThread);
     if (tree) {
         tree->Release();
         tree.reset();

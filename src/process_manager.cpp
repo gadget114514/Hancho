@@ -163,28 +163,35 @@ static HANDLE CreateEventPipeServer(const std::wstring& name) {
                             1, 64 * 1024, 64 * 1024, 0, nullptr);
 }
 
+// Each worker thread holds a reference to its process, so the last one to finish runs the destructor
+// itself. A thread that joins itself throws "resource deadlock would occur" and aborts the program;
+// it is about to end anyway, so let it go instead.
+static void EndProcessThread(std::thread& thread, bool cancelIo) {
+    if (!thread.joinable()) return;
+    if (thread.get_id() == std::this_thread::get_id()) {
+        thread.detach();
+        return;
+    }
+    if (cancelIo) CancelSynchronousIo(thread.native_handle());
+    thread.join();
+}
+
 ProcessManager::ManagedProcess::~ManagedProcess() {
     if (hStdinWrite) {
         CloseHandle(hStdinWrite);
         hStdinWrite = nullptr;
     }
     eventPipeStop = true;
-    if (eventPipeThread.joinable()) {
-        CancelSynchronousIo(eventPipeThread.native_handle());
-        eventPipeThread.join();
-    }
+    EndProcessThread(eventPipeThread, true);
     eventTracker.store(nullptr);
     if (hEventPipe) {
         CloseHandle(hEventPipe);
         hEventPipe = nullptr;
     }
-    if (readerThread.joinable()) {
-        // A read blocked on a pipe whose write end escaped the Job (breakaway or a
-        // concurrent process) never sees EOF. Cancel it before joining so removal and
-        // shutdown do not hang on that unrelated process.
-        CancelSynchronousIo(readerThread.native_handle());
-        readerThread.join();
-    }
+    // A read blocked on a pipe whose write end escaped the Job (breakaway or a
+    // concurrent process) never sees EOF. Cancel it before joining so removal and
+    // shutdown do not hang on that unrelated process.
+    EndProcessThread(readerThread, true);
     if (hStdoutRead) {
         CloseHandle(hStdoutRead);
         hStdoutRead = nullptr;
@@ -198,9 +205,7 @@ ProcessManager::ManagedProcess::~ManagedProcess() {
             }
             batchActiveTrees.clear();
         }
-        if (batchThread.joinable()) {
-            batchThread.join();
-        }
+        EndProcessThread(batchThread, false);
     }
     if (hThread) {
         CloseHandle(hThread);

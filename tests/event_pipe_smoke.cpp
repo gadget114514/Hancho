@@ -6,6 +6,7 @@
 #include "../src/event_schema.h"
 #include "../src/process_manager.h"
 #include <windows.h>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -218,6 +219,33 @@ int main() {
             std::string tkill;
             pm.KillProcess(tid, tkill);
         }
+    }
+
+    // A process manager that goes away while a reader thread is still finishing: that thread then
+    // holds the last reference and runs ~ManagedProcess itself. It must not join itself (that
+    // aborted the whole program). The short sleeps vary the moment of the clean-up.
+    {
+        std::atomic<int> cleaned{0};
+        std::vector<std::thread> workers;
+        for (int w = 0; w < 4; ++w) {
+            workers.emplace_back([&, w] {
+                for (int i = 0; i < 75; ++i) {
+                    ProcessManager shortLived;
+                    StartProcessRequest quick;
+                    quick.name = "short-lived-manager";
+                    quick.commandLine = "cmd.exe /c exit 0";
+                    quick.mode = ExecMode::Pipe;
+                    quick.timeoutSec = 30;
+                    std::string qerr;
+                    if (shortLived.StartProcess(quick, qerr) <= 0) continue;
+                    Sleep(static_cast<DWORD>((i * 4 + w) % 60));
+                    cleaned.fetch_add(1);
+                }
+            });
+        }
+        for (auto& t : workers) t.join();
+        Sleep(200);  // let the last reader threads finish
+        Check(cleaned.load() == 300, "300 process managers are cleaned up without an abort");
     }
 
     // A relative program path (build\Release\app.exe style) resolves against the job's
