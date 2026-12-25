@@ -1,5 +1,6 @@
 #pragma once
 
+#include "direction_store.h"  // JsonDirectoryWatch (shared directory watcher)
 #include "nlohmann/json.hpp"
 #ifdef _WIN32
 #include <windows.h>
@@ -7,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -61,6 +63,9 @@ public:
     bool Exists(const std::string& id) const;
     // Snapshot of every record.
     std::vector<nlohmann::json> All() const;
+    // Shared snapshot of every record keyed by id. It is built once and reused until the next
+    // record write, reload or in-memory rev change, so iterating callers avoid a deep copy.
+    std::shared_ptr<const std::map<std::string, nlohmann::json>> AllSnapshot() const;
 
     // Appends one line to the task's log. The entry is written as given (callers fill in "at").
     bool AppendLog(const std::string& id, const nlohmann::json& entry, std::string& outError);
@@ -78,6 +83,9 @@ public:
     // process (for example when <data-dir>/tasks/<id>.json is edited by hand). Files are
     // never written back. Returns true when any record changed.
     bool ReloadExternal() const;
+    // Test hook: how many times the directory was actually scanned (not counted when the change
+    // notification showed nothing changed).
+    static uint64_t DirectoryScanCountForTest();
     // Ids replaced or added since the last call, then clears the list. The caller assigns a
     // fresh rev so incremental clients (taskqueue_changes / task_list) see the change.
     std::vector<std::string> TakeExternalChangedIds() const;
@@ -94,6 +102,17 @@ private:
     };
 
     bool ReloadExternalLocked() const;
+    // Every change to records_ goes through this so the snapshot and version stay in step.
+    void BumpVersionLocked() const;
+    // Accounts for the watcher event of our own write to ownFileName, so that it is not mistaken
+    // for an external change later. Any other pending change is kept for the next read.
+    void DrainSelfNotificationLocked(const std::wstring& ownFileName) const;
+#ifdef _WIN32
+    // Collects watcher events and returns true when any of them needs a directory scan.
+    bool CollectNeedsScanLocked() const;
+    // True when the change to fileName is not already reflected by the stamp we hold for it.
+    bool ChangeNeedsScanLocked(const std::wstring& fileName) const;
+#endif
     bool WriteRecordLocked(const nlohmann::json& record, std::string& outError);
     static bool ReadFileStamp(const std::wstring& path, FileStamp& outStamp);
     void RememberFileLocked(const std::string& id, const std::wstring& path) const;
@@ -109,11 +128,12 @@ private:
     mutable std::map<std::wstring, FileStamp> fileStamps_;
     mutable std::set<std::string> pendingExternalChangedIds_;
     mutable bool pendingExternalAnyChange_ = false;
+    mutable std::shared_ptr<const std::map<std::string, nlohmann::json>> snapshot_;
 #ifdef _WIN32
-    // Directory change notification lets ReloadExternalLocked() return with zero filesystem
-    // syscalls when nothing in the directory has changed.
-    mutable HANDLE changeHandle_ = INVALID_HANDLE_VALUE;
-    mutable bool needsInitialScan_ = false;
+    // Directory watch lets ReloadExternalLocked() return with zero filesystem syscalls when
+    // nothing in the directory changed for a record we do not already hold.
+    mutable JsonDirectoryWatch watch_;
+    mutable bool needsScan_ = false;
 #else
     mutable uint64_t lastScanTickMs_ = 0;
 #endif

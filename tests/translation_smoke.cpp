@@ -1,6 +1,8 @@
 // Headless smoke test for the translation cache and batch worker (src/translation_store.cpp).
 // The LLM is replaced by a batch runner, so no engine process is started.
 
+#include <chrono>
+#include <thread>
 #include "translation_store.h"
 
 #include "common.h"
@@ -470,6 +472,28 @@ void TestEnglishGetQueuesAndLands() {
 
 } // namespace
 
+// PF-04a: an idle worker (translate_mode off, nothing queued) does not wake on a timer, and it
+// still reacts once the mode is turned on in config.json and a request arrives.
+void TestIdleWorkerSleepsUntilWork() {
+    FreshDataDir("idle-worker");
+    TranslationStore store(nullptr, nullptr);
+    Counter counter;
+    store.SetBatchRunner(MakeRunner(counter));
+    store.ApplyConfig(Config("off"));
+    store.Start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    CHECK(store.WorkerWakeCountForTest() == 0);
+
+    pc::WriteFileAtomicWide(pc::PathJoinWide(pc::GetEffectiveDataDirectoryWide(), L"config.json"),
+                            Config("auto").dump());
+    CHECK(store.Request({"Wake me"}, "ja") == 1);
+    for (int i = 0; i < 100 && counter.calls == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    CHECK(counter.calls == 1);
+    store.Stop();
+}
+
 int main() {
     TestShouldTranslate();
     TestParseReply();
@@ -486,6 +510,7 @@ int main() {
     TestForeignFieldWithoutEngineKeepsOriginal();
     TestTranslateCardsGatesFields();
     TestEnglishGetQueuesAndLands();
+    TestIdleWorkerSleepsUntilWork();
     if (g_failures == 0) {
         std::printf("translation_smoke: all checks passed\n");
         return 0;

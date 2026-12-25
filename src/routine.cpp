@@ -4,6 +4,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <ctime>
 #include <filesystem>
@@ -81,6 +82,32 @@ void CollectForeachGlobs(const json& node,
     for (auto it = node.begin(); it != node.end(); ++it) CollectForeachGlobs(it.value(), out);
 }
 
+// Counts input files actually read and hashed (test hook; see RoutineInputHashCountForTest).
+std::atomic<size_t> gInputHashComputations{0};
+
+// Input file hashes keyed by absolute path and validated by FileStamp (mtime + size + existence).
+// An unchanged input is neither read nor hashed again; a changed one is re-read and re-hashed.
+std::mutex gInputHashMutex;
+std::map<std::wstring, std::pair<FileStamp, std::string>> gInputHashes;
+
+std::string CachedInputSha256(const std::wstring& full) {
+    const FileStamp stamp = GetFileStampWide(full);
+    if (stamp.exists) {
+        std::lock_guard<std::mutex> lock(gInputHashMutex);
+        auto it = gInputHashes.find(full);
+        if (it != gInputHashes.end() && it->second.first == stamp) return it->second.second;
+    }
+    // The stamp is taken before the read: if the file changes in between, the stored stamp is
+    // stale and the next call re-hashes, so a stale hash is never returned for a changed file.
+    gInputHashComputations.fetch_add(1);
+    std::string hash = Sha256Hex(ReadFileUtf8Wide(full));
+    if (stamp.exists) {
+        std::lock_guard<std::mutex> lock(gInputHashMutex);
+        gInputHashes[full] = {stamp, hash};
+    }
+    return hash;
+}
+
 // Expand the routine's input globs into path -> sha256.
 json BuildInputsSnapshot(const std::string& cwd, const json& inputs) {
     json snapshot = json::object();
@@ -90,7 +117,7 @@ json BuildInputsSnapshot(const std::string& cwd, const json& inputs) {
         if (!ExpandBtGlob(cwd, input.get<std::string>(), {}, matches)) continue;
         for (const auto& rel : matches) {
             const std::wstring full = ResolveBtPathWide(cwd, rel);
-            snapshot[rel] = Sha256Hex(ReadFileUtf8Wide(full));
+            snapshot[rel] = CachedInputSha256(full);
         }
     }
     return snapshot;
@@ -284,8 +311,8 @@ json RoutineManager::ReadRuns(const std::string& name) {
     return arr;
 }
 
-std::string RoutineManager::MakeRunId(const std::string& name, const std::string& runsJson) {
-    json runs = json::parse(runsJson, nullptr, false);
+// Takes the parsed runs directly: callers that already hold the json need no dump()/parse() round trip.
+static std::string MakeRunIdFromRuns(const std::string& name, const json& runs, const std::string& dataDir) {
     std::set<std::string> used;
     if (!runs.is_discarded() && runs.is_array()) {
         for (const auto& r : runs) {
@@ -294,7 +321,7 @@ std::string RoutineManager::MakeRunId(const std::string& name, const std::string
             }
         }
     }
-    const std::wstring btDir = PathJoinWide(Utf8ToWide(DataDirUtf8()), L"behaviortrees");
+    const std::wstring btDir = PathJoinWide(Utf8ToWide(dataDir), L"behaviortrees");
     const std::time_t now = std::time(nullptr);
     for (int offset = 0; offset < 100000; ++offset) {
         const std::time_t candidateTime = now + offset;
@@ -309,6 +336,14 @@ std::string RoutineManager::MakeRunId(const std::string& name, const std::string
         return runId;
     }
     return name + "-" + GetCurrentTimestampStr();
+}
+
+size_t RoutineInputHashCountForTest() {
+    return gInputHashComputations.load();
+}
+
+std::string RoutineManager::MakeRunId(const std::string& name, const std::string& runsJson) {
+    return MakeRunIdFromRuns(name, json::parse(runsJson, nullptr, false), DataDirUtf8());
 }
 
 std::string RoutineManager::Save(const std::string& name,
@@ -725,7 +760,7 @@ std::string RoutineManager::PrepareRun(const std::string& name, const std::strin
     }
 
     const json runs = ReadRuns(name);
-    const std::string runId = MakeRunId(name, runs.dump());
+    const std::string runId = MakeRunIdFromRuns(name, runs, DataDirUtf8());
     bt["id"] = runId;
     bt["taskqueue"] = "routine-" + name;
     const std::string defCwd = def.value("cwd", std::string());

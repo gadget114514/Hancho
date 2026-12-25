@@ -173,7 +173,12 @@ void TranslationStore::Start() {
 }
 
 void TranslationStore::Stop() {
-    stop_ = true;
+    {
+        // Set under the mutex: the worker checks stop_ while holding it before it sleeps
+        // indefinitely, so the notification below cannot be lost.
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+    }
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
     std::lock_guard<std::mutex> lock(mutex_);
@@ -184,13 +189,21 @@ bool TranslationStore::CanRunLocked() const {
     return mode_ != "off" && !engine_.empty();
 }
 
+bool TranslationStore::AnyDirtyLocked() const {
+    for (const auto& [lang, st] : langs_) {
+        (void)lang;
+        if (st.dirty) return true;
+    }
+    return false;
+}
+
 std::optional<std::string> TranslationStore::LookupLocked(const std::string& text, const std::string& lang,
-                                                          const std::string& field) {
+                                                          const std::string& field, const std::string& hash) {
     if (text.empty() || !IsValidLang(lang) || lang == "en") return text;
     if (!ShouldTranslate(field, config_)) return text;
     if (lang == "ja" && IsNonEnglishText(text)) return text;
     LangState& st = LoadLocked(lang);
-    auto it = st.entries.find(Sha256Hex(text));
+    auto it = st.entries.find(hash);
     if (it == st.entries.end() || it->second.source != text) return std::nullopt;
     it->second.lastUsed = ++useSeq_;
     return it->second.translated;
@@ -199,7 +212,7 @@ std::optional<std::string> TranslationStore::LookupLocked(const std::string& tex
 std::optional<std::string> TranslationStore::Lookup(const std::string& text, const std::string& lang,
                                                     const std::string& field) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return LookupLocked(text, lang, field);
+    return LookupLocked(text, lang, field, Sha256Hex(text));
 }
 
 bool TranslationStore::FailedLocked(LangState& st, const std::string& text, const std::string& hash) const {
@@ -210,13 +223,15 @@ bool TranslationStore::FailedLocked(LangState& st, const std::string& text, cons
 }
 
 size_t TranslationStore::RequestLocked(const std::vector<std::string>& texts, const std::string& lang,
-                                       const std::string& field, std::vector<std::string>* queued) {
+                                       const std::string& field, std::vector<std::string>* queued,
+                                       const std::vector<std::string>& hashes) {
     if (!IsValidLang(lang) || lang == "en" || !CanRunLocked() || !ShouldTranslate(field, config_)) return 0;
     LangState& st = LoadLocked(lang);
     size_t count = 0;
-    for (const auto& text : texts) {
+    for (size_t i = 0; i < texts.size(); ++i) {
+        const std::string& text = texts[i];
         if (text.empty() || (lang == "ja" && IsNonEnglishText(text))) continue;
-        const std::string hash = Sha256Hex(text);
+        const std::string& hash = hashes[i];
         auto entry = st.entries.find(hash);
         if (entry != st.entries.end() && entry->second.source == text) continue;
         if (FailedLocked(st, text, hash)) continue;
@@ -232,16 +247,21 @@ size_t TranslationStore::RequestLocked(const std::vector<std::string>& texts, co
 
 size_t TranslationStore::Request(const std::vector<std::string>& texts, const std::string& lang,
                                  const std::string& field) {
+    ReloadConfig();  // picks up translate_mode changes while the worker sleeps idle
+    std::vector<std::string> hashes;
+    hashes.reserve(texts.size());
+    for (const auto& text : texts) hashes.push_back(Sha256Hex(text));
     size_t count = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        count = RequestLocked(texts, lang, field, nullptr);
+        count = RequestLocked(texts, lang, field, nullptr, hashes);
     }
     if (count) cv_.notify_all();
     return count;
 }
 
 bool TranslationStore::CanTranslate(const std::string& field) {
+    ReloadConfig();
     std::lock_guard<std::mutex> lock(mutex_);
     return CanRunLocked() && ShouldTranslate(field, config_);
 }
@@ -258,6 +278,7 @@ std::optional<std::string> TranslationStore::LookupEnglish(const std::string& te
 }
 
 size_t TranslationStore::RequestEnglish(const std::string& text, bool foreign, const std::string& field) {
+    ReloadConfig();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (text.empty() || !foreign || !CanRunLocked() || !ShouldTranslate(field, config_)) return 0;
@@ -284,14 +305,20 @@ std::string TranslationStore::Get(const std::vector<std::string>& texts, const s
                                   const std::string& field) {
     if (lang == "en") return GetEnglish(texts, field);
     if (!IsValidLang(lang)) return json{{"ok", false}, {"error", "unknown language: " + lang}}.dump();
+    ReloadConfig();  // picks up translate_mode changes while the worker sleeps idle
+    // One hash per text for this call, shared by the request, lookup and failure checks.
+    std::vector<std::string> hashes;
+    hashes.reserve(texts.size());
+    for (const auto& text : texts) hashes.push_back(Sha256Hex(text));
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::string> queued;
-    RequestLocked(texts, lang, field, &queued);
+    RequestLocked(texts, lang, field, &queued, hashes);
     LangState& st = LoadLocked(lang);
     json items = json::array();
-    for (const auto& text : texts) {
+    for (size_t i = 0; i < texts.size(); ++i) {
+        const std::string& text = texts[i];
         json item = {{"text", text}, {"translated", nullptr}};
-        auto found = LookupLocked(text, lang, field);
+        auto found = LookupLocked(text, lang, field, hashes[i]);
         if (found && *found != text) {
             item["translated"] = *found;
             item["state"] = "translated";
@@ -299,7 +326,7 @@ std::string TranslationStore::Get(const std::vector<std::string>& texts, const s
             item["state"] = "original";
         } else if (!CanRunLocked()) {
             item["state"] = "unavailable";
-        } else if (FailedLocked(st, text, Sha256Hex(text))) {
+        } else if (FailedLocked(st, text, hashes[i])) {
             item["state"] = "failed";
         } else {
             item["state"] = "pending";
@@ -312,6 +339,7 @@ std::string TranslationStore::Get(const std::vector<std::string>& texts, const s
 }
 
 std::string TranslationStore::GetEnglish(const std::vector<std::string>& texts, const std::string& field) {
+    ReloadConfig();
     std::lock_guard<std::mutex> lock(mutex_);
     LangState& st = LoadLocked("en");
     const bool wanted = ShouldTranslate(field, config_);
@@ -401,8 +429,26 @@ std::string TranslationStore::Clear(const std::string& lang) {
 }
 
 void TranslationStore::ReloadConfig() {
-    json config = json::parse(ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json")),
-                              nullptr, false);
+    const std::wstring path = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    const FileStamp stamp = GetFileStampWide(path);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stamp.exists == configExists_ && stamp.mtime100ns == configMtime_ && stamp.sizeBytes == configSize_) {
+            return;  // unchanged since last applied: nothing to parse or apply
+        }
+        configExists_ = stamp.exists;
+        configMtime_ = stamp.mtime100ns;
+        configSize_ = stamp.sizeBytes;
+    }
+    // config.json is cached by FileStamp as well, so the same file is not parsed twice.
+    static CachedJsonFile<json> cache;
+    const auto parser = [](const std::string& content, json& out, std::string&) -> bool {
+        out = content.empty() ? json::object() : json::parse(content, nullptr, false);
+        return true;
+    };
+    json config;
+    std::string cfgErr;
+    cache.GetOrLoad(path, parser, config, cfgErr);
     ApplyConfig(config.is_object() ? config : json::object());
 }
 
@@ -427,6 +473,8 @@ void TranslationStore::ApplyConfig(const json& config) {
         // Queued work was asked for under the old engine or card setting. Cached translations stay.
         queue_.clear();
         queuedKeys_.clear();
+        // The worker may be asleep with no timer (translate_mode off): wake it so it re-checks.
+        cv_.notify_all();
     }
 }
 
@@ -483,25 +531,25 @@ TranslationStore::LangState& TranslationStore::LoadLocked(const std::string& lan
 }
 
 void TranslationStore::EvictLocked() {
-    size_t total = 0;
-    for (const auto& [lang, st] : langs_) total += st.entries.size();
-    while (total > maxEntries_) {
-        LangState* victimLang = nullptr;
-        std::string victimHash;
-        uint64_t oldest = (std::numeric_limits<uint64_t>::max)();
-        for (auto& [lang, st] : langs_) {
-            for (const auto& [hash, entry] : st.entries) {
-                if (entry.lastUsed < oldest) {
-                    oldest = entry.lastUsed;
-                    victimLang = &st;
-                    victimHash = hash;
-                }
-            }
-        }
-        if (!victimLang) break;
-        victimLang->entries.erase(victimHash);
-        victimLang->dirty = true;
-        --total;
+    struct Candidate {
+        uint64_t lastUsed;
+        LangState* st;
+        const std::string* hash;
+    };
+    std::vector<Candidate> all;
+    for (auto& [lang, st] : langs_) {
+        (void)lang;
+        for (const auto& [hash, entry] : st.entries) all.push_back({entry.lastUsed, &st, &hash});
+    }
+    if (all.size() <= maxEntries_) return;
+    // Evict the `excess` least recently used entries in one pass (O(N) selection) instead of
+    // rescanning every entry once per eviction.
+    const size_t excess = all.size() - maxEntries_;
+    std::nth_element(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(excess - 1), all.end(),
+                     [](const Candidate& a, const Candidate& b) { return a.lastUsed < b.lastUsed; });
+    for (size_t i = 0; i < excess; ++i) {
+        all[i].st->entries.erase(*all[i].hash);
+        all[i].st->dirty = true;
     }
 }
 
@@ -704,7 +752,8 @@ bool TranslationStore::RunProcessBatch(const std::string& lang, const std::strin
             RemoveFileWide(inputPath);
             return false;
         }
-        SleepMs(250);
+        // Returns as soon as the process exits; the 250 ms cap keeps Stop() and the deadline prompt.
+        pm_->WaitForExit(processId, 250);
     }
     const AgentExtractedResult result = ExtractAgentResult(*pm_, processId, true);
     RemoveFileWide(inputPath);
@@ -720,9 +769,17 @@ void TranslationStore::WorkerLoop() {
         ReloadConfig();
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait_for(lock, std::chrono::seconds(1), [this] {
+            const auto ready = [this] {
                 return stop_.load() || (CanRunLocked() && !queue_.empty());
-            });
+            };
+            // Idle with nothing to save: sleep until a request or Stop() wakes us, with no timer.
+            // Only pending saves need the one-second tick.
+            if (AnyDirtyLocked()) {
+                cv_.wait_for(lock, std::chrono::seconds(1), ready);
+            } else {
+                cv_.wait(lock, ready);
+            }
+            workerWakes_.fetch_add(1);
             SaveDirtyLocked(false);
         }
         if (stop_.load()) break;

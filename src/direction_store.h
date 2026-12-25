@@ -7,12 +7,77 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace pc {
+
+#ifdef _WIN32
+// Watches one directory and reports which "*.json" entries changed. Shared by DirectionStore
+// and TaskStore.
+//
+// Two signals are combined because they differ in timing:
+//  - a change-notification handle (FindFirstChangeNotificationW) is signaled synchronously by the
+//    change itself, so a read right after a write sees it. It is the "something changed" gate;
+//  - ReadDirectoryChangesW supplies the names, but its completions can arrive a little after the
+//    change. Two reads stay outstanding so no event falls between a completed read and the next.
+class JsonDirectoryWatch {
+public:
+    struct Changes {
+        std::vector<std::wstring> jsonNames;  // file names (not paths) of changed *.json entries
+        bool overflow = false;                // the change cannot be identified: the caller must rescan
+    };
+
+    JsonDirectoryWatch() = default;
+    ~JsonDirectoryWatch() { Stop(); }
+    JsonDirectoryWatch(const JsonDirectoryWatch&) = delete;
+    JsonDirectoryWatch& operator=(const JsonDirectoryWatch&) = delete;
+
+    // Starts watching dir. Returns false when it cannot; Collect() then reports overflow every time.
+    bool Start(const std::wstring& dir);
+    void Stop();
+    // Reports the changes since the last call. Re-arms the gate, and waits briefly for
+    // notifications of a change that was signaled but has not been delivered yet.
+    void Collect(Changes& out);
+    // Waits (bounded) until the notification of a write to fileName has been received. Called
+    // after our own write. Only notifications delivered during this call count, so an older
+    // write to the same name does not end the wait early. Afterwards the gate is re-armed: the
+    // events of our own write are all delivered, so they must not look like an unexplained change.
+    // Names of other files are kept for the next Collect().
+    void AwaitWrite(const std::wstring& fileName, DWORD timeoutMs);
+
+private:
+    struct Slot {
+        OVERLAPPED ov{};
+        std::vector<BYTE> buffer;
+        bool pending = false;
+    };
+    bool Issue(Slot& slot);
+    // Processes one completed read if one arrives within waitMs. Returns true when one was processed.
+    // When match is set, *matched becomes true if that read names it.
+    bool Pump(DWORD waitMs, const std::wstring* match, bool* matched);
+    // Appends a name to names_. Consecutive repeats are merged; a full list is dropped and
+    // reported as overflow, so the caller rescans.
+    void AddName(const std::wstring& name);
+    // Re-arms the gate while it is signaled, so it reports only changes made after this call.
+    void RearmGate();
+
+    HANDLE dir_ = INVALID_HANDLE_VALUE;
+    HANDLE gate_ = INVALID_HANDLE_VALUE;
+    Slot slots_[2];
+    std::vector<std::wstring> names_;  // every name notified since the last Collect() (bounded)
+    bool anyEvent_ = false;            // a notification was received since the gate was last re-armed
+    bool overflow_ = false;            // notifications were lost since the last Collect()
+};
+
+// Upper bound for AwaitWrite() after our own write (the notification normally arrives in
+// milliseconds). A notification still missing after this is treated as lost: the next read rescans.
+// Shared by DirectionStore and TaskStore.
+inline constexpr DWORD kOwnWriteAwaitMs = 100;
+#endif
 
 // Direction records (doc/terminology.md, doc/direction-cards.md card 103-1).
 //
@@ -65,6 +130,9 @@ public:
     bool Exists(const std::string& id) const;
     // Snapshot of every record.
     std::vector<nlohmann::json> All() const;
+    // Shared snapshot of every record keyed by id. It is built once and reused until the next
+    // write, reload or in-memory rev change, so iterating callers avoid a deep copy of every record.
+    std::shared_ptr<const std::map<std::string, nlohmann::json>> AllSnapshot() const;
 
     // Counter that changes on every write.
     int64_t Version() const;
@@ -77,6 +145,9 @@ public:
     // (for example when <data-dir>/directions/<id>.json is edited by hand). Files are never
     // written back. Returns true when any record changed.
     bool ReloadExternal() const;
+    // Test hook: how many times the directory was actually scanned (not counted when the change
+    // notification showed nothing changed).
+    static uint64_t DirectoryScanCountForTest();
     // Ids replaced or added since the last call, then clears the list. The caller assigns a
     // fresh rev so incremental clients (taskqueue_changes / direction_list) see the change.
     std::vector<std::string> TakeExternalChangedIds() const;
@@ -93,6 +164,17 @@ private:
     };
 
     bool ReloadExternalLocked() const;
+    // Every change to records_ goes through this so the snapshot and version stay in step.
+    void BumpVersionLocked() const;
+    // Accounts for the watcher event of our own write to ownFileName, so that it is not mistaken
+    // for an external change later. Any other pending change is kept for the next read.
+    void DrainSelfNotificationLocked(const std::wstring& ownFileName) const;
+#ifdef _WIN32
+    // Collects watcher events and returns true when any of them needs a directory scan.
+    bool CollectNeedsScanLocked() const;
+    // True when the change to fileName is not already reflected by the stamp we hold for it.
+    bool ChangeNeedsScanLocked(const std::wstring& fileName) const;
+#endif
     bool WriteRecordLocked(const nlohmann::json& record, std::string& outError);
     static bool ReadFileStamp(const std::wstring& path, FileStamp& outStamp);
     void RememberFileLocked(const std::string& id, const std::wstring& path) const;
@@ -108,11 +190,12 @@ private:
     mutable std::map<std::wstring, FileStamp> fileStamps_;
     mutable std::set<std::string> pendingExternalChangedIds_;
     mutable bool pendingExternalAnyChange_ = false;
+    mutable std::shared_ptr<const std::map<std::string, nlohmann::json>> snapshot_;
 #ifdef _WIN32
-    // Directory change notification lets ReloadExternalLocked() return with zero filesystem
-    // syscalls when nothing in the directory has changed.
-    mutable HANDLE changeHandle_ = INVALID_HANDLE_VALUE;
-    mutable bool needsInitialScan_ = false;
+    // Directory watch lets ReloadExternalLocked() return with zero filesystem syscalls when
+    // nothing in the directory changed for a record we do not already hold.
+    mutable JsonDirectoryWatch watch_;
+    mutable bool needsScan_ = false;
 #else
     mutable uint64_t lastScanTickMs_ = 0;
 #endif

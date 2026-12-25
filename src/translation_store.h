@@ -100,6 +100,8 @@ public:
     // was nothing to run.
     void SetBatchRunner(BatchRunner runner);
     void SetMaxEntries(size_t maxEntries);
+    // Test hook: how many times the worker thread has woken from its wait.
+    uint64_t WorkerWakeCountForTest() const { return workerWakes_.load(); }
     bool RunOneBatch();
 
 private:
@@ -131,9 +133,13 @@ private:
 
     bool CanRunLocked() const;
     std::optional<std::string> LookupLocked(const std::string& text, const std::string& lang,
-                                            const std::string& field);
+                                            const std::string& field, const std::string& hash);
+    // hashes[i] must be Sha256Hex(texts[i]); the caller computes it once.
     size_t RequestLocked(const std::vector<std::string>& texts, const std::string& lang,
-                         const std::string& field, std::vector<std::string>* queued);
+                         const std::string& field, std::vector<std::string>* queued,
+                         const std::vector<std::string>& hashes);
+    // True when any language has entries that still need saving to disk.
+    bool AnyDirtyLocked() const;
     bool FailedLocked(LangState& st, const std::string& text, const std::string& hash) const;
     LangState& LoadLocked(const std::string& lang);
     void EvictLocked();
@@ -154,10 +160,16 @@ private:
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
+    std::atomic<uint64_t> workerWakes_{0};
     std::thread worker_;
     std::atomic<bool> stop_{true};
 
     nlohmann::json config_ = nlohmann::json::object();
+    // Stamp of config.json as last applied. ReloadConfig() applies the file only when it changed,
+    // so a missing file never overwrites config set through ApplyConfig().
+    uint64_t configMtime_ = 0;
+    uint64_t configSize_ = 0;
+    bool configExists_ = false;
     std::string mode_ = "auto";
     std::string engine_;
     std::string model_;

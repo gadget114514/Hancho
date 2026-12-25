@@ -543,16 +543,21 @@ CardMarkdownParseResult ParseCardMarkdown(const std::string& textIn, const std::
         }
     }
 
+    // Dependencies grouped by card number once, so each card reads its own list (table rows first,
+    // then chain edges, as before) instead of scanning every row and edge for every card.
+    std::map<std::string, std::vector<std::string>> depsByCard;
+    for (const auto& [number, tdeps] : tableDeps) {
+        for (const auto& t : tdeps) depsByCard[number].push_back(t);
+    }
+    for (const auto& [dep, dependent] : edges) depsByCard[dependent].push_back(dep);
+
     for (auto& d : drafts) {
         if (d.duplicate) continue;
         CardMarkdownCard card = d.card;
         std::vector<std::string> deps = d.ownDeps;
-        for (const auto& [number, tdeps] : tableDeps) {
-            if (number != card.number) continue;
-            for (const auto& t : tdeps) AddUnique(deps, t);
-        }
-        for (const auto& [dep, dependent] : edges) {
-            if (dependent == card.number) AddUnique(deps, dep);
+        const auto grouped = depsByCard.find(card.number);
+        if (grouped != depsByCard.end()) {
+            for (const auto& dep : grouped->second) AddUnique(deps, dep);
         }
         std::vector<std::string> cleaned;
         for (const auto& dep : deps) {
@@ -599,14 +604,18 @@ bool CardFieldExcluded(const std::string& field, const std::string& translateCar
     return translateCards == "title" && field == "card.body";
 }
 
-// Asks the core for one text's translation (translate_get). out is the translation when state is
-// "translated", otherwise the text itself. Returns false when the request failed (err is set).
-bool TranslateGetOne(const std::string& text, const std::string& lang, const std::string& field,
-                     const CardMarkdownSend& send, std::string& out, std::string& state, std::string& err) {
-    out = text;
-    state = "unavailable";
+// Asks the core to translate many texts of one field in a single translate_get request.
+// results[i] is the translation of texts[i] when its state is "translated", otherwise texts[i];
+// states[i] is that text's state ("unavailable" when the reply has no item for it). Returns false
+// when the request failed (err is set); results and states then hold the originals.
+bool TranslateGetMany(const std::vector<std::string>& texts, const std::string& lang, const std::string& field,
+                      const CardMarkdownSend& send, std::vector<std::string>& results,
+                      std::vector<std::string>& states, std::string& err) {
+    results = texts;
+    states.assign(texts.size(), std::string("unavailable"));
+    if (texts.empty()) return true;
     nlohmann::json req = {{"action", "translate_get"}, {"lang", lang}, {"field", field},
-                          {"texts", nlohmann::json::array({text})}};
+                          {"texts", nlohmann::json(texts)}};
     nlohmann::json resp;
     if (!send(req, resp, err)) return false;
     if (!resp.is_object() || !resp.value("ok", false)) {
@@ -614,41 +623,78 @@ bool TranslateGetOne(const std::string& text, const std::string& lang, const std
                                : std::string("translate failed");
         return false;
     }
+    // Match replies to texts by their "text" field; fall back to position when it is missing.
     const nlohmann::json items = resp.value("items", nlohmann::json::array());
-    if (!items.is_array() || items.empty() || !items[0].is_object()) return true;
-    state = items[0].value("state", std::string("unavailable"));
-    if (state == "translated" && items[0].contains("translated") && items[0]["translated"].is_string()) {
-        out = items[0]["translated"].get<std::string>();
+    if (!items.is_array()) return true;
+    std::map<std::string, const nlohmann::json*> byText;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const nlohmann::json& item = items[i];
+        if (!item.is_object()) continue;
+        if (item.contains("text") && item["text"].is_string()) {
+            byText.emplace(item["text"].get<std::string>(), &item);
+        }
+    }
+    for (size_t i = 0; i < texts.size(); ++i) {
+        const nlohmann::json* item = nullptr;
+        const auto found = byText.find(texts[i]);
+        if (found != byText.end()) {
+            item = found->second;
+        } else if (i < items.size() && items[i].is_object() && !items[i].contains("text")) {
+            item = &items[i];
+        }
+        if (!item) continue;
+        states[i] = item->value("state", std::string("unavailable"));
+        if (states[i] == "translated" && item->contains("translated") && (*item)["translated"].is_string()) {
+            results[i] = (*item)["translated"].get<std::string>();
+        }
     }
     return true;
 }
 
-// Card 106-5, import: the English text of one title or body. The original is returned when it is
-// English, excluded by translateCards, or not translated yet (a warning says so for the last two).
-std::string EnglishCardField(const std::string& text, const std::string& field, const std::string& translateCards,
-                             const std::string& lang, const CardMarkdownSend& send,
-                             std::vector<std::string>& warnings) {
-    if (text.empty() || !IsNonEnglishText(text) || CardFieldExcluded(field, translateCards)) return text;
-    std::string out;
-    std::string state;
+// Card 106-5, import: the English text of each title or body of one field, with one translate_get
+// for all of them. An original is returned when it is English, excluded by translateCards, or not
+// translated yet (a warning says so for the last two), exactly as the per-text form did.
+std::vector<std::string> EnglishCardFields(const std::vector<std::string>& texts, const std::string& field,
+                                           const std::string& translateCards, const std::string& lang,
+                                           const CardMarkdownSend& send, std::vector<std::string>& warnings) {
+    std::vector<std::string> out = texts;
+    if (CardFieldExcluded(field, translateCards)) return out;
+    std::vector<size_t> idx;
+    std::vector<std::string> need;
+    for (size_t i = 0; i < texts.size(); ++i) {
+        if (texts[i].empty() || !IsNonEnglishText(texts[i])) continue;
+        idx.push_back(i);
+        need.push_back(texts[i]);
+    }
+    if (need.empty()) return out;
+    std::vector<std::string> results;
+    std::vector<std::string> states;
     std::string err;
-    if (!TranslateGetOne(text, "en", field, send, out, state, err)) {
-        warnings.push_back(CardMdTr(lang,
-            "訳を頼めなかった（原文のまま保存）: " + err,
-            "could not request a translation; the original was stored: " + err,
-            "no se pudo pedir una traducción; se guardó el original: " + err));
-        return text;
+    if (!TranslateGetMany(need, "en", field, send, results, states, err)) {
+        for (size_t k = 0; k < idx.size(); ++k) {
+            warnings.push_back(CardMdTr(lang,
+                "訳を頼めなかった（原文のまま保存）: " + err,
+                "could not request a translation; the original was stored: " + err,
+                "no se pudo pedir una traducción; se guardó el original: " + err));
+        }
+        return out;
     }
-    if (state == "translated") return out;
-    if (state != "original") {
-        warnings.push_back(CardMdTr(lang,
-            "英語の訳がまだない（原文のまま保存）: " + field + "。card translate --task で後から訳せる",
-            "no English translation yet; the original was stored: " + field +
-                ". Run card translate --task later",
-            "aún no hay traducción al inglés; se guardó el original: " + field +
-                ". Use card translate --task más tarde"));
+    for (size_t k = 0; k < idx.size(); ++k) {
+        const std::string& state = states[k];
+        if (state == "translated") {
+            out[idx[k]] = results[k];
+            continue;
+        }
+        if (state != "original") {
+            warnings.push_back(CardMdTr(lang,
+                "英語の訳がまだない（原文のまま保存）: " + field + "。card translate --task で後から訳せる",
+                "no English translation yet; the original was stored: " + field +
+                    ". Run card translate --task later",
+                "aún no hay traducción al inglés; se guardó el original: " + field +
+                    ". Use card translate --task más tarde"));
+        }
     }
-    return text;
+    return out;
 }
 
 } // namespace
@@ -666,9 +712,17 @@ CardMarkdownImportResult ImportCardMarkdown(const std::string& taskId, const std
     CardMarkdownParseResult parsed = ParseCardMarkdown(text, lang);
     r.warnings = parsed.warnings;
     if (!dryRun) {
-        for (auto& card : parsed.cards) {
-            card.title = EnglishCardField(card.title, "card.title", translateCards, lang, send, r.warnings);
-            card.body = EnglishCardField(card.body, "card.body", translateCards, lang, send, r.warnings);
+        std::vector<std::string> titles;
+        std::vector<std::string> bodies;
+        for (const auto& card : parsed.cards) {
+            titles.push_back(card.title);
+            bodies.push_back(card.body);
+        }
+        titles = EnglishCardFields(titles, "card.title", translateCards, lang, send, r.warnings);
+        bodies = EnglishCardFields(bodies, "card.body", translateCards, lang, send, r.warnings);
+        for (size_t i = 0; i < parsed.cards.size(); ++i) {
+            parsed.cards[i].title = titles[i];
+            parsed.cards[i].body = bodies[i];
         }
     }
 
@@ -825,14 +879,24 @@ bool ExportCardMarkdown(const std::string& taskId, const std::string& lang,
         cards.push_back(std::move(c));
     }
     if (!lang.empty() && lang != "en") {
-        for (auto& c : cards) {
-            std::string out;
-            std::string state;
-            std::string err;
-            if (TranslateGetOne(c.title, lang, "card.title", send, out, state, err)) c.title = out;
-            if (!c.body.empty() && TranslateGetOne(c.body, lang, "card.body", send, out, state, err)) {
-                c.body = out;
-            }
+        // One translate_get per field for all cards. A failed request leaves the originals in place.
+        std::vector<std::string> titles;
+        for (const auto& c : cards) titles.push_back(c.title);
+        std::vector<std::string> results;
+        std::vector<std::string> states;
+        std::string err;
+        if (TranslateGetMany(titles, lang, "card.title", send, results, states, err)) {
+            for (size_t i = 0; i < cards.size(); ++i) cards[i].title = results[i];
+        }
+        std::vector<size_t> bodyIdx;
+        std::vector<std::string> bodyTexts;
+        for (size_t i = 0; i < cards.size(); ++i) {
+            if (cards[i].body.empty()) continue;
+            bodyIdx.push_back(i);
+            bodyTexts.push_back(cards[i].body);
+        }
+        if (TranslateGetMany(bodyTexts, lang, "card.body", send, results, states, err)) {
+            for (size_t k = 0; k < bodyIdx.size(); ++k) cards[bodyIdx[k]].body = results[k];
         }
     }
     outMarkdown = RenderCardMarkdown(cards);
@@ -858,42 +922,95 @@ CardTranslateResult TranslateCardsInTask(const std::string& taskId, const std::s
                                                 : std::string("card list failed"));
         return r;
     }
+    struct Row {
+        std::string number;
+        std::string title;
+        std::string body;
+    };
+    std::vector<Row> rows;
     for (const auto& item : listResp.value("cards", nlohmann::json::array())) {
         if (!item.is_object()) continue;
-        const std::string number = item.value("number", std::string());
-        const std::string title = item.value("title", std::string());
+        Row row;
+        row.number = item.value("number", std::string());
+        row.title = item.value("title", std::string());
         nlohmann::json showReq = {{"action", "card_show"},
                                   {"id", item.value("directionId", std::string())},
                                   {"taskId", taskId}};
         nlohmann::json showResp;
-        std::string body;
         if (send(showReq, showResp, err) && showResp.is_object() && showResp.value("ok", false) &&
             showResp.contains("card") && showResp["card"].is_object()) {
-            body = showResp["card"].value("body", std::string());
+            row.body = showResp["card"].value("body", std::string());
         }
+        rows.push_back(std::move(row));
+    }
+
+    // One translate_get per field for the whole task. Only texts that need a translation are sent.
+    std::vector<size_t> titleIdx;
+    std::vector<std::string> titleTexts;
+    std::vector<size_t> bodyIdx;
+    std::vector<std::string> bodyTexts;
+    const bool titleWanted = !CardFieldExcluded("card.title", translateCards);
+    const bool bodyWanted = !CardFieldExcluded("card.body", translateCards);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (titleWanted && IsNonEnglishText(rows[i].title)) {
+            titleIdx.push_back(i);
+            titleTexts.push_back(rows[i].title);
+        }
+        if (bodyWanted && !rows[i].body.empty() && IsNonEnglishText(rows[i].body)) {
+            bodyIdx.push_back(i);
+            bodyTexts.push_back(rows[i].body);
+        }
+    }
+    std::vector<std::string> newTitle(rows.size());
+    std::vector<std::string> newBody(rows.size());
+    std::vector<char> hasTitle(rows.size(), 0);
+    std::vector<char> hasBody(rows.size(), 0);
+    std::vector<std::string> results;
+    std::vector<std::string> states;
+    if (!titleTexts.empty()) {
+        if (!TranslateGetMany(titleTexts, "en", "card.title", send, results, states, err)) {
+            for (size_t k = 0; k < titleIdx.size(); ++k) {
+                r.errors.push_back(rows[titleIdx[k]].number + ": " + err);
+            }
+        } else {
+            for (size_t k = 0; k < titleIdx.size(); ++k) {
+                if (states[k] == "translated") {
+                    newTitle[titleIdx[k]] = results[k];
+                    hasTitle[titleIdx[k]] = 1;
+                } else if (states[k] != "original") {
+                    ++r.pending;
+                }
+            }
+        }
+    }
+    if (!bodyTexts.empty()) {
+        if (!TranslateGetMany(bodyTexts, "en", "card.body", send, results, states, err)) {
+            for (size_t k = 0; k < bodyIdx.size(); ++k) {
+                r.errors.push_back(rows[bodyIdx[k]].number + ": " + err);
+            }
+        } else {
+            for (size_t k = 0; k < bodyIdx.size(); ++k) {
+                if (states[k] == "translated") {
+                    newBody[bodyIdx[k]] = results[k];
+                    hasBody[bodyIdx[k]] = 1;
+                } else if (states[k] != "original") {
+                    ++r.pending;
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const std::string& number = rows[i].number;
         nlohmann::json editReq = {{"action", "card_edit"}, {"taskId", taskId}, {"number", number}};
         bool changed = false;
-        std::string out;
-        std::string state;
-        if (IsNonEnglishText(title) && !CardFieldExcluded("card.title", translateCards)) {
-            if (!TranslateGetOne(title, "en", "card.title", send, out, state, err)) {
-                r.errors.push_back(number + ": " + err);
-            } else if (state == "translated") {
-                editReq["title"] = out;
-                changed = true;
-            } else if (state != "original") {
-                ++r.pending;
-            }
+        if (hasTitle[i]) {
+            editReq["title"] = newTitle[i];
+            changed = true;
         }
-        if (!body.empty() && IsNonEnglishText(body) && !CardFieldExcluded("card.body", translateCards)) {
-            if (!TranslateGetOne(body, "en", "card.body", send, out, state, err)) {
-                r.errors.push_back(number + ": " + err);
-            } else if (state == "translated") {
-                editReq["body"] = out;
-                changed = true;
-            } else if (state != "original") {
-                ++r.pending;
-            }
+        if (hasBody[i]) {
+            editReq["body"] = newBody[i];
+            changed = true;
         }
         if (!changed) continue;
         nlohmann::json editResp;

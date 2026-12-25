@@ -3,7 +3,9 @@
 #include "common.h"
 #include "task_lineage_view.h"
 
+#include <atomic>
 #include <cctype>
+#include <cwchar>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -11,6 +13,8 @@
 namespace pc {
 
 namespace {
+
+std::atomic<uint64_t> gDirectoryScanCount{0};
 
 std::wstring RecordPathWide(const std::wstring& dir, const std::string& id) {
     return PathJoinWide(dir, Utf8ToWide(id + ".json"));
@@ -50,9 +54,20 @@ std::string ActiveTaskIdPrefix(const std::wstring& storeDir) {
         if (!parent.empty()) cfgPath = PathJoinWide(parent.wstring(), L"config.json");
     }
     if (cfgPath.empty()) cfgPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
-    const std::string raw = ReadFileUtf8Wide(cfgPath);
-    if (raw.empty()) return TaskStore::kIdPrefix;
-    const nlohmann::json cfg = nlohmann::json::parse(raw, nullptr, false);
+    // config.json is cached by FileStamp: an unchanged file is neither read nor parsed again.
+    static CachedJsonFile<nlohmann::json> cache;
+    const auto parser = [](const std::string& content, nlohmann::json& out, std::string&) -> bool {
+        if (content.empty()) {
+            out = nlohmann::json::object();
+            return true;
+        }
+        nlohmann::json parsed = nlohmann::json::parse(content, nullptr, false);
+        out = parsed.is_discarded() ? nlohmann::json::object() : std::move(parsed);
+        return true;
+    };
+    nlohmann::json cfg;
+    std::string cfgErr;
+    if (!cache.GetOrLoad(cfgPath, parser, cfg, cfgErr) || cfg.empty()) return TaskStore::kIdPrefix;
     return ParseIdPrefixesFromConfigJson(cfg).task;
 }
 
@@ -88,6 +103,33 @@ bool SameRecordContent(const nlohmann::json& a, const nlohmann::json& b) {
 }
 
 } // namespace
+
+#ifdef _WIN32
+bool TaskStore::ChangeNeedsScanLocked(const std::wstring& fileName) const {
+    const std::wstring path = PathJoinWide(dir_, fileName);
+    FileStamp current;
+    const bool exists = ReadFileStamp(path, current);
+    const auto known = fileStamps_.find(path);
+    if (!exists) {
+        // A record we hold whose file vanished was deleted externally. A name we do not hold
+        // (for example our own Remove) needs nothing.
+        return known != fileStamps_.end();
+    }
+    if (known == fileStamps_.end() || !known->second.valid) return true;
+    return known->second.mtime != current.mtime || known->second.size != current.size;
+}
+
+bool TaskStore::CollectNeedsScanLocked() const {
+    JsonDirectoryWatch::Changes changes;
+    watch_.Collect(changes);
+    if (changes.overflow) return true;
+    bool needsScan = false;
+    for (const std::wstring& name : changes.jsonNames) {
+        if (ChangeNeedsScanLocked(name)) needsScan = true;
+    }
+    return needsScan;
+}
+#endif
 
 bool TaskStore::ReadFileStamp(const std::wstring& path, FileStamp& outStamp) {
     outStamp = FileStamp{};
@@ -137,23 +179,10 @@ void TaskStore::ForgetFileLocked(const std::string& id) const {
     idToFile_.erase(it);
 }
 
-TaskStore::~TaskStore() {
-#ifdef _WIN32
-    if (changeHandle_ != INVALID_HANDLE_VALUE) {
-        FindCloseChangeNotification(changeHandle_);
-        changeHandle_ = INVALID_HANDLE_VALUE;
-    }
-#endif
-}
+TaskStore::~TaskStore() = default;
 
 void TaskStore::Open(const std::wstring& dir) {
     std::lock_guard<std::mutex> lock(mutex_);
-#ifdef _WIN32
-    if (changeHandle_ != INVALID_HANDLE_VALUE) {
-        FindCloseChangeNotification(changeHandle_);
-        changeHandle_ = INVALID_HANDLE_VALUE;
-    }
-#endif
     dir_ = dir;
     records_.clear();
     fileToId_.clear();
@@ -161,7 +190,15 @@ void TaskStore::Open(const std::wstring& dir) {
     fileStamps_.clear();
     pendingExternalChangedIds_.clear();
     pendingExternalAnyChange_ = false;
+    snapshot_.reset();
     EnsureDirectoryWide(dir_);
+#ifdef _WIN32
+    // Start watching before the initial scan: a change made during the scan is then either
+    // already loaded or reported to the next read, never lost. If the watch cannot start,
+    // every read rescans, which is correct but slower.
+    watch_.Start(dir_);
+    needsScan_ = false;
+#endif
     maxAutoNumber_ = ReadSeqFile(dir_);
     const std::string activePref = ActiveTaskIdPrefix(dir_);
     std::error_code ec;
@@ -182,36 +219,17 @@ void TaskStore::Open(const std::wstring& dir) {
         records_[id] = std::move(record);
         RememberFileLocked(id, p.wstring());
     }
-#ifdef _WIN32
-    // Start watching after the initial scan so changes made during the scan are already loaded.
-    changeHandle_ = FindFirstChangeNotificationW(
-        dir_.c_str(), FALSE,
-        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
-    needsInitialScan_ = false;
-#endif
 }
 
 bool TaskStore::ReloadExternalLocked() const {
     if (dir_.empty()) return false;
 #ifdef _WIN32
-    if (changeHandle_ != INVALID_HANDLE_VALUE && !needsInitialScan_) {
-        DWORD w = WaitForSingleObject(changeHandle_, 0);
-        if (w == WAIT_TIMEOUT) {
-            // No create/delete/rename/write in this directory: zero filesystem syscalls.
-            return false;
-        }
-        // Drain queued notifications before scanning (changes during the scan re-arm the handle).
-        while (w == WAIT_OBJECT_0) {
-            if (!FindNextChangeNotification(changeHandle_)) {
-                FindCloseChangeNotification(changeHandle_);
-                changeHandle_ = INVALID_HANDLE_VALUE;
-                break;
-            }
-            w = WaitForSingleObject(changeHandle_, 0);
-        }
-    }
-    needsInitialScan_ = false;
+    // No pending change for a record we do not hold: zero filesystem syscalls beyond the watch read.
+    const bool mustScan = needsScan_ || CollectNeedsScanLocked();
+    needsScan_ = false;
+    if (!mustScan) return false;
 #endif
+    gDirectoryScanCount.fetch_add(1);
     struct ScannedFile {
         std::wstring path;
         std::string stem;
@@ -303,7 +321,7 @@ bool TaskStore::ReloadExternalLocked() const {
             if (prevLoc != idToFile_.end() && prevLoc->second == pathW) {
                 idToFile_.erase(prevLoc);
                 if (records_.erase(previousId) > 0) {
-                    ++version_;
+                    BumpVersionLocked();
                     pendingExternalAnyChange_ = true;
                     anyChanged = true;
                 }
@@ -331,13 +349,13 @@ bool TaskStore::ReloadExternalLocked() const {
         auto existing = records_.find(key);
         if (existing == records_.end()) {
             records_[key] = record;
-            ++version_;
+            BumpVersionLocked();
             pendingExternalChangedIds_.insert(key);
             pendingExternalAnyChange_ = true;
             anyChanged = true;
         } else if (!SameRecordContent(existing->second, record)) {
             existing->second = record;
-            ++version_;
+            BumpVersionLocked();
             pendingExternalChangedIds_.insert(key);
             pendingExternalAnyChange_ = true;
             anyChanged = true;
@@ -353,12 +371,38 @@ bool TaskStore::ReloadExternalLocked() const {
         ForgetFileLocked(id);
         if (records_.erase(id) > 0) {
             pendingExternalChangedIds_.erase(id);
-            ++version_;
+            BumpVersionLocked();
             pendingExternalAnyChange_ = true;
             anyChanged = true;
         }
     }
     return anyChanged;
+}
+
+void TaskStore::BumpVersionLocked() const {
+    ++version_;
+    snapshot_.reset();
+}
+
+void TaskStore::DrainSelfNotificationLocked(const std::wstring& ownFileName) const {
+#ifdef _WIN32
+    // Waits until the notification of our own write has been delivered, so it is in the pending
+    // list when the next read classifies it: its stamp was remembered, so it is a no-op there.
+    // Other changes stay pending and are classified by the next read; none is dropped.
+    watch_.AwaitWrite(ownFileName, kOwnWriteAwaitMs);
+#else
+    (void)ownFileName;
+#endif
+}
+
+std::shared_ptr<const std::map<std::string, nlohmann::json>> TaskStore::AllSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!snapshot_) snapshot_ = std::make_shared<const std::map<std::string, nlohmann::json>>(records_);
+    return snapshot_;
+}
+
+uint64_t TaskStore::DirectoryScanCountForTest() {
+    return gDirectoryScanCount.load();
 }
 
 bool TaskStore::ReloadExternal() const {
@@ -385,6 +429,7 @@ void TaskStore::SetInMemoryRev(const std::string& id, uint64_t rev) const {
     auto it = records_.find(id);
     if (it == records_.end() || !it->second.is_object()) return;
     it->second["rev"] = rev;
+    snapshot_.reset();
 }
 
 std::string TaskStore::ActiveIdPrefix(const std::wstring& storeDir) {
@@ -431,28 +476,25 @@ bool TaskStore::ValidateSize(const char* field, const std::string& value, size_t
 std::string TaskStore::NextId() const {
     std::lock_guard<std::mutex> lock(mutex_);
     ReloadExternalLocked();
-    const std::string prefix = ActiveTaskIdPrefix(dir_);
-    long long maxN = maxAutoNumber_;
-    for (const auto& [id, record] : records_) {
-        (void)record;
-        long long n = 0;
-        if (ParseAutoNumber(id, n, prefix) && n > maxN) maxN = n;
-    }
-    return prefix + std::to_string(maxN + 1);
+    // maxAutoNumber_ already covers every loaded record (Open, ReloadExternalLocked, Create, Save),
+    // so this is O(1) and does not scan records_.
+    return ActiveTaskIdPrefix(dir_) + std::to_string(maxAutoNumber_ + 1);
 }
 
 bool TaskStore::WriteRecordLocked(const nlohmann::json& record, std::string& outError) {
     outError.clear();
     const std::string id = record.value("id", std::string());
     const std::wstring path = RecordPathWide(dir_, id);
+    bool written = true;
     try {
         WriteFileAtomicWide(path, record.dump(2) + "\n");
     } catch (const std::exception& e) {
         outError = std::string("failed to write task record: ") + e.what();
-        return false;
+        written = false;
     }
-    RememberFileLocked(id, path);
-    return true;
+    if (written) RememberFileLocked(id, path);
+    DrainSelfNotificationLocked(std::filesystem::path(path).filename().wstring());
+    return written;
 }
 
 bool TaskStore::Create(const nlohmann::json& record, std::string& outError) {
@@ -477,7 +519,7 @@ bool TaskStore::Create(const nlohmann::json& record, std::string& outError) {
     }
     records_[id] = record;
     pendingExternalChangedIds_.erase(id);
-    ++version_;
+    BumpVersionLocked();
     return true;
 }
 
@@ -503,7 +545,7 @@ bool TaskStore::Save(const nlohmann::json& record, std::string& outError) {
     }
     records_[id] = record;
     pendingExternalChangedIds_.erase(id);
-    ++version_;
+    BumpVersionLocked();
     return true;
 }
 
@@ -519,9 +561,10 @@ bool TaskStore::Remove(const std::string& id, std::string& outError) {
     std::filesystem::remove(std::filesystem::path(RecordPathWide(dir_, id)), ec);
     std::filesystem::remove(std::filesystem::path(LogPathWide(dir_, id)), ec);
     ForgetFileLocked(id);
+    DrainSelfNotificationLocked(std::filesystem::path(RecordPathWide(dir_, id)).filename().wstring());
     records_.erase(id);
     pendingExternalChangedIds_.erase(id);
-    ++version_;
+    BumpVersionLocked();
     return true;
 }
 
@@ -552,11 +595,17 @@ std::vector<nlohmann::json> TaskStore::All() const {
 bool TaskStore::AppendLog(const std::string& id, const nlohmann::json& entry, std::string& outError) {
     outError.clear();
     std::lock_guard<std::mutex> lock(mutex_);
-    ReloadExternalLocked();
+    // No ReloadExternalLocked() here: a log line never changes a record, and the notification
+    // from our own append is drained below instead of triggering a directory scan.
     if (records_.count(id) == 0) {
         outError = "task '" + id + "' not found";
         return false;
     }
+    struct DrainOwnWrite {
+        const TaskStore* store;
+        std::wstring logName;
+        ~DrainOwnWrite() { store->DrainSelfNotificationLocked(logName); }
+    } drainOwnWrite{this, std::filesystem::path(LogPathWide(dir_, id)).filename().wstring()};
     try {
         std::ofstream out(std::filesystem::path(LogPathWide(dir_, id)), std::ios::app | std::ios::binary);
         if (!out) {
@@ -572,7 +621,7 @@ bool TaskStore::AppendLog(const std::string& id, const nlohmann::json& entry, st
         outError = std::string("failed to write task log: ") + e.what();
         return false;
     }
-    ++version_;
+    ++version_;  // a log line does not change records_, so the snapshot stays valid
     return true;
 }
 
@@ -583,10 +632,14 @@ std::vector<nlohmann::json> TaskStore::ReadLog(const std::string& id, size_t lim
         std::lock_guard<std::mutex> lock(mutex_);
         path = LogPathWide(dir_, id);
     }
-    std::ifstream in(std::filesystem::path(path), std::ios::binary);
-    if (!in) return entries;
-    std::string line;
-    while (std::getline(in, line)) {
+    // limit > 0: read only the tail of the file, so only the last `limit` lines are parsed.
+    const std::string text = (limit > 0) ? ReadFileTailLinesWide(path, limit) : ReadFileUtf8Wide(path);
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t end = text.find('\n', pos);
+        if (end == std::string::npos) end = text.size();
+        const std::string line = text.substr(pos, end - pos);
+        pos = end + 1;
         if (line.empty() || line == "\r") continue;
         nlohmann::json entry = nlohmann::json::parse(line, nullptr, false);
         if (entry.is_discarded() || !entry.is_object()) continue;

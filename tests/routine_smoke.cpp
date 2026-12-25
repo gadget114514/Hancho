@@ -20,6 +20,11 @@
 using namespace pc;
 using json = nlohmann::json;
 
+namespace pc {
+// Test hook in routine.cpp: how many input files have been read and hashed so far.
+size_t RoutineInputHashCountForTest();
+}
+
 namespace {
 
 int g_failures = 0;
@@ -411,6 +416,18 @@ int main() {
         json checked = h.Call({{"action", "routine_check"}, {"name", "stale-smoke"}, {"cwd", projUtf8}});
         Check(checked.value("ok", false) && checked.value("state", std::string()) == "ok",
               "check is ok right after save: " + checked.dump());
+
+        // PF-04a: a check does not hash inputs whose file stamp is unchanged; a changed input is hashed.
+        {
+            const size_t hashesBefore = RoutineInputHashCountForTest();
+            json rechecked = h.Call({{"action", "routine_check"}, {"name", "stale-smoke"}, {"cwd", projUtf8}});
+            Check(rechecked.value("ok", false) && RoutineInputHashCountForTest() == hashesBefore,
+                  "PF-04a: unchanged routine inputs are not hashed again: " + rechecked.dump());
+            WriteFileAtomicWide(aTxt, "changed input with a different length\n");
+            h.Call({{"action", "routine_check"}, {"name", "stale-smoke"}, {"cwd", projUtf8}});
+            Check(RoutineInputHashCountForTest() == hashesBefore + 1,
+                  "PF-04a: a changed routine input is hashed");
+        }
 
         WriteFileAtomicWide(aTxt, "beta\n");
         checked = h.Call({{"action", "routine_check"}, {"name", "stale-smoke"}, {"cwd", projUtf8}});

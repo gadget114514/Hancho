@@ -3,13 +3,17 @@
 #include "common.h"
 #include "task_lineage_view.h"
 
+#include <atomic>
 #include <cctype>
+#include <cwchar>
 #include <exception>
 #include <filesystem>
 
 namespace pc {
 
 namespace {
+
+std::atomic<uint64_t> gDirectoryScanCount{0};
 
 std::wstring RecordPathWide(const std::wstring& dir, const std::string& id) {
     // Implicit direction ids are "job:<jobId>"; ':' is not a legal Windows file name character.
@@ -50,9 +54,20 @@ std::string ActiveDirectionIdPrefix(const std::wstring& storeDir) {
         if (!parent.empty()) cfgPath = PathJoinWide(parent.wstring(), L"config.json");
     }
     if (cfgPath.empty()) cfgPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
-    const std::string raw = ReadFileUtf8Wide(cfgPath);
-    if (raw.empty()) return DirectionStore::kIdPrefix;
-    const nlohmann::json cfg = nlohmann::json::parse(raw, nullptr, false);
+    // config.json is cached by FileStamp: an unchanged file is neither read nor parsed again.
+    static CachedJsonFile<nlohmann::json> cache;
+    const auto parser = [](const std::string& content, nlohmann::json& out, std::string&) -> bool {
+        if (content.empty()) {
+            out = nlohmann::json::object();
+            return true;
+        }
+        nlohmann::json parsed = nlohmann::json::parse(content, nullptr, false);
+        out = parsed.is_discarded() ? nlohmann::json::object() : std::move(parsed);
+        return true;
+    };
+    nlohmann::json cfg;
+    std::string cfgErr;
+    if (!cache.GetOrLoad(cfgPath, parser, cfg, cfgErr) || cfg.empty()) return DirectionStore::kIdPrefix;
     return ParseIdPrefixesFromConfigJson(cfg).direction;
 }
 
@@ -88,6 +103,220 @@ bool SameRecordContent(const nlohmann::json& a, const nlohmann::json& b) {
 }
 
 } // namespace
+
+#ifdef _WIN32
+namespace {
+constexpr DWORD kWatchBufferBytes = 64 * 1024;
+constexpr DWORD kWatchFilter =
+    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+// How long a read waits for a notification of a change it was signaled about, when none has
+// arrived yet. A change that is still undelivered after this is treated as unidentified.
+constexpr DWORD kCollectQuietMs = 50;
+// Upper bound for names kept between two Collect() calls. Past it the names are dropped and the
+// next Collect() reports overflow, so memory stays bounded when nothing reads for a long time.
+constexpr size_t kMaxPendingNames = 4096;
+
+bool IsJsonFileName(const std::wstring& name) {
+    return name.size() >= 5 && _wcsicmp(name.c_str() + name.size() - 5, L".json") == 0;
+}
+} // namespace
+
+bool JsonDirectoryWatch::Start(const std::wstring& dir) {
+    Stop();
+    dir_ = CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+    if (dir_ == INVALID_HANDLE_VALUE) return false;
+    gate_ = FindFirstChangeNotificationW(dir.c_str(), FALSE, kWatchFilter);
+    if (gate_ == INVALID_HANDLE_VALUE) {
+        Stop();
+        return false;
+    }
+    for (Slot& slot : slots_) {
+        slot.ov = OVERLAPPED{};
+        slot.ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        slot.buffer.assign(kWatchBufferBytes, 0);
+        if (!slot.ov.hEvent || !Issue(slot)) {
+            Stop();
+            return false;
+        }
+    }
+    return true;
+}
+
+void JsonDirectoryWatch::Stop() {
+    if (dir_ != INVALID_HANDLE_VALUE) {
+        for (Slot& slot : slots_) {
+            if (!slot.pending) continue;
+            // Wait for the cancelled read so the OVERLAPPED and buffer outlive the request.
+            CancelIoEx(dir_, &slot.ov);
+            DWORD ignored = 0;
+            GetOverlappedResult(dir_, &slot.ov, &ignored, TRUE);
+            slot.pending = false;
+        }
+        CloseHandle(dir_);
+        dir_ = INVALID_HANDLE_VALUE;
+    }
+    if (gate_ != INVALID_HANDLE_VALUE) {
+        FindCloseChangeNotification(gate_);
+        gate_ = INVALID_HANDLE_VALUE;
+    }
+    names_.clear();
+    anyEvent_ = false;
+    overflow_ = false;
+    for (Slot& slot : slots_) {
+        if (slot.ov.hEvent) CloseHandle(slot.ov.hEvent);
+        slot.ov = OVERLAPPED{};
+        slot.buffer.clear();
+        slot.pending = false;
+    }
+}
+
+bool JsonDirectoryWatch::Issue(Slot& slot) {
+    ResetEvent(slot.ov.hEvent);
+    DWORD ignored = 0;
+    const BOOL ok = ReadDirectoryChangesW(dir_, slot.buffer.data(), kWatchBufferBytes, FALSE,
+                                          kWatchFilter, &ignored, &slot.ov, nullptr);
+    slot.pending = (ok != FALSE) || GetLastError() == ERROR_IO_PENDING;
+    return slot.pending;
+}
+
+void JsonDirectoryWatch::AddName(const std::wstring& name) {
+    if (!names_.empty() && _wcsicmp(names_.back().c_str(), name.c_str()) == 0) return;
+    if (names_.size() >= kMaxPendingNames) {
+        names_.clear();
+        overflow_ = true;
+        return;
+    }
+    names_.push_back(name);
+}
+
+void JsonDirectoryWatch::RearmGate() {
+    if (gate_ == INVALID_HANDLE_VALUE) return;
+    // FindNextChangeNotification clears the signaled state. A few tries cover a change that
+    // lands between the wait and the re-arm.
+    for (int i = 0; i < 4 && WaitForSingleObject(gate_, 0) == WAIT_OBJECT_0; ++i) {
+        FindNextChangeNotification(gate_);
+    }
+}
+
+bool JsonDirectoryWatch::Pump(DWORD waitMs, const std::wstring* match, bool* matched) {
+    if (dir_ == INVALID_HANDLE_VALUE) return false;
+    HANDLE events[2] = {slots_[0].ov.hEvent, slots_[1].ov.hEvent};
+    const DWORD w = WaitForMultipleObjects(2, events, FALSE, waitMs);
+    if (w == WAIT_TIMEOUT) return false;
+    if (w != WAIT_OBJECT_0 && w != WAIT_OBJECT_0 + 1) {
+        Stop();  // Stop() clears the pending state, so the overflow is recorded afterwards
+        overflow_ = true;
+        return false;
+    }
+    Slot& slot = slots_[w - WAIT_OBJECT_0];
+    DWORD bytes = 0;
+    slot.pending = false;
+    // ERROR_OPERATION_ABORTED: Windows cancelled the read because the thread that issued it has
+    // exited (the core has dynamic IPC workers). Events after the cancel are lost, so the caller
+    // must rescan. The read is issued again below, on this thread, so the watch keeps working.
+    // bytes == 0 means the kernel buffer overflowed and individual events were lost.
+    if (!GetOverlappedResult(dir_, &slot.ov, &bytes, FALSE) || bytes == 0) {
+        overflow_ = true;
+    } else {
+        anyEvent_ = true;
+        const BYTE* p = slot.buffer.data();
+        for (;;) {
+            const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(p);
+            const std::wstring name(info->FileName, info->FileNameLength / sizeof(WCHAR));
+            if (match && matched && _wcsicmp(name.c_str(), match->c_str()) == 0) *matched = true;
+            AddName(name);
+            if (info->NextEntryOffset == 0) break;
+            p += info->NextEntryOffset;
+        }
+    }
+    if (!Issue(slot)) {
+        Stop();
+        overflow_ = true;
+    }
+    return true;
+}
+
+void JsonDirectoryWatch::AwaitWrite(const std::wstring& fileName, DWORD timeoutMs) {
+    if (dir_ == INVALID_HANDLE_VALUE) return;
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    bool matched = false;
+    // Stop as soon as overflow is known: a notification lost to an aborted read or a kernel buffer
+    // overflow cannot arrive, so waiting only stalls the caller (it runs under the store mutex).
+    while (!matched && !overflow_ && dir_ != INVALID_HANDLE_VALUE) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        Pump(static_cast<DWORD>(deadline - now), &fileName, &matched);
+    }
+    // No match: the notification of our write may never come (for example the rename failed while
+    // another process held the target open). Flag overflow so the next read rescans. The change is
+    // then found by that scan instead of being lost. overflow_ is not cleared here.
+    if (!matched) overflow_ = true;
+    // Our write is reported (its last event is the rename to fileName, so the earlier events
+    // of the same write were delivered before it). Its gate signals are accounted for: re-arm, and
+    // start counting completions afresh, so only changes after this point can need a quiet wait.
+    // The names stay in names_ and are classified by the next Collect(), where our own file
+    // matches its remembered stamp and needs no scan.
+    RearmGate();
+    anyEvent_ = false;
+}
+
+void JsonDirectoryWatch::Collect(Changes& out) {
+    if (dir_ == INVALID_HANDLE_VALUE) {
+        out.overflow = true;
+        return;
+    }
+    // Take the notifications that have already been delivered.
+    while (Pump(0, nullptr, nullptr)) {
+    }
+    if (gate_ != INVALID_HANDLE_VALUE && WaitForSingleObject(gate_, 0) == WAIT_OBJECT_0) {
+        // Re-arm the gate: changes from now on signal it again.
+        FindNextChangeNotification(gate_);
+        // The gate says something changed but no notification names it yet: give it a short
+        // moment to be delivered. Still nothing means the change cannot be identified.
+        // When overflow is already known (for example a read was aborted), the quiet wait cannot
+        // change the result, so it is skipped.
+        if (!anyEvent_ && !overflow_ && Pump(kCollectQuietMs, nullptr, nullptr)) {
+            while (Pump(0, nullptr, nullptr)) {
+            }
+        }
+        if (!anyEvent_) overflow_ = true;
+    }
+    for (const std::wstring& name : names_) {
+        if (IsJsonFileName(name)) out.jsonNames.push_back(name);
+    }
+    if (overflow_) out.overflow = true;
+    names_.clear();
+    anyEvent_ = false;
+    overflow_ = false;
+}
+
+bool DirectionStore::ChangeNeedsScanLocked(const std::wstring& fileName) const {
+    const std::wstring path = PathJoinWide(dir_, fileName);
+    FileStamp current;
+    const bool exists = ReadFileStamp(path, current);
+    const auto known = fileStamps_.find(path);
+    if (!exists) {
+        // A record we hold whose file vanished was deleted externally. A name we do not hold
+        // (for example our own Remove) needs nothing.
+        return known != fileStamps_.end();
+    }
+    if (known == fileStamps_.end() || !known->second.valid) return true;
+    return known->second.mtime != current.mtime || known->second.size != current.size;
+}
+
+bool DirectionStore::CollectNeedsScanLocked() const {
+    JsonDirectoryWatch::Changes changes;
+    watch_.Collect(changes);
+    if (changes.overflow) return true;
+    bool needsScan = false;
+    for (const std::wstring& name : changes.jsonNames) {
+        if (ChangeNeedsScanLocked(name)) needsScan = true;
+    }
+    return needsScan;
+}
+#endif
 
 bool DirectionStore::ReadFileStamp(const std::wstring& path, FileStamp& outStamp) {
     outStamp = FileStamp{};
@@ -137,23 +366,10 @@ void DirectionStore::ForgetFileLocked(const std::string& id) const {
     idToFile_.erase(it);
 }
 
-DirectionStore::~DirectionStore() {
-#ifdef _WIN32
-    if (changeHandle_ != INVALID_HANDLE_VALUE) {
-        FindCloseChangeNotification(changeHandle_);
-        changeHandle_ = INVALID_HANDLE_VALUE;
-    }
-#endif
-}
+DirectionStore::~DirectionStore() = default;
 
 void DirectionStore::Open(const std::wstring& dir) {
     std::lock_guard<std::mutex> lock(mutex_);
-#ifdef _WIN32
-    if (changeHandle_ != INVALID_HANDLE_VALUE) {
-        FindCloseChangeNotification(changeHandle_);
-        changeHandle_ = INVALID_HANDLE_VALUE;
-    }
-#endif
     dir_ = dir;
     records_.clear();
     fileToId_.clear();
@@ -161,7 +377,15 @@ void DirectionStore::Open(const std::wstring& dir) {
     fileStamps_.clear();
     pendingExternalChangedIds_.clear();
     pendingExternalAnyChange_ = false;
+    snapshot_.reset();
     EnsureDirectoryWide(dir_);
+#ifdef _WIN32
+    // Start watching before the initial scan: a change made during the scan is then either
+    // already loaded or reported to the next read, never lost. If the watch cannot start,
+    // every read rescans, which is correct but slower.
+    watch_.Start(dir_);
+    needsScan_ = false;
+#endif
     maxAutoNumber_ = ReadSeqFile(dir_);
     const std::string activePref = ActiveDirectionIdPrefix(dir_);
     std::error_code ec;
@@ -184,36 +408,17 @@ void DirectionStore::Open(const std::wstring& dir) {
         records_[key] = std::move(record);
         RememberFileLocked(key, p.wstring());
     }
-#ifdef _WIN32
-    // Start watching after the initial scan so changes made during the scan are already loaded.
-    changeHandle_ = FindFirstChangeNotificationW(
-        dir_.c_str(), FALSE,
-        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
-    needsInitialScan_ = false;
-#endif
 }
 
 bool DirectionStore::ReloadExternalLocked() const {
     if (dir_.empty()) return false;
 #ifdef _WIN32
-    if (changeHandle_ != INVALID_HANDLE_VALUE && !needsInitialScan_) {
-        DWORD w = WaitForSingleObject(changeHandle_, 0);
-        if (w == WAIT_TIMEOUT) {
-            // No create/delete/rename/write in this directory: zero filesystem syscalls.
-            return false;
-        }
-        // Drain queued notifications before scanning (changes during the scan re-arm the handle).
-        while (w == WAIT_OBJECT_0) {
-            if (!FindNextChangeNotification(changeHandle_)) {
-                FindCloseChangeNotification(changeHandle_);
-                changeHandle_ = INVALID_HANDLE_VALUE;
-                break;
-            }
-            w = WaitForSingleObject(changeHandle_, 0);
-        }
-    }
-    needsInitialScan_ = false;
+    // No pending change for a record we do not hold: zero filesystem syscalls beyond the watch read.
+    const bool mustScan = needsScan_ || CollectNeedsScanLocked();
+    needsScan_ = false;
+    if (!mustScan) return false;
 #endif
+    gDirectoryScanCount.fetch_add(1);
     struct ScannedFile {
         std::wstring path;
         FileStamp stamp;
@@ -303,7 +508,7 @@ bool DirectionStore::ReloadExternalLocked() const {
             if (prevLoc != idToFile_.end() && prevLoc->second == pathW) {
                 idToFile_.erase(prevLoc);
                 if (records_.erase(previousId) > 0) {
-                    ++version_;
+                    BumpVersionLocked();
                     pendingExternalAnyChange_ = true;
                     anyChanged = true;
                 }
@@ -332,13 +537,13 @@ bool DirectionStore::ReloadExternalLocked() const {
         auto existing = records_.find(key);
         if (existing == records_.end()) {
             records_[key] = record;
-            ++version_;
+            BumpVersionLocked();
             pendingExternalChangedIds_.insert(key);
             pendingExternalAnyChange_ = true;
             anyChanged = true;
         } else if (!SameRecordContent(existing->second, record)) {
             existing->second = record;
-            ++version_;
+            BumpVersionLocked();
             pendingExternalChangedIds_.insert(key);
             pendingExternalAnyChange_ = true;
             anyChanged = true;
@@ -354,12 +559,38 @@ bool DirectionStore::ReloadExternalLocked() const {
         ForgetFileLocked(id);
         if (records_.erase(id) > 0) {
             pendingExternalChangedIds_.erase(id);
-            ++version_;
+            BumpVersionLocked();
             pendingExternalAnyChange_ = true;
             anyChanged = true;
         }
     }
     return anyChanged;
+}
+
+void DirectionStore::BumpVersionLocked() const {
+    ++version_;
+    snapshot_.reset();
+}
+
+void DirectionStore::DrainSelfNotificationLocked(const std::wstring& ownFileName) const {
+#ifdef _WIN32
+    // Waits until the notification of our own write has been delivered, so it is in the pending
+    // list when the next read classifies it: its stamp was remembered, so it is a no-op there.
+    // Other changes stay pending and are classified by the next read; none is dropped.
+    watch_.AwaitWrite(ownFileName, kOwnWriteAwaitMs);
+#else
+    (void)ownFileName;
+#endif
+}
+
+std::shared_ptr<const std::map<std::string, nlohmann::json>> DirectionStore::AllSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!snapshot_) snapshot_ = std::make_shared<const std::map<std::string, nlohmann::json>>(records_);
+    return snapshot_;
+}
+
+uint64_t DirectionStore::DirectoryScanCountForTest() {
+    return gDirectoryScanCount.load();
 }
 
 bool DirectionStore::ReloadExternal() const {
@@ -386,6 +617,7 @@ void DirectionStore::SetInMemoryRev(const std::string& id, uint64_t rev) const {
     auto it = records_.find(id);
     if (it == records_.end() || !it->second.is_object()) return;
     it->second["rev"] = rev;
+    snapshot_.reset();
 }
 
 bool DirectionStore::ValidateId(const std::string& id, std::string& outError) {
@@ -472,28 +704,25 @@ bool DirectionStore::ValidateSize(const char* field, const std::string& value, s
 std::string DirectionStore::NextId() const {
     std::lock_guard<std::mutex> lock(mutex_);
     ReloadExternalLocked();
-    const std::string prefix = ActiveDirectionIdPrefix(dir_);
-    long long maxN = maxAutoNumber_;
-    for (const auto& [id, record] : records_) {
-        (void)record;
-        long long n = 0;
-        if (ParseAutoNumber(id, n, prefix) && n > maxN) maxN = n;
-    }
-    return prefix + std::to_string(maxN + 1);
+    // maxAutoNumber_ already covers every loaded record (Open, ReloadExternalLocked, Create, Save),
+    // so this is O(1) and does not scan records_.
+    return ActiveDirectionIdPrefix(dir_) + std::to_string(maxAutoNumber_ + 1);
 }
 
 bool DirectionStore::WriteRecordLocked(const nlohmann::json& record, std::string& outError) {
     outError.clear();
     const std::string id = record.value("id", std::string());
     const std::wstring path = RecordPathWide(dir_, id);
+    bool written = true;
     try {
         WriteFileAtomicWide(path, record.dump(2) + "\n");
     } catch (const std::exception& e) {
         outError = std::string("failed to write direction record: ") + e.what();
-        return false;
+        written = false;
     }
-    RememberFileLocked(id, path);
-    return true;
+    if (written) RememberFileLocked(id, path);
+    DrainSelfNotificationLocked(std::filesystem::path(path).filename().wstring());
+    return written;
 }
 
 bool DirectionStore::Create(const nlohmann::json& record, std::string& outError) {
@@ -518,7 +747,7 @@ bool DirectionStore::Create(const nlohmann::json& record, std::string& outError)
     }
     records_[id] = record;
     pendingExternalChangedIds_.erase(id);
-    ++version_;
+    BumpVersionLocked();
     return true;
 }
 
@@ -544,7 +773,7 @@ bool DirectionStore::Save(const nlohmann::json& record, std::string& outError) {
     }
     records_[id] = record;
     pendingExternalChangedIds_.erase(id);
-    ++version_;
+    BumpVersionLocked();
     return true;
 }
 
@@ -559,9 +788,10 @@ bool DirectionStore::Remove(const std::string& id, std::string& outError) {
     std::error_code ec;
     std::filesystem::remove(std::filesystem::path(RecordPathWide(dir_, id)), ec);
     ForgetFileLocked(id);
+    DrainSelfNotificationLocked(std::filesystem::path(RecordPathWide(dir_, id)).filename().wstring());
     records_.erase(id);
     pendingExternalChangedIds_.erase(id);
-    ++version_;
+    BumpVersionLocked();
     return true;
 }
 

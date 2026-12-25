@@ -12,10 +12,13 @@
 #include <ctime>
 #include <cstdio>
 #include <cwctype>
+#include <atomic>
+#include <chrono>
 #include <map>
 #include <regex>
 #include <set>
 #include <string>
+#include <thread>
 
 namespace pc {
 using RemoteFilesCheckCallback = std::function<bool(
@@ -9361,6 +9364,222 @@ int main() {
             nlohmann::json tGot;
             Check(ts.Get("task_pf13", tGot) && tGot.value("title", "") == "Updated task externally with longer title",
                   "PF-13: TaskStore::Get reflects external edit");
+        }
+
+        // 4. PF-04a: an internal store write causes no directory scan on the next read, and external
+        //    adds, edits and deletes are still picked up, including right after an internal write.
+        {
+            const std::wstring dsDir = PathJoinWide(pfDir, L"directions_pf04a");
+            DirectionStore ds;
+            ds.Open(dsDir);
+            std::string err;
+            nlohmann::json dRec = {{"id", "dir_pf04a"}, {"title", "Initial"}, {"rev", 1}};
+            Check(ds.Create(dRec, err), "PF-04a: DirectionStore::Create ok");
+            const uint64_t dScans = DirectionStore::DirectoryScanCountForTest();
+            dRec["title"] = "Internal save";
+            dRec["rev"] = 2;
+            Check(ds.Save(dRec, err), "PF-04a: DirectionStore::Save ok");
+            Check(!ds.ReloadExternal(), "PF-04a: an internal save is not reported as external");
+            Check(DirectionStore::DirectoryScanCountForTest() == dScans,
+                  "PF-04a: DirectionStore internal save causes no directory scan on the next read");
+
+            nlohmann::json dExt = {{"id", "dir_pf04a_ext"}, {"title", "External add"}, {"rev", 1}};
+            WriteFileAtomicWide(PathJoinWide(dsDir, L"dir_pf04a_ext.json"), dExt.dump(2));
+            Check(ds.ReloadExternal() && ds.Exists("dir_pf04a_ext"),
+                  "PF-04a: DirectionStore external add right after an internal save is picked up");
+            dExt["title"] = "External edit";
+            WriteFileAtomicWide(PathJoinWide(dsDir, L"dir_pf04a_ext.json"), dExt.dump(2));
+            nlohmann::json dGot;
+            Check(ds.ReloadExternal() && ds.Get("dir_pf04a_ext", dGot) && dGot.value("title", "") == "External edit",
+                  "PF-04a: DirectionStore external edit is picked up");
+            std::error_code dRmEc;
+            std::filesystem::remove(PathJoinWide(dsDir, L"dir_pf04a_ext.json"), dRmEc);
+            Check(ds.ReloadExternal() && !ds.Exists("dir_pf04a_ext"),
+                  "PF-04a: DirectionStore external delete is picked up");
+
+            const std::wstring tsDir = PathJoinWide(pfDir, L"tasks_pf04a");
+            TaskStore ts;
+            ts.Open(tsDir);
+            nlohmann::json tRec = {{"id", "task_pf04a"}, {"title", "Initial task"}, {"rev", 1}};
+            Check(ts.Create(tRec, err), "PF-04a: TaskStore::Create ok");
+            const uint64_t tScans = TaskStore::DirectoryScanCountForTest();
+            Check(ts.AppendLog("task_pf04a", {{"kind", "note"}, {"text", "internal log"}}, err),
+                  "PF-04a: TaskStore::AppendLog ok");
+            tRec["title"] = "Internal save";
+            tRec["rev"] = 2;
+            Check(ts.Save(tRec, err), "PF-04a: TaskStore::Save ok");
+            Check(!ts.ReloadExternal(), "PF-04a: an internal save or log append is not reported as external");
+            Check(TaskStore::DirectoryScanCountForTest() == tScans,
+                  "PF-04a: TaskStore internal save and log append cause no directory scan on the next read");
+
+            nlohmann::json tExt = {{"id", "task_pf04a_ext"}, {"title", "External add"}, {"rev", 1}};
+            WriteFileAtomicWide(PathJoinWide(tsDir, L"task_pf04a_ext.json"), tExt.dump(2));
+            Check(ts.ReloadExternal() && ts.Exists("task_pf04a_ext"),
+                  "PF-04a: TaskStore external add right after an internal save is picked up");
+            tExt["title"] = "External edit";
+            WriteFileAtomicWide(PathJoinWide(tsDir, L"task_pf04a_ext.json"), tExt.dump(2));
+            nlohmann::json tGot;
+            Check(ts.ReloadExternal() && ts.Get("task_pf04a_ext", tGot) && tGot.value("title", "") == "External edit",
+                  "PF-04a: TaskStore external edit is picked up");
+            std::error_code tRmEc;
+            std::filesystem::remove(PathJoinWide(tsDir, L"task_pf04a_ext.json"), tRmEc);
+            Check(ts.ReloadExternal() && !ts.Exists("task_pf04a_ext"),
+                  "PF-04a: TaskStore external delete is picked up");
+        }
+
+        // 5. PF-04a: repeated internal saves, saves on threads that exit, log appends, and an
+        //    external edit right after an internal save. Run for DirectionStore and TaskStore.
+        {
+            using Clock = std::chrono::steady_clock;
+            auto elapsedMs = [](Clock::time_point t0) {
+                return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            };
+            auto runStoreChecks = [&](auto& store, uint64_t (*scanCount)(), const std::wstring& storeDir,
+                                      const std::string& prefix, const std::string& label) {
+                const std::string idA = prefix + "a";
+                const std::string idB = prefix + "b";
+                std::string e;
+                nlohmann::json a = {{"id", idA}, {"title", "0"}, {"rev", 1}};
+                nlohmann::json b = {{"id", idB}, {"title", "0"}, {"rev", 1}};
+                store.Open(storeDir);
+                Check(store.Create(a, e) && store.Create(b, e), label + ": two records created");
+
+                // a) 40 internal saves, each followed by a read: no scan, under 1 s, no lost update.
+                {
+                    const uint64_t before = scanCount();
+                    bool ok = true;
+                    const auto t0 = Clock::now();
+                    for (int i = 1; i <= 40; ++i) {
+                        a["title"] = std::to_string(i);
+                        a["rev"] = i + 1;
+                        ok = store.Save(a, e) && ok;
+                        store.ReloadExternal();
+                    }
+                    const double ms = elapsedMs(t0);
+                    nlohmann::json got;
+                    Check(ok && store.Get(idA, got) && got.value("title", "") == "40",
+                          label + " a: 40 internal save+read cycles keep the last value");
+                    Check(scanCount() == before, label + " a: 40 internal save+read cycles cause no directory scan");
+                    Check(ms < 1000.0, label + " a: 40 internal save+read cycles take under 1 s");
+                }
+
+                // b) the same loop, each iteration on a new thread that exits.
+                {
+                    std::atomic<bool> ok{true};
+                    double totalMs = 0;
+                    for (int i = 1; i <= 40; ++i) {
+                        const auto t0 = Clock::now();
+                        std::thread th([&, i] {
+                            nlohmann::json r = {{"id", idB}, {"title", "t" + std::to_string(i)}, {"rev", 100 + i}};
+                            std::string te;
+                            if (!store.Save(r, te)) ok = false;
+                            store.ReloadExternal();
+                        });
+                        th.join();
+                        totalMs += elapsedMs(t0);
+                    }
+                    nlohmann::json got;
+                    Check(ok.load() && store.Get(idB, got) && got.value("title", "") == "t40",
+                          label + " b: saves on exiting threads keep the last value");
+                    Check(totalMs / 40.0 < 10.0, label + " b: saves on exiting threads average under 10 ms");
+                }
+
+                // d) an internal save followed at once by an external edit of another record: the
+                //    edit is visible within 200 ms.
+                {
+                    const std::wstring bPath = PathJoinWide(storeDir, Utf8ToWide(idB + ".json"));
+                    bool allVisible = true;
+                    for (int i = 1; i <= 40; ++i) {
+                        a["title"] = "d" + std::to_string(i);
+                        a["rev"] = 200 + i;
+                        const std::string want = "e" + std::to_string(i);
+                        const bool savedA = store.Save(a, e);
+                        b["title"] = want;
+                        b["rev"] = 300 + i;
+                        WriteFileAtomicWide(bPath, b.dump(2));
+                        const auto t1 = Clock::now();
+                        bool seen = false;
+                        nlohmann::json got;
+                        while (!seen && elapsedMs(t1) < 200.0) {
+                            store.ReloadExternal();
+                            seen = store.Get(idB, got) && got.value("title", "") == want;
+                        }
+                        allVisible = allVisible && savedA && seen;
+                    }
+                    Check(allVisible, label + " d: 40 external edits after internal saves are visible within 200 ms");
+                }
+            };
+
+            const std::wstring dsLoopDir = PathJoinWide(pfDir, L"directions_pf04a_loop");
+            DirectionStore dsLoop;
+            runStoreChecks(dsLoop, &DirectionStore::DirectoryScanCountForTest, dsLoopDir, "dir_pf04a_", "DirectionStore");
+
+            const std::wstring tsLoopDir = PathJoinWide(pfDir, L"tasks_pf04a_loop");
+            TaskStore tsLoop;
+            runStoreChecks(tsLoop, &TaskStore::DirectoryScanCountForTest, tsLoopDir, "task_pf04a_", "TaskStore");
+
+            // c) 20 consecutive log appends, then a read: no scan, and every line is stored.
+            {
+                const std::wstring logDir = PathJoinWide(pfDir, L"tasks_pf04a_log");
+                TaskStore ls;
+                ls.Open(logDir);
+                std::string e;
+                nlohmann::json rec = {{"id", "task_pf04a_log"}, {"title", "log"}, {"rev", 1}};
+                Check(ls.Create(rec, e), "PF-04a c: log task created");
+                const uint64_t before = TaskStore::DirectoryScanCountForTest();
+                bool ok = true;
+                for (int i = 1; i <= 20; ++i) {
+                    ok = ls.AppendLog("task_pf04a_log", {{"kind", "note"}, {"n", i}}, e) && ok;
+                }
+                const bool changed = ls.ReloadExternal();
+                Check(ok, "PF-04a c: 20 AppendLog calls succeed");
+                Check(!changed, "PF-04a c: 20 log appends are not reported as external changes");
+                Check(TaskStore::DirectoryScanCountForTest() == before,
+                      "PF-04a c: 20 consecutive AppendLog calls then a read cause no directory scan");
+                Check(ls.ReadLog("task_pf04a_log", 0).size() == 20, "PF-04a c: all 20 log lines are stored");
+            }
+        }
+
+        // 6. PF-04a review fix 2: a Save whose rename is blocked (the record's .json is held open with
+        //    FILE_SHARE_READ only, so MoveFileExW cannot replace it) must return quickly, because the
+        //    store mutex is held. After the handle is closed, an external edit must still be seen by
+        //    the next ReloadExternal.
+        {
+            using Clock = std::chrono::steady_clock;
+            auto blockedSaveCheck = [&](auto& store, const std::wstring& storeDir, const std::string& id,
+                                        const std::string& label) {
+                std::string e;
+                nlohmann::json rec = {{"id", id}, {"title", "before"}, {"rev", 1}};
+                store.Open(storeDir);
+                Check(store.Create(rec, e), label + " blocked-rename: record created");
+                const std::wstring path = PathJoinWide(storeDir, Utf8ToWide(id + ".json"));
+                HANDLE held = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                Check(held != INVALID_HANDLE_VALUE, label + " blocked-rename: record .json held open");
+
+                rec["title"] = "blocked";
+                rec["rev"] = 2;
+                const auto t0 = Clock::now();
+                const bool saved = store.Save(rec, e);
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                Check(saved, label + " blocked-rename: Save returns true while the record is held open");
+                Check(ms < 500.0, label + " blocked-rename: Save returns in under 500 ms (took " +
+                                      std::to_string(static_cast<long long>(ms)) + " ms)");
+                if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+
+                nlohmann::json ext = {{"id", id}, {"title", "external"}, {"rev", 3}};
+                WriteFileAtomicWide(path, ext.dump(2));
+                Check(store.ReloadExternal(), label + " blocked-rename: external edit after the blocked save is reported");
+                nlohmann::json got;
+                Check(store.Get(id, got) && got.value("title", "") == "external",
+                      label + " blocked-rename: next ReloadExternal shows the external edit");
+            };
+
+            DirectionStore dsBlk;
+            blockedSaveCheck(dsBlk, PathJoinWide(pfDir, L"directions_pf04a_blk"), "dir_pf04a_blk", "DirectionStore");
+
+            TaskStore tsBlk;
+            blockedSaveCheck(tsBlk, PathJoinWide(pfDir, L"tasks_pf04a_blk"), "task_pf04a_blk", "TaskStore");
         }
 
         SetDataDirectoryOverride(dir);

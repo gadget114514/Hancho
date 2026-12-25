@@ -6285,7 +6285,9 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
     oss << "]";
 
     nlohmann::json tasksArr = nlohmann::json::array();
-    for (const auto& record : taskStore_.All()) {
+    const auto taskSnap = taskStore_.AllSnapshot();  // one shared snapshot, no per-record copies
+    for (const auto& [taskKey, record] : *taskSnap) {
+        (void)taskKey;
         const uint64_t r = (record.is_object() && record.contains("rev") && record["rev"].is_number_unsigned())
             ? record["rev"].get<uint64_t>() : 0;
         const std::string id = record.value("id", std::string());
@@ -6304,7 +6306,9 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
     oss << ",\"tasks\":" << tasksArr.dump();
 
     nlohmann::json dirsArr = nlohmann::json::array();
-    for (const auto& record : directionStore_.All()) {
+    const auto dirSnap = directionStore_.AllSnapshot();
+    for (const auto& [dirKey, record] : *dirSnap) {
+        (void)dirKey;
         const uint64_t r = (record.is_object() && record.contains("rev") && record["rev"].is_number_unsigned())
             ? record["rev"].get<uint64_t>() : 0;
         const std::string id = record.value("id", std::string());
@@ -10827,8 +10831,10 @@ TaskQueueManager::StateEvalIndex TaskQueueManager::BuildStateEvalIndexLocked() c
         }
     };
 
-    const std::vector<nlohmann::json> dirRecords = directionStore_.All();
-    for (const auto& rec : dirRecords) {
+    // Shared snapshots: no per-record deep copy of every direction and task on each index build.
+    const auto dirRecords = directionStore_.AllSnapshot();
+    for (const auto& [dirKey, rec] : *dirRecords) {
+        (void)dirKey;
         if (!rec.is_object()) continue;
         const std::string id = rec.value("id", std::string());
         if (!id.empty()) idx.dirById.emplace(id, rec);
@@ -10839,8 +10845,9 @@ TaskQueueManager::StateEvalIndex TaskQueueManager::BuildStateEvalIndexLocked() c
         addRemovedJobIds(rec);
     }
 
-    const std::vector<nlohmann::json> taskRecords = taskStore_.All();
-    for (const auto& rec : taskRecords) {
+    const auto taskRecords = taskStore_.AllSnapshot();
+    for (const auto& [taskKey, rec] : *taskRecords) {
+        (void)taskKey;
         if (!rec.is_object()) continue;
         const std::string id = rec.value("id", std::string());
         if (!id.empty()) idx.taskById.emplace(id, rec);
@@ -11843,9 +11850,10 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
                               {"boot", bootId_}}.dump();
     }
     StateEvalIndex idx = BuildStateEvalIndexLocked();
-    const std::vector<nlohmann::json> allDirs = directionStore_.All();
+    const auto allDirs = directionStore_.AllSnapshot();  // shared by both loops below
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> numberToDirIdByTask;
-    for (const auto& rec : allDirs) {
+    for (const auto& [allDirKey, rec] : *allDirs) {
+        (void)allDirKey;
         if (!rec.contains("card") || !rec["card"].is_object()) continue;
         const std::string tId = rec.value("taskId", std::string());
         const std::string num = rec["card"].value("number", std::string());
@@ -11855,7 +11863,8 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
         if (!headId.empty()) numberToDirIdByTask[tId][num] = headId;
     }
     nlohmann::json directions = nlohmann::json::array();
-    for (const auto& record : allDirs) {
+    for (const auto& [allDirKey2, record] : *allDirs) {
+        (void)allDirKey2;
         const std::string id = record.value("id", std::string());
         std::string recTaskId = record.value("taskId", std::string());
         if (!taskIdFilter.empty() && recTaskId != taskIdFilter) {
@@ -13614,7 +13623,9 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
     std::unordered_map<std::string, std::vector<std::string>> taskDirTitles;
     std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> taskJobs;
     if (!query.empty()) {
-        for (const auto& rec : directionStore_.All()) {
+        const auto dirSnap = directionStore_.AllSnapshot();
+        for (const auto& [dirKey, rec] : *dirSnap) {
+            (void)dirKey;
             const std::string tid = rec.value("taskId", std::string());
             if (tid.empty()) continue;
             const std::string dtitle = rec.value("title", std::string());
@@ -13640,7 +13651,9 @@ std::string TaskQueueManager::TaskList(const std::string& stateFilter, int64_t l
     };
     std::vector<ListedTask> unfinished;
     std::vector<ListedTask> finished;
-    for (const auto& record : taskStore_.All()) {
+    const auto taskSnap = taskStore_.AllSnapshot();
+    for (const auto& [taskKey, record] : *taskSnap) {
+        (void)taskKey;
         const std::string id = record.value("id", std::string());
         const nlohmann::json status = TaskStateIndexedLocked(idx, id);
         const std::string state = status.value("state", std::string());
