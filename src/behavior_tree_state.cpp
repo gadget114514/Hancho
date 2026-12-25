@@ -74,6 +74,10 @@ json NodeToJson(const BtNode& node, bool forceQueue = false) {
         if (!node.recentFailSignatures.empty()) {
             st["recentFailSignatures"] = node.recentFailSignatures;
         }
+        if (!node.feedbackText.empty()) {
+            st["feedbackStep"] = node.feedbackStep;
+            st["feedbackText"] = node.feedbackText;
+        }
         if (node.firstStartMs > 0) {
             st["firstStartMs"] = node.firstStartMs;
         }
@@ -92,6 +96,7 @@ json NodeToJson(const BtNode& node, bool forceQueue = false) {
             st["catchPhase"] = node.catchPhase;
             st["catchRetries"] = node.catchRetries;
             st["catchHandlerIndex"] = node.catchHandlerIndex;
+            if (!node.catchHandlerRetries.empty()) st["catchHandlerRetries"] = node.catchHandlerRetries;
             if (!node.catchHandler.empty()) st["catchHandler"] = node.catchHandler;
         }
         if (node.type == "escalate" && node.escalateDirectToSv) {
@@ -277,6 +282,8 @@ void BehaviorTree::Impl::RestoreNodeStatus(BehaviorTree& bt,
                 node.recentFailSignatures.push_back(std::move(vec));
             }
         }
+        node.feedbackStep = st.value("feedbackStep", std::string());
+        node.feedbackText = st.value("feedbackText", std::string());
         node.firstStartMs = st.value("firstStartMs", static_cast<int64_t>(0));
         node.switchStoppedReason = st.value("switchStoppedReason", std::string());
         node.takenOver = st.value("takenOver", false);
@@ -285,6 +292,12 @@ void BehaviorTree::Impl::RestoreNodeStatus(BehaviorTree& bt,
             node.catchPhase = st.value("catchPhase", 0);
             node.catchRetries = st.value("catchRetries", 0);
             node.catchHandlerIndex = st.value("catchHandlerIndex", -1);
+            node.catchHandlerRetries.clear();
+            if (st.contains("catchHandlerRetries") && st["catchHandlerRetries"].is_array()) {
+                for (const auto& v : st["catchHandlerRetries"]) {
+                    node.catchHandlerRetries.push_back(v.is_number_integer() ? v.get<int>() : 0);
+                }
+            }
             node.catchHandler = st.value("catchHandler", std::string());
         }
         if (node.type == "escalate") {
@@ -975,6 +988,8 @@ void CopyNodeDefinitionRecursive(BtNode& dst, const BtNode& src) {
     dst.blame = src.blame;
     dst.failLineRegex = src.failLineRegex;
     dst.recentFailSignatures = src.recentFailSignatures;
+    dst.feedbackStep = src.feedbackStep;
+    dst.feedbackText = src.feedbackText;
     dst.firstStartMs = src.firstStartMs;
     dst.switchStoppedReason = src.switchStoppedReason;
     dst.probeTimeoutSec = src.probeTimeoutSec;
@@ -1055,6 +1070,8 @@ void CopyNodeDefinitionRecursive(BtNode& dst, const BtNode& src) {
         dh.classes = sh.classes;
         dh.cause = sh.cause;
         dh.thenRetry = sh.thenRetry;
+        dh.maxRetries = sh.maxRetries;
+        dh.failOnExhausted = sh.failOnExhausted;
         if (dh.doNode && sh.doNode) CopyNodeDefinitionRecursive(*dh.doNode, *sh.doNode);
     }
 

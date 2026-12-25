@@ -507,6 +507,33 @@ std::string GetTailLines(const std::string& text, int maxLines) {
     return pos == std::string::npos ? text : text.substr(pos + 1);
 }
 
+// No system code page here: a byte that is not part of a valid sequence becomes U+FFFD.
+std::string ToValidUtf8(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        size_t length = c < 0x80 ? 1 : (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3
+                      : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+        bool ok = length > 0 && i + length <= text.size();
+        for (size_t k = 1; ok && k < length; ++k)
+            ok = (static_cast<unsigned char>(text[i + k]) & 0xC0) == 0x80;
+        if (ok && length > 2) {
+            const unsigned char second = static_cast<unsigned char>(text[i + 1]);
+            ok = !((c == 0xE0 && second < 0xA0) || (c == 0xED && second > 0x9F) ||
+                   (c == 0xF0 && second < 0x90) || (c == 0xF4 && second > 0x8F));
+        }
+        if (ok) {
+            out.append(text, i, length);
+            i += length;
+        } else {
+            out += "\xEF\xBF\xBD";
+            ++i;
+        }
+    }
+    return out;
+}
+
 std::string JsonEscape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);

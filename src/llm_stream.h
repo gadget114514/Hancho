@@ -179,6 +179,10 @@ struct LlmUsagePoint {
     double costUsd = 0.0;
     std::string agentType;
     std::string model;
+    // Who ran the job: "agent", "consult" (escalate proxy answer), or "" when not known.
+    std::string role;
+    // Card the job belongs to, or "" when none.
+    std::string cardId;
 };
 
 // OpenCode's JSON stream has no model. Its log (opencode.log) has one line per model call:
@@ -204,6 +208,8 @@ struct LlmDailyUsageRecord {
     int tzOffsetMin = 0;     // local timezone offset in minutes from UTC
     std::string engine;      // agentType ("claude", "agy", "opencode", etc.)
     std::string model;
+    std::string role;        // "agent", "consult", or "" (unknown; records written before role existed)
+    std::string cardId;      // card the job belongs to, or "" (none / unknown)
     uint64_t inputTokens = 0;
     uint64_t outputTokens = 0;
     uint64_t thinkingTokens = 0;
@@ -241,15 +247,16 @@ std::wstring GetDailyUsagePathWide(const std::string& yearMonth);
 struct LlmUsageStatsOptions {
     std::string since;   // "YYYY-MM-DD", "YYYY-MM", "today", "24h", "7d", "30d", etc.
     std::string until;   // "YYYY-MM-DD", "YYYY-MM", "today", etc.
-    std::string groupBy; // "day", "month", "engine", "model", or "" (default: date x engine x model)
+    std::string groupBy; // "day", "month", "engine", "model", "role", or "" (default: date x engine x model x role x card)
 };
 
 struct LlmUsageStatsGroup {
-    std::string key;     // the grouping key value (date, month, engine, or model)
+    std::string key;     // the grouping key value (date, month, engine, model, or role)
     std::string date;    // set if grouped by day
     std::string month;   // set if grouped by month
     std::string engine;  // set if grouped by engine
     std::string model;   // set if grouped by model
+    std::string role;    // set if grouped by role ("(unknown)" for records without one)
     uint64_t inputTokens = 0;
     uint64_t outputTokens = 0;
     uint64_t thinkingTokens = 0;
@@ -349,6 +356,9 @@ public:
     // Update supervisor context
     void UpdateSupervisorInfo(const std::string& notes, const std::string& goal);
 
+    // Usage attribution for the records this job writes (role / cardId; see LlmUsagePoint).
+    void SetUsageContext(const std::string& role, const std::string& cardId);
+
     // Query state and events
     LlmAgentState GetState() const;
     std::vector<LlmStreamEvent> GetEvents(int tail = 20, const std::string& typeFilter = "", uint64_t sinceSeq = 0) const;
@@ -400,6 +410,8 @@ private:
     int processId_ = 0;
     std::string agentType_;
     std::string jobId_;
+    std::string usageRole_;
+    std::string usageCardId_;
     int attempt_ = 0;
     std::string conversationId_;
     uint64_t lastAgyModelProbeMs_ = 0;

@@ -55,6 +55,8 @@ struct StartProcessRequest {
     bool jsonStream = false; // enable real-time JSONL stream parsing & logging
     std::string supervisorNotes; // context/instructions provided by supervisor LLM
     std::string supervisorGoal;  // high-level objective provided by supervisor LLM
+    std::string usageRole;       // usage attribution: "agent", "consult", or "" (unknown)
+    std::string usageCardId;     // usage attribution: card the job belongs to, or ""
 };
 
 struct ProcessSnapshot {

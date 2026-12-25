@@ -561,6 +561,7 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
                                       proc->supervisorGoal, defaultModel,
                                       proc->jobId > 0 ? std::to_string(proc->jobId) : std::string(),
                                       proc->attemptN);
+            proc->streamTracker->SetUsageContext(req.usageRole, req.usageCardId);
             std::weak_ptr<ManagedProcess> weakProc = proc;
             proc->streamTracker->SetOnNormalizedEventCallback([weakProc]() {
                 auto sp = weakProc.lock();

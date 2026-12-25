@@ -99,6 +99,9 @@ struct BtWorkerSpec {
     std::string outputSchema;
     int maxAttempts = 1;
     std::vector<std::string> requiredTools;
+    // Usage attribution (kept last: BtWorkerSpec is initialized positionally).
+    std::string role;    // "agent" (agent node), "consult" (escalate proxy answer), or "" (unknown)
+    std::string cardId;  // card the job belongs to, or ""
 };
 
 class IBtJobRunner {

@@ -74,6 +74,9 @@ enum class ProcState {
 
 std::wstring Utf8ToWide(const std::string& utf8);
 std::string WideToUtf8(const std::wstring& wide);
+// Command output as valid UTF-8. Valid lines are unchanged; a line that is not UTF-8 is read in the
+// system code page (Japanese Windows tools write Shift-JIS). JSON dump() throws on invalid UTF-8.
+std::string ToValidUtf8(const std::string& text);
 
 // Absolute path / current-directory helpers
 std::wstring GetCurrentDirectoryWide();

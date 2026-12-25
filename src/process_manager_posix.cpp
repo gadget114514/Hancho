@@ -311,6 +311,7 @@ int ProcessManager::StartProcess(const StartProcessRequest& req, std::string& ou
                                   proc->supervisorNotes, proc->supervisorGoal, "",
                                   proc->jobId > 0 ? std::to_string(proc->jobId) : std::string(),
                                   proc->attemptN);
+        proc->streamTracker->SetUsageContext(req.usageRole, req.usageCardId);
         proc->eventTracker.store(proc->streamTracker.get());
     }
 

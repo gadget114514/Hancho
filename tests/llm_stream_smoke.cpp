@@ -872,6 +872,129 @@ int main() {
         std::filesystem::remove_all(pmDir, ec);
     }
 
+    // Part H: role and cardId on usage records (GC-06). Uses its own data directory.
+    std::printf("--- Part H: usage role / cardId (GC-06) ---\n");
+    {
+        wchar_t tmpPath[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmpPath);
+        std::wstring origDir = GetDataDirectoryOverride();
+        std::wstring roleDir = std::wstring(tmpPath) + L"hancho_smoke_usage_role_" + std::to_wstring(GetCurrentProcessId());
+        std::error_code roleEc;
+        std::filesystem::remove_all(std::filesystem::path(roleDir), roleEc);
+        EnsureDirectoryWide(roleDir);
+        SetDataDirectoryOverride(roleDir);
+
+        auto makePoint = [](const std::string& engine, const std::string& role, const std::string& cardId,
+                            uint64_t tokens, double costUsd) {
+            LlmUsagePoint p;
+            p.agentType = engine;
+            p.model = "m1";
+            p.inputTokens = tokens;
+            p.totalTokens = tokens;
+            p.costUsd = costUsd;
+            p.role = role;
+            p.cardId = cardId;
+            return p;
+        };
+
+        const int64_t partH0 = 1791201600;  // 2026-10-05 12:00 UTC
+        RecordLlmUsagePoint(partH0, makePoint("claude", "agent", "", 1000, 0.01));
+        RecordLlmUsagePoint(partH0 + 60, makePoint("claude", "consult", "card-7", 400, 0.004));
+        RecordLlmUsagePoint(partH0 + 120, makePoint("claude", "agent", "card-7", 600, 0.006));
+        RecordLlmUsagePoint(partH0 + 180, makePoint("agy", "agent", "", 300, 0.0));  // no price: cost unknown
+        RecordLlmUsagePoint(partH0 + 240, makePoint("claude", "agent", "", 200, 0.002));  // same key as the first
+
+        {
+            std::ifstream in(GetDailyUsagePathWide("2026-10"));
+            std::string ln;
+            int lineCount = 0;
+            bool roundTrip = false;
+            while (std::getline(in, ln)) {
+                if (ln.empty()) continue;
+                ++lineCount;
+                LlmDailyUsageRecord r;
+                if (ParseDailyUsageRecordJson(nlohmann::json::parse(ln, nullptr, false), r) &&
+                    r.role == "consult" && r.cardId == "card-7" && r.totalTokens == 400) {
+                    roundTrip = true;
+                }
+            }
+            Check(roundTrip, "role: consult record with cardId card-7 round-trips through 2026-10.jsonl");
+            Check(lineCount == 5, "role: five points written as five lines before compaction");
+        }
+
+        // Compaction merges only records with the same date x engine x model x role x cardId.
+        (void)CompactDailyUsage("2026-10");
+        {
+            std::ifstream in(GetDailyUsagePathWide("2026-10"));
+            std::string ln;
+            int lineCount = 0;
+            while (std::getline(in, ln)) {
+                if (!ln.empty()) ++lineCount;
+            }
+            Check(lineCount == 4, "role: compaction turns the duplicate key into one line (4 lines)");
+        }
+        {
+            bool consultKept = false;
+            bool agentMerged = false;
+            for (const auto& r : ReadDailyUsageSummary()) {
+                if (r.role == "consult" && r.cardId == "card-7" && r.totalTokens == 400) consultKept = true;
+                if (r.role == "agent" && r.cardId.empty() && r.engine == "claude" && r.totalTokens == 1200 &&
+                    r.runs == 2) {
+                    agentMerged = true;
+                }
+            }
+            Check(consultKept, "role: compaction keeps the consult record apart from agent records");
+            Check(agentMerged, "role: compaction merges same-role records only (claude agent 1200 tokens, 2 runs)");
+        }
+
+        // An old record without role or cardId still loads and is grouped as (unknown).
+        EnsureDirectoryWide(GetDailyUsageDirWide());
+        {
+            std::ofstream old(GetDailyUsagePathWide("2026-09"), std::ios::binary | std::ios::trunc);
+            old << "{\"schema\":\"hancho.usage.day/1\",\"date\":\"2026-09-01\",\"tzOffsetMin\":0,"
+                   "\"engine\":\"claude\",\"model\":\"m1\",\"inputTokens\":700,\"outputTokens\":0,"
+                   "\"thinkingTokens\":0,\"cacheReadTokens\":0,\"cacheWriteTokens\":0,\"totalTokens\":700,"
+                   "\"costUsd\":0.01,\"runs\":1,\"firstEpochSec\":1788262800,\"lastEpochSec\":1788262800}\n";
+        }
+
+        LlmUsageStatsOptions roleOpts;
+        roleOpts.groupBy = "role";
+        const LlmUsageStatsResult qRole = QueryUsageStats(roleOpts);
+        Check(qRole.ok, "role: --group-by role is accepted");
+        const LlmUsageStatsGroup* agentG = nullptr;
+        const LlmUsageStatsGroup* consultG = nullptr;
+        const LlmUsageStatsGroup* unknownG = nullptr;
+        for (const auto& g : qRole.groups) {
+            if (g.key == "agent") agentG = &g;
+            else if (g.key == "consult") consultG = &g;
+            else if (g.key == "(unknown)") unknownG = &g;
+        }
+        Check(agentG && agentG->runs == 4 && agentG->totalTokens == 2100,
+              "role: agent group has 4 runs and 2100 tokens (card and cost split are merged)");
+        Check(consultG && consultG->runs == 1 && consultG->totalTokens == 400,
+              "role: consult group has 1 run and 400 tokens");
+        Check(unknownG && unknownG->runs == 1 && unknownG->totalTokens == 700,
+              "role: the old record without a role groups as (unknown)");
+        Check(agentG && !agentG->costKnown, "role: agent group cost is unknown because agy has no price");
+
+        const std::string roleTable = FormatUsageStatsTable(qRole);
+        Check(roleTable.find("Role") != std::string::npos && roleTable.find("Avg/Run") != std::string::npos,
+              "role: text table has a Role column and an Avg/Run column");
+        Check(roleTable.find("unknown") != std::string::npos && roleTable.find("(?)") == std::string::npos,
+              "role: unknown cost prints 'unknown' and not '$0.0000 (?)'");
+        Check(FormatUsageStatsCsv(qRole).rfind("role,inputTokens", 0) == 0,
+              "role: CSV export of --group-by role starts with a role column");
+        const nlohmann::json roleJson = UsageStatsResultToJson(qRole);
+        bool jsonHasRole = false;
+        for (const auto& g : roleJson["groups"]) {
+            if (g.value("role", std::string()) == "consult") jsonHasRole = true;
+        }
+        Check(jsonHasRole, "role: JSON groups carry the role key");
+
+        SetDataDirectoryOverride(origDir);
+        std::filesystem::remove_all(std::filesystem::path(roleDir), roleEc);
+    }
+
     if (g_failures == 0) std::printf("ALL PASS\n");
     else std::printf("%d check(s) failed\n", g_failures);
     return g_failures == 0 ? 0 : 1;

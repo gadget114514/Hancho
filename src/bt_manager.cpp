@@ -535,6 +535,19 @@ std::string BtManager::StartWorker(const BtWorkerSpec& spec) {
     const std::string directionId = LookupDirectionIdForBtLocked(spec.btId);
     if (!directionId.empty()) jobJson["direction_id"] = directionId;
     if (!spec.requiredTools.empty()) jobJson["required_tools"] = spec.requiredTools;
+    if (!spec.role.empty()) jobJson["role"] = spec.role;
+    // card_id is "<taskId>/<card number>" (e.g. task_38/GC-06). The number repeats across tasks,
+    // so the task id is part of it. Filled from the direction record when the caller did not set it.
+    std::string cardId = spec.cardId;
+    if (cardId.empty() && !taskId.empty() && !directionId.empty()) {
+        nlohmann::json dirRecord;
+        if (tqm_.DirectionGet(directionId, dirRecord) && dirRecord.is_object() &&
+            dirRecord.contains("card") && dirRecord["card"].is_object()) {
+            const std::string cardNum = dirRecord["card"].value("number", std::string());
+            if (!cardNum.empty()) cardId = taskId + "/" + cardNum;
+        }
+    }
+    if (!cardId.empty()) jobJson["card_id"] = cardId;
 
     TaskQueueBtRef ref;
     ref.id = spec.btId;
@@ -677,7 +690,8 @@ void BtManager::PersistEntryLocked(TreeEntry& entry) {
                 }
             }
 
-            std::string line = ej.dump();
+            // An event must never stop the core because of one bad byte in a value.
+            std::string line = ej.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             batch += line;
             batch += "\r\n";
 

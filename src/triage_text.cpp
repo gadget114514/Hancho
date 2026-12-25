@@ -88,6 +88,7 @@ std::string TranslateToken(Lang lang, const std::string& type, const std::string
         if (value == "killed") return Pick(lang, "強制終了", "killed", "finalizado a la fuerza");
         if (value == "dependency_blocked") return Pick(lang, "依存関係で停止", "dependency blocked", "bloqueado por dependencia");
         if (value == "resource_conflict") return Pick(lang, "リソース競合", "resource conflict", "conflicto de recursos");
+        if (value == "build_collision") return Pick(lang, "ビルドの競合", "build collision", "colisión de compilación");
         if (value == "cancelled") return Pick(lang, "キャンセル", "cancelled", "cancelado");
         if (value == "unknown") return Pick(lang, "不明", "unknown", "desconocido");
     } else if (type == "attemptReason") {

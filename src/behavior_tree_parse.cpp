@@ -589,6 +589,21 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
                     if (!hj["thenRetry"].is_boolean()) ctx.AddError(hPath + ".thenRetry", "must be a boolean");
                     else h.thenRetry = hj["thenRetry"].get<bool>();
                 }
+                if (hj.contains("maxRetries")) {
+                    if (!hj["maxRetries"].is_number_integer()) {
+                        ctx.AddError(hPath + ".maxRetries", "must be an integer between 1 and 10");
+                    } else {
+                        h.maxRetries = hj["maxRetries"].get<int>();
+                        if (h.maxRetries < 1 || h.maxRetries > 10)
+                            ctx.AddError(hPath + ".maxRetries", "must be between 1 and 10");
+                    }
+                }
+                if (hj.contains("onExhausted")) {
+                    const std::string mode = hj["onExhausted"].is_string() ? hj["onExhausted"].get<std::string>() : std::string();
+                    if (mode == "fail") h.failOnExhausted = true;
+                    else if (mode != "otherwise")
+                        ctx.AddError(hPath + ".onExhausted", "must be 'otherwise' or 'fail'");
+                }
                 if (!hj.contains("do") || !hj["do"].is_object()) {
                     ctx.AddError(hPath, "handler requires object 'do'");
                 } else {

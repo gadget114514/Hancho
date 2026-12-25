@@ -71,6 +71,7 @@ hancho-cli.exe term set --task epic --direction workflow --card ticket --job ste
 
 - カードは `card` テンプレート（`hancho-cli.exe bt template card --json`）で BT（agent → build → test → 失敗なら fix ループ）に展開される。`build` / `test` / `engines` は `--params` またはタスクの `--card-defaults` から補われる。
 - `--card-defaults` または `--params` に `"escalateFallback": {"afterSec": 300, "engine": "<e>", "model": "<m>"}`（engine/model は `llm list --list consult` から）を入れると、誰も答えない escalate を時間切れの `stop` ではなくその LLM が判断する。escalate ノードのないテンプレートや、形式の誤った `escalateFallback` のカードは、add / edit / run の時点で差し戻される。
+- `--card-defaults` または `--params` に `"buildResource": "<name>"`（名前の配列も可）を入れると、カードの `build` / `test` ステップに `resources.write` のロックが付き、同じビルドディレクトリを共有するカードを並列実行しても衝突しない。カードの値は task の値より優先される。未指定なら各ステップは変わらない。文字列でも配列でもない値、または配列に文字列以外が入っている場合は、add / edit の時点で差し戻される。
 - `direction move` は指示（id またはカード番号）とそのジョブをすべて指定タスクへ移す。実行中のジョブも一緒に移り、BT の状態ファイルの `taskId` が更新され、両タスクに `direction_moved` ログが残る。暗黙の `job:<id>` 指示は移動できない。
 - `hancho-cli.exe taskqueue move <jobId> --to <taskId>`（MCP は `taskqueue_move`、`id` と `task` を指定）は、`--task` なしで投入したジョブや別タスクに属するジョブを open なタスクへ移す。ジョブの状態・キュー・依存・系譜・試行履歴は変わらず、タスクの所属だけが変わる。BT 管理のジョブは拒否されるので、その場合は `direction move` を使う。移動先タスクには `job_moved` ログが残り、同じタスクへの移動は何もしない。
 - `direction takeover <number|dir_id> [--task <id>] --reason "..."` は、BT を流さず supervisor がカードを自分でやるために引き取る。カードはダッシュボードで `running`（実行中）として見え、終わったら `direction close`（カード番号でも dir id でもよい）で実際の結果を記録し、依存するカードが先へ進める。`taskqueue takeover` のカード版。

@@ -61,6 +61,8 @@ hancho-cli.exe export bt --format markdown
 hancho-cli.exe export knowledge --format markdown
 ```
 
+`usage stats` と `usage export` は `--group-by role` を受け付ける。`agent` = agent ジョブと BT の agent ノード、`consult` = escalate ノードへの代理回答、`(unknown)` = 役割を記録する前の記録。役割ごとに実行回数、総トークン数、1 回あたりの平均トークン数を出す。ジョブがカードに属するときは日別の記録に `cardId` も付く。形式は `<taskId>/<カード番号>`（例: `task_38/GC-06`）で、カード番号はタスクをまたいで重なるため taskId を含める。カードではない BT のジョブには `cardId` が付かない。`usage compact` は役割とカードを混ぜない。テキスト表では料金が不明な行を `unknown` と出す（JSON の `costKnown: false` は変えない）。
+
 ログ: `<data-dir>/logs/proc_<id>_<name>_<ts>.log`、`.stream.jsonl`（生）、`.events.jsonl`（正規化 `hancho.event/1`）。
 
 ### MCP セットアップ

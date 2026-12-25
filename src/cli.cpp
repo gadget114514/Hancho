@@ -426,15 +426,15 @@ int RunUsageCommand(const std::vector<std::string>& args, size_t startIdx, bool 
            << "Subcommands:\n"
            << "  stats    Query aggregated LLM token usage and estimated cost statistics\n"
            << "  export   Export LLM token usage in CSV or JSON format\n"
-           << "  compact  Compact monthly delta logs into 1 line per date x engine x model\n\n"
+           << "  compact  Compact monthly delta logs into 1 line per date x engine x model x role x card\n\n"
            << "Options for 'usage stats':\n"
-           << "  --group-by <day|month|engine|model>   Group results by day, month, engine, or model\n"
+           << "  --group-by <day|month|engine|model|role>   Group results by day, month, engine, model, or role\n"
            << "  --since <period|date>                 Start of time range (e.g. today, 24h, 7d, 30d, YYYY-MM-DD, YYYY-MM)\n"
            << "  --until <period|date>                 End of time range (e.g. today, YYYY-MM-DD, YYYY-MM)\n"
            << "  --json                                Output machine-readable JSON\n\n"
            << "Options for 'usage export':\n"
            << "  --format <csv|json>                   Export format (default: csv)\n"
-           << "  --group-by <day|month|engine|model>   Group results by day, month, engine, or model\n"
+           << "  --group-by <day|month|engine|model|role>   Group results by day, month, engine, model, or role\n"
            << "  --since <period|date>                 Start of time range (e.g. today, 24h, 7d, 30d, YYYY-MM-DD, YYYY-MM)\n"
            << "  --until <period|date>                 End of time range (e.g. today, YYYY-MM-DD, YYYY-MM)\n"
            << "  --out <path>                          Write output to file instead of stdout\n\n"
@@ -2603,14 +2603,14 @@ COMMANDS:
       The data directory is kept by default; add --delete-data-dir to delete it too.
       The data directory is the one embedded by mcp install, --data-dir, or the default.
 
-  usage stats [--group-by day|month|engine|model] [--since <period|date>] [--until <period|date>]
+  usage stats [--group-by day|month|engine|model|role] [--since <period|date>] [--until <period|date>]
       Query aggregated LLM token usage and estimated cost statistics from daily rollup logs.
 
-  usage export [--format csv|json] [--group-by day|month|engine|model] [--since <period|date>] [--until <period|date>] [--out <file>]
+  usage export [--format csv|json] [--group-by day|month|engine|model|role] [--since <period|date>] [--until <period|date>] [--out <file>]
       Export LLM token usage to CSV or JSON format.
 
   usage compact [--month YYYY-MM]
-      Compact monthly daily usage logs into one record per date x engine x model.
+      Compact monthly daily usage logs into one record per date x engine x model x role x card.
 
 LEAVING HANCHO (graduation):
   Stop using Hancho without losing your work:
@@ -3721,12 +3721,12 @@ void PrintCliUsageJson() {
       "description": "Manage and query aggregated LLM token usage and estimated cost statistics (U1) across daily rollup logs.",
       "usage": "hancho-cli usage <stats|export|compact> [options]",
       "subcommands": [
-        {"name": "stats", "usage": "hancho-cli usage stats [--group-by day|month|engine|model] [--since <period|date>] [--until <period|date>]", "description": "Display aggregated LLM token usage and cost from daily rollup logs."},
-        {"name": "export", "usage": "hancho-cli usage export [--format csv|json] [--group-by day|month|engine|model] [--since <period|date>] [--until <period|date>] [--out <path>]", "description": "Export LLM token usage data in CSV or JSON format."},
-        {"name": "compact", "usage": "hancho-cli usage compact [--month <YYYY-MM>]", "description": "Compact monthly daily usage logs into one record per date x engine x model."}
+        {"name": "stats", "usage": "hancho-cli usage stats [--group-by day|month|engine|model|role] [--since <period|date>] [--until <period|date>]", "description": "Display aggregated LLM token usage and cost from daily rollup logs."},
+        {"name": "export", "usage": "hancho-cli usage export [--format csv|json] [--group-by day|month|engine|model|role] [--since <period|date>] [--until <period|date>] [--out <path>]", "description": "Export LLM token usage data in CSV or JSON format."},
+        {"name": "compact", "usage": "hancho-cli usage compact [--month <YYYY-MM>]", "description": "Compact monthly daily usage logs into one record per date x engine x model x role x card."}
       ],
       "options": [
-        {"name": "--group-by", "value": "<day|month|engine|model>", "description": "Group aggregation by day, month, engine, or model."},
+        {"name": "--group-by", "value": "<day|month|engine|model|role>", "description": "Group aggregation by day, month, engine, model, or role."},
         {"name": "--since", "value": "<period|date>", "description": "Start of time range (e.g. today, 24h, 7d, 30d, YYYY-MM-DD, YYYY-MM)."},
         {"name": "--until", "value": "<period|date>", "description": "End of time range (e.g. today, YYYY-MM-DD, YYYY-MM)."},
         {"name": "--format", "value": "<csv|json>", "description": "Export format (default: csv)."},

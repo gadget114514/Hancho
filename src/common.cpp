@@ -357,6 +357,50 @@ static size_t ValidUtf8Length(const std::string& s, size_t pos) {
     return length;
 }
 
+std::string ToValidUtf8(const std::string& text) {
+    const auto isValid = [](const std::string& s) {
+        for (size_t i = 0; i < s.size();) {
+            const size_t length = ValidUtf8Length(s, i);
+            if (length == 0) return false;
+            i += length;
+        }
+        return true;
+    };
+    if (isValid(text)) return text;
+    std::string out;
+    out.reserve(text.size() + text.size() / 2);
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t nl = text.find('\n', pos);
+        const size_t end = nl == std::string::npos ? text.size() : nl + 1;
+        const std::string line = text.substr(pos, end - pos);
+        pos = end;
+        if (isValid(line)) {
+            out += line;
+            continue;
+        }
+        const int size = static_cast<int>(line.size());
+        const int len = MultiByteToWideChar(CP_ACP, 0, line.data(), size, nullptr, 0);
+        std::wstring wide(static_cast<size_t>(len > 0 ? len : 0), L'\0');
+        if (len > 0) MultiByteToWideChar(CP_ACP, 0, line.data(), size, wide.data(), len);
+        const std::string decoded = WideToUtf8(wide);
+        if (!decoded.empty() && isValid(decoded)) {
+            out += decoded;
+            continue;
+        }
+        for (size_t i = 0; i < line.size();) {
+            const size_t length = ValidUtf8Length(line, i);
+            if (length == 0) {
+                out += "\xEF\xBF\xBD";
+                ++i;
+            } else {
+                out.append(line, i, length);
+                i += length;
+            }
+        }
+    }
+    return out;
+}
+
 std::string JsonEscape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + s.size() / 8);

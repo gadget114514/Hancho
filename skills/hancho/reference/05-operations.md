@@ -61,6 +61,8 @@ hancho-cli.exe export bt --format markdown
 hancho-cli.exe export knowledge --format markdown
 ```
 
+`usage stats` and `usage export` accept `--group-by role`: `agent` = agent jobs and BT agent nodes, `consult` = proxy answers to an escalate node, `(unknown)` = records written before roles were recorded. Each role shows runs, total tokens and average tokens per run. A daily record also carries `cardId` when its job belongs to a card. Its format is `<taskId>/<card number>` (for example `task_38/GC-06`); the task id is part of it because card numbers repeat across tasks. A job of a tree that is not a card has no `cardId`. `usage compact` keeps roles and cards apart. In the text table a cost that is not known prints `unknown`; the JSON keeps `costKnown: false`.
+
 Logs: `<data-dir>/logs/proc_<id>_<name>_<ts>.log`, `.stream.jsonl` (raw), `.events.jsonl` (normalized `hancho.event/1`).
 
 ### MCP setup

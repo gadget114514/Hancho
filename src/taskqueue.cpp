@@ -1400,6 +1400,39 @@ static std::vector<TaskQueueFailureNextStep> BuildNextSteps(
     return steps;
 }
 
+// build_collision: true only when the log has at least one compiler/linker error and EVERY such
+// error line is a file-lock collision: C1083 with "Permission denied", or LNK1104 / LNK1181 on an
+// .obj or .lib. Any other error code (C2xxx, LNK1104 on an .exe, ...) makes it false, so the
+// class is kept as today. firstLine is the first error line in the log tail.
+static bool IsBuildCollisionLog(const TaskQueueFailureInput& in, int& firstLine) {
+    if (in.logText.empty()) return false;
+    try {
+        static const std::regex errorLine("\\berror (?:[A-Z]{1,4}\\d{4})\\b");
+        static const std::regex c1083Denied("\\bC1083\\b.*permission denied", std::regex::icase);
+        static const std::regex lnkLocked("\\bLNK(?:1104|1181)\\b.*\\.(?:obj|lib)\\b", std::regex::icase);
+        int errors = 0;
+        int lineNo = in.logFirstLine;
+        size_t pos = 0;
+        while (pos <= in.logText.size()) {
+            size_t nl = in.logText.find('\n', pos);
+            std::string line = nl == std::string::npos ? in.logText.substr(pos)
+                                                       : in.logText.substr(pos, nl - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (std::regex_search(line, errorLine)) {
+                if (!std::regex_search(line, c1083Denied) && !std::regex_search(line, lnkLocked)) return false;
+                if (errors == 0) firstLine = lineNo;
+                ++errors;
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+            ++lineNo;
+        }
+        return errors > 0;
+    } catch (const std::regex_error&) {
+        return false;
+    }
+}
+
 // 091-7: one shared writer for every permission-denial path, so the tool/target/engine
 // evidence and the three next steps are identical whether the denial came from a tool
 // result, an error event, an engine counter or a log line.
@@ -1658,6 +1691,23 @@ TaskQueueFailureDiagnostic ClassifyTaskQueueFailure(const TaskQueueFailureInput&
         AddLogEvidence(d, in.logFile, in.logLastLine);
         EnsureEvidence(d, in);
         return d;
+    }
+
+    // 4.4 build_collision: a non-agent build whose every compiler/linker error is a file-lock
+    // collision (IsBuildCollisionLog). Checked before the permission rules so that C1083
+    // "Permission denied" never becomes permission_denied.
+    if (!workerJob) {
+        int line = 0;
+        if (IsBuildCollisionLog(in, line)) {
+            d.failureClass = "build_collision";
+            d.confidence = "high";
+            d.detail["rule"] = "builtin.build_collision";
+            d.summary = "Another build holds an output file (C1083 / LNK1104 / LNK1181); retry the build.";
+            d.suggestedAction = "retry";
+            AddLogEvidence(d, in.logFile, line);
+            EnsureEvidence(d, in);
+            return d;
+        }
     }
 
     // 4.5 permission_denied (091-7): a denied tool call outranks log-string rules such as
@@ -2487,7 +2537,7 @@ static bool RetryClassKnown(const std::string& c) {
         "launch_error", "timeout", "idle_stall", "startup_hang", "exit_nonzero", "crash",
         "success_check_failed", "rate_limited", "auth_error", "permission_denied",
         "turn_or_context_limit", "tool_error_loop", "incomplete", "killed",
-        "dependency_blocked", "resource_conflict", "unknown",
+        "dependency_blocked", "resource_conflict", "build_collision", "unknown",
     };
     for (const char* known : kClasses) {
         if (LowerAscii(c) == LowerAscii(known)) return true;
@@ -2715,6 +2765,8 @@ static TaskQueueJob ParseJob(const std::string& j) {
     job.cwd = JsonFieldStr(j, "cwd", "");
     job.host = JsonFieldStr(j, "host", "");
     job.env = ParseJsonStringMap(JsonFieldObj(j, "env"));
+    job.role = JsonFieldStr(j, "role", "");
+    job.cardId = JsonFieldStr(j, "card_id", "");
     for (const auto& needJson : JsonFieldObjArray(j, "needs")) {
         TaskQueueNeed need;
         need.kind = JsonFieldStr(needJson, "kind", "");
@@ -4064,8 +4116,10 @@ std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeIns
     }
     oss << ",\"cwd\":\"" << JsonEscape(job.cwd) << "\""
         << ",\"host\":\"" << JsonEscape(job.host) << "\""
-        << ",\"env\":" << EnvToJson(job.env)
-        << ",\"needs\":[";
+        << ",\"env\":" << EnvToJson(job.env);
+    if (!job.role.empty()) oss << ",\"role\":\"" << JsonEscape(job.role) << "\"";
+    if (!job.cardId.empty()) oss << ",\"card_id\":\"" << JsonEscape(job.cardId) << "\"";
+    oss << ",\"needs\":[";
     for (size_t i = 0; i < job.needs.size(); ++i) {
         if (i) oss << ",";
         oss << "{\"kind\":\"" << JsonEscape(job.needs[i].kind)
@@ -5320,6 +5374,8 @@ static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue
         return false;
     }
     job.env = ParseJsonStringMap(JsonFieldObj(j, "env"));
+    job.role = JsonFieldStr(j, "role", "");
+    job.cardId = JsonFieldStr(j, "card_id", "");
     for (const auto& needJson : JsonFieldObjArray(j, "needs")) {
         TaskQueueNeed need;
         need.kind = JsonFieldStr(needJson, "kind", "");
@@ -9286,6 +9342,11 @@ bool TaskQueueManager::BuildLaunchRequest(TaskQueue& tq, TaskQueueJob& job, int 
             req.jsonStream = true;
         }
     }
+    // Usage attribution: an explicit job role wins. A job that runs an agent is an "agent" job;
+    // any other job has no known role and records "".
+    req.usageRole = job.role;
+    if (req.usageRole.empty() && !req.agentType.empty()) req.usageRole = "agent";
+    req.usageCardId = job.cardId;
     req.env = job.env;
     // 091-7: hand approved permits to the worker. The user's global engine config is never
     // written; all values are process-environment overrides for this launch only.
@@ -13120,6 +13181,10 @@ std::string TaskQueueManager::TaskCreate(const std::string& title, const std::st
             outError = "cardDefaults: " + outError;
             return BuildError(outError);
         }
+        if (!ValidateBuildResource(cardDefaultsObj, outError)) {
+            outError = "cardDefaults: " + outError;
+            return BuildError(outError);
+        }
     }
     std::vector<std::string> dedupAfter;
     {
@@ -13207,6 +13272,10 @@ std::string TaskQueueManager::TaskUpdate(const std::string& id,
             return BuildError(outError);
         }
         if (!ValidateCardEscalateFallback(cardDefaultsObj, outError)) {
+            outError = "cardDefaults: " + outError;
+            return BuildError(outError);
+        }
+        if (!ValidateBuildResource(cardDefaultsObj, outError)) {
             outError = "cardDefaults: " + outError;
             return BuildError(outError);
         }
@@ -14358,6 +14427,7 @@ std::string TaskQueueManager::CardAdd(const std::string& taskId, const std::stri
     if (!RequireTaskEscalateFallback(taskId, taskRec, outError) ||
         !ValidateCardTemplateFormat(effTmpl, outError) ||
         !ValidateCardEscalateFallback(effectiveParams, outError) ||
+        !ValidateBuildResource(effectiveParams, outError) ||
         !ValidateCardEscalateDestination(effTmpl, effectiveParams, outError)) {
         outError = "card '" + number + "' was sent back: " + outError;
         return BuildError(outError);
@@ -14706,6 +14776,7 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
         if (!RequireTaskEscalateFallback(taskId, taskRec, outError) ||
             !ValidateCardTemplateFormat(effTmpl, outError) ||
             !ValidateCardEscalateFallback(effectiveParams, outError) ||
+            !ValidateBuildResource(effectiveParams, outError) ||
             !ValidateCardEscalateDestination(effTmpl, effectiveParams, outError)) {
             outError = "card '" + number + "' was sent back: " + outError;
             return BuildError(outError);

@@ -645,6 +645,154 @@ int main() {
         }
     }
 
+    // 104-3 (GC-05): a card whose build parameter is empty drops the build step (and its
+    // catch wrapper), so only impl and test run and the card still succeeds. The literal
+    // "<build command>" placeholder must never reach a process.
+    {
+        TestHarness h;
+        std::string tErr;
+        const json nbDefaults = {
+            {"build", ""},
+            {"test", "cmd.exe /c echo TEST_NOBUILD > card_nobuild_test.flag"},
+            {"cwd", tempDirUtf8},
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 300}}}
+        };
+        const json tcResp = json::parse(
+            h.tqm.TaskCreate("Card no-build task", "Test 104-3", "", "", tErr, nbDefaults.dump()),
+            nullptr, false);
+        Check(tcResp.value("ok", false), "104-3: TaskCreate with empty build parameter succeeds");
+        const std::string taskId = tcResp.value("id", std::string());
+
+        const json cResp = json::parse(
+            h.tqm.CardAdd(taskId, "104-n", "Card N", "Implement N", {}, "card", "", "", tErr),
+            nullptr, false);
+        Check(cResp.value("ok", false), "104-3: added the card");
+
+        const json readyResp = json::parse(
+            h.btm->CardRun(taskId, "", true, 1, false), nullptr, false);
+        Check(readyResp.value("ok", false) && readyResp["started"].is_array() &&
+                  readyResp["started"].size() == 1,
+              "104-3: the no-build card starts");
+        const std::string btId = readyResp["started"][0].value("btId", std::string());
+
+        const json w = json::parse(h.btm->Wait(btId, 0, 15000), nullptr, false);
+        Check(w.value("ok", false) && w.value("state", std::string()) == "succeeded",
+              "104-3: the card with an empty build parameter succeeds");
+        Check(FileExistsW(tempDirW + L"\\card_nobuild_test.flag"),
+              "104-3: the test step runs when build is empty");
+
+        std::string qErr;
+        const json qList = json::parse(
+            h.tqm.TaskQueueList("", "", 0, qErr, "", btId, true), nullptr, false);
+        bool sawPlaceholder = false;
+        if (qList.value("ok", false) && qList["jobs"].is_array()) {
+            for (const auto& j : qList["jobs"]) {
+                const std::string cmd = j.value("command", std::string());
+                if (cmd.find("<build command>") != std::string::npos ||
+                    cmd.find("<test command>") != std::string::npos) {
+                    sawPlaceholder = true;
+                }
+            }
+        }
+        Check(!sawPlaceholder, "104-3: no job runs a literal <build command>/<test command> placeholder");
+    }
+
+    // 104-4 (GC-06): a card run stamps role=agent and card_id=<taskId>/<number> on its agent jobs
+    // (read back from the job itself), while a job of a plain tree (no card) has no card_id.
+    {
+        TestHarness h;
+        std::string tErr;
+        const json cdDefaults = {
+            {"build", ""},
+            {"test", "cmd.exe /c echo TEST_CARDID > card_id_test.flag"},
+            {"cwd", tempDirUtf8},
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 300}}}
+        };
+        const json tcResp = json::parse(
+            h.tqm.TaskCreate("Card id task", "Test 104-4", "", "", tErr, cdDefaults.dump()),
+            nullptr, false);
+        Check(tcResp.value("ok", false), "104-4: TaskCreate succeeds");
+        const std::string taskId = tcResp.value("id", std::string());
+
+        const json cResp = json::parse(
+            h.tqm.CardAdd(taskId, "GC-06", "Card G", "Implement G", {}, "card", "", "", tErr),
+            nullptr, false);
+        Check(cResp.value("ok", false), "104-4: added card GC-06");
+
+        const json readyResp = json::parse(
+            h.btm->CardRun(taskId, "", true, 1, false), nullptr, false);
+        Check(readyResp.value("ok", false) && readyResp["started"].is_array() &&
+                  readyResp["started"].size() == 1,
+              "104-4: the card starts");
+        const std::string cardBtId = readyResp["started"][0].value("btId", std::string());
+
+        const json cw = json::parse(h.btm->Wait(cardBtId, 0, 15000), nullptr, false);
+        Check(cw.value("ok", false) && cw.value("state", std::string()) == "succeeded",
+              "104-4: the card BT succeeds");
+
+        const std::string expectedCardId = taskId + "/GC-06";
+        std::string qErr;
+        const json cardJobs = json::parse(
+            h.tqm.TaskQueueList("", "", 0, qErr, "", cardBtId, true), nullptr, false);
+        int agentJobs = 0;
+        int agentJobsWithCardId = 0;
+        bool sawImplAgent = false;
+        if (cardJobs.value("ok", false) && cardJobs["jobs"].is_array()) {
+            for (const auto& j : cardJobs["jobs"]) {
+                TaskQueueJob job;
+                if (!h.tqm.GetJobSnapshot(j.value("id", std::string()), job)) continue;
+                if (job.role != "agent") continue;
+                ++agentJobs;
+                if (job.cardId == expectedCardId) ++agentJobsWithCardId;
+                if (j.contains("bt") && j["bt"].value("node", std::string()) == "impl") sawImplAgent = true;
+            }
+        }
+        Check(agentJobs > 0 && agentJobsWithCardId == agentJobs,
+              "104-4: every agent job of a card has card_id " + expectedCardId +
+              " (agent jobs " + std::to_string(agentJobs) + ", with card_id " +
+              std::to_string(agentJobsWithCardId) + ")");
+        Check(sawImplAgent, "104-4: the impl job has role=agent");
+
+        // A plain tree (no direction card) keeps card_id empty on its agent job.
+        const json plainDef = {
+            {"id", "bt-plain-worker"},
+            {"cwd", tempDirUtf8},
+            {"root", {
+                {"type", "worker"},
+                {"id", "pw1"},
+                {"engine", "test-worker"},
+                {"model", "test-m1"},
+                {"summary", "Plain analyze"},
+                {"prompt", "Analyze the codebase."},
+                {"timeoutSec", 60}
+            }}
+        };
+        const json plainStart = json::parse(h.btm->Start(plainDef.dump()), nullptr, false);
+        Check(plainStart.value("ok", false), "104-4: plain tree starts");
+        const json pw = json::parse(h.btm->Wait("bt-plain-worker", 0, 15000), nullptr, false);
+        Check(pw.value("state", std::string()) == "succeeded",
+              "104-4: plain tree succeeds (got " + pw.value("state", std::string()) + ")");
+
+        const json plainJobs = json::parse(
+            h.tqm.TaskQueueList("", "", 0, qErr, "", "bt-plain-worker", true), nullptr, false);
+        int plainAgentJobs = 0;
+        bool plainHasCardId = false;
+        if (plainJobs.value("ok", false) && plainJobs["jobs"].is_array()) {
+            for (const auto& j : plainJobs["jobs"]) {
+                TaskQueueJob job;
+                if (!h.tqm.GetJobSnapshot(j.value("id", std::string()), job)) continue;
+                if (job.role != "agent") continue;
+                ++plainAgentJobs;
+                if (!job.cardId.empty()) plainHasCardId = true;
+            }
+        }
+        Check(plainAgentJobs > 0 && !plainHasCardId,
+              "104-4: a plain tree's agent job has no card_id (agent jobs " +
+              std::to_string(plainAgentJobs) + ")");
+    }
+
     RunPart2IntegrationTests(tempDirW, tempDirUtf8);
 
     // Card 105-4: BT direction cancelled when watched client process exits.

@@ -409,6 +409,7 @@ void BehaviorTree::Impl::ResetSubtreeForRun(BehaviorTree& bt, BtNode& node, bool
         node.catchPhase = 0;
         node.catchRetries = 0;
         node.catchHandlerIndex = -1;
+        node.catchHandlerRetries.clear();
         node.catchHandler.clear();
     }
 

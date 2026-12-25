@@ -171,12 +171,24 @@ bool HandlerCauseMatches(const BtCatchHandler& h, const json& diag) {
     return false;
 }
 
+// True when the catch declares a handler for cause "impl_feedback" (the card template does). Only
+// such catch nodes stop at a repeated failure instead of running `otherwise`.
+bool CatchOptsIntoImplFeedback(const BtNode& node) {
+    for (const auto& h : node.catchHandlers) {
+        if (h.cause == "impl_feedback") return true;
+    }
+    return false;
+}
+
 int MatchCatchHandler(const BtNode& node, const BtNode* failedLeaf) {
     std::string failureClass;
     json diag = json::object();
     if (failedLeaf) {
         if (failedLeaf->hasFailureDiagnostic) diag = failedLeaf->failureDiagnostic;
         if (diag.is_object()) failureClass = diag.value("class", std::string());
+        // noUsableEngine is set as the node detail when no engine candidate is left; it is not a
+        // job failure, so it is matched by that detail and can be handled like a class.
+        if (failedLeaf->detail == "noUsableEngine") failureClass = "noUsableEngine";
     }
     for (size_t i = 0; i < node.catchHandlers.size(); ++i) {
         const BtCatchHandler& h = node.catchHandlers[i];
@@ -1193,12 +1205,19 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                 if (!expPrompt.empty() && expPrompt.back() != '\n') expPrompt += "\n";
                 expPrompt += "\n" + handoffSuffix;
             }
+            // Error feedback from a failed blamed job. Appended after expansion so log text that
+            // contains "${...}" is sent as is.
+            if (!node.feedbackText.empty()) {
+                if (!expPrompt.empty() && expPrompt.back() != '\n') expPrompt += "\n";
+                expPrompt += "\n" + node.feedbackText;
+            }
 
             BtWorkerSpec wspec{bt.id_, node.id, node.nodeKey, node.runs, proposedId, node.queueName,
                                effEng, effMod,
                                 expPrompt, expSummary, expCwd, node.timeoutSec, node.estimateSec, std::move(expEnv),
                                 expSuccess, node.idle, std::move(expRes), node.outputSchema,
                                 node.maxAttempts, node.requiredTools};
+            wspec.role = "agent";
             node.isWorkerJob = true;
             node.lastEngine = effEng;
             node.lastModel = effMod;
@@ -1450,6 +1469,7 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
             node.catchPhase = 0;
             node.catchRetries = 0;
             node.catchHandlerIndex = -1;
+            node.catchHandlerRetries.assign(node.catchHandlers.size(), 0);
             node.catchHandler.clear();
             node.runs++;
             bt.EmitEvent(nowMs, "nodeStarted", node.nodeKey, node.state, "", node.runs);
@@ -1469,6 +1489,35 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
             }
             return true;
         };
+        // The one place that decides a handler's own maxRetries is used up. Checked before the
+        // handler's `do` runs (phase 0), and again before a retry is counted (phase 1).
+        auto handlerExhausted = [&](size_t idx) -> bool {
+            const BtCatchHandler& hh = node.catchHandlers[idx];
+            if (!hh.thenRetry || hh.maxRetries <= 0) return false;
+            if (node.catchHandlerRetries.size() < node.catchHandlers.size()) {
+                node.catchHandlerRetries.assign(node.catchHandlers.size(), 0);
+            }
+            return node.catchHandlerRetries[idx] >= hh.maxRetries;
+        };
+        // Ends the catch for an exhausted handler: onExhausted "fail" stops here, the default runs `otherwise`.
+        auto finishExhausted = [&](const BtCatchHandler& hh) {
+            if (hh.failOnExhausted) {
+                std::string engines;
+                const BtNode* leaf = CatchFailureLeaf(*node.singleChild);
+                if (leaf) {
+                    for (const auto& c : leaf->engineCandidates) {
+                        if (!engines.empty()) engines += ", ";
+                        engines += c.engine + "/" + c.model;
+                    }
+                }
+                finishCatch(false, node.catchHandler + " exhausted after " +
+                                       std::to_string(hh.maxRetries) + " retries; engines: " +
+                                       (engines.empty() ? std::string("none") : engines));
+                return;
+            }
+            if (startOtherwise(true)) return;
+            finishCatch(false, node.catchHandler + " handler maxRetries exceeded");
+        };
         while (node.state == "running") {
             if (node.catchPhase == 0) {
                 if (!node.singleChild) { finishCatch(false, "missing child"); return; }
@@ -1479,11 +1528,23 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                     finishCatch(true, node.catchHandler);
                     return;
                 }
-                int idx = MatchCatchHandler(node, CatchFailureLeaf(*node.singleChild));
+                const BtNode* failedLeaf = CatchFailureLeaf(*node.singleChild);
+                if (failedLeaf && CatchOptsIntoImplFeedback(node) &&
+                    failedLeaf->detail.rfind("repeatedFailure:", 0) == 0) {
+                    finishCatch(false, failedLeaf->detail);
+                    return;
+                }
+                int idx = MatchCatchHandler(node, failedLeaf);
                 if (idx >= 0 && node.catchHandlers[static_cast<size_t>(idx)].doNode) {
                     node.catchHandlerIndex = idx;
                     node.catchHandler = CatchHandlerLabel(node.catchHandlers[static_cast<size_t>(idx)], idx);
                     node.detail = node.catchHandler;
+                    if (handlerExhausted(static_cast<size_t>(idx))) {
+                        // Used up: go straight to the exhausted path without running the handler's `do`.
+                        finishExhausted(node.catchHandlers[static_cast<size_t>(idx)]);
+                        if (node.state != "running") return;
+                        continue;
+                    }
                     node.catchPhase = 1;
                     ResetSubtreeForRun(bt, *node.catchHandlers[static_cast<size_t>(idx)].doNode, false);
                     continue;
@@ -1510,6 +1571,16 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                 if (!h.thenRetry) {
                     finishCatch(true, node.catchHandler);
                     return;
+                }
+                if (h.maxRetries > 0) {
+                    // Per-handler limit (counted for this catch run only). Phase 0 already checked it
+                    // before `do` ran; this is the same check, so it only ends the catch if it is used up.
+                    if (handlerExhausted(idx)) {
+                        finishExhausted(h);
+                        if (node.state != "running") return;
+                        continue;
+                    }
+                    node.catchHandlerRetries[idx]++;
                 }
                 if (node.catchRetries >= node.catchMaxRetries) {
                     if (startOtherwise(true)) continue;

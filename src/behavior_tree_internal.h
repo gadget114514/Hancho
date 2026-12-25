@@ -25,6 +25,12 @@ struct BtCatchHandler {
     std::vector<std::string> classes;
     std::string cause;
     bool thenRetry = false;
+    // Optional per-handler retry limit (1..10). 0 = no per-handler limit; only the catch-level
+    // maxRetries applies. Counted per catch run, separately from the shared catch counter.
+    int maxRetries = 0;
+    // onExhausted "fail": when this handler's own maxRetries is used up, the catch fails at once
+    // without running `otherwise` (so no gate). Default false: `otherwise` runs as before.
+    bool failOnExhausted = false;
     std::unique_ptr<BtNode> doNode;
 };
 
@@ -149,6 +155,11 @@ struct BtNode {
     std::string blame;         // job node: worker id to blame on failure (101-3)
     std::string failLineRegex; // job node: regex for fail signature lines (101-3)
     std::vector<std::vector<std::string>> recentFailSignatures; // worker: last 3 signatures for current candidate (101-3)
+    // worker: feedback for its next run after a blamed job (compile/test) failed. feedbackStep is
+    // the job whose failure produced feedbackText; the text is appended to the prompt and cleared
+    // when that job succeeds. Persisted so a core restart keeps it.
+    std::string feedbackStep;
+    std::string feedbackText;
     int64_t firstStartMs = 0;  // epoch ms of first worker launch on this node (101-5, for switchLimits.maxSec)
     std::string switchStoppedReason; // "max_candidates", "max_sec", or "same_symptom" (101-5)
     int probeTimeoutSec = 60;
@@ -205,6 +216,8 @@ struct BtNode {
     int catchPhase = 0;
     int catchRetries = 0;
     int catchHandlerIndex = -1;
+    // Per-handler retry counts for this catch run, parallel to catchHandlers (see BtCatchHandler::maxRetries).
+    std::vector<int> catchHandlerRetries;
     std::string catchHandler;  // label of the selected handler, kept in state and nodeFinished detail
 
     // foreach node parameters (093-2 glob mode + Phase 1 array mode).

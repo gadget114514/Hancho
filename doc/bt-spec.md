@@ -104,6 +104,13 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 | `fail` / `succeed` | 明示的な terminal | — |
 | `subtree` | 別 BT の埋め込み | — |
 
+#### blame された agent へのエラー・フィードバック
+
+- `exec` の `blame` で指定した agent が失敗したとき（失敗クラスは `exit_nonzero` / `success_check_failed` のみ。環境系と `build_collision` は対象外）、その agent の次回実行 prompt の末尾に、失敗した step 名・終了コード・ログパス・エラー抜粋（4000 バイト以内）を追記する。
+- その step が成功すると追記は消える。追記は保存・復元される。
+- 同じ signature（`BuildJobFailSignature`）が連続したときは `repeatedFailure: <step>` で失敗させ、agent を再実行せず gate も呼ばない。これは `cause: "impl_feedback"` の handler を持つ catch だけに適用される。
+- `card` テンプレートは、この失敗を `impl_feedback` handler（`maxRetries: 1`）で 1 回だけ再実行する。その後も失敗すれば、従来どおり `otherwise`（gate）に進む。
+
 条件として使えるノード: `fileExists`, `fileNewer`, `outputMatches`, `exitCode`, `jsonValue`, `var`, `nodeState`, `failure`。`failure` は失敗診断の `class` / `cause` で一致させる。
 
 ### 4.1 exec / agent の success 判定
@@ -139,8 +146,10 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 
 判断パケットには `intent` / `question` / `guidance` / `expect` / 実行経路 / `include` で指定したログ末尾・失敗診断・変数・ファイルが入る。`bt resume --answer <a> --rationale "..."` で回答する。`takeover` は常に合法。`include` は必要最小限にする。
 
+パケットのログ（`include.logs`）は、先頭に `bt.failedStep`（失敗した step）のログを必ず入れる。`include.logs` に書かれていなくてもよい。同じノードは 1 回だけ入る。失敗した step の診断（`include.diagnostics`）も同じ順で入る。失敗した step のログは既存のダイジェスト処理とバイト上限で切り詰める。`card` テンプレートの `include.logs` は空（以前は `["impl"]`）。impl が失敗したときは、その impl のログが先頭の失敗 step として入る。build / test が失敗したときは、impl のログは入らず、失敗した build / test のログが入る。`card-sequence` には impl の step がなく、カード step（`card_<id>`）自身が失敗 step になる。
+
 `question` / `guidance` は `${...}` 展開される。テンプレートでは `${bt.failedStep}`, `${bt.failedExitCode}`, `${bt.failedClass}`, `${bt.failedDurationSec}`, `${bt.failedLogTail}` を使って実際の失敗を埋め込む（未設定時は空文字）。
-`bt.failedLogTail` 直近 8 行 / 最大 2000 バイト。
+`bt.failedLogTail` は失敗した step のログの直近 8 行（空行を除く）/ 最大 2000 バイト。Hancho の終了バナー（`=` の罫線、`[Hancho] Process Exited`、`Exit Code`、`End Time`、`Uptime`、`Done File`）は数えない。それ以外が 1 行も残らない場合は、従来どおりログ末尾 8 行を使う。
 
 ### 4.4 変数
 
@@ -169,6 +178,14 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 - 組込テンプレート: `resilient-agent`, `card-sequence`, `test-suite`, `card`。`bt template <name>` で取得できる。
 - `<...>` は利用者が置換するプレースホルダ。`{engine}` / `{model}` / `${t.*}` / `${foreach:...}` / `${bt.failed*}` は実行時プレースホルダ。
 - テンプレートの `catch` は `fast_exit`（30 秒以内の終了コード 1）を 1 回だけ自動再試行し、その後 `otherwise` の escalate へ入る。`maxRetries: 1`。
+- `card` テンプレートの失敗処理（card-task_38-GC-04）:
+  - `build_collision`（非エージェントのジョブで、コンパイラ / リンカのエラーがすべて C1083 `Permission denied`、または `.obj` / `.lib` を開けない LNK1104 / LNK1181 のときだけ）は、build を内側の `catch`（`build_guard`）で囲んで 60 秒待ち、build だけを 1 回再実行する。impl は再実行しない。2 回目の衝突は `otherwise` が `"fail"` なので外側の catch へ渡り、gate に入る。
+  - `noUsableEngine`（エンジン候補が尽きた impl）は、600 秒待って再試行する。`maxRetries: 6`、`onExhausted: "fail"` なので、上限を超えると gate に入らず、detail に使ったエンジン候補（`engine/model`）を書いて失敗する。
+  - テンプレートの外側 `catch` の `maxRetries` は 8（rate_limited 1 + fast_exit 1 + noUsableEngine 6）。rate_limited と fast_exit には個別の `maxRetries: 1` を付けた。
+- 失敗クラスの一覧（`hancho-cli` の再試行クラス検証、表示名 ja / en / es）に `build_collision` を追加した。`noUsableEngine` は失敗クラスではなく、ノードの detail。catch ハンドラの `class` でだけ一致する。
+- catch ハンドラの任意フィールド（既存のツリーは従来どおり動く）:
+  - `maxRetries`（1〜10 の整数）: このハンドラ自身の再試行上限。catch の `maxRetries` とは別に、catch 1 回の実行の中で数える。catch の共有上限も引き続き効く。
+  - `onExhausted`（`"otherwise"`（既定）または `"fail"`）: ハンドラの `maxRetries` を使い切ったときの動き。`"fail"` なら `otherwise` を呼ばずに catch を失敗にする。上限の判定はハンドラの `do` の前に行い、使い切っていれば `do` も待ちも実行せずに同じ扱いへ進む（`thenRetry` が true で `maxRetries` を使う場合だけ）。
 
 ## 7. 未実装 / 今後の拡張点
 

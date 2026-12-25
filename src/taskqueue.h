@@ -671,6 +671,10 @@ struct TaskQueueJob {
     // Optional remote host name from <data-dir>/hosts.json. Empty runs locally.
     std::string host;
     std::map<std::string, std::string> env;
+    // Usage attribution (hancho.usage.day/1 role / cardId). role: "agent", "consult", or "" (unknown).
+    // cardId: the card the job belongs to, or "". Set by the BT runner or by taskqueue add (card_id).
+    std::string role;
+    std::string cardId;
     std::vector<TaskQueueDependency> dependsOn;
     int timeoutSec = 0;
     int estimateSec = 0;  // optional expected duration, used for ETA display (0 = use timeoutSec)

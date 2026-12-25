@@ -181,15 +181,28 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
         pathArr.push_back(std::move(entry));
     }
 
+    // The step that just failed (bt.failedStep) always goes first, even when include.logs does
+    // not name it. Each node appears once.
+    std::vector<std::string> logRefs;
+    {
+        std::string failedStep;
+        LookupVar(bt, "bt.failedStep", failedStep);
+        const BtNode* failedNode = failedStep.empty() ? nullptr : FindNodeConst(failedStep, bt.id_);
+        if (failedNode && failedNode->state == "failed") logRefs.push_back(failedStep);
+        for (const std::string& ref : node.include.logs) {
+            if (std::find(logRefs.begin(), logRefs.end(), ref) == logRefs.end()) logRefs.push_back(ref);
+        }
+    }
+
     json logsObj = json::object();
     int logLines = node.include.logLines > 0 ? node.include.logLines : 100;
-    for (const std::string& logNodeRef : node.include.logs) {
+    for (const std::string& logNodeRef : logRefs) {
         const BtNode* ln = FindNodeConst(logNodeRef, bt.id_);
         std::string tail;
         if (ln) {
             if (!ln->lastLogFile.empty()) {
                 const size_t tailLines = static_cast<size_t>(std::max(logLines, 200));
-                tail = StripAnsiCodes(ReadFileTailLinesWide(Utf8ToWide(ln->lastLogFile), tailLines));
+                tail = StripAnsiCodes(ToValidUtf8(ReadFileTailLinesWide(Utf8ToWide(ln->lastLogFile), tailLines)));
             }
             if (tail.empty()) {
                 tail = ln->lastLogTail;
@@ -211,7 +224,7 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
     // A failed node named in include.logs carries its taskqueue diagnosis with it. The
     // supervisor needs the reason (not just the log tail) to decide how to answer.
     json diagnosticsObj = json::object();
-    for (const std::string& logNodeRef : node.include.logs) {
+    for (const std::string& logNodeRef : logRefs) {
         const BtNode* ln = FindNodeConst(logNodeRef, bt.id_);
         if (ln && ln->state == "failed" && ln->hasFailureDiagnostic) {
             diagnosticsObj[logNodeRef] = ln->failureDiagnostic;
@@ -479,6 +492,7 @@ void BehaviorTree::Impl::LaunchEscalateFallback(BehaviorTree& bt, BtNode& node, 
     wspec.nodeKey = node.nodeKey;
     wspec.run = node.runs;
     wspec.proposedJobId = proposedId;
+    wspec.role = "consult";
     // Proxy-answer candidates, in order, skipping engines marked down and duplicates:
     //   1. the node's own fallback (for a card: the card's escalateFallback, else the task's)
     //      - its engine/model, then its list;

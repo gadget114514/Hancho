@@ -1,8 +1,10 @@
 #include "behavior_tree_internal.h"
 #include "common.h"
+#include "output_digest.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <regex>
 #include <sstream>
 
@@ -16,6 +18,55 @@ std::string TruncateUtf8Bytes(std::string s, size_t maxBytes) {
     while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) n--;
     s.resize(n);
     return s;
+}
+
+// Lines that Hancho appends after a process ends (process_manager*.cpp): the "=" rule, the
+// "[Hancho] Process Exited" banner and its key/value lines. They are not command output.
+bool IsExitBannerLine(const std::string& rawLine) {
+    size_t b = 0;
+    while (b < rawLine.size() && std::isspace(static_cast<unsigned char>(rawLine[b]))) ++b;
+    const std::string line = rawLine.substr(b);
+    if (line.empty()) return true;
+    if (line.find_first_not_of('=') == std::string::npos) return true;
+    static const char* const kBannerPrefixes[] = {
+        "[Hancho] Process Exited", "Exit Code", "End Time", "Uptime", "Done File"};
+    for (const char* prefix : kBannerPrefixes) {
+        if (line.compare(0, std::strlen(prefix), prefix) == 0) return true;
+    }
+    return false;
+}
+
+// The last 8 non-blank output lines before Hancho's exit banner. Falls back to the raw last 8
+// lines when the log holds nothing but the banner.
+std::string BuildFailedLogTail(const std::string& logTail) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start <= logTail.size()) {
+        size_t end = logTail.find('\n', start);
+        std::string line = end == std::string::npos ? logTail.substr(start)
+                                                    : logTail.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    size_t last = lines.size();
+    while (last > 0 && IsExitBannerLine(lines[last - 1])) --last;
+
+    std::vector<std::string> picked;
+    for (size_t i = last; i > 0 && picked.size() < 8; --i) {
+        const std::string& line = lines[i - 1];
+        if (line.find_first_not_of(" \t") == std::string::npos) continue;
+        picked.push_back(line);
+    }
+    if (picked.empty()) return GetTailLines(logTail, 8);
+
+    std::string out;
+    for (size_t i = picked.size(); i > 0; --i) {
+        out += picked[i - 1];
+        if (i > 1) out += '\n';
+    }
+    return out;
 }
 
 std::string XmlAttrValue(const std::string& tag, const std::string& name) {
@@ -119,7 +170,7 @@ std::vector<std::string> BuildJobFailSignature(const BtNode& node,
         if (!contentFile.empty()) {
             text = ReadFileUtf8Wide(ResolveBtPathWide(effCwd, contentFile));
         } else {
-            if (!logFile.empty()) text = ReadFileUtf8Wide(Utf8ToWide(logFile));
+            if (!logFile.empty()) text = ToValidUtf8(ReadFileUtf8Wide(Utf8ToWide(logFile)));
             if (text.empty()) text = logTail;
         }
         if (!text.empty()) {
@@ -149,6 +200,33 @@ std::vector<std::string> BuildJobFailSignature(const BtNode& node,
 bool IsEnvFailureClass(const std::string& cls) {
     return cls == "resource_conflict" || cls == "permission_denied" ||
            cls == "rate_limited" || cls == "provider_down" || cls == "auth_error";
+}
+
+// A blamed job failure that the blamed agent can fix by changing code: the step ran to the end
+// and reported a failure (compile error or failed test). Environment classes and build_collision
+// are excluded; the card template retries those through their own handlers.
+bool IsAgentFixableFailureClass(const std::string& cls) {
+    return cls == "exit_nonzero" || cls == "success_check_failed";
+}
+
+// Prompt section sent to the blamed agent on its next run. The excerpt is at most 4000 bytes.
+std::string BuildBlameFeedbackText(const std::string& step, int exitCode,
+                                   const std::string& logFile, const std::string& logTail) {
+    constexpr size_t kExcerptBytes = 4000;
+    std::string text;
+    if (!logFile.empty()) text = ToValidUtf8(ReadFileUtf8Wide(Utf8ToWide(logFile)));
+    if (text.empty()) text = logTail;
+    pc::OutputDigestOptions opts;
+    opts.budgetBytes = kExcerptBytes;
+    std::string excerpt = TruncateUtf8Bytes(pc::BuildOutputDigest(text, opts).text, kExcerptBytes);
+
+    std::string out = "## Previous attempt failed\n";
+    out += "The step \"" + step + "\" failed after your last change (exit " + std::to_string(exitCode) + ").\n";
+    if (!logFile.empty()) out += "Log: " + logFile + "\n";
+    out += "\nError excerpt:\n```\n" + excerpt + "\n```\n";
+    out += "\nFix these errors in the code. Do not report that the work is already present or already "
+           "applied: the \"" + step + "\" step still fails.\n";
+    return out;
 }
 
 json ExtractWorkerHandoff(const std::string& resultJson) {
@@ -535,13 +613,16 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
                                  bool succeeded,
                                  int exitCode,
                                  const std::string& logFile,
-                                 const std::string& logTail,
+                                 const std::string& rawLogTail,
                                  int64_t nowMs,
                                  const std::string& finalResponse,
                                  const std::string& resultFileJson,
-                                 const std::string& failDetail,
+                                 const std::string& rawFailDetail,
                                  const std::string& failureDiagnosticJson) {
     if (!impl_ || !impl_->root) return;
+    // The one entry for command output: from here on it goes to variables, events, prompts and JSON.
+    const std::string logTail = ToValidUtf8(rawLogTail);
+    const std::string failDetail = ToValidUtf8(rawFailDetail);
     auto it = impl_->runningJobs.find(jobId);
     if (it == impl_->runningJobs.end()) return;
 
@@ -703,7 +784,7 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
         vars_["bt.failedClass"] = node.hasFailureDiagnostic
             ? node.failureDiagnostic.value("class", std::string()) : std::string();
         vars_["bt.failedDurationSec"] = std::to_string(elapsedMs / 1000);
-        vars_["bt.failedLogTail"] = TruncateUtf8Bytes(GetTailLines(logTail, 8), 2000);
+        vars_["bt.failedLogTail"] = TruncateUtf8Bytes(BuildFailedLogTail(logTail), 2000);
 
         // A build/test that exits 1 within 30 seconds is almost always a transient state
         // (stale build output, a missing tool) rather than a code defect. Tag it so a catch
@@ -736,6 +817,17 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
         failureClass = node.failureDiagnostic.value("class", std::string());
     }
 
+    // The feedback for a blamed agent is cleared once the step that produced it succeeds.
+    if (succeeded && !info.isWorker && !node.blame.empty()) {
+        BtNode* blamed = impl_->FindNode(node.blame, id_);
+        const std::string stepName = !node.id.empty() ? node.id : node.nodeKey;
+        if (blamed && blamed->type == "agent" && !blamed->feedbackStep.empty() &&
+            blamed->feedbackStep == stepName) {
+            blamed->feedbackStep.clear();
+            blamed->feedbackText.clear();
+        }
+    }
+
     // 101-3: a job node with `blame: "<worker id>"` attributes its non-environmental failure
     // to the blamed worker node, classifies progress vs stall/oscillation, and advances the
     // worker's engine candidate for its next run when `switchEngineOn` threshold is met.
@@ -761,6 +853,24 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
                 blamed->recentFailSignatures.push_back(sig);
                 if (blamed->recentFailSignatures.size() > 3) {
                     blamed->recentFailSignatures.erase(blamed->recentFailSignatures.begin());
+                }
+            }
+            if (IsAgentFixableFailureClass(failureClass)) {
+                const std::string stepName = !node.id.empty() ? node.id : node.nodeKey;
+                if (fixClass == "fix_no_progress") {
+                    // Same signature as the previous failure: the feedback run did not change it.
+                    // Fail the step without another agent run; opted-in catch nodes skip `otherwise`.
+                    node.detail = "repeatedFailure: " + stepName;
+                } else {
+                    // Feed the error back to the agent: its next run gets this section in the prompt.
+                    blamed->feedbackStep = stepName;
+                    blamed->feedbackText = BuildBlameFeedbackText(stepName, exitCode, logFile, logTail);
+                    // Mark the failure so a catch handler with `cause: "impl_feedback"` can retry the
+                    // sequence (and so the agent runs again with the feedback).
+                    json causes = node.failureDiagnostic.value("likelyCauses", json::array());
+                    causes.push_back(json{{"id", "impl_feedback"},
+                                          {"why", "compile or test failure is fed back to the blamed agent"}});
+                    node.failureDiagnostic["likelyCauses"] = std::move(causes);
                 }
             }
             if (!blamed->engineAttempts.empty()) {

@@ -624,6 +624,77 @@ int main() {
               "R19 SV Resume succeeds: " + err);
     }
 
+    // R19b (card-task_38-GC-04). A build_collision retries only the build, once; impl is not run
+    // again. A second collision ends the build guard, so the failure reaches the gate (otherwise).
+    {
+        const std::string collideDef = R"({
+            "id": "rg-collide",
+            "root": {
+                "type": "catch",
+                "id": "impl_guard",
+                "maxRetries": 8,
+                "handlers": [
+                    { "class": "startup_hang", "do": { "type": "set", "id": "mark", "var": "hang", "value": "1" }, "thenRetry": false }
+                ],
+                "child": {
+                    "type": "sequence",
+                    "id": "impl_build_test",
+                    "children": [
+                        { "type": "job", "id": "impl", "summary": "impl", "command": "impl", "timeoutSec": 60 },
+                        {
+                            "type": "catch",
+                            "id": "build_guard",
+                            "child": { "type": "job", "id": "build", "summary": "build", "command": "build", "timeoutSec": 60 },
+                            "handlers": [
+                                { "class": "build_collision", "do": { "type": "wait", "sec": 60 }, "thenRetry": true, "maxRetries": 1 }
+                            ],
+                            "otherwise": "fail"
+                        },
+                        { "type": "job", "id": "test", "summary": "test", "command": "test", "timeoutSec": 60 }
+                    ]
+                },
+                "otherwise": {
+                    "type": "escalate",
+                    "id": "gate",
+                    "question": "Build failed again. Decide.",
+                    "expect": ["continue", "stop"],
+                    "timeoutSec": 500,
+                    "fallback": { "afterSec": 10 }
+                }
+            }
+        })";
+
+        FakeHealth health;
+        health.consult = {{"claude", "opus"}};
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(collideDef, &catalog, err), "R19b load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.SetEngineHealth(&health);
+        bt.Start(1000);
+        Check(runner.startedJobs.size() == 1, "R19b impl started");
+
+        // impl succeeds -> build starts (2nd job)
+        bt.OnJobFinished("rg-collide-impl-1", true, 0, "", "ok", 1100);
+        Check(runner.startedJobs.size() == 2, "R19b build started after impl");
+
+        // 1st collision -> build guard waits 60 s, then retries the build only
+        bt.OnJobFinished("rg-collide-build-1", false, 2, "", "", 1200, "", "", "collide1",
+                         R"({"class":"build_collision"})");
+        Check(bt.State() == "running" && runner.startedJobs.size() == 2,
+              "R19b collision waits before the build retry");
+        bt.OnTimer(61300);
+        Check(runner.startedJobs.size() == 3, "R19b collision retries the build (no second impl run)");
+
+        // 2nd collision -> no retry left in the build guard -> gate (waitForLLM(SV))
+        bt.OnJobFinished("rg-collide-build-2", false, 2, "", "", 61400, "", "", "collide2",
+                         R"({"class":"build_collision"})");
+        Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("gate") == "running" &&
+                  runner.startedJobs.size() == 3,
+              "R19b second collision reaches the gate without another impl or test run");
+    }
+
     // R20. When Auto fallback times out (escalateDeadlineMs expires while Auto is running),
     // it falls back to waitForLLM(SV) instead of failing/stopping the tree.
     {
@@ -805,6 +876,299 @@ int main() {
         Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("gate") == "running",
               "R24 Auto fallback failure returns to waitForLLM(SV)");
         CheckSvWaitSurvivesRestore(bt, runner, &catalog, 11300, "R24");
+    }
+
+    // R25. The card template's gate sends the failed build's log, not the impl log, and
+    // bt.failedLogTail holds the last real output line instead of Hancho's exit banner.
+    {
+        nlohmann::json card = BtTemplateDefinition("card");
+        auto& steps = card["root"]["child"]["children"];
+        steps[0] = nlohmann::json{{"type", "job"}, {"id", "impl"}, {"summary", "impl"},
+                                  {"command", "impl"}, {"timeoutSec", 60}};
+        steps[1]["child"]["command"] = "cmake --build build";
+        steps[2]["command"] = "build\\Release\\card_smoke.exe";
+        steps[1]["child"].erase("blame");  // blame must name an agent node; impl is a plain job here
+        steps[2].erase("blame");
+        card["id"] = "rg-card";
+
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        const bool loaded = bt.LoadDefinition(card.dump(), &catalog, err);
+        Check(loaded, "R25 load card template: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-card-impl-1", true, 0, "", "impl done", 1100);
+        const std::string buildLog =
+            "Compiling src/a.cpp\r\n"
+            "src/a.cpp(12): error C2065: 'foo': undeclared identifier\r\n"
+            "build failed with 1 error\r\n"
+            "\r\n"
+            "================================================================================\r\n"
+            "[Hancho] Process Exited (Failed)\r\n"
+            "Exit Code   : 2\r\n"
+            "End Time    : 2026-12-25 10:00:00\r\n"
+            "Uptime      : 0:00:03 (3s)\r\n"
+            "Done File   : x.done\r\n"
+            "================================================================================\r\n";
+        bt.OnJobFinished("rg-card-build-1", false, 2, "", buildLog, 1200, "", "", "exit 2");
+        Check(bt.NodeState("gate") == "running", "R25 failed build reaches the gate escalation");
+
+        BtEscalationPacket pkt;
+        Check(bt.GetEscalationPacket("gate", pkt), "R25 gate packet is available");
+        const nlohmann::json pj = nlohmann::json::parse(pkt.json, nullptr, false);
+        const nlohmann::json logs = pj.is_object() && pj.contains("include")
+            ? pj["include"].value("logs", nlohmann::json::object()) : nlohmann::json::object();
+        Check(logs.is_object() && logs.contains("build") &&
+              logs["build"].get<std::string>().find("error C2065") != std::string::npos,
+              "R25 packet carries the compiler error line from the failed build log");
+        Check(logs.is_object() && !logs.contains("impl"),
+              "R25 packet omits the impl log when build failed");
+        Check(bt.GetVar("bt.failedStep") == "build", "R25 bt.failedStep names the build node");
+        Check(bt.GetVar("bt.failedLogTail") ==
+              "Compiling src/a.cpp\nsrc/a.cpp(12): error C2065: 'foo': undeclared identifier\n"
+              "build failed with 1 error",
+              "R25 bt.failedLogTail holds the last real output lines, not the exit banner: " +
+                  bt.GetVar("bt.failedLogTail"));
+    }
+
+    // R26. When impl itself fails, the card gate still gets the impl log (as the failed step).
+    {
+        nlohmann::json card = BtTemplateDefinition("card");
+        auto& steps = card["root"]["child"]["children"];
+        steps[0] = nlohmann::json{{"type", "job"}, {"id", "impl"}, {"summary", "impl"},
+                                  {"command", "impl"}, {"timeoutSec", 60}};
+        steps[1]["child"]["command"] = "cmake --build build";
+        steps[2]["command"] = "build\\Release\\card_smoke.exe";
+        steps[1]["child"].erase("blame");  // blame must name an agent node; impl is a plain job here
+        steps[2].erase("blame");
+        card["id"] = "rg-card";
+
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        const bool loaded = bt.LoadDefinition(card.dump(), &catalog, err);
+        Check(loaded, "R26 load card template: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-card-impl-1", false, 1, "", "agent gave up\nno changes", 1100, "", "", "exit 1");
+        Check(bt.NodeState("gate") == "running", "R26 impl failure reaches the gate escalation");
+
+        BtEscalationPacket pkt;
+        Check(bt.GetEscalationPacket("gate", pkt), "R26 gate packet is available");
+        const nlohmann::json pj = nlohmann::json::parse(pkt.json, nullptr, false);
+        const nlohmann::json logs = pj.is_object() && pj.contains("include")
+            ? pj["include"].value("logs", nlohmann::json::object()) : nlohmann::json::object();
+        Check(logs.is_object() && logs.contains("impl") &&
+              logs["impl"].get<std::string>().find("no changes") != std::string::npos,
+              "R26 packet carries the impl log when impl failed");
+    }
+
+    // R27. buildResource: the task's cardDefaults supply the write lock for the card's build/test
+    // steps, a card's own params override it, an unset value leaves the steps unchanged, and a value
+    // of any other type is rejected.
+    {
+        auto writeOf = [](const nlohmann::json& step) {
+            return step.contains("resources") ? step["resources"]["write"] : nlohmann::json();
+        };
+        const nlohmann::json taskDefaults = {{"buildResource", "repo:main"}};
+        const nlohmann::json emptyParams = nlohmann::json::object();
+
+        // Value from cardDefaults.
+        nlohmann::json card = BtTemplateDefinition("card");
+        auto& steps = card["root"]["child"]["children"];
+        const nlohmann::json fromDefaults = MergeCardParams(taskDefaults, emptyParams);
+        ApplyBuildResourceWriteToStep(steps[1]["child"], fromDefaults);
+        ApplyBuildResourceWriteToStep(steps[2], fromDefaults);
+        Check(writeOf(steps[1]["child"]) == nlohmann::json::array({"repo:main"}),
+              "R27 cardDefaults buildResource sets resources.write on the build step");
+        Check(writeOf(steps[2]) == nlohmann::json::array({"repo:main"}),
+              "R27 cardDefaults buildResource sets resources.write on the test step");
+        Check(!steps[0].contains("resources"), "R27 impl step gets no resources");
+
+        // Override from the card's params (the card's value wins, string form).
+        const nlohmann::json cardParams = {{"buildResource", "repo:other"}};
+        const nlohmann::json overridden = MergeCardParams(taskDefaults, cardParams);
+        nlohmann::json card2 = BtTemplateDefinition("card");
+        auto& steps2 = card2["root"]["child"]["children"];
+        ApplyBuildResourceWriteToStep(steps2[1]["child"], overridden);
+        Check(writeOf(steps2[1]["child"]) == nlohmann::json::array({"repo:other"}),
+              "R27 card params buildResource overrides cardDefaults");
+
+        // Array form is kept as a list.
+        const nlohmann::json arrParams = {{"buildResource", nlohmann::json::array({"a", "b"})}};
+        const nlohmann::json arr = MergeCardParams(taskDefaults, arrParams);
+        nlohmann::json card3 = BtTemplateDefinition("card");
+        auto& steps3 = card3["root"]["child"]["children"];
+        ApplyBuildResourceWriteToStep(steps3[2], arr);
+        Check(writeOf(steps3[2]) == nlohmann::json::array({"a", "b"}), "R27 array buildResource is kept as a list");
+
+        // No value: expansion unchanged.
+        nlohmann::json card4 = BtTemplateDefinition("card");
+        auto& steps4 = card4["root"]["child"]["children"];
+        const nlohmann::json none = MergeCardParams(nlohmann::json::object(), emptyParams);
+        ApplyBuildResourceWriteToStep(steps4[1]["child"], none);
+        ApplyBuildResourceWriteToStep(steps4[2], none);
+        Check(!steps4[1]["child"].contains("resources") && !steps4[2].contains("resources"),
+              "R27 unset buildResource leaves build/test unchanged");
+        std::string err;
+        Check(ValidateBuildResource(none, err), "R27 unset buildResource validates");
+
+        // Invalid types are rejected with a clear error.
+        err.clear();
+        Check(!ValidateBuildResource(nlohmann::json{{"buildResource", 5}}, err) &&
+                  err.find("buildResource") != std::string::npos,
+              "R27 numeric buildResource is rejected: " + err);
+        err.clear();
+        Check(!ValidateBuildResource(nlohmann::json{{"buildResource", nullptr}}, err),
+              "R27 null buildResource is rejected");
+        err.clear();
+        Check(!ValidateBuildResource(nlohmann::json{{"buildResource", nlohmann::json::array({"ok", 3})}}, err),
+              "R27 array with a non-string item is rejected: " + err);
+        err.clear();
+        Check(!ValidateBuildResource(nlohmann::json{{"buildResource", ""}}, err),
+              "R27 empty buildResource string is rejected");
+        err.clear();
+        Check(ValidateBuildResource(nlohmann::json{{"buildResource", nlohmann::json::array({"a", "b"})}}, err),
+              "R27 array of strings is accepted");
+    }
+
+    // R28. Card template with a blamed agent: a failed build's error is fed back into the impl
+    // prompt on one re-run; the feedback survives save/load and is cleared once build succeeds.
+    // A second failure with the same signature fails the card without another impl run or gate.
+    // A different signature after the feedback run reaches the gate.
+    const std::string compileLog =
+        "Compiling src/a.cpp\r\n"
+        "src/a.cpp(12): error C2065: 'foo': undeclared identifier\r\n"
+        "build failed with 1 error\r\n";
+    const std::string otherCompileLog =
+        "Compiling src/b.cpp\r\n"
+        "src/b.cpp(7): error C2660: 'bar': function does not take 1 arguments\r\n"
+        "build failed with 1 error\r\n";
+    auto makeCardWithAgent = [](const std::string& id) {
+        nlohmann::json card = BtTemplateDefinition("card");
+        auto& steps = card["root"]["child"]["children"];
+        steps[0]["prompt"] = "Implement the card.";
+        steps[0]["engines"] = nlohmann::json::array();
+        steps[0]["engines"].push_back({{"engine", "agy"}, {"model", "m1"}});
+        steps[0]["engines"].push_back({{"engine", "opencode"}, {"model", "m2"}});
+        steps[1]["child"]["command"] = "cmake --build build";
+        steps[2]["command"] = "build\\Release\\card_smoke.exe";
+        card["id"] = id;
+        return card;
+    };
+    const std::string classExit = R"({"class":"exit_nonzero"})";
+    {
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(makeCardWithAgent("rg-fb").dump(), &catalog, err), "R28 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(runner.startedWorkers.size() == 1 &&
+                  runner.startedWorkers[0].prompt.find("Previous attempt failed") == std::string::npos,
+              "R28 first impl prompt has no feedback");
+        bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, true, 0, "", "impl done", 1100);
+        Check(runner.startedJobs.size() == 1, "R28 build starts after impl");
+        bt.OnJobFinished(runner.startedJobs[0].proposedJobId, false, 2, "", compileLog, 1200, "", "",
+                         "exit 2", classExit);
+        Check(runner.startedWorkers.size() == 2, "R28 impl runs once more after a compile error");
+        const std::string& rerunPrompt = runner.startedWorkers[1].prompt;
+        Check(rerunPrompt.rfind("Implement the card.", 0) == 0 &&
+                  rerunPrompt.find("Previous attempt failed") != std::string::npos &&
+                  rerunPrompt.find("src/a.cpp(12): error C2065") != std::string::npos &&
+                  rerunPrompt.find("already present") != std::string::npos,
+              "R28 second impl prompt carries the compiler error and the fix instruction");
+        Check(bt.NodeState("gate") != "running", "R28 compile error does not reach the gate before the feedback run");
+
+        const std::string saved = bt.ToStateJson();
+        BehaviorTree restored;
+        Check(restored.LoadFromStateJson(saved, &catalog, 1150, err), "R28 restore: " + err);
+        Check(restored.ToStateJson().find("error C2065") != std::string::npos,
+              "R28 feedback survives save and load");
+
+        bt.OnJobFinished(runner.startedWorkers[1].proposedJobId, true, 0, "", "impl done again", 1300);
+        Check(runner.startedJobs.size() == 2, "R28 build runs after the feedback run");
+        bt.OnJobFinished(runner.startedJobs[1].proposedJobId, true, 0, "", "build ok", 1400);
+        Check(bt.ToStateJson().find("Previous attempt failed") == std::string::npos,
+              "R28 feedback is cleared once the build succeeds");
+        Check(runner.startedJobs.size() == 3, "R28 test starts after build succeeds");
+        bt.OnJobFinished(runner.startedJobs[2].proposedJobId, true, 0, "", "tests ok", 1500);
+        Check(bt.State() == "succeeded" && runner.startedWorkers.size() == 2,
+              "R28 card succeeds after one feedback run");
+    }
+    {
+        // Same signature after the feedback run: the card fails, impl is not run again, no gate.
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(makeCardWithAgent("rg-fb-same").dump(), &catalog, err), "R28b load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, true, 0, "", "impl done", 1100);
+        bt.OnJobFinished(runner.startedJobs[0].proposedJobId, false, 2, "", compileLog, 1200, "", "",
+                         "exit 2", classExit);
+        Check(runner.startedWorkers.size() == 2, "R28b feedback run starts");
+        bt.OnJobFinished(runner.startedWorkers[1].proposedJobId, true, 0, "", "impl done again", 1300);
+        bt.OnJobFinished(runner.startedJobs[1].proposedJobId, false, 2, "", compileLog, 1400, "", "",
+                         "exit 2", classExit);
+        Check(runner.startedWorkers.size() == 2, "R28b same signature does not run impl a third time");
+        Check(bt.State() == "failed", "R28b same signature fails the card, got " + bt.State());
+        Check(bt.NodeState("gate") != "running", "R28b same signature does not call the gate");
+        Check(bt.NodeDetail("build").find("repeatedFailure: build") != std::string::npos,
+              "R28b build detail names the repeated failure: " + bt.NodeDetail("build"));
+    }
+    {
+        // A different signature after the feedback run is not a repeat: it reaches the gate.
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(makeCardWithAgent("rg-fb-diff").dump(), &catalog, err), "R28c load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, true, 0, "", "impl done", 1100);
+        bt.OnJobFinished(runner.startedJobs[0].proposedJobId, false, 2, "", compileLog, 1200, "", "",
+                         "exit 2", classExit);
+        bt.OnJobFinished(runner.startedWorkers[1].proposedJobId, true, 0, "", "impl done again", 1300);
+        bt.OnJobFinished(runner.startedJobs[1].proposedJobId, false, 2, "", otherCompileLog, 1400, "", "",
+                         "exit 2", classExit);
+        Check(bt.NodeState("gate") == "running" && runner.startedWorkers.size() == 2,
+              "R28c a different signature after the feedback run reaches the gate");
+    }
+
+    // R29. Output that is not UTF-8 (Japanese tools write Shift-JIS) must not reach variables, events
+    // or the feedback prompt as invalid UTF-8: JSON dump() throws on it.
+    {
+        const std::string sjisLog = "src/a.cpp(12): error C2065: \x92\xE8\x8B\x60\x82\xB3\x82\xEA\r\nplain line\r\n";
+        auto dumps = [](const std::string& s) {
+            try { return !nlohmann::json(s).dump().empty(); } catch (const std::exception&) { return false; }
+        };
+        Check(!dumps(sjisLog), "R29 the sample log is not valid UTF-8");
+        Check(ToValidUtf8("ok \xE5\xAE\x9A\n") == "ok \xE5\xAE\x9A\n", "R29 valid UTF-8 is unchanged");
+        const std::string cut = ToValidUtf8("ok\n\xE5\xAE");
+        Check(dumps(cut) && cut.rfind("ok\n", 0) == 0, "R29 a cut character becomes valid text");
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        const bool loaded = bt.LoadDefinition(makeCardWithAgent("rg-sjis").dump(), &catalog, err);
+        Check(loaded, "R29 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, true, 0, "", "impl done", 1100);
+        bt.OnJobFinished(runner.startedJobs[0].proposedJobId, false, 2, "", sjisLog, 1200, "", "",
+                         "exit 2 \x92\xE8", classExit);
+        const std::string tail = bt.GetVar("bt.failedLogTail");
+        Check(dumps(tail) && tail.find("error C2065") != std::string::npos && tail.find("plain line") != std::string::npos,
+              "R29 bt.failedLogTail is valid UTF-8 and keeps the lines");
+#ifdef _WIN32
+        if (GetACP() == 932) {
+            Check(tail.find("\xE5\xAE\x9A\xE7\xBE\xA9") != std::string::npos, "R29 Shift-JIS text is readable");
+        }
+#endif
+        Check(dumps(bt.NodeDetail("build")), "R29 the failure detail is valid UTF-8");
+        Check(runner.startedWorkers.size() == 2 && dumps(runner.startedWorkers[1].prompt) &&
+                  runner.startedWorkers[1].prompt.find("error C2065") != std::string::npos,
+              "R29 the feedback prompt is valid UTF-8 and carries the error");
     }
 
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);

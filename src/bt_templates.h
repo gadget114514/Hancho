@@ -325,12 +325,26 @@ inline const char* const kCardTemplate = R"JSON({
           ]
         },
         {
-          "type": "exec",
-          "id": "build",
-          "summary": "Build",
-          "command": "<build command>",
-          "timeoutSec": 900,
-          "blame": "impl"
+          "type": "catch",
+          "id": "build_guard",
+          "child": {
+            "type": "exec",
+            "id": "build",
+            "summary": "Build",
+            "command": "<build command>",
+            "timeoutSec": 900,
+            "failLineRegex": ": (fatal )?error [A-Z]+[0-9]+",
+            "blame": "impl"
+          },
+          "handlers": [
+            {
+              "class": "build_collision",
+              "do": { "type": "wait", "sec": 60 },
+              "thenRetry": true,
+              "maxRetries": 1
+            }
+          ],
+          "otherwise": "fail"
         },
         {
           "type": "exec",
@@ -350,7 +364,15 @@ inline const char* const kCardTemplate = R"JSON({
       {
         "class": "rate_limited",
         "do": { "type": "wait", "sec": 600 },
-        "thenRetry": true
+        "thenRetry": true,
+        "maxRetries": 1
+      },
+      {
+        "class": "noUsableEngine",
+        "do": { "type": "wait", "sec": 600 },
+        "thenRetry": true,
+        "maxRetries": 6,
+        "onExhausted": "fail"
       },
       {
         "class": "permission_denied",
@@ -358,9 +380,16 @@ inline const char* const kCardTemplate = R"JSON({
         "thenRetry": false
       },
       {
+        "cause": "impl_feedback",
+        "do": { "type": "set", "var": "impl_feedback", "value": "1" },
+        "thenRetry": true,
+        "maxRetries": 1
+      },
+      {
         "cause": "fast_exit",
         "do": { "type": "set", "var": "fast_exit_retried", "value": "1" },
-        "thenRetry": true
+        "thenRetry": true,
+        "maxRetries": 1
       }
     ],
     "otherwise": {
@@ -371,9 +400,9 @@ inline const char* const kCardTemplate = R"JSON({
       "question": "Step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
       "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
       "expect": ["continue", "stop", "takeover"],
-      "include": { "logs": ["impl"], "logLines": 100 }
+      "include": { "logs": [], "logLines": 100 }
     },
-    "maxRetries": 1
+    "maxRetries": 8
   }
 })JSON";
 
@@ -479,6 +508,65 @@ inline bool ValidateCardEscalateFallback(const nlohmann::json& params, std::stri
         }
     }
     return true;
+}
+
+// Card params / cardDefaults key "buildResource": a string or an array of non-empty strings naming the
+// write locks (BT resources.write) that the card's build and test steps take. Unset = no lock.
+inline bool ValidateBuildResource(const nlohmann::json& params, std::string& err) {
+    if (!params.is_object() || !params.contains("buildResource")) return true;
+    const nlohmann::json& br = params["buildResource"];
+    if (br.is_string()) {
+        if (br.get<std::string>().empty()) { err = "buildResource must not be an empty string"; return false; }
+        return true;
+    }
+    if (br.is_array()) {
+        for (const auto& item : br) {
+            if (!item.is_string() || item.get<std::string>().empty()) {
+                err = "buildResource array must contain only non-empty strings";
+                return false;
+            }
+        }
+        return true;
+    }
+    err = "buildResource must be a string or an array of strings";
+    return false;
+}
+
+// The write-lock names for a card's build/test steps; a string becomes a one-element list.
+inline std::vector<std::string> BuildResourceWriteList(const nlohmann::json& params) {
+    std::vector<std::string> out;
+    if (!params.is_object() || !params.contains("buildResource")) return out;
+    const nlohmann::json& br = params["buildResource"];
+    if (br.is_string()) {
+        out.push_back(br.get<std::string>());
+    } else if (br.is_array()) {
+        for (const auto& item : br) {
+            if (item.is_string()) out.push_back(item.get<std::string>());
+        }
+    }
+    return out;
+}
+
+// Puts the card's buildResource locks on a build/test step as BT resources.write. Unset leaves the
+// step untouched, so Hancho does not guess a lock from the command.
+inline void ApplyBuildResourceWriteToStep(nlohmann::json& stepNode, const nlohmann::json& params) {
+    const std::vector<std::string> locks = BuildResourceWriteList(params);
+    if (locks.empty()) return;
+    nlohmann::json writeArr = nlohmann::json::array();
+    for (const auto& lock : locks) writeArr.push_back(lock);
+    stepNode["resources"] = nlohmann::json{{"write", std::move(writeArr)}};
+}
+
+// Card effective params: the task's cardDefaults, overridden key by key by the card's params.
+inline nlohmann::json MergeCardParams(const nlohmann::json& taskCardDefaults, const nlohmann::json& cardParams) {
+    nlohmann::json merged = nlohmann::json::object();
+    if (taskCardDefaults.is_object()) {
+        for (auto it = taskCardDefaults.begin(); it != taskCardDefaults.end(); ++it) merged[it.key()] = it.value();
+    }
+    if (cardParams.is_object()) {
+        for (auto it = cardParams.begin(); it != cardParams.end(); ++it) merged[it.key()] = it.value();
+    }
+    return merged;
 }
 
 // The task record must carry cardDefaults.escalateFallback before any card can be added or edited.

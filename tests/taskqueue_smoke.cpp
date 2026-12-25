@@ -1073,6 +1073,44 @@ int main() {
         };
 
         {
+            // build_collision (card-task_38-GC-04): only C1083 "Permission denied" and LNK1104/LNK1181
+            // on .obj/.lib count, and only when every error line is one of them.
+            TaskQueueFailureInput in = makeBase();
+            in.exitCode = 2;
+            in.logText = "compiling a.cpp\n"
+                         "a.cpp(1): fatal error C1083: Cannot open compiler generated file: 'x.obj': Permission denied\n"
+                         "LINK : fatal error LNK1104: cannot open file 'app.obj'\n";
+            in.logFirstLine = 100;
+            in.logLastLine = 102;
+            TaskQueueFailureDiagnostic d = classified(in, "build_collision", "retry");
+            Check(d.failureClass != "permission_denied",
+                  "build_collision: C1083 Permission denied is not permission_denied");
+        }
+        {
+            // Mixed with a C2xxx error: not a collision, so the class is not build_collision.
+            TaskQueueFailureInput in = makeBase();
+            in.exitCode = 2;
+            in.logText = "a.cpp(1): fatal error C1083: Cannot open compiler generated file: 'x.obj': Permission denied\n"
+                         "a.cpp(3): error C2065: 'x': undeclared identifier\n";
+            in.logFirstLine = 100;
+            in.logLastLine = 101;
+            TaskQueueFailureDiagnostic d = ClassifyTaskQueueFailure(in);
+            Check(d.failureClass != "build_collision",
+                  "build_collision: collision mixed with C2065 is not a collision (got " + d.failureClass + ")");
+        }
+        {
+            // LNK1104 on an .exe is not a file-lock collision of an object or library.
+            TaskQueueFailureInput in = makeBase();
+            in.exitCode = 1120;
+            in.logText = "LINK : fatal error LNK1104: cannot open file 'build\\Release\\app.exe'\n";
+            in.logFirstLine = 100;
+            in.logLastLine = 100;
+            TaskQueueFailureDiagnostic d = ClassifyTaskQueueFailure(in);
+            Check(d.failureClass != "build_collision",
+                  "build_collision: LNK1104 on an .exe is not a collision (got " + d.failureClass + ")");
+        }
+
+        {
             TaskQueueFailureInput in = makeBase();
             in.launchFailed = true;
             in.logFile.clear();

@@ -94,10 +94,14 @@ struct DailyUsageRecordKey {
     std::string date;
     std::string engine;
     std::string model;
+    std::string role;
+    std::string cardId;
     bool operator<(const DailyUsageRecordKey& o) const {
         if (date != o.date) return date < o.date;
         if (engine != o.engine) return engine < o.engine;
-        return model < o.model;
+        if (model != o.model) return model < o.model;
+        if (role != o.role) return role < o.role;
+        return cardId < o.cardId;
     }
 };
 using DailyUsageAggMap = std::map<DailyUsageRecordKey, LlmDailyUsageRecord>;
@@ -188,6 +192,8 @@ static void LoadUsageHistoryLocked() {
         p.costUsd = j.value("costUsd", 0.0);
         p.agentType = j.value("agentType", std::string());
         p.model = j.value("model", std::string());
+        p.role = j.value("role", std::string());
+        p.cardId = j.value("cardId", std::string());
         if (p.epochSec < prevEpoch) outOfOrder = true;
         prevEpoch = p.epochSec;
         g_usageHistory.push_back(std::move(p));
@@ -229,6 +235,9 @@ nlohmann::json DailyUsageRecordToJson(const LlmDailyUsageRecord& rec) {
     j["tzOffsetMin"] = rec.tzOffsetMin;
     j["engine"] = rec.engine;
     j["model"] = rec.model;
+    // Written only when known, so records from before role/cardId keep their old shape.
+    if (!rec.role.empty()) j["role"] = rec.role;
+    if (!rec.cardId.empty()) j["cardId"] = rec.cardId;
     j["inputTokens"] = rec.inputTokens;
     j["outputTokens"] = rec.outputTokens;
     j["thinkingTokens"] = rec.thinkingTokens;
@@ -258,6 +267,8 @@ bool ParseDailyUsageRecordJson(const nlohmann::json& j, LlmDailyUsageRecord& out
     out.engine = j.value("engine", std::string());
     if (out.engine.empty()) out.engine = j.value("agentType", std::string());
     out.model = j.value("model", std::string());
+    out.role = j.value("role", std::string());
+    out.cardId = j.value("cardId", std::string());
     out.inputTokens = j.value("inputTokens", (uint64_t)0);
     out.outputTokens = j.value("outputTokens", (uint64_t)0);
     out.thinkingTokens = j.value("thinkingTokens", (uint64_t)0);
@@ -281,7 +292,7 @@ bool ParseDailyUsageRecordJson(const nlohmann::json& j, LlmDailyUsageRecord& out
 }
 
 static void AccumulateDailyUsage(DailyUsageAggMap& agg, LlmDailyUsageRecord rec) {
-    DailyUsageRecordKey key{rec.date, rec.engine, rec.model};
+    DailyUsageRecordKey key{rec.date, rec.engine, rec.model, rec.role, rec.cardId};
     auto it = agg.find(key);
     if (it == agg.end()) {
         if (rec.runs == 0) rec.runs = 1;
@@ -612,9 +623,9 @@ LlmUsageStatsResult QueryUsageStats(const LlmUsageStatsOptions& options) {
     std::string gb = options.groupBy;
     for (char& c : gb) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
-    if (!gb.empty() && gb != "day" && gb != "month" && gb != "engine" && gb != "model" && gb != "date") {
+    if (!gb.empty() && gb != "day" && gb != "month" && gb != "engine" && gb != "model" && gb != "role" && gb != "date") {
         res.ok = false;
-        res.error = "Invalid groupBy: '" + options.groupBy + "'. Must be one of: day, month, engine, model.";
+        res.error = "Invalid groupBy: '" + options.groupBy + "'. Must be one of: day, month, engine, model, role.";
         return res;
     }
 
@@ -652,6 +663,8 @@ LlmUsageStatsResult QueryUsageStats(const LlmUsageStatsOptions& options) {
                 groupKey = rec.engine.empty() ? "(unknown)" : rec.engine;
             } else if (gb == "model") {
                 groupKey = rec.model.empty() ? "(unknown)" : rec.model;
+            } else if (gb == "role") {
+                groupKey = rec.role.empty() ? "(unknown)" : rec.role;
             }
 
             auto it = groupMap.find(groupKey);
@@ -662,6 +675,7 @@ LlmUsageStatsResult QueryUsageStats(const LlmUsageStatsOptions& options) {
                 else if (gb == "month") g.month = groupKey;
                 else if (gb == "engine") g.engine = groupKey;
                 else if (gb == "model") g.model = groupKey;
+                else if (gb == "role") g.role = groupKey;
 
                 g.inputTokens = rec.inputTokens;
                 g.outputTokens = rec.outputTokens;
@@ -738,6 +752,7 @@ nlohmann::json UsageStatsResultToJson(const LlmUsageStatsResult& res) {
             if (!g.month.empty()) gj["month"] = g.month;
             if (!g.engine.empty()) gj["engine"] = g.engine;
             if (!g.model.empty()) gj["model"] = g.model;
+            if (!g.role.empty()) gj["role"] = g.role;
             gj["inputTokens"] = g.inputTokens;
             gj["outputTokens"] = g.outputTokens;
             gj["thinkingTokens"] = g.thinkingTokens;
@@ -771,6 +786,19 @@ static std::string FormatNumberWithCommas(uint64_t val) {
         insertPos -= 3;
     }
     return s;
+}
+
+// Cost cell for the text table: "unknown" when the price is not known, never a fake $0.0000.
+static std::string FormatCostCell(double costUsd, bool costKnown) {
+    if (!costKnown) return "unknown";
+    std::ostringstream oss;
+    oss << "$" << std::fixed << std::setprecision(4) << costUsd;
+    return oss.str();
+}
+
+static std::string FormatAvgPerRun(uint64_t totalTokens, uint64_t runs) {
+    if (runs == 0) return "-";
+    return FormatNumberWithCommas(totalTokens / runs);
 }
 
 std::string FormatUsageStatsTable(const LlmUsageStatsResult& res) {
@@ -809,6 +837,8 @@ std::string FormatUsageStatsTable(const LlmUsageStatsResult& res) {
         else if (res.groupBy == "month") keyHeader = "Month";
         else if (res.groupBy == "engine") keyHeader = "Engine";
         else if (res.groupBy == "model") keyHeader = "Model";
+        else if (res.groupBy == "role") keyHeader = "Role";
+        const bool showAvg = (res.groupBy == "role");
 
         oss << std::left << std::setw(16) << keyHeader
             << std::right << std::setw(8) << "Runs"
@@ -816,26 +846,23 @@ std::string FormatUsageStatsTable(const LlmUsageStatsResult& res) {
             << std::setw(14) << "Output"
             << std::setw(14) << "Thinking"
             << std::setw(16) << "Total Tokens"
-            << std::setw(14) << "Cost (USD)" << "\n";
-        oss << std::string(82, '-') << "\n";
+            << std::setw(14) << "Cost (USD)";
+        if (showAvg) oss << std::setw(14) << "Avg/Run";
+        oss << "\n";
+        oss << std::string(showAvg ? 96 : 82, '-') << "\n";
 
         for (const auto& g : res.groups) {
-            std::ostringstream costOss;
-            costOss << "$" << std::fixed << std::setprecision(4) << g.costUsd;
-            if (!g.costKnown) costOss << " (?)";
-
             oss << std::left << std::setw(16) << g.key
                 << std::right << std::setw(8) << g.runs
                 << std::setw(14) << FormatNumberWithCommas(g.inputTokens)
                 << std::setw(14) << FormatNumberWithCommas(g.outputTokens)
                 << std::setw(14) << FormatNumberWithCommas(g.thinkingTokens)
                 << std::setw(16) << FormatNumberWithCommas(g.totalTokens)
-                << std::setw(14) << costOss.str() << "\n";
+                << std::setw(14) << FormatCostCell(g.costUsd, g.costKnown);
+            if (showAvg) oss << std::setw(14) << FormatAvgPerRun(g.totalTokens, g.runs);
+            oss << "\n";
         }
-        oss << std::string(82, '-') << "\n";
-        std::ostringstream totCostOss;
-        totCostOss << "$" << std::fixed << std::setprecision(4) << res.totalCostUsd;
-        if (!res.costKnown) totCostOss << " (?)";
+        oss << std::string(showAvg ? 96 : 82, '-') << "\n";
 
         oss << std::left << std::setw(16) << "Total"
             << std::right << std::setw(8) << res.totalRuns
@@ -843,7 +870,9 @@ std::string FormatUsageStatsTable(const LlmUsageStatsResult& res) {
             << std::setw(14) << FormatNumberWithCommas(res.totalOutputTokens)
             << std::setw(14) << FormatNumberWithCommas(res.totalThinkingTokens)
             << std::setw(16) << FormatNumberWithCommas(res.totalTokens)
-            << std::setw(14) << totCostOss.str() << "\n";
+            << std::setw(14) << FormatCostCell(res.totalCostUsd, res.costKnown);
+        if (showAvg) oss << std::setw(14) << FormatAvgPerRun(res.totalTokens, res.totalRuns);
+        oss << "\n";
     } else {
         oss << std::left << std::setw(12) << "Date"
             << std::setw(12) << "Engine"
@@ -856,10 +885,6 @@ std::string FormatUsageStatsTable(const LlmUsageStatsResult& res) {
         oss << std::string(96, '-') << "\n";
 
         for (const auto& r : res.records) {
-            std::ostringstream costOss;
-            costOss << "$" << std::fixed << std::setprecision(4) << r.costUsd;
-            if (!r.costKnown) costOss << " (?)";
-
             oss << std::left << std::setw(12) << r.date
                 << std::setw(12) << r.engine
                 << std::setw(24) << r.model
@@ -867,19 +892,16 @@ std::string FormatUsageStatsTable(const LlmUsageStatsResult& res) {
                 << std::setw(14) << FormatNumberWithCommas(r.inputTokens)
                 << std::setw(12) << FormatNumberWithCommas(r.outputTokens)
                 << std::setw(14) << FormatNumberWithCommas(r.totalTokens)
-                << std::setw(12) << costOss.str() << "\n";
+                << std::setw(12) << FormatCostCell(r.costUsd, r.costKnown) << "\n";
         }
         oss << std::string(96, '-') << "\n";
-        std::ostringstream totCostOss;
-        totCostOss << "$" << std::fixed << std::setprecision(4) << res.totalCostUsd;
-        if (!res.costKnown) totCostOss << " (?)";
 
         oss << std::left << std::setw(48) << "Total"
             << std::right << std::setw(6) << res.totalRuns
             << std::setw(14) << FormatNumberWithCommas(res.totalInputTokens)
             << std::setw(12) << FormatNumberWithCommas(res.totalOutputTokens)
             << std::setw(14) << FormatNumberWithCommas(res.totalTokens)
-            << std::setw(12) << totCostOss.str() << "\n";
+            << std::setw(12) << FormatCostCell(res.totalCostUsd, res.costKnown) << "\n";
     }
 
     return oss.str();
@@ -926,7 +948,7 @@ std::string FormatUsageStatsCsv(const LlmUsageStatsResult& res) {
                 << g.lastEpochSec << "\n";
         }
     } else {
-        oss << "date,tzOffsetMin,engine,model,inputTokens,outputTokens,thinkingTokens,cacheReadTokens,cacheWriteTokens,totalTokens,costUsd,costKnown,runs,firstEpochSec,lastEpochSec\n";
+        oss << "date,tzOffsetMin,engine,model,inputTokens,outputTokens,thinkingTokens,cacheReadTokens,cacheWriteTokens,totalTokens,costUsd,costKnown,runs,firstEpochSec,lastEpochSec,role,cardId\n";
         for (const auto& r : res.records) {
             oss << CsvEscapeField(r.date) << ","
                 << r.tzOffsetMin << ","
@@ -942,7 +964,9 @@ std::string FormatUsageStatsCsv(const LlmUsageStatsResult& res) {
                 << (r.costKnown ? "true" : "false") << ","
                 << r.runs << ","
                 << r.firstEpochSec << ","
-                << r.lastEpochSec << "\n";
+                << r.lastEpochSec << ","
+                << CsvEscapeField(r.role.empty() ? "(unknown)" : r.role) << ","
+                << CsvEscapeField(r.cardId) << "\n";
         }
     }
     return oss.str();
@@ -979,14 +1003,19 @@ LlmUsageCompactResult CompactDailyUsage(const std::string& yearMonth) {
         std::sort(targetFiles.begin(), targetFiles.end());
     }
 
+    // Same key as AccumulateDailyUsage: role and cardId must survive compaction.
     struct RecordKey {
         std::string date;
         std::string engine;
         std::string model;
+        std::string role;
+        std::string cardId;
         bool operator<(const RecordKey& o) const {
             if (date != o.date) return date < o.date;
             if (engine != o.engine) return engine < o.engine;
-            return model < o.model;
+            if (model != o.model) return model < o.model;
+            if (role != o.role) return role < o.role;
+            return cardId < o.cardId;
         }
     };
 
@@ -1013,7 +1042,7 @@ LlmUsageCompactResult CompactDailyUsage(const std::string& yearMonth) {
             LlmDailyUsageRecord rec;
             if (!ParseDailyUsageRecordJson(j, rec)) continue;
 
-            RecordKey key{rec.date, rec.engine, rec.model};
+            RecordKey key{rec.date, rec.engine, rec.model, rec.role, rec.cardId};
             auto it = agg.find(key);
             if (it == agg.end()) {
                 if (rec.runs == 0) rec.runs = 1;
@@ -1116,6 +1145,8 @@ void RecordLlmUsagePoint(int64_t epochSec, const LlmUsagePoint& point) {
         j["costUsd"] = p.costUsd;
         j["agentType"] = p.agentType;
         j["model"] = p.model;
+        if (!p.role.empty()) j["role"] = p.role;
+        if (!p.cardId.empty()) j["cardId"] = p.cardId;
         std::string text = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
         std::lock_guard<std::mutex> fileLock(g_usageFileMutex);
         std::wstring historyPath = UsageHistoryPathWide();
@@ -1185,6 +1216,8 @@ void RecordLlmUsagePoint(int64_t epochSec, const LlmUsagePoint& point) {
         rec.tzOffsetMin = tzOffsetMin;
         rec.engine = p.agentType;
         rec.model = p.model;
+        rec.role = p.role;
+        rec.cardId = p.cardId;
         rec.inputTokens = p.inputTokens;
         rec.outputTokens = p.outputTokens;
         rec.thinkingTokens = p.thinkingTokens;
@@ -1324,6 +1357,8 @@ std::vector<LlmUsagePoint> ReadUsageHistoryFile(int64_t sinceEpochSec, int64_t u
                             p.costUsd = j.value("costUsd", 0.0);
                             p.agentType = j.value("agentType", std::string());
                             p.model = j.value("model", std::string());
+                            p.role = j.value("role", std::string());
+                            p.cardId = j.value("cardId", std::string());
                             cache.points.push_back(std::move(p));
                         }
                     }
@@ -2563,6 +2598,12 @@ static void FlushAppenderBytes(BufferedLogAppender& appender, const std::wstring
     }
 }
 
+void LlmStreamTracker::SetUsageContext(const std::string& role, const std::string& cardId) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    usageRole_ = role;
+    usageCardId_ = cardId;
+}
+
 void LlmStreamTracker::Init(int processId, const std::string& agentType, const std::string& streamFilePath,
                             const std::string& supervisorNotes, const std::string& supervisorGoal,
                             const std::string& defaultModel, const std::string& jobId, int attempt) {
@@ -3103,6 +3144,8 @@ void LlmStreamTracker::ApplyEvent(LlmStreamEvent& ev, const std::string& line) {
         pt.costUsd = ev.costUsd;
         pt.agentType = ev.agentType.empty() ? agentType_ : ev.agentType;
         pt.model = ev.model.empty() ? state_.model : ev.model;
+        pt.role = usageRole_;
+        pt.cardId = usageCardId_;
         pendingUsage_.push_back(std::move(pt));
     }
     // Claude reports usage per message: its assistant lines repeat the usage from the start of
@@ -3180,6 +3223,8 @@ void LlmStreamTracker::ApplyEvent(LlmStreamEvent& ev, const std::string& line) {
             pt.costUsd = deltaCost;
             pt.agentType = ev.agentType.empty() ? agentType_ : ev.agentType;
             pt.model = ev.model.empty() ? state_.model : ev.model;
+            pt.role = usageRole_;
+            pt.cardId = usageCardId_;
             pendingUsage_.push_back(std::move(pt));
         }
     }

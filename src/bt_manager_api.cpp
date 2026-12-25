@@ -1230,14 +1230,31 @@ void ReplaceAllInString(std::string& s, const std::string& from, const std::stri
     }
 }
 
-void ApplyCardParamsToNode(nlohmann::json& node,
+// Returns false when the node must be dropped from the card BT (a build/test step whose
+// parameter is empty). The caller drops a wrapper (e.g. a catch) whose child is dropped too.
+bool ApplyCardParamsToNode(nlohmann::json& node,
                            const std::string& cardNumber,
                            const std::string& cardTitle,
                            const std::string& cardBody,
                            const nlohmann::json& effectiveParams) {
-    if (!node.is_object()) return;
+    if (!node.is_object()) return true;
     const std::string type = node.value("type", std::string());
     const std::string id = node.value("id", std::string());
+
+    if ((type == "exec" || type == "job") && id == "build") {
+        const std::string buildCmd = effectiveParams.value("build", std::string());
+        if (buildCmd.empty()) return false;
+        node["command"] = buildCmd;
+        ApplyBuildResourceWriteToStep(node, effectiveParams);
+        return true;
+    }
+    if ((type == "exec" || type == "job") && id == "test") {
+        const std::string testCmd = effectiveParams.value("test", std::string());
+        if (testCmd.empty()) return false;
+        node["command"] = testCmd;
+        ApplyBuildResourceWriteToStep(node, effectiveParams);
+        return true;
+    }
 
     if (node.contains("summary") && node["summary"].is_string()) {
         std::string s = node["summary"].get<std::string>();
@@ -1275,30 +1292,43 @@ void ApplyCardParamsToNode(nlohmann::json& node,
     }
 
     if (node.contains("child") && node["child"].is_object()) {
-        ApplyCardParamsToNode(node["child"], cardNumber, cardTitle, cardBody, effectiveParams);
+        if (!ApplyCardParamsToNode(node["child"], cardNumber, cardTitle, cardBody, effectiveParams)) {
+            // The wrapped step was dropped, so this wrapper has nothing to run.
+            return false;
+        }
     }
 
     if (node.contains("children") && node["children"].is_array()) {
         nlohmann::json filtered = nlohmann::json::array();
         for (auto& ch : node["children"]) {
             if (!ch.is_object()) continue;
-            const std::string chType = ch.value("type", std::string());
-            const std::string chId = ch.value("id", std::string());
-            if ((chType == "exec" || chType == "job") && chId == "build") {
-                const std::string buildCmd = effectiveParams.value("build", std::string());
-                if (buildCmd.empty()) continue;
-                ch["command"] = buildCmd;
-            } else if ((chType == "exec" || chType == "job") && chId == "test") {
-                const std::string testCmd = effectiveParams.value("test", std::string());
-                if (testCmd.empty()) continue;
-                ch["command"] = testCmd;
-            } else {
-                ApplyCardParamsToNode(ch, cardNumber, cardTitle, cardBody, effectiveParams);
-            }
+            if (!ApplyCardParamsToNode(ch, cardNumber, cardTitle, cardBody, effectiveParams)) continue;
             filtered.push_back(std::move(ch));
         }
         node["children"] = std::move(filtered);
     }
+    return true;
+}
+
+// Returns the first exec/job command that still holds a placeholder, or empty when none does.
+std::string FindUnfilledBuildOrTestCommand(const nlohmann::json& node) {
+    if (!node.is_object()) return std::string();
+    const std::string type = node.value("type", std::string());
+    if (type == "exec" || type == "job") {
+        const std::string cmd = node.value("command", std::string());
+        if (cmd == "<build command>" || cmd == "<test command>") return cmd;
+    }
+    if (node.contains("child")) {
+        std::string found = FindUnfilledBuildOrTestCommand(node["child"]);
+        if (!found.empty()) return found;
+    }
+    if (node.contains("children") && node["children"].is_array()) {
+        for (const auto& ch : node["children"]) {
+            std::string found = FindUnfilledBuildOrTestCommand(ch);
+            if (!found.empty()) return found;
+        }
+    }
+    return std::string();
 }
 
 bool BuildCardBtDefinition(const std::string& taskId,
@@ -1324,17 +1354,11 @@ bool BuildCardBtDefinition(const std::string& taskId,
         return false;
     }
 
-    nlohmann::json effectiveParams = nlohmann::json::object();
-    if (taskCardDefaults.is_object()) {
-        for (auto it = taskCardDefaults.begin(); it != taskCardDefaults.end(); ++it) {
-            effectiveParams[it.key()] = it.value();
-        }
-    }
-    if (card.contains("params") && card["params"].is_object()) {
-        const auto& cp = card["params"];
-        for (auto it = cp.begin(); it != cp.end(); ++it) {
-            effectiveParams[it.key()] = it.value();
-        }
+    nlohmann::json effectiveParams = MergeCardParams(
+        taskCardDefaults, (card.contains("params") && card["params"].is_object()) ? card["params"] : nlohmann::json::object());
+    if (!ValidateBuildResource(effectiveParams, outError)) {
+        outError = "card '" + number + "' was sent back: " + outError;
+        return false;
     }
 
     std::string cardBtPrefix = "card-";
@@ -1357,6 +1381,12 @@ bool BuildCardBtDefinition(const std::string& taskId,
     }
     if (btDef.contains("root") && btDef["root"].is_object()) {
         ApplyCardParamsToNode(btDef["root"], number, title, body, effectiveParams);
+    }
+    const std::string unfilled = FindUnfilledBuildOrTestCommand(btDef.value("root", nlohmann::json()));
+    if (!unfilled.empty()) {
+        outError = "card '" + number + "' was sent back: its BT still has a step with command '" +
+                   unfilled + "' (build/test parameter not filled in)";
+        return false;
     }
     // Card format check (run-time guard; add/edit check the same): the card BT must reach an
     // escalate when it fails, and escalateFallback must be well formed.
