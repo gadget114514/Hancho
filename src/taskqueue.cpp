@@ -13879,7 +13879,6 @@ std::string TaskQueueManager::TaskWait(const std::string& id, int timeoutMs, int
         outError = "task not found: " + id;
         return BuildError(outError);
     }
-    StateEvalIndex idx = BuildStateEvalIndexLocked();
     uint64_t start = GetNowTickMs();
     bool timedOut = false;
     {

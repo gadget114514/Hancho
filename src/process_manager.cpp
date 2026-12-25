@@ -1330,9 +1330,11 @@ void ProcessManager::MonitorThreadFunc() {
             }
         }
         if (copy.empty()) {
+            // An id stays in activeProcessIds_ until NotifyProcessFinished, after the state has
+            // already changed. Do not wake on a non-empty set here: that is the case we are in,
+            // and it would turn this loop into a busy spin.
             std::unique_lock<std::mutex> lock(mutex_);
-            monitorCv_.wait_for(lock, kPollInterval,
-                                [this] { return stopMonitor_.load() || !activeProcessIds_.empty(); });
+            monitorCv_.wait_for(lock, kPollInterval, [this] { return stopMonitor_.load(); });
             continue;
         }
 

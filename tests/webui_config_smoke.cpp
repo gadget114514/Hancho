@@ -75,6 +75,32 @@ int64_t NowMs() {
         .count();
 }
 
+// Opens the IPC pipe of the current data directory and sends one ping line. The caller owns the
+// returned handle and has not read the reply yet.
+HANDLE OpenPipeAndPing() {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 100 && pipe == INVALID_HANDLE_VALUE; ++i) {
+        pipe = CreateFileW(GetPipeNameWide().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) SleepMs(50);
+    }
+    if (pipe == INVALID_HANDLE_VALUE) return pipe;
+    const std::string req = "{\"action\":\"ping\"}\n";
+    DWORD written = 0;
+    if (!WriteFile(pipe, req.data(), static_cast<DWORD>(req.size()), &written, nullptr)) {
+        CloseHandle(pipe);
+        return INVALID_HANDLE_VALUE;
+    }
+    return pipe;
+}
+
+bool ReadPingReply(HANDLE pipe) {
+    char buf[4096];
+    DWORD read = 0;
+    return ReadFile(pipe, buf, sizeof(buf), &read, nullptr) &&
+           std::string(buf, read).find("\"ok\":true") != std::string::npos;
+}
+
 } // namespace
 
 int main() {
@@ -226,8 +252,32 @@ int main() {
         ws.Close();
     }
 
-    // The core waits for the detached request before it goes away.
-    ipc.Stop();
+    // 6. Stop() must return while clients keep their pipe open: one waits idle after a served
+    //    request (dashboard, `hancho-cli top`), the other never reads its reply.
+    Check(ipc.Start(), "the IPC server starts");
+    HANDLE idlePipe = OpenPipeAndPing();
+    Check(idlePipe != INVALID_HANDLE_VALUE && ReadPingReply(idlePipe), "keep-alive client is served");
+    HANDLE unreadPipe = OpenPipeAndPing();
+    Check(unreadPipe != INVALID_HANDLE_VALUE, "second client connected");
+    SleepMs(300);  // Let both handlers reach their blocking call.
+
+    // Also waits for the detached request before the core goes away.
+    std::atomic<bool> stopped{false};
+    const int64_t stopStart = NowMs();
+    std::thread stopper([&]() {
+        ipc.Stop();
+        stopped = true;
+    });
+    while (!stopped && NowMs() - stopStart < 15000) SleepMs(20);
+    if (!stopped) {
+        std::fprintf(stderr, "FAIL: IpcServer::Stop() hangs while keep-alive clients are connected\n");
+        std::fflush(stderr);
+        TerminateProcess(GetCurrentProcess(), 1);
+    }
+    stopper.join();
+    std::printf("IpcServer::Stop() took %lld ms\n", static_cast<long long>(NowMs() - stopStart));
+    if (idlePipe != INVALID_HANDLE_VALUE) CloseHandle(idlePipe);
+    if (unreadPipe != INVALID_HANDLE_VALUE) CloseHandle(unreadPipe);
     pm.SetProcessFinishedCallback(nullptr);
     tqm.ShutdownTaskQueueManager();
 

@@ -44,6 +44,34 @@ std::string EscalateDef(const std::string& id, const std::string& extra = "") {
         R"("timeoutSec":500,"fallback":{"afterSec":10}}]}})" + extra;
 }
 
+// After Auto gave up, a core restart must keep the tree in waitForLLM(SV): no revived Auto job,
+// no new Auto launch and no timeout.
+void CheckSvWaitSurvivesRestore(const BehaviorTree& bt, FakeJobRunner& runner,
+                                FakeEngineCatalog* catalog, int64_t nowMs, const std::string& tag) {
+    const size_t workersBefore = runner.startedWorkers.size();
+    FakeHealth health;
+    health.consult = {{"claude", "opus"}};
+    BehaviorTree restored;
+    std::string err;
+    Check(restored.LoadFromStateJson(bt.ToStateJson(), catalog, nowMs, err), tag + " restore: " + err);
+    restored.SetJobRunner(&runner);
+    restored.SetEngineHealth(&health);
+    Check(restored.State() == "waitForLLM(SV)",
+          tag + " restored tree waits in waitForLLM(SV), got " + restored.State());
+    // The only deadline allowed is the tree's own wall limit (maxWallSec, counted from restore).
+    const int64_t wallLimitMs = nowMs + 86400LL * 1000;
+    Check(restored.NextWakeMs() == 0 || restored.NextWakeMs() == wallLimitMs,
+          tag + " restored tree has no Auto or timeout deadline, got " +
+              std::to_string(restored.NextWakeMs()));
+    restored.OnTimer(nowMs + 11000);
+    // Check before the timeout too: a revived Auto wait returns to waitForLLM(SV) once it expires.
+    Check(restored.State() == "waitForLLM(SV)",
+          tag + " restored tree does not revive the Auto wait, got " + restored.State());
+    restored.OnTimer(nowMs + 1000000);
+    Check(restored.State() == "waitForLLM(SV)" && runner.startedWorkers.size() == workersBefore,
+          tag + " restored tree neither relaunches Auto nor times out, got " + restored.State());
+}
+
 } // namespace
 
 int main() {
@@ -618,6 +646,7 @@ int main() {
               "R20 Auto timeout falls back to waitForLLM(SV) instead of stopping");
         Check(runner.WasCancelled(runner.startedWorkers[0].proposedJobId),
               "R20 timed-out Auto fallback worker is cancelled");
+        CheckSvWaitSurvivesRestore(bt, runner, &catalog, 501200, "R20");
     }
 
     // R21. When a catch handler's `do` node fails and `otherwise` is an escalate node,
@@ -683,6 +712,9 @@ int main() {
         bt.OnTimer(11100);
         Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("ask") == "running",
               "R22 StartWorker refusal returns straight to waitForLLM(SV)");
+        // Restore with a runner that would accept a worker, so a re-armed Auto is visible.
+        FakeJobRunner acceptingRunner;
+        CheckSvWaitSurvivesRestore(bt, acceptingRunner, &catalog, 11150, "R22");
         Check(bt.Resume("ask", "approve", "SV answered after StartWorker refusal", {}, 11200, err),
               "R22 SV Resume succeeds: " + err);
     }
@@ -772,6 +804,7 @@ int main() {
         bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, 1, "", "boom", 11200);
         Check(bt.State() == "waitForLLM(SV)" && bt.NodeState("gate") == "running",
               "R24 Auto fallback failure returns to waitForLLM(SV)");
+        CheckSvWaitSurvivesRestore(bt, runner, &catalog, 11300, "R24");
     }
 
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);

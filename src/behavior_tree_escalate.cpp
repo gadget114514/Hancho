@@ -103,6 +103,9 @@ void BehaviorTree::Impl::FallbackToSupervisorOrFail(BehaviorTree& bt, BtNode& no
         return;
     }
     node.escalateDeadlineMs = 0;
+    // Persisted, so a core restart keeps waiting for the supervisor instead of reviving the
+    // finished Auto job or re-arming the Auto and timeout deadlines.
+    node.escalateDirectToSv = true;
     bt.EmitEvent(nowMs, eventName, node.nodeKey, kBtWaitLlmSupervisor, reason, node.runs);
     bt.BumpVersion(nowMs);
 }

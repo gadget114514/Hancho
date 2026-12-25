@@ -146,6 +146,8 @@ private:
     // Client pipes currently being served, so Stop() can disconnect keep-alive connections.
     std::mutex activeClientsMu_;
     std::set<HANDLE> activeClients_;
+    // Manual-reset event that wakes pending pipe I/O (accept, read, write) in Stop().
+    HANDLE ioStopEvent_ = nullptr;
 #else
     void HandleClient(std::unique_ptr<platform::IIpcConnection> conn);
     std::unique_ptr<platform::IIpcServer> transport_;

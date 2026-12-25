@@ -714,7 +714,37 @@ IpcServer::~IpcServer() {
 static void FlushPollingIpcSummary();
 
 #ifdef _WIN32
+namespace {
+
+// Waits for an overlapped pipe operation that was just issued. `started` and `startError` are the
+// result of the call. Returns false with ERROR_OPERATION_ABORTED when stopEvent is signaled first;
+// the operation is always complete on return, so `ov` and the buffer may go out of scope.
+bool FinishPipeIo(HANDLE hPipe, OVERLAPPED& ov, HANDLE stopEvent, bool started, DWORD startError,
+                  DWORD& transferred, DWORD& error) {
+    transferred = 0;
+    if (!started && startError == ERROR_IO_PENDING) {
+        HANDLE handles[2] = {ov.hEvent, stopEvent};
+        if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) != WAIT_OBJECT_0) {
+            CancelIoEx(hPipe, &ov);
+            GetOverlappedResult(hPipe, &ov, &transferred, TRUE);
+            error = ERROR_OPERATION_ABORTED;
+            return false;
+        }
+    } else if (!started && startError != ERROR_MORE_DATA) {
+        error = startError;
+        return false;
+    }
+    const bool ok = GetOverlappedResult(hPipe, &ov, &transferred, FALSE) != FALSE;
+    error = ok ? ERROR_SUCCESS : GetLastError();
+    return ok;
+}
+
+} // namespace
+
 bool IpcServer::Start() {
+    if (!ioStopEvent_) ioStopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ioStopEvent_) return false;
+    ResetEvent(ioStopEvent_);
     stop_ = false;
     if (triageManager_) triageManager_->Start();
     {
@@ -750,15 +780,13 @@ void IpcServer::Stop() {
         retiredWebUiServers_.clear();
     }
     StopRemoteListener();
-    // Wake up blocking ConnectNamedPipe by opening a dummy connection
-    HANDLE hDummy = CreateFileW(GetPipeNameWide().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hDummy != INVALID_HANDLE_VALUE) {
-        CloseHandle(hDummy);
-    }
+    // Wake the accept loop and every handler that waits on a keep-alive connection.
+    if (ioStopEvent_) SetEvent(ioStopEvent_);
     if (acceptThread_.joinable()) {
         acceptThread_.join();
     }
-    // Disconnect keep-alive clients so handlers blocked on ReadFile return.
+    // Also disconnect them: FlushFileBuffers has no event and waits until the client reads.
+    // The pipes are overlapped, so this does not wait for I/O pending on another thread.
     {
         std::lock_guard<std::mutex> lock(activeClientsMu_);
         for (HANDLE hPipe : activeClients_) {
@@ -785,14 +813,26 @@ void IpcServer::Stop() {
         totalWorkers_ = 0;
         idleWorkers_ = 0;
     }
+    if (ioStopEvent_) {
+        CloseHandle(ioStopEvent_);
+        ioStopEvent_ = nullptr;
+    }
     FlushPollingIpcSummary();
 }
 
 void IpcServer::AcceptLoop() {
+    HANDLE connectEvent = nullptr;
     while (!stop_) {
+        if (!connectEvent) connectEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!connectEvent) {
+            SleepMs(100);
+            continue;
+        }
+        // Overlapped, because Windows serializes all calls on a synchronous pipe handle: Stop()
+        // could then not disconnect a pipe while a handler waits in ReadFile on it.
         HANDLE hPipe = CreateNamedPipeW(
             GetPipeNameWide().c_str(),
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             256 * 1024,
@@ -805,7 +845,16 @@ void IpcServer::AcceptLoop() {
             continue;
         }
 
-        BOOL connected = ConnectNamedPipe(hPipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+        OVERLAPPED ov = {};
+        ov.hEvent = connectEvent;
+        const bool started = ConnectNamedPipe(hPipe, &ov) != FALSE;
+        const DWORD startError = started ? ERROR_SUCCESS : GetLastError();
+        bool connected = startError == ERROR_PIPE_CONNECTED;
+        if (!connected) {
+            DWORD ignored = 0;
+            DWORD error = ERROR_SUCCESS;
+            connected = FinishPipeIo(hPipe, ov, ioStopEvent_, started, startError, ignored, error);
+        }
         if (stop_) {
             CloseHandle(hPipe);
             break;
@@ -838,6 +887,7 @@ void IpcServer::AcceptLoop() {
             CloseHandle(hPipe);
         }
     }
+    if (connectEvent) CloseHandle(connectEvent);
 }
 
 void IpcServer::WorkerLoop(bool dynamicWorker) {
@@ -897,6 +947,8 @@ void IpcServer::WorkerLoop(bool dynamicWorker) {
 void IpcServer::HandleClient(HANDLE hPipe) {
     std::string pending;
     char buf[16384];
+    std::unique_ptr<void, decltype(&CloseHandle)> ioEvent(
+        CreateEventW(nullptr, TRUE, FALSE, nullptr), &CloseHandle);
 
     const auto processLine = [&](const std::string& line, bool newlineTerminated) -> bool {
         if (line.empty()) return true;
@@ -910,18 +962,28 @@ void IpcServer::HandleClient(HANDLE hPipe) {
             // not send a trailing newline and keep receiving the exact JSON message as before.
             resp.push_back('\n');
         }
+        OVERLAPPED ov = {};
+        ov.hEvent = ioEvent.get();
+        const bool started =
+            WriteFile(hPipe, resp.data(), static_cast<DWORD>(resp.size()), nullptr, &ov) != FALSE;
+        const DWORD startError = started ? ERROR_SUCCESS : GetLastError();
         DWORD written = 0;
-        if (!WriteFile(hPipe, resp.data(), static_cast<DWORD>(resp.size()), &written, nullptr)) {
+        DWORD error = ERROR_SUCCESS;
+        if (!FinishPipeIo(hPipe, ov, ioStopEvent_, started, startError, written, error)) {
             return false;
         }
         FlushFileBuffers(hPipe);
         return true;
     };
 
-    while (!stop_.load()) {
+    while (ioEvent && !stop_.load()) {
+        OVERLAPPED ov = {};
+        ov.hEvent = ioEvent.get();
+        const bool started = ReadFile(hPipe, buf, sizeof(buf), nullptr, &ov) != FALSE;
+        const DWORD startError = started ? ERROR_SUCCESS : GetLastError();
         DWORD bytesRead = 0;
-        BOOL ok = ReadFile(hPipe, buf, sizeof(buf), &bytesRead, nullptr);
-        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        DWORD err = ERROR_SUCCESS;
+        const bool ok = FinishPipeIo(hPipe, ov, ioStopEvent_, started, startError, bytesRead, err);
         if (bytesRead > 0) {
             pending.append(buf, bytesRead);
         }
