@@ -1246,6 +1246,7 @@ bool ApplyCardParamsToNode(nlohmann::json& node,
         if (buildCmd.empty()) return false;
         node["command"] = buildCmd;
         ApplyBuildResourceWriteToStep(node, effectiveParams);
+        ApplyCardStepTimeout(node, "build", effectiveParams);
         return true;
     }
     if ((type == "exec" || type == "job") && id == "test") {
@@ -1253,6 +1254,7 @@ bool ApplyCardParamsToNode(nlohmann::json& node,
         if (testCmd.empty()) return false;
         node["command"] = testCmd;
         ApplyBuildResourceWriteToStep(node, effectiveParams);
+        ApplyCardStepTimeout(node, "test", effectiveParams);
         return true;
     }
 
@@ -1357,6 +1359,10 @@ bool BuildCardBtDefinition(const std::string& taskId,
     nlohmann::json effectiveParams = MergeCardParams(
         taskCardDefaults, (card.contains("params") && card["params"].is_object()) ? card["params"] : nlohmann::json::object());
     if (!ValidateBuildResource(effectiveParams, outError)) {
+        outError = "card '" + number + "' was sent back: " + outError;
+        return false;
+    }
+    if (!ValidateCardStepTimeouts(effectiveParams, outError)) {
         outError = "card '" + number + "' was sent back: " + outError;
         return false;
     }

@@ -182,6 +182,12 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
   - `build_collision`（非エージェントのジョブで、コンパイラ / リンカのエラーがすべて C1083 `Permission denied`、または `.obj` / `.lib` を開けない LNK1104 / LNK1181 のときだけ）は、build を内側の `catch`（`build_guard`）で囲んで 60 秒待ち、build だけを 1 回再実行する。impl は再実行しない。2 回目の衝突は `otherwise` が `"fail"` なので外側の catch へ渡り、gate に入る。
   - `noUsableEngine`（エンジン候補が尽きた impl）は、600 秒待って再試行する。`maxRetries: 6`、`onExhausted: "fail"` なので、上限を超えると gate に入らず、detail に使ったエンジン候補（`engine/model`）を書いて失敗する。
   - テンプレートの外側 `catch` の `maxRetries` は 8（rate_limited 1 + fast_exit 1 + noUsableEngine 6）。rate_limited と fast_exit には個別の `maxRetries: 1` を付けた。
+- `card` / `card-sequence` / `resilient-agent` の失敗処理（card-task_39-TO-01）:
+  - `startup_hang` / `idle_stall` と `permission_denied` のハンドラは、`do` を `sequence`（変数を立ててから `fail`）にした。ハンドラの `do` が失敗すると catch は `otherwise`（gate）へ進むので、成功として終わらない。以前は `do` が成功して `thenRetry` が無いため、catch が成功で終わっていた。
+  - 分類: `startup_hang` になるのは、LLM ワーカーのジョブが `timed_out` / `idle_timed_out` でイベントを 1 件も出さなかったとき、または `startup_timed_out`。LLM ワーカーとは、`role` が `agent` / `consult` のジョブ、または role が無くてもコマンド自体が LLM を起動するもの（実行プログラムの名前が claude / opencode / codex 等の LLM CLI、または `-Engine` と `-Model` の明示指定があるラッパー）。ジョブ名やパスに単語が含まれるだけでは LLM とみなさない。ビルドやテストのような普通のジョブの時間切れは `timeout`（`idle_timed_out` は `idle_stall`）になる。
+  - ユーザーが書いたツリーの catch の意味は変えていない。
+  - card の `gate` の guidance: build / test が時間切れなら、終了済みの成果物は残っているので、その step だけを繰り返せば続けられる。
+  - card params / cardDefaults の `buildTimeoutSec` / `testTimeoutSec`: 正の整数（秒）。build / test の step の `timeoutSec` を置き換える。未指定なら 900 秒のまま。0 以下・整数でない値は task の作成・更新（cardDefaults）、card の追加・編集、card の開始時に拒否する。
 - 失敗クラスの一覧（`hancho-cli` の再試行クラス検証、表示名 ja / en / es）に `build_collision` を追加した。`noUsableEngine` は失敗クラスではなく、ノードの detail。catch ハンドラの `class` でだけ一致する。
 - catch ハンドラの任意フィールド（既存のツリーは従来どおり動く）:
   - `maxRetries`（1〜10 の整数）: このハンドラ自身の再試行上限。catch の `maxRetries` とは別に、catch 1 回の実行の中で数える。catch の共有上限も引き続き効く。

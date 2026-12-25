@@ -932,6 +932,111 @@ int main() {
                   bt.GetVar("bt.failedLogTail"));
     }
 
+    // R39 (card-task_39-TO-01). With the real card template, a timed-out build or test, a hung impl
+    // and a denied permission never end the card as succeeded; the test does not run after a failed
+    // build. Build/test time limits come from card params: positive integers, unset keeps 900 s.
+    {
+        auto cardDef = []() {
+            nlohmann::json card = BtTemplateDefinition("card");
+            auto& steps = card["root"]["child"]["children"];
+            steps[0] = nlohmann::json{{"type", "job"}, {"id", "impl"}, {"summary", "impl"},
+                                      {"command", "impl"}, {"timeoutSec", 60}};
+            steps[1]["child"]["command"] = "cmake --build build";
+            steps[2]["command"] = "build\\Release\\card_smoke.exe";
+            steps[1]["child"].erase("blame");
+            steps[2].erase("blame");
+            card["id"] = "rg-card39";
+            return card;
+        };
+        auto startCard = [&](BehaviorTree& bt, FakeJobRunner& runner, const std::string& label) {
+            std::string err;
+            Check(bt.LoadDefinition(cardDef().dump(), &catalog, err), label + " load: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+        };
+        {
+            // Control: a clean run succeeds, so the harness itself is sound.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "R39 control");
+            bt.OnJobFinished("rg-card39-impl-1", true, 0, "", "impl done", 1100);
+            bt.OnJobFinished("rg-card39-build-1", true, 0, "", "build done", 1200);
+            bt.OnJobFinished("rg-card39-test-1", true, 0, "", "test done", 1300);
+            Check(bt.State() == "succeeded", "R39 control: a clean card succeeds");
+        }
+        {
+            // A plain build that times out is a timeout: the gate takes it and the test never runs.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "R39 build");
+            bt.OnJobFinished("rg-card39-impl-1", true, 0, "", "impl done", 1100);
+            bt.OnJobFinished("rg-card39-build-1", false, -1, "", "", 1200, "", "", "build timed out",
+                             R"({"class":"timeout"})");
+            Check(bt.State() != "succeeded", "R39 timed-out build never ends the card as succeeded");
+            Check(bt.NodeState("gate") == "running", "R39 timed-out build reaches the gate");
+            Check(runner.startedJobs.size() == 2, "R39 test does not run after a timed-out build");
+        }
+        {
+            // A timed-out test is not success either.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "R39 test");
+            bt.OnJobFinished("rg-card39-impl-1", true, 0, "", "impl done", 1100);
+            bt.OnJobFinished("rg-card39-build-1", true, 0, "", "build done", 1200);
+            bt.OnJobFinished("rg-card39-test-1", false, -1, "", "", 1300, "", "", "test timed out",
+                             R"({"class":"timeout"})");
+            Check(bt.State() != "succeeded", "R39 timed-out test never ends the card as succeeded");
+            Check(bt.NodeState("gate") == "running", "R39 timed-out test reaches the gate");
+        }
+        {
+            // A hung impl (startup_hang after its engines) goes to the gate, not to success; no build runs.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "R39 hang");
+            bt.OnJobFinished("rg-card39-impl-1", false, -1, "", "", 1100, "", "", "hang",
+                             R"({"class":"startup_hang"})");
+            Check(bt.State() != "succeeded", "R39 hung impl never ends the card as succeeded");
+            Check(bt.NodeState("gate") == "running", "R39 hung impl reaches the gate");
+            Check(runner.startedJobs.size() == 1, "R39 build does not run after a hung impl");
+        }
+        {
+            // A denied permission goes to the gate, not to success.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "R39 permit");
+            bt.OnJobFinished("rg-card39-impl-1", false, -1, "", "", 1100, "", "", "denied",
+                             R"({"class":"permission_denied"})");
+            Check(bt.State() != "succeeded", "R39 denied permission never ends the card as succeeded");
+            Check(bt.NodeState("gate") == "running", "R39 denied permission reaches the gate");
+            Check(runner.startedJobs.size() == 1, "R39 build does not run after a denied permission");
+        }
+        {
+            // Time limit params: set, unset and invalid.
+            std::string err;
+            Check(ValidateCardStepTimeouts(nlohmann::json::object(), err), "R39 unset time limits are valid");
+            Check(ValidateCardStepTimeouts({{"buildTimeoutSec", 1800}, {"testTimeoutSec", 1200}}, err),
+                  "R39 set time limits are valid");
+            Check(!ValidateCardStepTimeouts({{"buildTimeoutSec", 0}}, err), "R39 zero build limit is invalid");
+            Check(!ValidateCardStepTimeouts({{"testTimeoutSec", -5}}, err), "R39 negative test limit is invalid");
+            Check(!ValidateCardStepTimeouts({{"buildTimeoutSec", "900"}}, err), "R39 string limit is invalid");
+            Check(!ValidateCardStepTimeouts({{"testTimeoutSec", 1.5}}, err), "R39 fractional limit is invalid");
+
+            nlohmann::json card = BtTemplateDefinition("card");
+            auto& steps = card["root"]["child"]["children"];
+            ApplyCardStepTimeout(steps[1]["child"], "build", {{"buildTimeoutSec", 1800}});
+            ApplyCardStepTimeout(steps[2], "test", {{"testTimeoutSec", 1200}});
+            Check(steps[1]["child"]["timeoutSec"] == 1800, "R39 buildTimeoutSec sets the build limit");
+            Check(steps[2]["timeoutSec"] == 1200, "R39 testTimeoutSec sets the test limit");
+
+            nlohmann::json unset = BtTemplateDefinition("card");
+            auto& usteps = unset["root"]["child"]["children"];
+            ApplyCardStepTimeout(usteps[1]["child"], "build", nlohmann::json::object());
+            ApplyCardStepTimeout(usteps[2], "test", nlohmann::json::object());
+            Check(usteps[1]["child"]["timeoutSec"] == 900 && usteps[2]["timeoutSec"] == 900,
+                  "R39 unset time limits keep 900 s");
+        }
+    }
+
     // R26. When impl itself fails, the card gate still gets the impl log (as the failed step).
     {
         nlohmann::json card = BtTemplateDefinition("card");

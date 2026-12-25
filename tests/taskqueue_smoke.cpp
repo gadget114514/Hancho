@@ -1170,6 +1170,77 @@ int main() {
             Check(d.supervisorNote.find("takeover") != std::string::npos, "supervisorNote mentions takeover");
         }
         {
+            // Plain build job (no LLM worker) that times out with 0 events: a timeout, not a hang.
+            TaskQueueFailureInput in = makeBase();
+            in.llmWorker = false;
+            in.endKind = "timed_out";
+            in.timeoutSec = 900;
+            in.elapsedSec = 900;
+            auto d = classified(in, "timeout", "raise_timeout");
+            Check(d.failureClass != "startup_hang", "plain build timeout with no events is not startup_hang");
+        }
+        {
+            // llmWorker filled from a real job through FillFailureInputBase (no role: decided by the command).
+            auto fromJob = [&](const std::string& command, const std::string& role) {
+                TaskQueueJob job;
+                job.id = "J-fill";
+                job.name = "fill";
+                job.taskqueue = "q";
+                job.command = command;
+                job.role = role;
+                job.timeoutSec = 900;
+                TaskQueueAttempt attempt;
+                attempt.n = 1;
+                TaskQueueFailureInput in = makeBase();
+                FillFailureInputBase(in, job, attempt);
+                in.endKind = "timed_out";
+                in.timeoutSec = 900;
+                in.elapsedSec = 900;
+                return in;
+            };
+            {
+                TaskQueueFailureInput in = fromJob("opencode run --model x/y hello", "");
+                Check(in.llmWorker, "no role: opencode run is an LLM job");
+                classified(in, "startup_hang", "retry_with_change");
+            }
+            {
+                TaskQueueFailureInput in =
+                    fromJob("tools\\ww\\ww-run.cmd card-1 -Main -Engine opencode -Model x/y -Root r", "");
+                Check(in.llmWorker, "no role: wrapper with -Engine and -Model is an LLM job");
+                classified(in, "startup_hang", "retry_with_change");
+            }
+            {
+                TaskQueueFailureInput in =
+                    fromJob("cmake --build C:/repo/.claude/worktrees/a/build --config Release", "");
+                Check(!in.llmWorker, "no role: cmake under a .claude path is not an LLM job");
+                classified(in, "timeout", "raise_timeout");
+            }
+            {
+                TaskQueueFailureInput in = fromJob("build.cmd", "agent");
+                Check(in.llmWorker, "role agent is an LLM job");
+                classified(in, "startup_hang", "retry_with_change");
+            }
+        }
+        {
+            // Plain job that goes idle with 0 events: the idle class, not startup_hang.
+            TaskQueueFailureInput in = makeBase();
+            in.llmWorker = false;
+            in.endKind = "idle_timed_out";
+            in.idleOutputSec = 600;
+            in.elapsedSec = 600;
+            auto d = classified(in, "idle_stall", "retry");
+            Check(d.failureClass != "startup_hang", "plain idle timeout with no events is not startup_hang");
+        }
+        {
+            // LLM worker timed out with 0 events is still startup_hang (llmWorker defaults to true).
+            TaskQueueFailureInput in = makeBase();
+            in.llmWorker = true;
+            in.endKind = "timed_out";
+            in.timeoutSec = 5400;
+            in.elapsedSec = 5400;
+            classified(in, "startup_hang", "retry_with_change");
+        }
+        {
             // opencode without --model -> no_model in likelyCauses
             TaskQueueFailureInput in = makeBase();
             in.endKind = "timed_out";

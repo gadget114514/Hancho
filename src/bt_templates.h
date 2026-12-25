@@ -76,7 +76,10 @@ inline const char* const kResilientAgentTemplate = R"JSON({
     "handlers": [
       {
         "class": ["startup_hang", "idle_stall"],
-        "do": { "type": "set", "var": "hang", "value": "engine-switch-handled" }
+        "do": { "type": "sequence", "children": [
+          { "type": "set", "var": "hang", "value": "engine-switch-handled" },
+          { "type": "fail", "detail": "startup_hang: no engine recovered the step; gate" }
+        ] }
       },
        {
          "class": "rate_limited",
@@ -85,8 +88,10 @@ inline const char* const kResilientAgentTemplate = R"JSON({
        },
        {
          "class": "permission_denied",
-         "do": { "type": "set", "var": "permit", "value": "requested" },
-         "thenRetry": false
+         "do": { "type": "sequence", "children": [
+           { "type": "set", "var": "permit", "value": "requested" },
+           { "type": "fail", "detail": "permission_denied: permit requested; gate" }
+         ] }
        },
        {
          "cause": "fast_exit",
@@ -155,7 +160,10 @@ inline const char* const kCardSequenceTemplate = R"JSON({
         "handlers": [
           {
             "class": ["startup_hang", "idle_stall"],
-            "do": { "type": "set", "var": "hang", "value": "engine-switch-handled" }
+            "do": { "type": "sequence", "children": [
+              { "type": "set", "var": "hang", "value": "engine-switch-handled" },
+              { "type": "fail", "detail": "startup_hang: no engine recovered the card; gate" }
+            ] }
           },
           {
             "class": "rate_limited",
@@ -220,7 +228,10 @@ inline const char* const kCardSequenceTemplate = R"JSON({
         "handlers": [
           {
             "class": ["startup_hang", "idle_stall"],
-            "do": { "type": "set", "var": "hang", "value": "engine-switch-handled" }
+            "do": { "type": "sequence", "children": [
+              { "type": "set", "var": "hang", "value": "engine-switch-handled" },
+              { "type": "fail", "detail": "startup_hang: no engine recovered the card; gate" }
+            ] }
           },
           {
             "class": "rate_limited",
@@ -359,7 +370,10 @@ inline const char* const kCardTemplate = R"JSON({
     "handlers": [
       {
         "class": ["startup_hang", "idle_stall"],
-        "do": { "type": "set", "var": "hang", "value": "engine-switch-handled" }
+        "do": { "type": "sequence", "children": [
+          { "type": "set", "var": "hang", "value": "engine-switch-handled" },
+          { "type": "fail", "detail": "startup_hang: no engine recovered the card; gate" }
+        ] }
       },
       {
         "class": "rate_limited",
@@ -376,8 +390,10 @@ inline const char* const kCardTemplate = R"JSON({
       },
       {
         "class": "permission_denied",
-        "do": { "type": "set", "var": "permit", "value": "requested" },
-        "thenRetry": false
+        "do": { "type": "sequence", "children": [
+          { "type": "set", "var": "permit", "value": "requested" },
+          { "type": "fail", "detail": "permission_denied: permit requested; gate" }
+        ] }
       },
       {
         "cause": "impl_feedback",
@@ -398,7 +414,7 @@ inline const char* const kCardTemplate = R"JSON({
       "responder": "llm",
       "timeoutSec": 600,
       "question": "Step ${bt.failedStep} failed (exit=${bt.failedExitCode}, class=${bt.failedClass}, ${bt.failedDurationSec}s). Recent log: ${bt.failedLogTail} Decide: continue, stop, or takeover.",
-      "guidance": "A fast exit 1 was already retried once. Decide whether to continue, stop, or take over.",
+      "guidance": "A fast exit 1 was already retried once. If the build or test step timed out, its finished outputs are kept: repeating only that step (not the impl) can continue the card. Decide whether to continue, stop, or take over.",
       "expect": ["continue", "stop", "takeover"],
       "include": { "logs": [], "logLines": 100 }
     },
@@ -530,6 +546,30 @@ inline bool ValidateBuildResource(const nlohmann::json& params, std::string& err
     }
     err = "buildResource must be a string or an array of strings";
     return false;
+}
+
+// Card params / cardDefaults keys "buildTimeoutSec" and "testTimeoutSec": positive integers that
+// replace the build/test step timeoutSec. Unset keeps the template value (900 s).
+inline bool ValidateCardStepTimeouts(const nlohmann::json& params, std::string& err) {
+    if (!params.is_object()) return true;
+    for (const char* k : {"buildTimeoutSec", "testTimeoutSec"}) {
+        if (!params.contains(k)) continue;
+        const nlohmann::json& v = params[k];
+        if (!v.is_number_integer() || v.get<long long>() <= 0) {
+            err = std::string(k) + " must be a positive integer (seconds)";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Puts the card's build/test time limits on the step. Unset leaves the template timeoutSec as is.
+inline void ApplyCardStepTimeout(nlohmann::json& stepNode, const std::string& stepId, const nlohmann::json& params) {
+    const char* key = nullptr;
+    if (stepId == "build") key = "buildTimeoutSec";
+    else if (stepId == "test") key = "testTimeoutSec";
+    if (!key || !params.is_object() || !params.contains(key)) return;
+    stepNode["timeoutSec"] = params[key];
 }
 
 // The write-lock names for a card's build/test steps; a string becomes a one-element list.

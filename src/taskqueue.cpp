@@ -762,6 +762,40 @@ static bool ParseCommandEngineModel(const std::string& command, const std::strin
     return !engine.empty() && !model.empty();
 }
 
+// True when the command itself launches an LLM: the program that is run is a known LLM CLI
+// (by its file name, not a word in its path), or a wrapper gets explicit -Engine and -Model
+// values. Used for jobs without a role. Deliberately does not look at the job name.
+static bool CommandLaunchesLlm(const std::string& command) {
+    size_t begin = command.find_first_not_of(" \t");
+    if (begin == std::string::npos) return false;
+    std::string program;
+    if (command[begin] == '"') {
+        const size_t close = command.find('"', begin + 1);
+        program = command.substr(begin + 1, close == std::string::npos ? std::string::npos : close - begin - 1);
+    } else {
+        program = command.substr(begin, command.find_first_of(" \t", begin) - begin);
+    }
+    std::string base = program;
+    const size_t slash = base.find_last_of("\\/");
+    if (slash != std::string::npos) base = base.substr(slash + 1);
+    for (char& c : base) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const size_t dot = base.rfind('.');
+    if (dot != std::string::npos) {
+        const std::string ext = base.substr(dot);
+        if (ext == ".exe" || ext == ".cmd" || ext == ".bat") base = base.substr(0, dot);
+    }
+    static const char* const kLlmClis[] = {"claude", "opencode", "codex", "agy", "antigravity",
+                                           "gemini", "aider", "ollama", "llama"};
+    for (const char* cli : kLlmClis) {
+        if (base == cli) return true;
+    }
+    std::string engine, model;
+    if (ParseCommandNamedValue(command, "-Engine", engine) && ParseCommandNamedValue(command, "-Model", model)) {
+        return !engine.empty() && !model.empty() && engine != "{engine}" && model != "{model}";
+    }
+    return false;
+}
+
 static void ReplaceTextAll(std::string& text, const std::string& from, const std::string& to) {
     if (from.empty()) return;
     size_t pos = 0;
@@ -907,8 +941,8 @@ static std::string ReadReportStatusLine(const TaskQueueJob& job, const TaskQueue
     return value.substr(first, last - first + 1);
 }
 
-static void FillFailureInputBase(TaskQueueFailureInput& in, const TaskQueueJob& job,
-                                 const TaskQueueAttempt& attempt) {
+void FillFailureInputBase(TaskQueueFailureInput& in, const TaskQueueJob& job,
+                          const TaskQueueAttempt& attempt) {
     in.jobId = job.id;
     in.jobName = job.name;
     in.taskqueue = job.taskqueue;
@@ -916,6 +950,7 @@ static void FillFailureInputBase(TaskQueueFailureInput& in, const TaskQueueJob& 
     in.maxAttempts = job.maxAttempts;
     in.expectedExitCode = job.success.exitCode;
     in.timeoutSec = job.timeoutSec;
+    in.llmWorker = (job.role == "agent" || job.role == "consult") || CommandLaunchesLlm(job.command);
     in.idleOutputSec = job.idle.outputSec;
     in.idleCpuSec = job.idle.cpuSec;
     in.idleFirstEventSec = job.idle.firstEventSec;
@@ -1586,10 +1621,12 @@ TaskQueueFailureDiagnostic ClassifyTaskQueueFailure(const TaskQueueFailureInput&
         return d;
     }
 
-    // 2.5 startup_hang: timed out or idle timed out with 0 worker events (or only run.started), or startup_timed_out
+    // 2.5 startup_hang: an LLM worker timed out or idle timed out with 0 worker events (or only
+    // run.started), or startup_timed_out. A plain (non-LLM) job never starts a worker, so its
+    // timeout keeps the timeout / idle class below.
     const bool noWorkerActivity = !HasWorkerActivityEvents(in.events);
     if (in.endKind == "startup_timed_out" ||
-        ((in.endKind == "timed_out" || in.endKind == "idle_timed_out") && noWorkerActivity)) {
+        ((in.endKind == "timed_out" || in.endKind == "idle_timed_out") && noWorkerActivity && in.llmWorker)) {
         d.failureClass = "startup_hang";
         d.confidence = "high";
         int64_t sec = 0;
@@ -13185,6 +13222,10 @@ std::string TaskQueueManager::TaskCreate(const std::string& title, const std::st
             outError = "cardDefaults: " + outError;
             return BuildError(outError);
         }
+        if (!ValidateCardStepTimeouts(cardDefaultsObj, outError)) {
+            outError = "cardDefaults: " + outError;
+            return BuildError(outError);
+        }
     }
     std::vector<std::string> dedupAfter;
     {
@@ -13276,6 +13317,10 @@ std::string TaskQueueManager::TaskUpdate(const std::string& id,
             return BuildError(outError);
         }
         if (!ValidateBuildResource(cardDefaultsObj, outError)) {
+            outError = "cardDefaults: " + outError;
+            return BuildError(outError);
+        }
+        if (!ValidateCardStepTimeouts(cardDefaultsObj, outError)) {
             outError = "cardDefaults: " + outError;
             return BuildError(outError);
         }
@@ -14428,6 +14473,7 @@ std::string TaskQueueManager::CardAdd(const std::string& taskId, const std::stri
         !ValidateCardTemplateFormat(effTmpl, outError) ||
         !ValidateCardEscalateFallback(effectiveParams, outError) ||
         !ValidateBuildResource(effectiveParams, outError) ||
+        !ValidateCardStepTimeouts(effectiveParams, outError) ||
         !ValidateCardEscalateDestination(effTmpl, effectiveParams, outError)) {
         outError = "card '" + number + "' was sent back: " + outError;
         return BuildError(outError);
@@ -14777,6 +14823,7 @@ std::string TaskQueueManager::CardEdit(const std::string& taskId, const std::str
             !ValidateCardTemplateFormat(effTmpl, outError) ||
             !ValidateCardEscalateFallback(effectiveParams, outError) ||
             !ValidateBuildResource(effectiveParams, outError) ||
+            !ValidateCardStepTimeouts(effectiveParams, outError) ||
             !ValidateCardEscalateDestination(effTmpl, effectiveParams, outError)) {
             outError = "card '" + number + "' was sent back: " + outError;
             return BuildError(outError);

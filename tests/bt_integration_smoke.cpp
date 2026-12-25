@@ -2,6 +2,7 @@
 
 #include "bt_integration_smoke_common.h"
 #include "bt_templates.h"
+#include <functional>
 
 using namespace bt_int_test;
 
@@ -696,6 +697,80 @@ int main() {
             }
         }
         Check(!sawPlaceholder, "104-3: no job runs a literal <build command>/<test command> placeholder");
+    }
+
+    // 104-5 (task_39 review 2): card time limits (buildTimeoutSec / testTimeoutSec) are validated
+    // at every API entry point, and a valid value ends up as timeoutSec of the started card's step.
+    {
+        TestHarness h;
+        std::string tErr;
+        const json badTaskDefaults = json::parse(
+            h.tqm.TaskCreate("Bad limit task", "Test 104-5", "", "", tErr, json{{"testTimeoutSec", "900"}}.dump()),
+            nullptr, false);
+        Check(!badTaskDefaults.value("ok", true),
+              "104-5: TaskCreate rejects a string testTimeoutSec in cardDefaults");
+
+        const json taskDefaults = {
+            {"build", "cmd.exe /c echo BUILD_T > card_timeout_build.flag"},
+            {"test", "cmd.exe /c echo TEST_T > card_timeout_test.flag"},
+            {"cwd", tempDirUtf8},
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 300}}}
+        };
+        const json tcResp = json::parse(
+            h.tqm.TaskCreate("Limit task", "Test 104-5", "", "", tErr, taskDefaults.dump()),
+            nullptr, false);
+        Check(tcResp.value("ok", false), "104-5: TaskCreate with valid cardDefaults succeeds");
+        const std::string taskId = tcResp.value("id", std::string());
+
+        const json tuBad = json::parse(
+            h.tqm.TaskUpdate(taskId, false, "", false, "", true, json{{"buildTimeoutSec", 0}}.dump(), "", tErr),
+            nullptr, false);
+        Check(!tuBad.value("ok", true), "104-5: TaskUpdate rejects buildTimeoutSec 0 in cardDefaults");
+
+        const json badCard = json::parse(
+            h.tqm.CardAdd(taskId, "104-t0", "Bad card", "Body", {}, "card", R"({"buildTimeoutSec":0})", "", tErr),
+            nullptr, false);
+        Check(!badCard.value("ok", true), "104-5: CardAdd rejects buildTimeoutSec 0");
+
+        const json goodCard = json::parse(
+            h.tqm.CardAdd(taskId, "104-t1", "Good card", "Body", {}, "card",
+                          R"({"buildTimeoutSec":1234,"testTimeoutSec":567})", "", tErr),
+            nullptr, false);
+        Check(goodCard.value("ok", false), "104-5: CardAdd accepts valid time limits");
+
+        const json readyResp = json::parse(
+            h.btm->CardRun(taskId, "", true, 1, false), nullptr, false);
+        Check(readyResp.value("ok", false) && readyResp["started"].is_array() &&
+                  readyResp["started"].size() == 1,
+              "104-5: the card with time limits starts");
+        const std::string btId = readyResp["started"][0].value("btId", std::string());
+
+        // Finds the first object with the given id anywhere in the tree JSON.
+        std::function<const json*(const json&, const std::string&)> findNode =
+            [&](const json& n, const std::string& id) -> const json* {
+            if (n.is_object()) {
+                if (n.value("id", std::string()) == id) return &n;
+                for (auto it = n.begin(); it != n.end(); ++it) {
+                    if (const json* f = findNode(*it, id)) return f;
+                }
+            } else if (n.is_array()) {
+                for (const auto& c : n) {
+                    if (const json* f = findNode(c, id)) return f;
+                }
+            }
+            return nullptr;
+        };
+        const json treeResp = json::parse(h.btm->Get(btId, false), nullptr, false);
+        const json* buildNode = findNode(treeResp, "build");
+        const json* testNode = findNode(treeResp, "test");
+        Check(buildNode && buildNode->value("timeoutSec", 0) == 1234,
+              "104-5: build step timeoutSec is the card's buildTimeoutSec");
+        Check(testNode && testNode->value("timeoutSec", 0) == 567,
+              "104-5: test step timeoutSec is the card's testTimeoutSec");
+
+        const json w = json::parse(h.btm->Wait(btId, 0, 15000), nullptr, false);
+        (void)w;
     }
 
     // 104-4 (GC-06): a card run stamps role=agent and card_id=<taskId>/<number> on its agent jobs

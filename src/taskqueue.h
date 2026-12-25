@@ -282,6 +282,9 @@ struct TaskQueueFailureInput {
     int idleCpuSec = 0;
     int idleFirstEventSec = 0;
     int64_t elapsedSec = 0;
+    // True when the job runs an LLM worker (role agent/consult). A plain build or test job that
+    // times out with no worker events is a plain timeout, not a startup_hang.
+    bool llmWorker = true;
     std::string blockedBy;     // dependency job id or resource holder
     std::string blockKind;     // "dependency" or "resource" ("" for an attempt failure)
     std::string blockedResource;
@@ -744,6 +747,11 @@ struct TaskQueueJob {
     mutable std::string cachedJsonFull_;
     mutable std::string cachedJsonNoInstr_;
 };
+
+// Fills the classifier input's job-derived fields (timeouts, llmWorker, engine/model, ...) from a
+// job and one of its attempts. Exposed so tests can check what the classifier is given.
+void FillFailureInputBase(TaskQueueFailureInput& in, const TaskQueueJob& job,
+                          const TaskQueueAttempt& attempt);
 
 // ---------------------------------------------------------------------------
 // One-shot CI runs (doc/obsoleted/design-v3.md 2.3)
