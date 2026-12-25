@@ -1388,7 +1388,7 @@ int RunMcpServer() {
                 << "},"
                 << "{"
                 << "\"name\":\"bt_resume\","
-                << "\"description\":\"Answer an active escalate node (stored in ${<node>.answer}) and resume the tree branch. Requires answer and rationale.\","
+                << "\"description\":\"Answer an active escalate node (stored in ${<node>.answer}) and resume the tree branch. Requires answer and rationale. The answer takeover is always allowed: for a task card the tree ends, the card shows running in your hands, and the cards behind it wait until direction_close; in any other tree the gate counts as passed, so answer it when the work is done.\","
                 << "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
                 << "\"id\":{\"type\":\"string\",\"description\":\"Behavior tree id\"},"
                 << "\"node\":{\"type\":\"string\",\"description\":\"Escalate node id or path\"},"

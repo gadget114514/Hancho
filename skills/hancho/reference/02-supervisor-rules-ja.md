@@ -54,13 +54,15 @@
 | 作業の状態 | 始める前 | 終わったら |
 | :--- | :--- | :--- |
 | 未開始のカード | `direction takeover <number> --task <id> --reason "..."` | `direction close <number> --task <id> --result succeeded\|failed --reason "..."` |
-| 開始済みで、ステップが失敗したカード（gate の応答待ち、再試行待ち、一時停止中） | `bt cancel --id <btid>`、続けて `taskqueue takeover --id <失敗したジョブ> --reason "..."` | `taskqueue complete --id <失敗したジョブ> --result succeeded\|failed --reason "..." --report <path>`、続けて `direction close` |
+| 開始済みで、BT が gate で応答を待っているカード | `bt resume --id <btid> --node <gate> --answer takeover --rationale "..."`。BT はそこで終わり、カードは引き取り中（実行中）と表示される | `direction close <number> --task <id> --result succeeded\|failed --reason "..."` |
+| 開始済みで、ステップが失敗し、gate の応答待ちではないカード（再試行待ち、一時停止中） | `bt cancel --id <btid>`、続けて `taskqueue takeover --id <失敗したジョブ> --reason "..."` | `taskqueue complete --id <失敗したジョブ> --result succeeded\|failed --reason "..." --report <path>`、続けて `direction close` |
 | 開始済みで、ジョブが実行中のカード | `bt cancel --id <btid>`（worker も止まる） | `direction close`。やったことを `--reason` に書く |
 | カードも BT もないジョブ | `taskqueue takeover --id <id> --reason "..."` | `taskqueue complete --id <id> --reason "..." --report <path>` |
 
-- **BT を取り消してから、ジョブを引き取る。** 引き取った後に `bt cancel` すると、ジョブが `cancelled` に変わる。
+- **閉じるまで、先へは進まない。** 引き取り中のカードの BT は再試行も再開始もできず、後ろのカードは待つ。`succeeded` で閉じると、後ろのカードが始まる。
+- 取り消しは、引き取ったジョブに影響しない。`bt cancel` は状態も記録も変えず、`taskqueue cancel` は断られる。終わらせるのは `taskqueue complete` だけ。
 - **一時停止だけで済ませない。** 誰かが再開すると BT が続きを始め、worker が作業中のファイルを書き換える。
-- **作業が終わる前に、カードの gate に `takeover` と答えない。** BT がその場で `succeeded` になり、次のカードが始まることがある。
+- **カードではない BT では、作業が終わってから `takeover` と答える。** その場で gate を通過したことになり、次のステップが動く。
 - 原因、変更、テストの結果、コミットを、理由か報告書に書く。通っていないテストや実行していないテストがあれば、そう書く。コミットしたら、すぐにカードを閉じる。
 
 ## supervisor 側のコツ

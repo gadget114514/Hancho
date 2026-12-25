@@ -1782,6 +1782,151 @@ int main() {
         }
     }
 
+    // TK-01: "takeover" at a card's gate. The card stays running in the supervisor's hands, nothing of
+    // it runs again, and the card behind it starts only when the card is closed as succeeded.
+    {
+        const json defaults = {
+            {"build", "cmd.exe /c echo BUILD_OK"}, {"test", "cmd.exe /c echo TEST_OK"},
+            {"cwd", tempDirUtf8},
+            {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+            {"escalateFallback", {{"afterSec", 300}}}
+        };
+        std::string taskId, btId, dir1, dir2;
+        const auto state = [](TestHarness& h, const std::string& dir) {
+            return h.tqm.DirectionState(dir).value("state", std::string());
+        };
+        const auto dir2Started = [&](TestHarness& h) {
+            json rec;
+            return h.tqm.DirectionGet(dir2, rec) && !rec.value("btId", std::string()).empty();
+        };
+        std::string def;
+        {
+            TestHarness h;
+            std::string err;
+            taskId = json::parse(h.tqm.TaskCreate("Takeover task", "", "", "", err, defaults.dump()), nullptr, false)
+                         .value("id", std::string());
+            dir1 = json::parse(h.tqm.CardAdd(taskId, "t1", "Card 1", "Body", {}, "card", "", "", err), nullptr, false)
+                       .value("directionId", std::string());
+            dir2 = json::parse(h.tqm.CardAdd(taskId, "t2", "Card 2", "Body", {"t1"}, "card", "", "", err), nullptr, false)
+                       .value("directionId", std::string());
+            btId = "card-" + taskId + "-t1";
+            def = R"({"id":")" + btId + R"(","taskId":")" + taskId + R"(","directionId":")" + dir1 +
+                  R"(","taskqueue":"bt-)" + btId + R"(","root":{"type":"sequence","children":[)"
+                  R"({"type":"escalate","id":"gate","question":"Go on?","expect":["continue","stop","takeover"],"timeoutSec":600},)"
+                  R"({"type":"job","id":"after_gate","summary":"s","command":"cmd.exe /c exit 0","timeoutSec":30}]}})";
+            const json started = json::parse(h.btm->Start(def), nullptr, false);
+            Check(started.value("ok", false) && started.value("directionId", std::string()) == dir1,
+                  "TK-01: the tree runs on the card: " + started.dump());
+
+            const std::string longText(DirectionStore::kReasonMaxBytes + 1, 'x');
+            const json tooLong = json::parse(h.btm->Resume(btId, "gate", "takeover", longText, ""), nullptr, false);
+            Check(!tooLong.value("ok", true) && state(h, dir1) != "running",
+                  "TK-01: a rationale that cannot be recorded is refused and the gate still waits");
+
+            const json taken = json::parse(h.btm->Resume(btId, "gate", "takeover", "I fix it myself", ""), nullptr, false);
+            Check(taken.value("ok", false) && taken.value("takenOver", false) &&
+                      taken.value("state", std::string()) == "cancelled",
+                  "TK-01: the takeover answer ends the tree, not as succeeded: " + taken.dump());
+            Check(state(h, dir1) == "running", "TK-01: the card shows running (" + state(h, dir1) + ")");
+            h.btm->TriggerAutoRun(taskId);
+            Check(!dir2Started(h) && state(h, dir2) == "planned", "TK-01: the next card does not start");
+            const json jobs = json::parse(h.tqm.TaskQueueList("", "", 0, err, "", btId, true), nullptr, false);
+            Check(jobs["jobs"].empty(), "TK-01: the step behind the gate did not run");
+            Check(!json::parse(h.btm->Resume(btId, "gate", "takeover", "again", ""), nullptr, false).value("ok", true),
+                  "TK-01: the same answer a second time is refused");
+        }
+        {
+            // Core stopped between the two saves of a takeover: the card is marked, its tree still waits.
+            std::string lateDir, lateBt;
+            {
+                TestHarness h;
+                std::string err;
+                lateDir = json::parse(h.tqm.CardAdd(taskId, "t9", "Card 9", "Body", {}, "card", "", "", err), nullptr, false)
+                              .value("directionId", std::string());
+                lateBt = "card-" + taskId + "-t9";
+                const json started = json::parse(h.btm->Start(
+                    R"({"id":")" + lateBt + R"(","taskId":")" + taskId + R"(","directionId":")" + lateDir +
+                    R"(","root":{"type":"escalate","id":"gate","question":"Go on?","expect":["continue","stop"],"timeoutSec":600}})"),
+                    nullptr, false);
+                bool isCard = false;
+                Check(started.value("ok", false) &&
+                          h.tqm.DirectionTakeOverStarted(lateDir, "mine", "supervisor", isCard, err) && isCard,
+                      "TK-01: half a takeover is on disk: " + err);
+            }
+            TestHarness h;
+            const json tree = json::parse(h.btm->Get(lateBt, false), nullptr, false);
+            Check(tree.value("state", std::string()) == "cancelled" && state(h, lateDir) == "running",
+                  "TK-01: after a restart its tree has ended and the card is still taken over (" +
+                      tree.value("state", std::string()) + ", " + state(h, lateDir) + ")");
+        }
+        {
+            // A new core on the same files.
+            TestHarness h;
+            std::string err;
+            Check(state(h, dir1) == "running", "TK-01: still running in the supervisor's hands after a restart");
+            h.btm->TriggerAutoRun(taskId);
+            Check(!dir2Started(h), "TK-01: the next card does not start after a restart either");
+            for (const std::string& resp : {h.btm->Retry(btId, "", true), h.btm->Restart(btId),
+                                            h.btm->Start(def), h.btm->CardRun(taskId, "t1", false, 1, true)}) {
+                Check(!json::parse(resp, nullptr, false).value("ok", true) && state(h, dir1) == "running",
+                      "TK-01: the worker cannot start again on the card: " + resp);
+            }
+            const json closed = json::parse(h.btm->CloseDirection(dir1, "succeeded", "done by hand", err, ""), nullptr, false);
+            Check(closed.value("ok", false), "TK-01: the card can be closed: " + closed.dump());
+            json rec;
+            Check(h.tqm.DirectionGet(dir1, rec) && rec["takeover"].value("state", std::string()) == "done" &&
+                      rec["takeover"].value("result", std::string()) == "succeeded",
+                  "TK-01: the takeover record holds the result");
+            Check(dir2Started(h), "TK-01: closing the card as succeeded starts the next card");
+        }
+    }
+    // TK-01: `bt cancel` leaves a taken-over job and its record alone.
+    {
+        TestHarness h;
+        std::string err;
+        const std::string longRun = "cmd.exe /c ping -n 30 127.0.0.1 > nul";
+        const json started = json::parse(h.btm->Start(
+            R"({"id":"tk-job-bt","taskqueue":"tk-job-q","root":{"type":"parallel","children":[)"
+            R"({"type":"job","id":"one","summary":"s","command":")" + longRun + R"(","timeoutSec":60},)"
+            R"({"type":"job","id":"two","summary":"s","command":")" + longRun + R"(","timeoutSec":60}]}})"), nullptr, false);
+        const auto jobs = [&] {
+            return json::parse(h.tqm.TaskQueueList("", "", 0, err, "", "tk-job-bt", true), nullptr, false)["jobs"];
+        };
+        const auto jobNow = [&](const std::string& id) {
+            const json doc = json::parse(h.tqm.TaskQueueGet(id, false, 0, err), nullptr, false);
+            return doc.contains("job") ? doc["job"] : doc;
+        };
+        json list = jobs();
+        Check(started.value("ok", false) && list.size() == 2, "TK-01: two jobs: " + list.dump());
+        if (list.size() == 2) {
+            const std::string mine = list[0].value("id", std::string());
+            const std::string other = list[1].value("id", std::string());
+            const auto hasPid = [&] {
+                const json j = jobNow(mine);
+                return j.value("state", std::string()) == "running" && j["attempts"].size() == 1 &&
+                       j["attempts"][0].value("process_id", 0) > 0;
+            };
+            Check(stall_checks::PollUntil(hasPid, 8000), "TK-01: the job runs before it is taken over");
+            h.tqm.TaskQueueTakeover(mine, "supervisor", "mine now", err);
+            Check(err.empty(), "TK-01: a running job is taken over: " + err);
+            // The end of the stopped process arrives later. It must not make a second job with this id.
+            Check(stall_checks::PollUntil([&] {
+                      const json j = jobNow(mine);
+                      return j["attempts"].size() == 1 && !j["attempts"][0].value("end", std::string()).empty();
+                  }, 8000) && jobNow(mine).value("state", std::string()) == "takenOver",
+                  "TK-01: when its process has ended the job is still taken over: " + jobNow(mine).dump());
+            h.btm->Cancel("tk-job-bt");
+            Check(jobNow(mine).value("state", std::string()) == "takenOver" &&
+                      jobNow(other).value("state", std::string()) == "cancelled",
+                  "TK-01: bt cancel leaves the taken-over job alone and cancels the other");
+            const json refused = json::parse(h.tqm.TaskQueueCancel(mine, err), nullptr, false);
+            Check(!refused.value("ok", true) && refused.dump().find("taskqueue complete") != std::string::npos,
+                  "TK-01: cancelling a taken-over job is refused with the way out: " + refused.dump());
+            h.tqm.TaskQueueComplete(mine, "", "succeeded", "done", err);
+            Check(err.empty(), "TK-01: the job can still be completed: " + err);
+        }
+    }
+
     // 104-3 (GC-05): a card whose build parameter is empty drops the build step (and its
     // catch wrapper), so only impl and test run and the card still succeeds. The literal
     // "<build command>" placeholder must never reach a process.

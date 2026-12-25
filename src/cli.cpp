@@ -2872,9 +2872,10 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
       use `direction move` for jobs managed by a behavior tree.
   taskqueue cancel <id>
   taskqueue takeover --id <id> --reason "..."    (supervisor takes the job over; record why)
-       Record it before you do a worker's work yourself. For a card that has started, run
-       bt cancel --id <btid> first (a cancel after the takeover turns the job into cancelled),
-       then finish with taskqueue complete and direction close.
+       Record it before you do a worker's work yourself. For a card whose tree waits at its gate,
+       use bt resume --answer takeover instead. For any other started card, stop its tree with
+       bt cancel --id <btid>, and finish with taskqueue complete and direction close.
+       A cancel never changes a taken-over job.
   taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]
        Finish a taken-over job. succeeded (default) lets dependent jobs advance; failed blocks them.
   taskqueue pause|resume <name>
@@ -3394,7 +3395,7 @@ void PrintCliUsageJson() {
         {"name": "supersede", "usage": "hancho-cli taskqueue supersede <id> --reason \"...\" [--id <newId>] [--command ...] [--summary ...] [--timeout-sec N] [--instructions-file ...] [--patch <json>]", "description": "Clone a finished, unsuccessful non-BT job into a new job with changes, linking it via supersedes and reason on the same queue and task."},
         {"name": "move", "usage": "hancho-cli taskqueue move <id> --to <taskId>", "description": "Move a standalone job into an open task. Only the task assignment changes; state, queue, dependencies and lineage are preserved. BT-managed jobs must be moved with direction move."},
         {"name": "cancel", "usage": "hancho-cli taskqueue cancel <id>", "description": "Cancel a job; a running attempt is killed and is not retried."},
-        {"name": "takeover", "usage": "hancho-cli taskqueue takeover --id <id> --reason <text>", "description": "Record that the supervisor takes a failed/blocked/waiting/pending/running job over instead of delegating again. The job becomes the terminal state takenOver with a takeover record {by, reason, at}, its process tree is stopped, and dependents stay pending until complete. Record it before you do a worker's work yourself. For a started card, run bt cancel first (a cancel after the takeover turns the job into cancelled), then takeover, complete and direction close."},
+        {"name": "takeover", "usage": "hancho-cli taskqueue takeover --id <id> --reason <text>", "description": "Record that the supervisor takes a failed/blocked/waiting/pending/running job over instead of delegating again. The job becomes the terminal state takenOver with a takeover record {by, reason, at}, its process tree is stopped, and dependents stay pending until complete. Record it before you do a worker's work yourself. For a started card whose tree waits at its gate, use bt resume --answer takeover instead; otherwise stop its tree with bt cancel, then takeover, complete and direction close. A cancel never changes a taken-over job."},
         {"name": "complete", "usage": "hancho-cli taskqueue complete --id <id> --reason <text> [--report <path>] [--result succeeded|failed]", "description": "Finish a taken-over job and record {completedAt, report, result, completionReason}. With succeeded (default), dependents advance as if the dependency succeeded; with failed, dependents are blocked. --reason is required."},
         {"name": "pause", "usage": "hancho-cli taskqueue pause <name>", "description": "Stop starting new jobs in the queue; running jobs continue."},
         {"name": "resume", "usage": "hancho-cli taskqueue resume <name>", "description": "Resume starting jobs in the queue."},
@@ -3478,7 +3479,7 @@ void PrintCliUsageJson() {
         {"name": "import", "usage": "hancho-cli direction import --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]", "description": "Import task cards from Markdown into the running core; no core restart is needed to reload revised cards."},
         {"name": "export", "usage": "hancho-cli direction export --task <id> [--file <md>] [--lang <en|ja|es>]", "description": "Export the task's cards as Markdown."},
         {"name": "translate", "usage": "hancho-cli direction translate --task <id> [--translate-cards <all|title|off>]", "description": "Translate stored non-English card titles and bodies to English."},
-        {"name": "takeover", "usage": "hancho-cli direction takeover <number|dir_<id>> [--task <id>] --reason \"...\"", "description": "Take a planned card over so the supervisor does the work itself; the card shows running until direction close finishes it. Only planned cards: for a started card, run bt cancel, then taskqueue takeover on its failed job."},
+        {"name": "takeover", "usage": "hancho-cli direction takeover <number|dir_<id>> [--task <id>] --reason \"...\"", "description": "Take a planned card over so the supervisor does the work itself; the card shows running until direction close finishes it. Only planned cards: for a started card, answer its gate with bt resume --answer takeover, or run bt cancel and then taskqueue takeover on its failed job."},
         {"name": "force-state", "usage": "hancho-cli direction force-state <number|dir_<id>> [--task <id>] --state <planned|open|running|paused|failed|cancelled|succeeded|closed> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]", "description": "Force the computed state of a direction (for example when a leftover BT row or an old job hides the real result). --clear returns to the computed state."},
         {"name": "close", "usage": "hancho-cli direction close <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"", "description": "Close a direction with a final result; also supports --state failed --before <timestamp> for bulk migration."},
         {"name": "reopen", "usage": "hancho-cli direction reopen <id> --reason \"...\"", "description": "Reopen a closed direction."},
@@ -3509,7 +3510,7 @@ void PrintCliUsageJson() {
         {"name": "register", "usage": "hancho-cli bt register --file <bt.json> | --bt <json> --task <id>", "description": "Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction."},
         {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitForLLM(SV), waitForLLM(Auto) or waitingForUser, with the decision packet). The reply also carries eventSeq and changes (recent tree events); pass eventSeq back as sinceEventSeq to continue."},
         {"name": "wait --all", "usage": "hancho-cli bt wait --all | --ids <a,b> | --taskqueue <q> [--since-map <json>] [--timeout-ms <ms>] [--follow]", "description": "Wait on several trees at once (MCP/IPC: bt_wait_many). Returns ready (every tree that finished or waits for a decision) and others (id/state/version). Build the next --since-map {\"<id>\": <version>} from both; a finished tree already in it does not return again. --follow keeps waiting and prints one JSON line per change until every tree has finished."},
-        {"name": "resume", "usage": "hancho-cli bt resume --id <id> --node <node> --answer <answer> --rationale <text> [--vars <json>]", "description": "Answer an escalate node; rationale is required. 'stop' fails the tree; 'takeover' is always allowed. Without fallback, an approved healthy supervisor LLM answers after escalate_fallback_after_sec (default 60s)."},
+        {"name": "resume", "usage": "hancho-cli bt resume --id <id> --node <node> --answer <answer> --rationale <text> [--vars <json>]", "description": "Answer an escalate node; rationale is required. 'stop' fails the tree. 'takeover' is always allowed: for a task card the tree ends, the card shows running in the supervisor's hands, and the cards behind it wait until direction close; in any other tree the gate counts as passed, so answer it when the work is done. Without fallback, an approved healthy supervisor LLM answers after escalate_fallback_after_sec (default 60s)."},
         {"name": "get", "usage": "hancho-cli bt get --id <id> [--compact]", "description": "Node states, runs, variables and jobs; --compact prints one line per node."},
         {"name": "tasks", "usage": "hancho-cli bt tasks --id <id> [--json]", "description": "List every task-queue job of the tree across its parallel branch queues."},
         {"name": "list", "usage": "hancho-cli bt list", "description": "All trees and their states."},
@@ -3956,7 +3957,7 @@ void PrintCliUsageJson() {
        "waitingForPermit": "Stopped after a permission denial: the denied target was auto-requested as a proposed permit. The job is re-run when a human approves it (failed if the request is rejected).",
       "cancelled": "Cancelled; not retried.",
        "closed": "Force-closed by hand: a terminal state for a stale or invalid row. The scheduler never picks it up and it is not triaged, but it can be retried (single or bulk).",
-       "takenOver": "Terminal state recorded by taskqueue takeover (or an escalate answer of takeover): the supervisor owns the work and the job carries a takeover record {by, reason, at, completedAt?, report?, result?}. Dependents stay pending until taskqueue complete records a result."
+       "takenOver": "Terminal state recorded by taskqueue takeover: the supervisor owns the work and the job carries a takeover record {by, reason, at, completedAt?, report?, result?}. Dependents stay pending until taskqueue complete records a result."
      },
     "audit": {
       "status": "preview; rule-based, no LLM call yet",
@@ -10294,7 +10295,8 @@ if (subcmd == "start" || subcmd == "run") {
                     << "  export    --task <id> [--file <md>] [--lang <en|ja|es>]\n"
                     << "  translate --task <id> [--translate-cards <all|title|off>]\n"
                     << "  takeover  <number|dir_<id>> [--task <id>] --reason \"...\"   (supervisor does the card itself)\n"
-                    << "            planned cards only; for a started card: bt cancel, then taskqueue takeover on its failed job\n"
+                    << "            planned cards only; for a started card: bt resume --answer takeover at its gate,\n"
+                    << "            or bt cancel, then taskqueue takeover on its failed job\n"
                     << "  force-state <number|dir_<id>> --state <state> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]   (override computed state)\n"
                     << "  close     <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"\n"
                     << "  reopen    <id> --reason \"...\"\n"
@@ -11479,7 +11481,7 @@ if (subcmd == "start" || subcmd == "run") {
                 << "  wait      --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]\n"
                 << "                                                     Wait for completion or escalation; returns eventSeq and changes\n"
                 << "  resume    --id <id> --node <node> --answer <ans> --rationale <text> [--vars <json>]\n"
-                << "                                                     Answer an active escalate node ('stop' fails tree; 'takeover' allowed)\n"
+                << "                                                     Answer an active escalate node ('stop' fails tree; 'takeover' keeps a card yours until direction close)\n"
                 << "  retry     --id <id> [--from <node>] [--reset-counters]\n"
                 << "                                                     Retry from failed leaf or specified node\n"
                 << "  update    --id <id> [--node <node>] (--file <path> | --bt <json> | --patch <json>)\n"

@@ -384,6 +384,10 @@ public:
     int OnEngineRecovered(const std::string& engine, const std::string& model, int64_t nowMs);
     bool Wake(const std::string& nodeKey, int64_t nowMs, int& outWoken, std::string& err);
 
+    // The supervisor takes the work over at an escalate node: the answer "takeover" is recorded there
+    // and the rest of the tree is cancelled, so nothing runs or succeeds in the supervisor's place.
+    bool TakeOver(const std::string& nodeKey, const std::string& rationale,
+                  const std::map<std::string, std::string>& vars, int64_t nowMs, std::string& err);
     bool Resume(const std::string& nodeKey,
                 const std::string& answer,
                 const std::string& rationale,

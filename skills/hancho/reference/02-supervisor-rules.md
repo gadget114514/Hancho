@@ -54,13 +54,15 @@ This is not only for hangs. Whenever you fix, rebuild or test something that bel
 | State of the work | Before you start | When you have finished |
 | :--- | :--- | :--- |
 | A planned card | `direction takeover <number> --task <id> --reason "..."` | `direction close <number> --task <id> --result succeeded\|failed --reason "..."` |
-| A started card whose step failed (its tree waits at the gate, waits for a retry, or is paused) | `bt cancel --id <btid>`, then `taskqueue takeover --id <failedJobId> --reason "..."` | `taskqueue complete --id <failedJobId> --result succeeded\|failed --reason "..." --report <path>`, then `direction close` |
+| A started card whose tree waits for you at its gate | `bt resume --id <btid> --node <gate> --answer takeover --rationale "..."`: the tree ends and the card shows running in your hands | `direction close <number> --task <id> --result succeeded\|failed --reason "..."` |
+| A started card whose step failed, with no gate waiting (it waits for a retry, or is paused) | `bt cancel --id <btid>`, then `taskqueue takeover --id <failedJobId> --reason "..."` | `taskqueue complete --id <failedJobId> --result succeeded\|failed --reason "..." --report <path>`, then `direction close` |
 | A started card whose job still runs | `bt cancel --id <btid>` (this stops the worker) | `direction close`, with what you did in `--reason` |
 | A job without a card or tree | `taskqueue takeover --id <id> --reason "..."` | `taskqueue complete --id <id> --reason "..." --report <path>` |
 
-- **Cancel the tree before you take its job over.** `bt cancel` after the takeover turns the job into `cancelled`.
+- **Nothing goes on until you close it.** While a card is taken over, its tree cannot be retried or restarted, and the cards behind it wait. Closing it as `succeeded` starts them.
+- A cancel does not touch a taken-over job: `bt cancel` leaves its state and record as they are, and `taskqueue cancel` refuses it. Only `taskqueue complete` finishes it.
 - **Do not only pause.** A paused tree goes on when somebody resumes it, and its worker then edits the files you are working on.
-- **Do not answer a card's gate with `takeover` before the work is done.** The tree ends as `succeeded` at once, and the next card can start.
+- **In a tree that is not a card, answer `takeover` only when the work is done.** There the gate counts as passed at once, and the next step runs.
 - Write the cause, the change, the test results and the commit in the reason or the report. Say so if a test did not pass or was not run. Close the card as soon as the work is committed.
 
 ## Tips for the supervisor

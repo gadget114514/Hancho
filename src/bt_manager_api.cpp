@@ -464,6 +464,7 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
         if (st == "running" || IsWaitDecisionState(st) || st == "paused") {
             return MakeErrorJson("behavior tree '" + btId + "' is already active");
         }
+        if (std::string refusal = TakenOverRefusalLocked(*existing->second); !refusal.empty()) return refusal;
         if (st == "planned" && !existing->second->tree->DirectionId().empty()) {
             // Promoting a planned card starts its work: refuse before anything changes when its
             // queue is paused by someone else, and resume it when this tree's own pause holds it.
@@ -1032,6 +1033,10 @@ std::string BtManager::Resume(const std::string& id,
 
     TreeEntry& entry = *it->second;
     std::string err;
+    if (answer == "takeover") {
+        json taken;
+        if (TakeOverCardLocked(entry, node, rationale, extraVars, taken)) return taken.dump();
+    }
     // Same guard as Retry/CardRun: a queue paused by someone else must not hold the answer job.
     bool resumedQueue = false;
     const std::string queue = entry.tree->TaskQueueName();
@@ -1068,8 +1073,57 @@ std::string BtManager::Resume(const std::string& id,
     return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
 }
 
+bool BtManager::TakeOverCardLocked(TreeEntry& entry, const std::string& node, const std::string& rationale,
+                                   const std::map<std::string, std::string>& extraVars, json& out) {
+    BehaviorTree& tree = *entry.tree;
+    json record;
+    if (tree.DirectionId().empty() || !tqm_.DirectionGet(tree.DirectionId(), record) ||
+        !record.contains("card") || !record["card"].is_object() ||
+        (record.contains("closed") && record["closed"].is_object())) {
+        return false;
+    }
+    std::string err;
+    // Checked first: after TakeOver the tree has ended, so nothing may refuse the answer any more.
+    if (!DirectionStore::ValidateSize("rationale", rationale, DirectionStore::kReasonMaxBytes, err) ||
+        !tree.TakeOver(node, rationale, extraVars, NowEpochMs(), err)) {
+        out = json{{"ok", false}, {"error", err}};
+        return true;
+    }
+    // The card is marked before the ended tree is saved, so nobody sees it as cancelled in between.
+    bool isCard = false;
+    tqm_.DirectionTakeOverStarted(tree.DirectionId(), rationale, "supervisor", isCard, err);
+    PersistEntryLocked(entry);
+    BumpStateRev();
+    CancelQueuedJobsForTree(tree.Id());
+    if (!tree.TaskId().empty()) {
+        tqm_.TaskLog(tree.TaskId(), "escalate_answered", "", tree.Id(), "takeover: " + rationale, "");
+    }
+    if (!isCard || !err.empty()) {
+        out = json{{"ok", false},
+                   {"error", "the tree is cancelled, but the card could not be marked as taken over" +
+                                 (err.empty() ? std::string() : ": " + err)}};
+        return true;
+    }
+    out = BuildTreeResponseJson(tree, TreeView::Summary, tqm_);
+    out["takenOver"] = true;
+    out["note"] = "The card is yours and shows running. When the work is done: hancho-cli direction close " +
+                  tree.DirectionId() + " --result succeeded|failed --reason \"...\"";
+    return true;
+}
+
+std::string BtManager::TakenOverRefusalLocked(const TreeEntry& entry) const {
+    const std::string dirId = entry.tree->DirectionId();
+    const std::string by = tqm_.DirectionTakenOverBy(dirId);
+    if (by.empty()) return "";
+    return MakeErrorJson("restart refused: the card is taken over by " + by +
+                         ". Close it first: hancho-cli direction close " + dirId +
+                         " --result failed --reason \"...\"");
+}
+
 std::string BtManager::PrepareTreeQueueForRestartLocked(TreeEntry& entry, bool& resumed) {
     resumed = false;
+    // The worker must not start again on what the supervisor is working on.
+    if (std::string refusal = TakenOverRefusalLocked(entry); !refusal.empty()) return refusal;
     const std::string queue = entry.tree->TaskQueueName();
     if (!tqm_.TaskQueueIsPaused(queue)) return "";
     const std::string pausedBy = tqm_.TaskQueuePausedBy(queue);

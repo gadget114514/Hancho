@@ -146,6 +146,12 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 
 判断パケットには `intent` / `question` / `guidance` / `expect` / 実行経路 / `include` で指定したログ末尾・失敗診断・変数・ファイルが入る。`bt resume --answer <a> --rationale "..."` で回答する。`takeover` は常に合法。`include` は必要最小限にする。
 
+`takeover` の動作は、BT がカード（`direction add` で作ったもの）のものかどうかで違う。
+
+- **カードの BT**: BT はその gate で `cancelled` として終わり、残りのステップは動かない。カードは引き取り中（`running`、`takeover.state = working`）になり、`direction close` で結果を記録するまで、後ろのカードは始まらず、BT の再試行・再開始も断られる。`succeeded` で閉じると、後ろのカードが始まる。
+- **カードではない BT**: gate は成功として通過し、次のステップへ進む（`<gate>.answer` は `takeover`）。
+- **自動の LLM の回答が `takeover` のとき**: 自動の LLM は作業できないので、回答として受け付けず、監督 LLM の応答待ち（`waitForLLM(SV)`）に移る。`unattended` のときは失敗になる。
+
 パケットのログ（`include.logs`）は、先頭に `bt.failedStep`（失敗した step）のログを必ず入れる。`include.logs` に書かれていなくてもよい。同じノードは 1 回だけ入る。失敗した step の診断（`include.diagnostics`）も同じ順で入る。失敗した step のログは既存のダイジェスト処理とバイト上限で切り詰める。`card` テンプレートの `include.logs` は空（以前は `["impl"]`）。impl が失敗したときは、その impl のログが先頭の失敗 step として入る。build / test が失敗したときは、impl のログは入らず、失敗した build / test のログが入る。`card-sequence` には impl の step がなく、カード step（`card_<id>`）自身が失敗 step になる。
 
 `question` / `guidance` は `${...}` 展開される。テンプレートでは `${bt.failedStep}`, `${bt.failedExitCode}`, `${bt.failedClass}`, `${bt.failedDurationSec}`, `${bt.failedLogTail}` を使って実際の失敗を埋め込む（未設定時は空文字）。

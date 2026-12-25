@@ -1297,6 +1297,13 @@ public:
     // A supervisor takes a planned card over and does the work itself instead of running the
     // card's BT. The direction reports "running" while the takeover is working; `DirectionClose`
     // finishes it. This is the card-level counterpart of `taskqueue takeover`.
+    // Marks a card whose tree has started as taken over (the answer "takeover" at its gate): it shows
+    // running until DirectionClose, and no dependent card starts before that. outIsCard is false, and
+    // nothing changes, when the direction is not an open task card.
+    bool DirectionTakeOverStarted(const std::string& directionId, const std::string& reason,
+                                  const std::string& by, bool& outIsCard, std::string& outError);
+    // Who works on a taken-over card that is not closed yet; "" when nobody does.
+    std::string DirectionTakenOverBy(const std::string& directionId) const;
     std::string DirectionTakeover(const std::string& id, const std::string& reason,
                                   const std::string& by, std::string& outError,
                                   const std::string& taskId = "");
@@ -1549,6 +1556,10 @@ private:
     nlohmann::json DirectionStateIndexedLocked(StateEvalIndex& idx, const std::string& id,
                                                std::set<std::string>& visiting) const;
     // Caller holds mutex_. Creates a record for an implicit "job:<id>" direction when needed.
+    // Shared by both ways to take a card over: saves the working takeover, the task log and the audit log.
+    bool MarkDirectionTakenOverLocked(nlohmann::json& record, const std::string& targetId,
+                                      const std::string& reason, const std::string& by,
+                                      std::string& outError);
     std::string DirectionCloseUnlocked(const std::string& id, const std::string& result,
                                        const std::string& reason, const nlohmann::json& decision,
                                        std::string& outError, const std::string& taskId = "");

@@ -209,6 +209,56 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
               "BT state records takenOver and the takeover rationale");
     }
 
+    // 7c. TakeOver (the gate of a card) ends the tree there: no later step runs and it is no success.
+    // A proxy LLM that answers takeover cannot do the work: the supervisor is asked instead.
+    {
+        const std::string gateBt = R"({"id":"gate-take","cwd":")" + JsonEscape(tempDirUtf8) + R"(",
+            "root":{"type":"sequence","children":[
+              {"type":"escalate","id":"ask","question":"Go on?","expect":["continue","stop","takeover"],
+               "fallback":{"afterSec":20,"engine":"claude"},"timeoutSec":1000},
+              {"type":"job","id":"next","summary":"next","command":"cmd /c exit 0","timeoutSec":30}]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(gateBt, &catalog, err), "gate takeover: load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(!bt.TakeOver("ask", "  ", {}, 1500, err) && IsWaitDecisionState(bt.State()),
+              "gate takeover: an empty rationale is refused and the tree still waits");
+        Check(bt.TakeOver("ask", "I do it myself", {}, 2000, err), "gate takeover: accepted: " + err);
+        Check(bt.State() == "cancelled" && runner.startedJobs.empty(),
+              "gate takeover: the tree ends there and the next step does not start (" + bt.State() + ")");
+        Check(bt.GetVar("ask.answer") == "takeover", "gate takeover: the answer is recorded");
+        bt.OnTimer(30000);
+        Check(runner.startedJobs.empty() && runner.startedWorkers.empty() && bt.State() == "cancelled",
+              "gate takeover: nothing starts later either");
+        Check(!bt.TakeOver("ask", "again", {}, 31000, err) && !err.empty(),
+              "gate takeover: a second takeover is refused: " + err);
+
+        BehaviorTree btEnded;
+        FakeJobRunner runnerEnded;
+        Check(btEnded.LoadDefinition(gateBt, &catalog, err), "late takeover: load: " + err);
+        btEnded.SetJobRunner(&runnerEnded);
+        btEnded.Start(1000);
+        btEnded.Cancel(1500);
+        Check(!btEnded.TakeOver("ask", "too late", {}, 2000, err) && !err.empty(),
+              "late takeover: refused after the tree was cancelled: " + err);
+
+        FakeJobRunner runnerFb;
+        BehaviorTree btFb;
+        Check(btFb.LoadDefinition(gateBt, &catalog, err), "proxy takeover: load: " + err);
+        btFb.SetJobRunner(&runnerFb);
+        btFb.Start(1000);
+        btFb.OnTimer(21000);
+        Check(runnerFb.startedWorkers.size() == 1, "proxy takeover: the proxy LLM was asked");
+        btFb.OnJobFinished("gate-take-ask-1", true, 0, "", "", 22000, "done",
+                           R"({"answer":"takeover","rationale":"a human should do it"})");
+        Check(btFb.State() == kBtWaitLlmSupervisor && runnerFb.startedJobs.empty(),
+              "proxy takeover: the tree waits for the supervisor (" + btFb.State() + ")");
+        Check(btFb.Resume("ask", "continue", "looked at it", {}, 23000, err) && runnerFb.startedJobs.size() == 1,
+              "proxy takeover: the supervisor's answer still works: " + err);
+    }
+
     // 8. Limits (maxNodeRuns) and validation errors (missing max, duplicate id, depth, subtree)
     {
         std::string limBt = R"({

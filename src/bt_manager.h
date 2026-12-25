@@ -160,6 +160,10 @@ public:
                         const std::string& originJson = "",
                         bool autoRun = false);
     void TriggerAutoRun(const std::string& taskId);
+    // Closes a direction. When it was a taken-over card that succeeded, the cards waiting for it
+    // start, as they do when a card's own tree succeeds.
+    std::string CloseDirection(const std::string& id, const std::string& result, const std::string& reason,
+                               std::string& outError, const std::string& taskId);
 
     static int64_t NowEpochMs();
     static std::wstring GetBtDirectoryWide();
@@ -180,6 +184,13 @@ private:
         std::string lastFlushedDetail;
     };
 
+    // The answer "takeover" at the gate of a task card: the tree ends as cancelled and the card stays
+    // running, taken over, until direction close. Returns false when the tree is not an open card's
+    // (the answer is then an ordinary one); otherwise `out` is the reply.
+    bool TakeOverCardLocked(TreeEntry& entry, const std::string& node, const std::string& rationale,
+                            const std::map<std::string, std::string>& extraVars, nlohmann::json& out);
+    // Error JSON when the tree's card is taken over and not closed, "" otherwise.
+    std::string TakenOverRefusalLocked(const TreeEntry& entry) const;
     // Shared guard for every call that restarts work in a tree (retry, resume, start of a
     // planned card). Call it before the tree changes. A queue paused by this tree's own
     // `bt pause` is resumed (resumed=true). A queue paused by anyone else is refused with an

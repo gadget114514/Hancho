@@ -860,7 +860,8 @@ void BtManager::CancelQueuedJobsForTree(const std::string& btId) {
         const std::string id = j.value("id", "");
         const std::string state = j.value("state", "");
         if (id.empty()) continue;
-        if (state == "succeeded" || state == "failed" || state == "cancelled") continue;
+        if (state == "succeeded" || state == "failed" || state == "cancelled" ||
+            state == "takenOver" || state == "closed") continue;
         std::string cancelErr;
         tqm_.TaskQueueCancel(id, cancelErr);
         if (cancelErr.empty()) {
@@ -891,6 +892,10 @@ bool BtManager::OnTaskQueueBtRetry(const TaskQueueBtRef& ref, bool resetCounters
         return false;
     }
     TreeEntry& entry = *it->second;
+    if (!TakenOverRefusalLocked(entry).empty()) {
+        outError = "restart refused: the card is taken over; close it first with direction close";
+        return false;
+    }
     activeLaunchingQueueName_ = entry.tree->TaskQueueName();
     bool ok = entry.tree->Retry(ref.node, resetCounters, NowEpochMs(), outError);
     activeLaunchingQueueName_.clear();
@@ -927,9 +932,9 @@ void BtManager::LoadPersistedTrees() {
         TreeEntry* entryPtr = entry.get();
         trees_[btId] = std::move(entry);
 
-        const std::string st = entryPtr->tree->State();
+        const std::string loadedState = entryPtr->tree->State();
         if (entryPtr->tree->DirectionId().empty() &&
-            (st == "running" || IsWaitDecisionState(st) || st == "paused")) {
+            (loadedState == "running" || IsWaitDecisionState(loadedState) || loadedState == "paused")) {
             std::string dirId;
             std::string dirErr;
             const std::string btTitle =
@@ -939,6 +944,13 @@ void BtManager::LoadPersistedTrees() {
                 entryPtr->tree->SetDirectionId(dirId);
             }
         }
+        // A stop between the two saves of a takeover leaves the card taken over and its tree still
+        // waiting. The tree must not go on then: a proxy LLM could answer it and start a worker.
+        const bool endTakenOver = !IsTerminalTreeState(entryPtr->tree->State()) &&
+                                  entryPtr->tree->State() != "planned" &&
+                                  !tqm_.DirectionTakenOverBy(entryPtr->tree->DirectionId()).empty();
+        if (endTakenOver) entryPtr->tree->Cancel(nowMs);
+        const std::string st = entryPtr->tree->State();
         // The direction caches the tree's state. Refresh (and rebind) it on load so a direction
         // that was left on an earlier attempt's state does not stay stuck after a core restart.
         if (!entryPtr->tree->DirectionId().empty()) {
@@ -947,6 +959,7 @@ void BtManager::LoadPersistedTrees() {
         }
         entryPtr->lastFlushedState = st;
         entryPtr->lastFlushedDetail = entryPtr->tree->Detail();
+        if (endTakenOver) PersistEntryLocked(*entryPtr);
         if (st == "running" || IsWaitDecisionState(st)) {
             auto runningIds = entryPtr->tree->RunningJobIds();
             for (const auto& jobId : runningIds) {
@@ -995,6 +1008,17 @@ void BtManager::TriggerAutoRun(const std::string& taskId) {
             }
         }
     }
+}
+
+std::string BtManager::CloseDirection(const std::string& id, const std::string& result,
+                                      const std::string& reason, std::string& outError,
+                                      const std::string& taskId) {
+    const std::string resp = tqm_.DirectionClose(id, result, reason, outError, nullptr, taskId);
+    const nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
+    if (doc.is_object() && doc.value("ok", false) && doc.value("takenOver", false) && result == "succeeded") {
+        TriggerAutoRun(doc.value("taskId", std::string()));
+    }
+    return resp;
 }
 
 BtStallVerdict BtManager::ClassifyTreeProgressLocked(const TreeEntry& entry, int64_t nowMs) const {

@@ -661,7 +661,13 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
                     }
                 }
                 std::string err;
-                if (!impl_->ApplyEscalateAnswer(*this, node, ans, rat, extraVars, nowMs, err)) {
+                if (ans == "takeover") {
+                    // A proxy LLM only answers; it cannot do the work. Let the supervisor decide,
+                    // instead of ending the step as if somebody had taken it over.
+                    impl_->FallbackToSupervisorOrFail(*this, node, nowMs,
+                                                      "the automatic answer was takeover: " + rat,
+                                                      "escalationFallbackFailed");
+                } else if (!impl_->ApplyEscalateAnswer(*this, node, ans, rat, extraVars, nowMs, err)) {
                     impl_->FallbackToSupervisorOrFail(*this, node, nowMs,
                                                       err.empty() ? "outputInvalid" : err,
                                                       "escalationFallbackFailed");

@@ -7394,6 +7394,12 @@ std::string TaskQueueManager::TaskQueueCancelImpl(const std::string& id, std::st
         if (job->state == "cancelled") {
             return "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
         }
+        // The supervisor owns a taken-over job: a cancel must not erase its state and record.
+        if (job->state == "takenOver") {
+            outError = "job '" + id + "' is taken over by the supervisor; finish it with: "
+                       "hancho-cli taskqueue complete --id " + id + " --result succeeded|failed --reason \"...\"";
+            return BuildError(outError);
+        }
         if (job->state == "succeeded") {
             outError = "job '" + id + "' already succeeded";
             return BuildError(outError);
@@ -10702,6 +10708,21 @@ void TaskQueueManager::OnProcessFinished(int processId, int exitCode, const std:
                 if (job.attempts.empty()) continue;
                 TaskQueueAttempt& a = job.attempts.back();
                 if (a.processId != processId) continue;
+                if (job.state == "takenOver") {
+                    // The takeover stopped this process. Only the attempt ends here; the job stays the
+                    // supervisor's. Without this the end would be recorded as a plain run under the
+                    // same job id, and that record would hide the taken-over job.
+                    handled = true;
+                    if (a.end.empty()) {
+                        a.end = GetCurrentTimestampStr();
+                        a.reason = "killed";
+                        a.exitCode = exitCode;
+                        a.checkDetail = "taken over";
+                        MarkJobChangedLocked(job);
+                        SaveQueue(tq);
+                    }
+                    break;
+                }
                 if (job.state != "running" && job.state != "cancelled") continue;
                 handled = true;
 
@@ -12391,7 +12412,10 @@ std::string TaskQueueManager::DirectionCloseUnlocked(const std::string& id, cons
             const bool belongs = implicit ? (job.directionId.empty() && job.id == targetId.substr(4))
                                           : (job.directionId == targetId);
             if (!belongs || !IsJobUnfinishedForDirection(job)) continue;
-            outError = "direction '" + targetId + "' has active job '" + job.id + "'; cancel it first";
+            outError = "direction '" + targetId + "' has " +
+                       (job.state == "takenOver"
+                            ? "taken-over job '" + job.id + "'; finish it first with taskqueue complete"
+                            : "active job '" + job.id + "'; cancel it first");
             return BuildError(outError);
         }
     }
@@ -12407,7 +12431,8 @@ std::string TaskQueueManager::DirectionCloseUnlocked(const std::string& id, cons
     if (decision.is_object()) closed["decision"] = decision;
     record["closed"] = std::move(closed);
     nlohmann::json takeover = record.value("takeover", nlohmann::json::object());
-    if (takeover.is_object() && takeover.value("state", std::string()) == "working") {
+    const bool takenOver = takeover.is_object() && takeover.value("state", std::string()) == "working";
+    if (takenOver) {
         takeover["state"] = "done";
         takeover["completedAt"] = now;
         takeover["result"] = result;
@@ -12427,7 +12452,12 @@ std::string TaskQueueManager::DirectionCloseUnlocked(const std::string& id, cons
                   "id=" + targetId + " kind=" + record.value("kind", std::string()) +
                   " task=" + (recTaskId.empty() ? "-" : recTaskId) +
                   " result=" + result + " reason=\"" + JsonEscape(reason) + "\"");
-    return nlohmann::json{{"ok", true}, {"id", targetId}, {"state", "closed"}, {"result", result}}.dump();
+    nlohmann::json resp = {{"ok", true}, {"id", targetId}, {"state", "closed"}, {"result", result}};
+    if (takenOver) {
+        resp["takenOver"] = true;
+        if (!recTaskId.empty()) resp["taskId"] = recTaskId;
+    }
+    return resp.dump();
 }
 
 std::string TaskQueueManager::DirectionTakeover(const std::string& id, const std::string& reason,
@@ -12476,13 +12506,44 @@ std::string TaskQueueManager::DirectionTakeover(const std::string& id, const std
         outError = "only a planned card can be taken over (current state: " + state + ")";
         return BuildError(outError);
     }
+    if (!MarkDirectionTakenOverLocked(record, targetId, reason, by, outError)) return BuildError(outError);
+    return nlohmann::json{{"ok", true}, {"id", targetId}, {"state", "running"},
+                          {"takeover", record["takeover"]}}.dump();
+}
+
+bool TaskQueueManager::DirectionTakeOverStarted(const std::string& directionId, const std::string& reason,
+                                                const std::string& by, bool& outIsCard,
+                                                std::string& outError) {
+    outError.clear();
+    outIsCard = false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    nlohmann::json record;
+    if (directionId.empty() || !directionStore_.Get(directionId, record)) return true;
+    if (!record.contains("card") || !record["card"].is_object()) return true;
+    if (record.contains("closed") && record["closed"].is_object()) return true;
+    outIsCard = true;
+    if (!DirectionStore::ValidateSize("reason", reason, DirectionStore::kReasonMaxBytes, outError)) return false;
+    return MarkDirectionTakenOverLocked(record, directionId, reason, by, outError);
+}
+
+std::string TaskQueueManager::DirectionTakenOverBy(const std::string& directionId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    nlohmann::json record;
+    if (directionId.empty() || !directionStore_.Get(directionId, record)) return "";
+    if (!record.contains("takeover") || !record["takeover"].is_object()) return "";
+    if (record["takeover"].value("state", std::string()) != "working") return "";
+    return record["takeover"].value("by", std::string("supervisor"));
+}
+
+bool TaskQueueManager::MarkDirectionTakenOverLocked(nlohmann::json& record, const std::string& targetId,
+                                                    const std::string& reason, const std::string& by,
+                                                    std::string& outError) {
     const std::string now = GetCurrentTimestampStr();
     const std::string taker = by.empty() ? std::string("supervisor") : by;
-    takeover = {{"state", "working"}, {"by", taker}, {"reason", reason}, {"at", now}};
-    record["takeover"] = takeover;
+    record["takeover"] = {{"state", "working"}, {"by", taker}, {"reason", reason}, {"at", now}};
     record["updatedAt"] = now;
     record["rev"] = BumpRevLocked();
-    if (!directionStore_.Save(record, outError)) return BuildError(outError);
+    if (!directionStore_.Save(record, outError)) return false;
     const std::string recTaskId = record.value("taskId", std::string());
     const nlohmann::json card = record.value("card", nlohmann::json::object());
     const std::string cardNumber = card.is_object() ? card.value("number", std::string()) : std::string();
@@ -12495,8 +12556,7 @@ std::string TaskQueueManager::DirectionTakeover(const std::string& id, const std
                   "id=" + targetId + " by=" + taker +
                   " task=" + (recTaskId.empty() ? "-" : recTaskId) +
                   " reason=\"" + JsonEscape(reason) + "\"");
-    return nlohmann::json{{"ok", true}, {"id", targetId}, {"state", "running"},
-                          {"takeover", takeover}}.dump();
+    return true;
 }
 
 std::string TaskQueueManager::DirectionForceState(const std::string& id, const std::string& state,

@@ -645,6 +645,25 @@ bool BehaviorTree::Impl::ApplyEscalateAnswer(BehaviorTree& bt,
     return true;
 }
 
+namespace {
+
+// The escalate node an answer is for, or nullptr with `err` set when it is not waiting for one.
+BtNode* FindAnswerTarget(BtNode* named, bool byName, const BtNode* active, const std::string& nodeKey,
+                         std::string& err) {
+    BtNode* target = byName ? named : const_cast<BtNode*>(active);
+    if (!target || target->type != "escalate") {
+        err = "escalate node not found: " + nodeKey;
+        return nullptr;
+    }
+    if (target->state != "running") {
+        err = "escalate node '" + target->nodeKey + "' is not waiting for an answer";
+        return nullptr;
+    }
+    return target;
+}
+
+} // namespace
+
 bool BehaviorTree::Resume(const std::string& nodeKey,
                           const std::string& answer,
                           const std::string& rationale,
@@ -656,20 +675,11 @@ bool BehaviorTree::Resume(const std::string& nodeKey,
         err = "behavior tree is not loaded";
         return false;
     }
-    BtNode* target = nullptr;
-    if (nodeKey.empty()) {
-        target = const_cast<BtNode*>(FindActiveEscalation(impl_->root.get(), "", id_));
-    } else {
-        target = impl_->FindNode(nodeKey, id_);
-    }
-    if (!target || target->type != "escalate") {
-        err = "escalate node not found: " + nodeKey;
-        return false;
-    }
-    if (target->state != "running") {
-        err = "escalate node '" + target->nodeKey + "' is not waiting for an answer";
-        return false;
-    }
+    const bool byName = !nodeKey.empty();
+    BtNode* target = FindAnswerTarget(byName ? impl_->FindNode(nodeKey, id_) : nullptr, byName,
+                                      byName ? nullptr : FindActiveEscalation(impl_->root.get(), "", id_),
+                                      nodeKey, err);
+    if (!target) return false;
 
     if (!impl_->ApplyEscalateAnswer(*this, *target, answer, rationale, vars, nowMs, err)) {
         return false;
@@ -677,6 +687,32 @@ bool BehaviorTree::Resume(const std::string& nodeKey,
 
     if (IsWaitDecisionState(state_)) state_ = "running";
     Tick(nowMs);
+    return true;
+}
+
+bool BehaviorTree::TakeOver(const std::string& nodeKey, const std::string& rationale,
+                            const std::map<std::string, std::string>& vars, int64_t nowMs,
+                            std::string& err) {
+    err.clear();
+    if (!impl_ || !impl_->root) {
+        err = "behavior tree is not loaded";
+        return false;
+    }
+    const bool byName = !nodeKey.empty();
+    BtNode* target = FindAnswerTarget(byName ? impl_->FindNode(nodeKey, id_) : nullptr, byName,
+                                      byName ? nullptr : FindActiveEscalation(impl_->root.get(), "", id_),
+                                      nodeKey, err);
+    if (!target) return false;
+    if (state_ == "succeeded" || state_ == "failed" || state_ == "cancelled") {
+        err = "behavior tree has already ended (" + state_ + ")";
+        return false;
+    }
+    if (!impl_->ApplyEscalateAnswer(*this, *target, "takeover", rationale, vars, nowMs, err)) {
+        return false;
+    }
+    // No Tick: the tree must not go on, not even to its own end as succeeded.
+    Cancel(nowMs);
+    detail_ = "taken over by the supervisor";
     return true;
 }
 
