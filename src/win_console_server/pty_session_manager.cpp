@@ -128,6 +128,7 @@ struct PtySessionManager::ManagedSession {
     struct Subscriber {
         OutputCallback onOutput;
         ExitCallback onExit;
+        bool answersQueries = false;
     };
 
     uint32_t id = 0;
@@ -297,10 +298,14 @@ bool PtySessionManager::CreateSession(const PtyCreateOptions& opt,
     std::weak_ptr<ManagedSession> weakSess = sess;
     sess->emulator->setResponseCallback([weakSess](const std::wstring& resp) {
         if (auto sp = weakSess.lock()) {
-            // Only answer terminal queries headlessly when no WCSP client is attached.
-            if (sp->subscriberCount.load() == 0 && sp->pty) {
-                sp->pty->WriteFront(resp);
+            // Runs inside emulator->process(), i.e. with outputMutex held.
+            // Someone must answer: ConPTY waits ~3 s for DA1 at startup and, after a
+            // resize, ~500 ms for each CPR. It keeps asking until it gets a reply, which
+            // PowerShell triggers on every output line.
+            for (const auto& kv : sp->subscribers) {
+                if (kv.second.answersQueries) return;
             }
+            if (sp->pty) sp->pty->WriteFront(resp);
         }
     });
 
@@ -462,6 +467,7 @@ bool PtySessionManager::GetSession(uint32_t sessionId, PtySessionSnapshot& outSn
 int PtySessionManager::AttachSubscriber(uint32_t sessionId,
                                         OutputCallback onOutput,
                                         ExitCallback onExit,
+                                        bool answersQueries,
                                         std::string& outReplay,
                                         PtySessionSnapshot& outSnap,
                                         std::string& outError) {
@@ -479,7 +485,7 @@ int PtySessionManager::AttachSubscriber(uint32_t sessionId,
         for (const auto& chunk : sess->rawChunks) outReplay.append(chunk);
         subId = ++sess->nextSubId;
         sess->subscribers[subId] = ManagedSession::Subscriber{
-            std::move(onOutput), std::move(onExit)
+            std::move(onOutput), std::move(onExit), answersQueries
         };
         sess->subscriberCount = sess->subscribers.size();
     }
@@ -527,14 +533,16 @@ bool PtySessionManager::ResizeSession(uint32_t sessionId, uint16_t cols, uint16_
     sess->cols = clampedCols;
     sess->rows = clampedRows;
 
-    if (sess->pty && sess->pty->IsRunning()) {
-        sess->pty->Resize(clampedCols, clampedRows);
-    }
+    // Resize the headless buffer first: ConPTY asks for the cursor position right
+    // after a resize and the reply must use the new size.
     {
         std::lock_guard<std::mutex> lock(sess->outputMutex);
         if (sess->buffer) {
             sess->buffer->resize(clampedCols, clampedRows);
         }
+    }
+    if (sess->pty && sess->pty->IsRunning()) {
+        sess->pty->Resize(clampedCols, clampedRows);
     }
     return true;
 }

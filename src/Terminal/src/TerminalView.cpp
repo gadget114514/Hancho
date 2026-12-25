@@ -68,7 +68,7 @@ TerminalView::TerminalView()
     // Response callback: PTY → emulator response → PTY (front-of-queue priority
     // so DSR/CPR/DA responses reach the shell before any pending keystrokes).
     emulator_.setResponseCallback([this](const std::wstring& resp) {
-        // In remote mode the core's headless emulator already answers DA/CPR/DSR;
+        // In remote mode WinConsoleServer's headless emulator answers DA/CPR/DSR;
         // answering again would duplicate responses in the child's input stream.
 #ifndef PC_WCSP_ONLY
         if (!remoteIo_) session_.WriteFront(resp);
