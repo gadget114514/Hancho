@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include "common.h"
+#include "ipc_framing.h"
 #include "ipc_server.h"
 #include "nlohmann/json.hpp"
 #include "process_manager.h"
@@ -75,9 +76,10 @@ int64_t NowMs() {
         .count();
 }
 
-// Opens the IPC pipe of the current data directory and sends one ping line. The caller owns the
+// Opens the IPC pipe of the current data directory and sends one request (a ping line
+// by default). The caller owns the
 // returned handle and has not read the reply yet.
-HANDLE OpenPipeAndPing() {
+HANDLE OpenPipeAndPing(const std::string& req = "{\"action\":\"ping\"}\n") {
     HANDLE pipe = INVALID_HANDLE_VALUE;
     for (int i = 0; i < 100 && pipe == INVALID_HANDLE_VALUE; ++i) {
         pipe = CreateFileW(GetPipeNameWide().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
@@ -85,7 +87,6 @@ HANDLE OpenPipeAndPing() {
         if (pipe == INVALID_HANDLE_VALUE) SleepMs(50);
     }
     if (pipe == INVALID_HANDLE_VALUE) return pipe;
-    const std::string req = "{\"action\":\"ping\"}\n";
     DWORD written = 0;
     if (!WriteFile(pipe, req.data(), static_cast<DWORD>(req.size()), &written, nullptr)) {
         CloseHandle(pipe);
@@ -257,6 +258,31 @@ int main() {
     Check(ipc.Start(), "the IPC server starts");
     HANDLE idlePipe = OpenPipeAndPing();
     Check(idlePipe != INVALID_HANDLE_VALUE && ReadPingReply(idlePipe), "keep-alive client is served");
+
+    // A request with line breaks between its tokens (a pretty-printed jobs file) is one request.
+    {
+        const std::string jobs =
+            "[\r\n  {\r\n    \"id\": \"multi-line\",\r\n    \"command\": \"cmd /c exit 0\",\r\n"
+            "    \"summary\": \"has a [ and a \\\" and a \\n\",\r\n    \"timeoutSec\": 30\r\n  }\r\n]";
+        const std::string add = "{\"action\":\"taskqueue_add\",\"taskqueue\":\"framing\",\"dryRun\":true,\"jobs\":" +
+                                jobs + "}";
+        HANDLE noEnd = OpenPipeAndPing(add);
+        Check(noEnd != INVALID_HANDLE_VALUE && ReadPingReply(noEnd),
+              "multi-line request without a final line feed is read whole");
+        if (noEnd != INVALID_HANDLE_VALUE) CloseHandle(noEnd);
+        HANDLE withEnd = OpenPipeAndPing(add + "\n");
+        Check(withEnd != INVALID_HANDLE_VALUE && ReadPingReply(withEnd),
+              "multi-line request with a final line feed is read whole");
+        if (withEnd != INVALID_HANDLE_VALUE) CloseHandle(withEnd);
+
+        const std::string single = ToSingleLineRequest(add);
+        Check(single.find_first_of("\r\n") == std::string::npos && json::parse(single) == json::parse(add),
+              "ToSingleLineRequest removes the line breaks and keeps the content");
+        const std::string two = "{\"a\":1}\n{\"b\":2}\n";
+        Check(FindRequestEnd(two, 0) == 7 && FindRequestEnd(two, 8) == 15,
+              "two requests in one message stay two requests");
+    }
+
     HANDLE unreadPipe = OpenPipeAndPing();
     Check(unreadPipe != INVALID_HANDLE_VALUE, "second client connected");
     SleepMs(300);  // Let both handlers reach their blocking call.

@@ -1,5 +1,6 @@
 #ifndef HANCHO_TEST_VIRTUAL_CHANGES_ONLY
 #include "ipc_server.h"
+#include "ipc_framing.h"
 #include "bt_manager.h"
 #include "bt_templates.h"
 #include "behavior_tree_internal.h"
@@ -997,7 +998,7 @@ void IpcServer::HandleClient(HANDLE hPipe) {
         size_t start = 0;
         bool connectionOk = true;
         while (true) {
-            const size_t nl = pending.find('\n', start);
+            const size_t nl = FindRequestEnd(pending, start);
             if (nl == std::string::npos) break;
             std::string line = pending.substr(start, nl - start);
             start = nl + 1;

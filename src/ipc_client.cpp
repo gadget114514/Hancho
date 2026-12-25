@@ -1,4 +1,5 @@
 #include "ipc_client.h"
+#include "ipc_framing.h"
 #include "common.h"
 #include <wincrypt.h>
 #include <atomic>
@@ -478,13 +479,13 @@ static bool SendIpcRequestOnPipe(HANDLE hPipe, const std::string& reqJson,
     // Ask for a compact msgpack + deflate response. Old cores ignore the unknown fields
     // and answer with plain JSON, which the caller also accepts after IpcDecodeResponse.
     // An empty object gets no trailing comma, which would make the request invalid JSON.
-    std::string wireReq = reqJson;
+    std::string wireReq = ToSingleLineRequest(reqJson);
     const size_t open = reqJson.find_first_not_of(" \t\r\n");
     if (open != std::string::npos && reqJson[open] == '{') {
         const size_t next = reqJson.find_first_not_of(" \t\r\n", open + 1);
         const bool emptyObject = next == std::string::npos || reqJson[next] == '}';
         wireReq = "{\"encoding\":\"msgpack\",\"compression\":\"deflate\"" +
-                  std::string(emptyObject ? "" : ",") + reqJson.substr(open + 1);
+                  std::string(emptyObject ? "" : ",") + wireReq.substr(open + 1);
     }
     DWORD written = 0;
     BOOL writeOk = WriteFile(hPipe, wireReq.data(), static_cast<DWORD>(wireReq.size()), &written, &writeOv);
@@ -779,7 +780,7 @@ bool IpcPersistentClient::SendOnPipeLocked(void* hPipePtr, const std::string& re
 
     // Plain newline-delimited JSON keeps the stream line-oriented; responses are read as
     // message-mode chunks and the trailing newline is stripped before decoding.
-    std::string wireReq = reqJson;
+    std::string wireReq = ToSingleLineRequest(reqJson);
     if (wireReq.empty() || wireReq.back() != '\n') wireReq.push_back('\n');
     ResetEvent(ioEvent);
     OVERLAPPED writeOv = {};
