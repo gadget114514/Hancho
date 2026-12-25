@@ -1235,6 +1235,85 @@ target_link_libraries(bt_integration_smoke PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/lib/libsixel.lib"
 )
 
+# Checks the core rules in doc/core-invariants.md against the real managers.
+add_executable(core_invariants_smoke
+    tests/core_invariants_smoke.cpp
+    src/bt_manager.cpp
+    src/bt_manager_api.cpp
+    src/behavior_tree.cpp
+    src/behavior_tree_parse.cpp
+    src/behavior_tree_vars.cpp
+    src/behavior_tree_cond.cpp
+    src/behavior_tree_exec.cpp
+    src/behavior_tree_escalate.cpp
+    src/behavior_tree_state.cpp
+    src/behavior_tree_runtime.cpp
+    src/output_digest.cpp
+    src/worker_engines.cpp
+    src/llm_config.cpp
+    src/permit_config.cpp
+    src/worker_probe.cpp
+    src/engine_health.cpp
+    src/platform/platform_windows.cpp
+    src/taskqueue.cpp
+    src/translation_store.cpp
+    src/task_store.cpp
+    src/direction_store.cpp
+    src/triage.cpp
+    src/triage_manager.cpp
+    src/triage_text.cpp
+    src/memory_record.cpp
+    src/memory_search.cpp
+    src/chain_guard.cpp
+    src/process_manager.cpp
+    src/llm_stream.cpp
+    src/llm_stream_claude.cpp
+    src/llm_stream_opencode.cpp
+    src/llm_stream_agy.cpp
+    src/llm_stream_codex.cpp
+    src/event_schema.cpp
+    src/event_adapter.cpp
+    src/common.cpp
+    src/Terminal/src/ConPtySession.cpp
+    src/Terminal/src/ImageManager.cpp
+    src/Terminal/src/TerminalBuffer.cpp
+    src/Terminal/src/TerminalEmulator.cpp
+    src/Terminal/src/TerminalView.cpp
+    ${WCSP_SOURCES}
+)
+
+target_include_directories(core_invariants_smoke PRIVATE
+    src
+    include
+    src/Terminal/include
+    src/Terminal/src
+    src/wcsp
+)
+
+if(MSVC)
+    target_compile_options(core_invariants_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(core_invariants_smoke PRIVATE
+    user32
+    gdi32
+    comctl32
+    shell32
+    advapi32
+    psapi
+    ole32
+    shlwapi
+    imm32
+    winmm
+    d2d1
+    dwrite
+    dwmapi
+    windowscodecs
+    crypt32
+    ws2_32
+    "${CMAKE_CURRENT_SOURCE_DIR}/lib/libsixel.lib"
+)
+
 # Headless smoke test for FS-01 batch exec (ProcessManager + TaskQueueManager + BtManager).
 add_executable(batch_exec_smoke
     tests/batch_exec_smoke.cpp
