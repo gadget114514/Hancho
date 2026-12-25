@@ -44,8 +44,24 @@
 1. **自分のシェルのタイムアウトで kill しない。** Hancho の初回イベント監視・idle 監視に任せる。
 2. `taskqueue why <id>` を読み、`likelyCauses`（`[{id, why}]`。例: `no_model`、`same_engine_nesting`、`waiting_for_input`）と `nextSteps`（`[{action, change?, needsApproval?, question?}]`）を確認する。同じ失敗レコードは `taskqueue get --json` の `failure` にもある。
 3. `nextSteps` の順に試す。1 回目は同じ設定で `taskqueue retry` → 2 回目は `change` を付けて設定を変える（モデル／エンジンの変更は `taskqueue update --approve-model-change --reason "..."` の承認付き）→ 3 回目は escalate。triage カードの候補にも `retry_with_change` が出る。
-4. **自分で実装するなら、先に記録する。** 単発ジョブは `taskqueue takeover --id <id> --reason "..."` で引き取り（`takenOver` + `takeover` レコード）を残し、終わったら `taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]` で結果を戻す。BT なら `bt resume --id <btid> --node <node> --answer takeover --rationale "..."` で escalate ノードに記録する（`expect` に無くても受け付けられる）。まだ流していないタスクのカードを自分でやるなら `direction takeover <number|dir_id> [--task <id>] --reason "..."` で引き取り、ダッシュボードでは「予定」ではなく実行中として見える。終わったら `direction close <number|dir_id> --result succeeded|failed --reason "..."` で結果を戻し、依存するカードが先へ進めるようにする。
+4. **自分で実装するなら、先に記録する。** カードの場合は下の「自分で作業するとき（takeover）」を見る。単発ジョブは `taskqueue takeover --id <id> --reason "..."` で引き取り（`takenOver` + `takeover` レコード）を残し、終わったら `taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]` で結果を戻す。カードではない BT なら `bt resume --id <btid> --node <node> --answer takeover --rationale "..."` で escalate ノードに記録する（`expect` に無くても受け付けられる）。まだ流していないタスクのカードを自分でやるなら `direction takeover <number|dir_id> [--task <id>] --reason "..."` で引き取り、ダッシュボードでは「予定」ではなく実行中として見える。終わったら `direction close <number|dir_id> --result succeeded|failed --reason "..."` で結果を戻し、依存するカードが先へ進めるようにする。
 5. **黙って委任をやめない。** チャットへの報告は補足。一次記録はジョブに残す。
+
+## 自分で作業するとき（takeover）
+
+ハングしたときだけの手順ではない。カードやジョブの作業（修正、ビルド、テスト）を worker の代わりに自分でやるときは、必ず**始める前に** Hancho に記録する。ユーザーはダッシュボードを見ている。記録がないと、作業が終わってもカードは失敗や一時停止のまま残る。
+
+| 作業の状態 | 始める前 | 終わったら |
+| :--- | :--- | :--- |
+| 未開始のカード | `direction takeover <number> --task <id> --reason "..."` | `direction close <number> --task <id> --result succeeded\|failed --reason "..."` |
+| 開始済みで、ステップが失敗したカード（gate の応答待ち、再試行待ち、一時停止中） | `bt cancel --id <btid>`、続けて `taskqueue takeover --id <失敗したジョブ> --reason "..."` | `taskqueue complete --id <失敗したジョブ> --result succeeded\|failed --reason "..." --report <path>`、続けて `direction close` |
+| 開始済みで、ジョブが実行中のカード | `bt cancel --id <btid>`（worker も止まる） | `direction close`。やったことを `--reason` に書く |
+| カードも BT もないジョブ | `taskqueue takeover --id <id> --reason "..."` | `taskqueue complete --id <id> --reason "..." --report <path>` |
+
+- **BT を取り消してから、ジョブを引き取る。** 引き取った後に `bt cancel` すると、ジョブが `cancelled` に変わる。
+- **一時停止だけで済ませない。** 誰かが再開すると BT が続きを始め、worker が作業中のファイルを書き換える。
+- **作業が終わる前に、カードの gate に `takeover` と答えない。** BT がその場で `succeeded` になり、次のカードが始まることがある。
+- 原因、変更、テストの結果、コミットを、理由か報告書に書く。通っていないテストや実行していないテストがあれば、そう書く。コミットしたら、すぐにカードを閉じる。
 
 ## supervisor 側のコツ
 

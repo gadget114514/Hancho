@@ -44,8 +44,24 @@ A hang before the first normalized event is stopped early by the worker job's fi
 1. **Do not kill it with your own shell timeout.** Leave it to Hancho's first-event watch and idle watch.
 2. Read `taskqueue why <id>` and check `likelyCauses` (`[{id, why}]`; for example `no_model`, `same_engine_nesting`, `waiting_for_input`) and `nextSteps` (`[{action, change?, needsApproval?, question?}]`). The same failure record is also in `failure` in `taskqueue get --json`.
 3. Try the `nextSteps` in order. First attempt: `taskqueue retry` with the same settings. Second attempt: add `change` to change the settings (a model or engine change needs the approval `taskqueue update --approve-model-change --reason "..."`). Third attempt: escalate. Candidates in a triage card can also include `retry_with_change`.
-4. **If you implement it yourself, record it first.** For a single job, take it over with `taskqueue takeover --id <id> --reason "..."` (this leaves `takenOver` and `takeover` records). When finished, return the result with `taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]`. For a BT, record it on the escalate node with `bt resume --id <btid> --node <node> --answer takeover --rationale "..."` (accepted even if it is not in `expect`). For a planned task card, take it over with `direction takeover <number|dir_id> [--task <id>] --reason "..."`; the card shows running on the dashboard instead of staying planned. Finish it with `direction close <number|dir_id> --result succeeded|failed --reason "..."` so dependents see the real result.
+4. **If you implement it yourself, record it first.** See "When you do the work yourself" below for cards. For a single job, take it over with `taskqueue takeover --id <id> --reason "..."` (this leaves `takenOver` and `takeover` records). When finished, return the result with `taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]`. For a BT that is not a card, record it on the escalate node with `bt resume --id <btid> --node <node> --answer takeover --rationale "..."` (accepted even if it is not in `expect`). For a planned task card, take it over with `direction takeover <number|dir_id> [--task <id>] --reason "..."`; the card shows running on the dashboard instead of staying planned. Finish it with `direction close <number|dir_id> --result succeeded|failed --reason "..."` so dependents see the real result.
 5. **Do not quietly give up on delegation.** A report in chat is supplementary. The primary record stays in the job.
+
+## When you do the work yourself (takeover)
+
+This is not only for hangs. Whenever you fix, rebuild or test something that belongs to a card or job instead of its worker, record it in Hancho **before you start**. The user follows the dashboard: without the record, a card stays failed or paused although the work is done.
+
+| State of the work | Before you start | When you have finished |
+| :--- | :--- | :--- |
+| A planned card | `direction takeover <number> --task <id> --reason "..."` | `direction close <number> --task <id> --result succeeded\|failed --reason "..."` |
+| A started card whose step failed (its tree waits at the gate, waits for a retry, or is paused) | `bt cancel --id <btid>`, then `taskqueue takeover --id <failedJobId> --reason "..."` | `taskqueue complete --id <failedJobId> --result succeeded\|failed --reason "..." --report <path>`, then `direction close` |
+| A started card whose job still runs | `bt cancel --id <btid>` (this stops the worker) | `direction close`, with what you did in `--reason` |
+| A job without a card or tree | `taskqueue takeover --id <id> --reason "..."` | `taskqueue complete --id <id> --reason "..." --report <path>` |
+
+- **Cancel the tree before you take its job over.** `bt cancel` after the takeover turns the job into `cancelled`.
+- **Do not only pause.** A paused tree goes on when somebody resumes it, and its worker then edits the files you are working on.
+- **Do not answer a card's gate with `takeover` before the work is done.** The tree ends as `succeeded` at once, and the next card can start.
+- Write the cause, the change, the test results and the commit in the reason or the report. Say so if a test did not pass or was not run. Close the card as soon as the work is committed.
 
 ## Tips for the supervisor
 

@@ -47,6 +47,7 @@ worker                      … 実際に手を動かす子プロセス
 | 大きな依頼をカードに分割して順に進める | `task create` → `direction add`（または `direction import`）→ `direction run --ready` |
 | 外部で編集・レビューしたカード・タスクを Hancho に読み直させる | 修正した Markdown を `direction import` で取り込み直すか、`direction list/show` / `task show/list` で読み直す。稼働中の core が `<data-dir>/directions/*.json` と `<data-dir>/tasks/*.json` の変更を自動で読み込むので、再読み込みのために core を再起動しない。 |
 | カードの BT を流さず自分でやる | `direction takeover <num\|dir_id> --reason "..."` → 作業 → `direction close <num\|dir_id> --result succeeded\|failed --reason "..."`（ダッシュボードで「予定」ではなく実行中になる） |
+| 開始済みのカードの作業を自分でやる（ステップが失敗した） | `bt cancel --id <btid>` → `taskqueue takeover --id <失敗したジョブ> --reason "..."` → 作業 → `taskqueue complete` → `direction close`。始める前に記録する。`reference/02-supervisor-rules-ja.md` の「自分で作業するとき」を参照 |
 | カードの状態が実際と違う（古いジョブ／残骸の BT 行が結果を隠す） | `direction force-state <num\|dir_id> --state succeeded\|failed\|... [--result ...] [--reason "..."]`（`--clear` で計算状態に戻る） |
 | タスクをはじめて／タスクとして登録して | まず `task create --title "..." --intent "..."` で id を作り、`routine run --task <id>` / `bt start --task <id>` / `taskqueue add --task <id>`（MCP は `task`）で全投入に付ける。task なしの投入は禁止。 |
 | 複数ステップに順番・依存がある | `taskqueue add` + `taskqueue wait` |
