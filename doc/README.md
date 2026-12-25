@@ -9,6 +9,8 @@ Rule: plans and task cards are written in English, and the English version is th
 | Document | Language | Contents |
 | :--- | :--- | :--- |
 | [bt-spec.md](bt-spec.md) | Japanese | `direction` and Behavior Tree specification |
+| [core-invariants.md](core-invariants.md) | Japanese | Basic behaviour rules R1-R9, checked by `core_invariants_smoke` |
+| [code-review-checklist.md](code-review-checklist.md) | Japanese | Points every code review must check (CR-12 to CR-21): cases the automated tests do not cover |
 | [ci.md](ci.md) | English | Using Hancho in CI (Jenkins, GitHub Actions, and similar): opt-in flags and environment variables |
 | [ci-ja.md](ci-ja.md) | Japanese | The same as `ci.md`, in Japanese |
 | [demo.md](demo.md) | Japanese | Demo mode: deterministic execution with fixed time and data for regression tests and screenshots |
