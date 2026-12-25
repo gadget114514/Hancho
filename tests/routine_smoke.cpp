@@ -682,7 +682,7 @@ int main() {
                     json{{"type", "job"}, {"id", "step1"}, {"summary", "First step succeeds"},
                          {"command", "cmd.exe /c exit 0"}, {"timeoutSec", 30}},
                     json{{"type", "job"}, {"id", "step2"}, {"summary", "Worker hits token limit / quota 429"},
-                         {"command", "cmd.exe /c echo HTTP 429: quota exceeded, resource exhausted >&2 & exit /b 1"}, {"timeoutSec", 30}}
+                         {"command", "powershell.exe -NoProfile -Command \"throw 'HTTP 429: quota exceeded, resource exhausted'\""}, {"timeoutSec", 30}}
                 })}
             }}
         };
