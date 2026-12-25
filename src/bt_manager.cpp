@@ -997,6 +997,141 @@ void BtManager::TriggerAutoRun(const std::string& taskId) {
     }
 }
 
+BtStallVerdict BtManager::ClassifyTreeProgressLocked(const TreeEntry& entry, int64_t nowMs) const {
+    const BehaviorTree& tree = *entry.tree;
+    BtStallTree view;
+    view.id = tree.Id();
+    view.state = tree.State();
+    view.updatedAt = tree.UpdatedAt();
+    view.queueName = tree.TaskQueueName();
+    tqm_.TaskQueueStallQueueInfo(view.queueName, view.queue);
+    view.nextWakeMs = tree.StallWakeMs();  // real scheduled work only; time limits are not progress
+    view.waitingForEngine = tree.HasWaitingForEngine();
+    view.jobIds = tree.RunningJobIds();
+
+    // The tree's jobs, and every job they wait for (unsatisfied dependencies, lock holders and the
+    // job a ready job stands behind in the queue).
+    std::map<std::string, TaskQueueStallJob> jobs;
+    std::vector<std::string> work = view.jobIds;
+    while (!work.empty()) {
+        const std::string id = work.back();
+        work.pop_back();
+        if (jobs.count(id)) continue;
+        TaskQueueStallJob job;
+        tqm_.TaskQueueStallJobInfo(id, job);  // found=false when the queue has no such job
+        for (const auto& dep : job.dependsOn) {
+            if (!dep.satisfied) work.push_back(dep.id);
+        }
+        if (!job.blockedBy.empty()) work.push_back(job.blockedBy);
+        if (!job.waitsForJobId.empty()) work.push_back(job.waitsForJobId);
+        jobs.emplace(id, std::move(job));
+    }
+    return ClassifyBtProgress(view, jobs, nowMs);
+}
+
+bool BtManager::HandleStalledTreeLocked(TreeEntry& entry, const BtStallVerdict& verdict, int64_t nowMs) {
+    BehaviorTree& tree = *entry.tree;
+    if (!verdict.jobId.empty()) {
+        // Cancelled only while still pending (under the queue lock): a job the scheduler started in
+        // the meantime is left alone, and nothing is done in this round.
+        ScopedCancelGuard guard;  // no callback to the tree: the tree gets the stalled failure below
+        std::string cancelErr;
+        tqm_.TaskQueueCancelIfPending(verdict.jobId, "stalled", cancelErr);
+        TaskQueueStallJob now;
+        if (tqm_.TaskQueueStallJobInfo(verdict.jobId, now) && now.state == "running") {
+            return false;
+        }
+    }
+    const std::string where = verdict.jobId.empty() ? std::string("no job") : "job " + verdict.jobId;
+    const std::string detail =
+        "stalled: " + verdict.reason + " (" + where + "). Possible actions: bt retry --id " + tree.Id() +
+        " --from <node> once the cause is fixed, bt cancel --id " + tree.Id() +
+        ", or taskqueue resume " + tree.TaskQueueName() + " if that queue is paused.";
+    WriteAuditLog("BT_STALLED", tree.Id() + ": " + detail);
+    activeLaunchingQueueName_ = tree.TaskQueueName();
+    tree.FailStalled(verdict.jobId, detail, nowMs);
+    activeLaunchingQueueName_.clear();
+    return true;
+}
+
+void BtManager::DeliverUndeliveredOutside(std::unique_lock<std::mutex>& lock,
+                                          const std::vector<PendingUndelivered>& items, int64_t nowMs) {
+    for (const PendingUndelivered& p : items) {
+        // The final answer is extracted outside mutex_, as the normal path does (OnTaskQueueJobFinished).
+        AgentExtractedResult extracted;
+        const AgentExtractedResult* extractedPtr = nullptr;
+        if (!p.job.attempts.empty() && p.job.attempts.back().processId > 0) {
+            lock.unlock();
+            extracted = ExtractAgentResult(pm_, p.job.attempts.back().processId, true, 15);
+            lock.lock();
+            extractedPtr = &extracted;
+        }
+        auto tIt = trees_.find(p.btId);
+        if (tIt == trees_.end() || !tIt->second || !tIt->second->tree) continue;
+        TreeEntry& entry = *tIt->second;
+        // Checked again under mutex_: the normal path may have delivered the outcome meanwhile.
+        if (!entry.tree->IsJobRunning(p.job.id)) continue;
+        activeLaunchingQueueName_ = entry.tree->TaskQueueName();
+        DeliverJobOutcomeLocked(entry, p.job, p.finalState, nowMs, extractedPtr);
+        activeLaunchingQueueName_.clear();
+        PersistEntryLocked(entry);
+        BumpStateRev();
+    }
+}
+
+int BtManager::RunStallPassLocked(int64_t nowMs, std::set<std::string>& watched,
+                                  std::vector<PendingUndelivered>& undelivered) {
+    int handled = 0;
+    // Without the queue scheduler or a process manager nothing can be started, so nothing may be
+    // judged as stuck. Trees forgotten here start their wait again when the scheduler is back.
+    if (!tqm_.TaskQueueSchedulerRunning() || !tqm_.TaskQueueHasProcessManager()) {
+        stallTracker_.Retain({});
+        return 0;
+    }
+    const std::vector<std::string> ids(activeTreeIds_.begin(), activeTreeIds_.end());
+    for (const std::string& id : ids) {
+        auto tIt = trees_.find(id);
+        if (tIt == trees_.end() || !tIt->second || !tIt->second->tree) continue;
+        TreeEntry& entry = *tIt->second;
+        if (entry.tree->State() != "running") continue;
+        watched.insert(id);
+        const BtStallVerdict verdict = ClassifyTreeProgressLocked(entry, nowMs);
+        if (!stallTracker_.Observe(id, verdict, nowMs, stallAfterMs_)) continue;
+        if (verdict.kind == BtProgressKind::Undelivered) {
+            // Delivered after the lock is released (DeliverUndeliveredOutside); the outcome is the
+            // real one, so the tree goes on instead of failing as stalled.
+            TaskQueueJob snap;
+            if (tqm_.GetJobSnapshot(verdict.jobId, snap)) {
+                undelivered.push_back(PendingUndelivered{id, snap, snap.state});
+                ++handled;
+            }
+            continue;
+        }
+        if (HandleStalledTreeLocked(entry, verdict, nowMs)) {
+            ++handled;
+            PersistEntryLocked(entry);
+            BumpStateRev();
+        }
+    }
+    stallTracker_.Retain(watched);
+    return handled;
+}
+
+void BtManager::SetStallForTest(int64_t afterMs, bool autoCheck) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stallAfterMs_ = afterMs;
+    stallAutoCheck_.store(autoCheck);
+}
+
+int BtManager::RunStallPassForTest(int64_t nowMs) {
+    std::set<std::string> watched;
+    std::vector<PendingUndelivered> undelivered;
+    std::unique_lock<std::mutex> lock(mutex_);
+    const int handled = RunStallPassLocked(nowMs, watched, undelivered);
+    DeliverUndeliveredOutside(lock, undelivered, nowMs);
+    return handled;
+}
+
 void BtManager::TimerLoop() {
     while (!stopped_.load()) {
         // 1. Run pending auto-run requests outside mutex_.
@@ -1039,6 +1174,7 @@ void BtManager::TimerLoop() {
         const int64_t nowMs = NowEpochMs();
         int64_t earliestWake = 0;
         bool anyWaiting = false;
+        std::set<std::string> stallWatched;  // running trees whose progress was checked this round
         // Snapshot ids: PersistEntryLocked below may insert/erase activeTreeIds_.
         std::vector<std::string> activeIds(activeTreeIds_.begin(), activeTreeIds_.end());
         for (const std::string& id : activeIds) {
@@ -1079,6 +1215,17 @@ void BtManager::TimerLoop() {
             if (w > 0 && (earliestWake == 0 || w < earliestWake)) {
                 earliestWake = w;
             }
+        }
+        // Stall check (doc/bt-spec.md "stalled"): every running tree must show progress, decided from
+        // the saved state on this timer. Running trees are looked at again every kStallCheckIntervalMs,
+        // so a silent stop is noticed without an event.
+        if (stallAutoCheck_.load()) {
+            std::vector<PendingUndelivered> undelivered;
+            RunStallPassLocked(nowMs, stallWatched, undelivered);
+            DeliverUndeliveredOutside(lock, undelivered, nowMs);  // releases mutex_ for the extraction
+        }
+        if (!stallWatched.empty() && (earliestWake == 0 || nowMs + kStallCheckIntervalMs < earliestWake)) {
+            earliestWake = nowMs + kStallCheckIntervalMs;
         }
         if (anyWaiting) {
             const int64_t probeAt = engine_health::EarliestProbeAtMs(engine_health::DefaultPath());

@@ -1479,13 +1479,14 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
             node.detail = detail;
             bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
         };
-        auto startOtherwise = [&](bool maxRetriesExceeded) -> bool {
+        auto startOtherwise = [&](bool maxRetriesExceeded, const std::string& directReason = "") -> bool {
             if (!node.otherwiseChild) return false;
             node.catchPhase = 3;
             ResetSubtreeForRun(bt, *node.otherwiseChild, false);
             if (maxRetriesExceeded && node.otherwiseChild->type == "escalate" &&
                 !node.otherwiseChild->responderUser) {
                 node.otherwiseChild->escalateDirectToSv = true;
+                node.otherwiseChild->escalateDirectReason = directReason;
             }
             return true;
         };
@@ -1529,6 +1530,14 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                     return;
                 }
                 const BtNode* failedLeaf = CatchFailureLeaf(*node.singleChild);
+                // A stalled step (doc/bt-spec.md) is never retried by a handler, not even `*`: the
+                // gate takes it straight to the supervisor (or fails it when unattended).
+                if (failedLeaf && failedLeaf->hasFailureDiagnostic && failedLeaf->failureDiagnostic.is_object() &&
+                    failedLeaf->failureDiagnostic.value("class", std::string()) == "stalled") {
+                    if (startOtherwise(true, failedLeaf->detail)) continue;
+                    finishCatch(false, failedLeaf->detail);
+                    return;
+                }
                 if (failedLeaf && CatchOptsIntoImplFeedback(node) &&
                     failedLeaf->detail.rfind("repeatedFailure:", 0) == 0) {
                     finishCatch(false, failedLeaf->detail);

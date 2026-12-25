@@ -89,6 +89,7 @@ std::string TranslateToken(Lang lang, const std::string& type, const std::string
         if (value == "dependency_blocked") return Pick(lang, "依存関係で停止", "dependency blocked", "bloqueado por dependencia");
         if (value == "resource_conflict") return Pick(lang, "リソース競合", "resource conflict", "conflicto de recursos");
         if (value == "build_collision") return Pick(lang, "ビルドの競合", "build collision", "colisión de compilación");
+        if (value == "stalled") return Pick(lang, "進まず停止", "stalled", "detenido sin avance");
         if (value == "cancelled") return Pick(lang, "キャンセル", "cancelled", "cancelado");
         if (value == "unknown") return Pick(lang, "不明", "unknown", "desconocido");
     } else if (type == "attemptReason") {
@@ -577,6 +578,71 @@ std::string TriageLabel(const std::string& language, const std::string& type,
                         const std::string& value, const std::string& fallback) {
     std::string translated = TranslateToken(ParseLanguage(language), type, value);
     return translated == value && !fallback.empty() ? fallback : translated;
+}
+
+std::string TriageWaitReasonText(const std::string& language, const std::string& reason) {
+    const Lang lang = ParseLanguage(language);
+    const std::string kQueuePaused = "queue paused: ";
+    if (reason.rfind(kQueuePaused, 0) == 0) {
+        const std::string name = reason.substr(kQueuePaused.size());
+        if (lang == Lang::Ja) return "キュー " + name + " は一時停止中";
+        if (lang == Lang::Es) return "cola " + name + " en pausa";
+        return reason;
+    }
+    if (reason == "retry scheduled") {
+        return Pick(lang, "再試行の時刻を待機中", "retry scheduled", "reintento programado");
+    }
+    const std::string kWaitsFor = "waits for ";
+    if (reason.rfind(kWaitsFor, 0) == 0) {
+        const std::string id = reason.substr(kWaitsFor.size());
+        if (lang == Lang::Ja) return id + " の完了待ち";
+        if (lang == Lang::Es) return "espera a " + id;
+        return reason;
+    }
+    const std::string kQueue = "queue ";
+    const std::string kFull = " is full";
+    if (reason.rfind(kQueue, 0) == 0) {
+        const size_t full = reason.find(kFull);
+        if (full != std::string::npos) {
+            const std::string name = reason.substr(kQueue.size(), full - kQueue.size());
+            if (lang == Lang::Ja) return "キュー " + name + " は満杯";
+            if (lang == Lang::Es) return "cola " + name + " llena";
+            return reason;
+        }
+    }
+    const std::string kEngine = "engine ";
+    const std::string kLimit = " is at its concurrency limit";
+    if (reason.rfind(kEngine, 0) == 0) {
+        const size_t at = reason.find(kLimit);
+        if (at != std::string::npos) {
+            const std::string engine = reason.substr(kEngine.size(), at - kEngine.size());
+            if (lang == Lang::Ja) return "エンジン " + engine + " は同時実行数の上限";
+            if (lang == Lang::Es) return "motor " + engine + " al límite de concurrencia";
+            return reason;
+        }
+    }
+    const std::string kResource = "resource ";
+    const std::string kHeld = " is held by running job ";
+    const std::string kWanted = " is wanted by earlier waiting job ";
+    if (reason.rfind(kResource, 0) == 0) {
+        size_t at = reason.find(kHeld);
+        if (at != std::string::npos) {
+            const std::string res = reason.substr(kResource.size(), at - kResource.size());
+            const std::string job = reason.substr(at + kHeld.size());
+            if (lang == Lang::Ja) return "リソース " + res + " は実行中のジョブ " + job + " が使用中";
+            if (lang == Lang::Es) return "recurso " + res + " en uso por el trabajo " + job;
+            return reason;
+        }
+        at = reason.find(kWanted);
+        if (at != std::string::npos) {
+            const std::string res = reason.substr(kResource.size(), at - kResource.size());
+            const std::string job = reason.substr(at + kWanted.size());
+            if (lang == Lang::Ja) return "リソース " + res + " は先に待機中のジョブ " + job + " が必要";
+            if (lang == Lang::Es) return "recurso " + res + " lo necesita el trabajo " + job + " que espera antes";
+            return reason;
+        }
+    }
+    return reason;
 }
 
 std::string TriageFormatDuration(const std::string& language, long long seconds) {

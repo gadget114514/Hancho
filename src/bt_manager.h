@@ -1,6 +1,7 @@
 #pragma once
 
 #include "behavior_tree.h"
+#include "bt_stall.h"
 #include "process_manager.h"
 #include "taskqueue.h"
 #include "worker_engines.h"
@@ -46,6 +47,13 @@ public:
     BtManager& operator=(const BtManager&) = delete;
 
     void Shutdown();
+
+    // Test seams for the stall check (doc/bt-spec.md "stalled"). SetStallForTest lowers the
+    // threshold (kStalledAfterMs by default) and, with autoCheck=false, leaves the timer out of
+    // it so the test decides the time. RunStallPassForTest runs one pass at nowMs and returns the
+    // number of trees it handled.
+    void SetStallForTest(int64_t afterMs, bool autoCheck);
+    int RunStallPassForTest(int64_t nowMs);
 
     uint64_t StateRevision() const { return stateRev_.load(std::memory_order_acquire); }
 
@@ -172,6 +180,36 @@ private:
         std::string lastFlushedDetail;
     };
 
+    // Shared guard for every call that restarts work in a tree (retry, resume, start of a
+    // planned card). Call it before the tree changes. A queue paused by this tree's own
+    // `bt pause` is resumed (resumed=true). A queue paused by anyone else is refused with an
+    // error JSON that names the queue and the resume command. Returns "" when the work may go on.
+    std::string PrepareTreeQueueForRestartLocked(TreeEntry& entry, bool& resumed);
+
+    // Stall check (doc/bt-spec.md, "stalled"): the tree's progress now, decided from its saved
+    // state and the queue. Pure decision in bt_stall.h; this only gathers the inputs.
+    BtStallVerdict ClassifyTreeProgressLocked(const TreeEntry& entry, int64_t nowMs) const;
+    // Handles a stuck stop once: cancels the tree's own queued job (only if still pending), then
+    // delivers a failure of class "stalled" to the tree, so its catch and gate take over. Returns
+    // false, and does nothing, when the job has started in the meantime.
+    bool HandleStalledTreeLocked(TreeEntry& entry, const BtStallVerdict& verdict, int64_t nowMs);
+    // A job the queue already ended but its tree still lists, due for delivery (kStalledAfterMs).
+    struct PendingUndelivered {
+        std::string btId;
+        TaskQueueJob job;       // snapshot taken under mutex_
+        std::string finalState;
+    };
+    // One stall pass over the active trees (TimerLoop runs it; tests run it through RunStallPassForTest).
+    // Adds the running trees it looked at to `watched`, and the undelivered outcomes that are due to
+    // `undelivered`; returns how many trees it handled.
+    int RunStallPassLocked(int64_t nowMs, std::set<std::string>& watched,
+                           std::vector<PendingUndelivered>& undelivered);
+    // Delivers the due undelivered outcomes. Called with `lock` held; releases it while the agent's
+    // final answer is extracted (up to 15 s, as on the normal path), then checks again that the tree
+    // still lists the job before it delivers.
+    void DeliverUndeliveredOutside(std::unique_lock<std::mutex>& lock,
+                                   const std::vector<PendingUndelivered>& items, int64_t nowMs);
+
     void LoadPersistedTrees();
     void TimerLoop();
     void OnTaskQueueJobFinished(const TaskQueueJob& job, const std::string& finalState);
@@ -208,6 +246,9 @@ private:
     std::unordered_set<std::string> activeTreeIds_;
     std::set<std::string> pendingAutoRunTasks_;
     std::string activeLaunchingQueueName_;
+    BtStallTracker stallTracker_;  // first-seen times of stuck stops (in memory; a restart starts over)
+    int64_t stallAfterMs_ = kStalledAfterMs;     // how long work may stay stuck (tests lower it)
+    std::atomic<bool> stallAutoCheck_{true};     // false: TimerLoop leaves the stall pass to the tests
 
     mutable uint64_t remainingCacheRev_ = 0;
     mutable bool remainingCacheValid_ = false;

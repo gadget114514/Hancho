@@ -11,6 +11,12 @@ namespace pc {
 std::string TriageLabel(const std::string& language, const std::string& type,
                         const std::string& value, const std::string& fallback = "");
 
+// Human text for a job's wait reason (JobShownHoldReason in the task queue: "queue paused: <name>",
+// "queue <name> is full ...", "engine <e> is at its concurrency limit", "resource <r> is held by
+// running job <j>", "waits for <id>", "retry scheduled", ...). The machine value stays English in
+// the JSON; this maps the known forms to ja / en / es. Unknown text is returned unchanged.
+std::string TriageWaitReasonText(const std::string& language, const std::string& reason);
+
 // Format one structured info item. Evidence/output are split into rows so UIs can
 // keep each log line independently readable. Legacy string items are unchanged.
 std::vector<std::string> TriageFormatInfoRows(const std::string& language,

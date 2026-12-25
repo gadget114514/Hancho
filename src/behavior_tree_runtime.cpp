@@ -394,7 +394,7 @@ bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
     return true;
 }
 
-void BehaviorTree::Impl::CollectNextWakeMs(const BtNode& node, int64_t& minWakeMs) const {
+void BehaviorTree::Impl::CollectNextWakeMs(const BtNode& node, int64_t& minWakeMs, bool scheduledOnly) const {
     auto consider = [&](int64_t t) {
         if (t > 0 && (minWakeMs == 0 || t < minWakeMs)) minWakeMs = t;
     };
@@ -403,21 +403,21 @@ void BehaviorTree::Impl::CollectNextWakeMs(const BtNode& node, int64_t& minWakeM
 
     if (node.state == "running") {
         consider(node.waitDeadlineMs);
-        consider(node.timeoutDeadlineMs);
+        if (!scheduledOnly) consider(node.timeoutDeadlineMs);  // a time limit, not work
         consider(node.retryDeadlineMs);
         consider(node.escalateDeadlineMs);
         if (!node.fallbackLaunched) consider(node.fallbackDeadlineMs);
     }
 
-    for (const auto& c : node.children) CollectNextWakeMs(*c, minWakeMs);
-    if (node.condChild) CollectNextWakeMs(*node.condChild, minWakeMs);
-    if (node.thenChild) CollectNextWakeMs(*node.thenChild, minWakeMs);
-    if (node.elseChild) CollectNextWakeMs(*node.elseChild, minWakeMs);
-    if (node.singleChild) CollectNextWakeMs(*node.singleChild, minWakeMs);
-    if (node.untilChild) CollectNextWakeMs(*node.untilChild, minWakeMs);
-    if (node.otherwiseChild) CollectNextWakeMs(*node.otherwiseChild, minWakeMs);
+    for (const auto& c : node.children) CollectNextWakeMs(*c, minWakeMs, scheduledOnly);
+    if (node.condChild) CollectNextWakeMs(*node.condChild, minWakeMs, scheduledOnly);
+    if (node.thenChild) CollectNextWakeMs(*node.thenChild, minWakeMs, scheduledOnly);
+    if (node.elseChild) CollectNextWakeMs(*node.elseChild, minWakeMs, scheduledOnly);
+    if (node.singleChild) CollectNextWakeMs(*node.singleChild, minWakeMs, scheduledOnly);
+    if (node.untilChild) CollectNextWakeMs(*node.untilChild, minWakeMs, scheduledOnly);
+    if (node.otherwiseChild) CollectNextWakeMs(*node.otherwiseChild, minWakeMs, scheduledOnly);
     for (const auto& h : node.catchHandlers) {
-        if (h.doNode) CollectNextWakeMs(*h.doNode, minWakeMs);
+        if (h.doNode) CollectNextWakeMs(*h.doNode, minWakeMs, scheduledOnly);
     }
 }
 
@@ -990,6 +990,14 @@ int64_t BehaviorTree::NextWakeMs() const {
     return minWake;
 }
 
+int64_t BehaviorTree::StallWakeMs() const {
+    if (!impl_ || !impl_->root) return 0;
+    if (state_ != "running" && !IsWaitDecisionState(state_)) return 0;
+    int64_t minWake = 0;
+    impl_->CollectNextWakeMs(*impl_->root, minWake, true);
+    return minWake;
+}
+
 namespace {
 
 bool HasWaitingForEngineNode(const BtNode& node) {
@@ -1260,6 +1268,55 @@ std::vector<std::string> BehaviorTree::RunningJobIds() const {
 
 bool BehaviorTree::IsJobRunning(const std::string& jobId) const {
     return impl_ && impl_->runningJobs.find(jobId) != impl_->runningJobs.end();
+}
+
+namespace {
+
+// The deepest running node: a running node with no running child (the root when nothing below runs).
+BtNode* DeepestRunningNode(BtNode& node) {
+    if (node.state != "running") return nullptr;
+    BtNode* found = nullptr;
+    auto visit = [&found](BtNode* child) {
+        if (!found && child) found = DeepestRunningNode(*child);
+    };
+    for (auto& c : node.children) visit(c.get());
+    visit(node.condChild.get());
+    visit(node.thenChild.get());
+    visit(node.elseChild.get());
+    visit(node.singleChild.get());
+    visit(node.untilChild.get());
+    visit(node.otherwiseChild.get());
+    for (auto& h : node.catchHandlers) visit(h.doNode.get());
+    return found ? found : &node;
+}
+
+} // namespace
+
+bool BehaviorTree::FailStalled(const std::string& jobId, const std::string& detail, int64_t nowMs) {
+    if (!impl_ || !impl_->root || state_ != "running") return false;
+    const json diag = {
+        {"class", "stalled"},
+        {"summary", detail},
+        {"likelyCauses", json::array({json{{"id", "stalled"}, {"why", detail}}})},
+        {"suggestedAction", "retry the step, cancel the tree, or resume the queue named in the detail"}};
+    const std::string diagText = diag.dump();
+    if (!jobId.empty()) {
+        if (!IsJobRunning(jobId)) return false;
+        OnJobFinished(jobId, false, -1, "", "", nowMs, "", "", detail, diagText);
+        return true;
+    }
+    // No job to fail: the deepest running node gets the same failure through a placeholder job
+    // entry, so the catch and gate code path is the one that handles every other failure.
+    BtNode* leaf = DeepestRunningNode(*impl_->root);
+    if (!leaf) return false;
+    const std::string placeholder = "stalled:" + (leaf->id.empty() ? leaf->nodeKey : leaf->id) + ":" +
+                                    std::to_string(nowMs);
+    RunningJobInfo info;
+    info.node = leaf;
+    info.isWorker = leaf->type == "agent";
+    impl_->runningJobs[placeholder] = info;
+    OnJobFinished(placeholder, false, -1, "", "", nowMs, "", "", detail, diagText);
+    return true;
 }
 
 } // namespace pc

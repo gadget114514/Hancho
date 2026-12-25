@@ -290,18 +290,28 @@ enum class TreeView {
     Full,           // plus "tree", with every variable in full
 };
 
-json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view) {
+json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view, const TaskQueueManager& tqm) {
     json out;
     out["ok"] = true;
     out["id"] = tree.Id();
     if (!tree.DirectionId().empty()) out["directionId"] = tree.DirectionId();
-    out["state"] = tree.State();
+    out["state"] = tree.State();  // the machine-readable state; a held tree keeps "running"
     if (!tree.Detail().empty()) out["detail"] = tree.Detail();
     out["version"] = tree.Version();
     out["nodeRuns"] = tree.NodeRuns();
     out["taskqueue"] = tree.TaskQueueName();
     out["pendingEstimateSec"] = tree.PendingEstimateSec();
     out["compact"] = tree.FormatCompactText();
+    // A running tree whose only active job is held shows as waiting, with the reason (the state
+    // above is unchanged). Shown in the compact text too, so `bt get --compact` carries it.
+    if (tree.State() == "running") {
+        const std::string held = tqm.BtHeldReason(tree.Id());
+        if (!held.empty()) {
+            out["waitingReason"] = held;
+            out["displayState"] = "waiting";
+            out["compact"] = out["compact"].get<std::string>() + "\nwaiting: " + held;
+        }
+    }
 
     bool stateDocBuilt = false;
     json stateDoc;
@@ -444,6 +454,10 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
     // A tree registered earlier with bt_register already owns a direction. Starting it must
     // promote that planned direction instead of creating a second one.
     std::string registeredDirectionId;
+    // A planned card whose own `bt pause` held its queue: the queue is resumed here and reported.
+    // It is paused again if the card cannot be started after all.
+    bool cardResumedQueue = false;
+    std::string cardQueueName;
     auto existing = trees_.find(btId);
     if (existing != trees_.end() && existing->second && existing->second->tree) {
         const std::string st = existing->second->tree->State();
@@ -451,6 +465,13 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
             return MakeErrorJson("behavior tree '" + btId + "' is already active");
         }
         if (st == "planned" && !existing->second->tree->DirectionId().empty()) {
+            // Promoting a planned card starts its work: refuse before anything changes when its
+            // queue is paused by someone else, and resume it when this tree's own pause holds it.
+            if (std::string refusal = PrepareTreeQueueForRestartLocked(*existing->second, cardResumedQueue);
+                !refusal.empty()) {
+                return refusal;
+            }
+            if (cardResumedQueue) cardQueueName = existing->second->tree->TaskQueueName();
             registeredDirectionId = existing->second->tree->DirectionId();
         } else if (replace) {
             CancelQueuedJobsForTree(btId);
@@ -475,6 +496,10 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
         registeredDirectionId.empty() ? tree->DirectionId() : registeredDirectionId;
     if (!tqm_.EnsureBtDirection(btId, dirToReuse, tree->TaskId(), btTitle,
                                 tqm_.BtOriginJson(btId), dirId, dirErr, effTriage)) {
+        if (cardResumedQueue) {  // the queue was resumed for this card; the card did not start
+            std::string tqErr;
+            tqm_.TaskQueuePauseBy(cardQueueName, true, "bt:" + btId, tqErr);
+        }
         return MakeErrorJson(dirErr);
     }
     tree->SetDirectionId(dirId);
@@ -503,13 +528,20 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
     entryPtr->tree->Start(NowEpochMs(), paused);
     activeLaunchingQueueName_.clear();
     if (paused) {
-        std::string tqErr;
-        tqm_.TaskQueuePause(entryPtr->tree->TaskQueueName(), true, tqErr);
+        // As Pause does: a queue that someone else already paused keeps its owner.
+        if (!tqm_.TaskQueueIsPaused(entryPtr->tree->TaskQueueName())) {
+            std::string tqErr;
+            tqm_.TaskQueuePauseBy(entryPtr->tree->TaskQueueName(), true, "bt:" + btId, tqErr);
+        }
     }
 
     PersistEntryLocked(*entryPtr);
     BumpStateRev();
-    json resp = BuildTreeResponseJson(*entryPtr->tree, TreeView::Summary);
+    json resp = BuildTreeResponseJson(*entryPtr->tree, TreeView::Summary, tqm_);
+    if (cardResumedQueue && resp.is_object()) {
+        resp["resumedQueue"] = cardQueueName;
+        resp["note"] = "task queue '" + cardQueueName + "' was paused by bt pause; resumed by this card run";
+    }
     json warningArray = json::array();
     for (const auto& w : warnings) {
         json wj{{"path", w.path}, {"code", w.code},
@@ -568,7 +600,7 @@ std::string BtManager::Wake(const std::string& id, const std::string& node) {
     BumpStateRev();
     timerCv_.notify_all();
     waitCv_.notify_all();
-    json resp = BuildTreeResponseJson(*entry.tree, TreeView::Summary);
+    json resp = BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_);
     resp["woken"] = woken;
     return resp.dump();
 }
@@ -700,7 +732,7 @@ std::string BtManager::Get(const std::string& id, bool compact) {
     if (it == trees_.end() || !it->second || !it->second->tree) {
         return MakeErrorJson("behavior tree not found: " + id);
     }
-    return BuildTreeResponseJson(*it->second->tree, compact ? TreeView::Summary : TreeView::Full).dump();
+    return BuildTreeResponseJson(*it->second->tree, compact ? TreeView::Summary : TreeView::Full, tqm_).dump();
 }
 
 std::string BtManager::List() {
@@ -860,7 +892,7 @@ std::string BtManager::Wait(const std::string& id, uint64_t sinceVersion, int ti
         out["hint"] = "Still running; call bt_wait again with this version. Use bt_get for node details.";
         return out.dump();
     }
-    json out = BuildTreeResponseJson(tree, compact ? TreeView::Summary : TreeView::TrimmedVars);
+    json out = BuildTreeResponseJson(tree, compact ? TreeView::Summary : TreeView::TrimmedVars, tqm_);
     out["eventSeq"] = tree.LastEventSeq();
     out["changes"] = std::move(events);
     if (first > 0) out["changesTruncated"] = first;
@@ -947,7 +979,7 @@ std::string BtManager::WaitMany(const std::vector<std::string>& idsIn, const std
         }
         const BehaviorTree& tree = *it->second->tree;
         if (isReady(tree)) {
-            json item = BuildTreeResponseJson(tree, compact ? TreeView::Summary : TreeView::TrimmedVars);
+            json item = BuildTreeResponseJson(tree, compact ? TreeView::Summary : TreeView::TrimmedVars, tqm_);
             item.erase("ok");
             item["reason"] = tree.State();
             item["eventSeq"] = tree.LastEventSeq();
@@ -1000,10 +1032,20 @@ std::string BtManager::Resume(const std::string& id,
 
     TreeEntry& entry = *it->second;
     std::string err;
-    activeLaunchingQueueName_ = entry.tree->TaskQueueName();
+    // Same guard as Retry/CardRun: a queue paused by someone else must not hold the answer job.
+    bool resumedQueue = false;
+    const std::string queue = entry.tree->TaskQueueName();
+    if (std::string refusal = PrepareTreeQueueForRestartLocked(entry, resumedQueue); !refusal.empty()) {
+        return refusal;
+    }
+    activeLaunchingQueueName_ = queue;
     bool ok = entry.tree->Resume(node, answer, rationale, extraVars, NowEpochMs(), err);
     activeLaunchingQueueName_.clear();
     if (!ok) {
+        if (resumedQueue) {
+            std::string tqErr;
+            tqm_.TaskQueuePauseBy(queue, true, "bt:" + entry.tree->Id(), tqErr);
+        }
         return MakeErrorJson(err);
     }
 
@@ -1017,7 +1059,34 @@ std::string BtManager::Resume(const std::string& id,
         }
         tqm_.TaskLog(entry.tree->TaskId(), "escalate_answered", "", entry.tree->Id(), text, "");
     }
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+    json resp = json::parse(BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump(), nullptr, false);
+    if (resumedQueue && resp.is_object()) {
+        resp["resumedQueue"] = queue;
+        resp["note"] = "task queue '" + queue + "' was paused by bt pause; resumed by this resume";
+        return resp.dump();
+    }
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
+}
+
+std::string BtManager::PrepareTreeQueueForRestartLocked(TreeEntry& entry, bool& resumed) {
+    resumed = false;
+    const std::string queue = entry.tree->TaskQueueName();
+    if (!tqm_.TaskQueueIsPaused(queue)) return "";
+    const std::string pausedBy = tqm_.TaskQueuePausedBy(queue);
+    const std::string ownBy = "bt:" + entry.tree->Id();
+    if (pausedBy != ownBy) {
+        const std::string who = pausedBy.empty() ? std::string("someone else") : pausedBy;
+        return MakeErrorJson("restart refused: task queue '" + queue + "' is paused by " + who +
+                             ". Resume it first: hancho-cli taskqueue resume " + queue);
+    }
+    std::string tqErr;
+    tqm_.TaskQueuePause(queue, false, tqErr);
+    if (!tqErr.empty() || tqm_.TaskQueueIsPaused(queue)) {
+        return MakeErrorJson("restart refused: task queue '" + queue +
+                             "' could not be resumed. Resume it with: hancho-cli taskqueue resume " + queue);
+    }
+    resumed = true;
+    return "";
 }
 
 std::string BtManager::Retry(const std::string& id,
@@ -1034,16 +1103,33 @@ std::string BtManager::Retry(const std::string& id,
 
     TreeEntry& entry = *it->second;
     std::string err;
-    activeLaunchingQueueName_ = entry.tree->TaskQueueName();
+    const std::string queue = entry.tree->TaskQueueName();
+    // A paused queue would hold the retried job as "pending" with no visible cause.
+    // The shared guard resumes it only when this tree's own `bt pause` paused it.
+    bool resumedQueue = false;
+    if (std::string refusal = PrepareTreeQueueForRestartLocked(entry, resumedQueue); !refusal.empty()) {
+        return refusal;
+    }
+    activeLaunchingQueueName_ = queue;
     bool ok = entry.tree->Retry(fromNode, resetCounters, NowEpochMs(), err);
     activeLaunchingQueueName_.clear();
     if (!ok) {
+        if (resumedQueue) {
+            // Retry failed after the queue was resumed: restore the pause this tree owns.
+            std::string tqErr;
+            tqm_.TaskQueuePauseBy(queue, true, "bt:" + entry.tree->Id(), tqErr);
+        }
         return MakeErrorJson(err);
     }
 
     PersistEntryLocked(entry);
     BumpStateRev();
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+    json resp = json::parse(BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump(), nullptr, false);
+    if (resumedQueue && resp.is_object()) {
+        resp["resumedQueue"] = queue;
+        resp["note"] = "task queue '" + queue + "' was paused by bt pause; resumed by this retry";
+    }
+    return resp.is_object() ? resp.dump() : BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
 }
 
 std::string BtManager::Update(const std::string& id,
@@ -1063,7 +1149,7 @@ std::string BtManager::Update(const std::string& id,
 
     PersistEntryLocked(entry);
     BumpStateRev();
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
 }
 
 std::string BtManager::Update(const std::string& id,
@@ -1086,7 +1172,7 @@ std::string BtManager::Append(const std::string& id,
     }
     PersistEntryLocked(entry);
     BumpStateRev();
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
 }
 
 std::string BtManager::InsertAfter(const std::string& id,
@@ -1104,7 +1190,7 @@ std::string BtManager::InsertAfter(const std::string& id,
     }
     PersistEntryLocked(entry);
     BumpStateRev();
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
 }
 
 std::string BtManager::ReplaceNode(const std::string& id,
@@ -1122,7 +1208,7 @@ std::string BtManager::ReplaceNode(const std::string& id,
     }
     PersistEntryLocked(entry);
     BumpStateRev();
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
 }
 
 std::string BtManager::Prune(const std::string& id,
@@ -1139,7 +1225,7 @@ std::string BtManager::Prune(const std::string& id,
     }
     PersistEntryLocked(entry);
     BumpStateRev();
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
 }
 
 std::string BtManager::Cancel(const std::string& id) {
@@ -1157,7 +1243,7 @@ std::string BtManager::Cancel(const std::string& id) {
     // The tree drops its active jobs itself; any other queued/provisional jobs that still
     // point at this tree have to be cancelled here or they would stay pending forever.
     CancelQueuedJobsForTree(btId);
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
 }
 
 std::string BtManager::Remove(const std::string& id) {
@@ -1212,11 +1298,24 @@ std::string BtManager::Pause(const std::string& id, bool paused) {
     }
 
     std::string tqErr;
-    tqm_.TaskQueuePause(entry.tree->TaskQueueName(), paused, tqErr);
+    const std::string queue = entry.tree->TaskQueueName();
+    if (paused) {
+        // Record "bt:<id>" only for a queue that was running before this pause: a queue that
+        // someone else had already paused keeps its owner and stays theirs to resume.
+        if (!tqm_.TaskQueueIsPaused(queue)) {
+            tqm_.TaskQueuePauseBy(queue, true, "bt:" + entry.tree->Id(), tqErr);
+        }
+    } else {
+        // Resume only a queue that this tree's own pause stopped.
+        const std::string pausedBy = tqm_.TaskQueuePausedBy(queue);
+        if (pausedBy.empty() || pausedBy == "bt:" + entry.tree->Id()) {
+            tqm_.TaskQueuePause(queue, false, tqErr);
+        }
+    }
 
     PersistEntryLocked(entry);
     BumpStateRev();
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary).dump();
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
 }
 
 namespace {
@@ -1495,6 +1594,9 @@ std::string BtManager::CardRun(const std::string& taskId,
             {"btId", btId},
             {"state", startResp.value("state", std::string("running"))}
         };
+        // The card's planned queue was paused by its own bt pause and resumed for this start:
+        // report it, as Resume and Retry do.
+        if (startResp.contains("resumedQueue")) outStarted["resumedQueue"] = startResp["resumedQueue"];
         return true;
     };
 

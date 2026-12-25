@@ -135,8 +135,11 @@ void BehaviorTree::Impl::StartEscalateNode(BehaviorTree& bt, BtNode& node, int64
     if (node.escalateDirectToSv) {
         // When catch exceeds maxRetries and enters otherwise(escalate), skip Auto fallback
         // and wait directly for the supervisor (or fail if unattended).
-        if (FailIfUnattended(bt, node, nowMs,
-                             "escalationUnattended: catch maxRetries exceeded")) {
+        // A stalled step passes its own reason on, so an unattended tree fails with that reason.
+        const std::string directWhy = node.escalateDirectReason.empty()
+            ? std::string("escalationUnattended: catch maxRetries exceeded")
+            : node.escalateDirectReason;
+        if (FailIfUnattended(bt, node, nowMs, directWhy)) {
             return;
         }
         node.fallbackDeadlineMs = 0;

@@ -376,6 +376,10 @@ public:
 
     // Earliest active timer deadline in ms (wait, timeout, escalate fallback/timeout), or 0 when none.
     int64_t NextWakeMs() const;
+    // The stall check's view of NextWakeMs (doc/bt-spec.md "stalled"): only real scheduled work
+    // (wait, retry, escalate fallback/answer deadlines). A time limit (timeout node, maxWallSec)
+    // is not progress, so it is left out. 0 when none.
+    int64_t StallWakeMs() const;
     bool HasWaitingForEngine() const;
     int OnEngineRecovered(const std::string& engine, const std::string& model, int64_t nowMs);
     bool Wake(const std::string& nodeKey, int64_t nowMs, int& outWoken, std::string& err);
@@ -428,6 +432,12 @@ public:
                    std::string& err);
 
     bool SetPaused(bool paused, int64_t nowMs, std::string& err);
+
+    // Stall check (doc/bt-spec.md, "stalled"): delivers a failure of class "stalled" with `detail`
+    // to the running job `jobId`, or, when jobId is empty, to the deepest running node. The
+    // tree's catch and gate take over; a catch handler never retries a stalled failure, and the
+    // gate goes straight to the supervisor. Returns false when there is nothing to fail.
+    bool FailStalled(const std::string& jobId, const std::string& detail, int64_t nowMs);
 
     // State and getters
     const std::string& Id() const { return id_; }

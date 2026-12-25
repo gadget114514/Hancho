@@ -656,6 +656,10 @@ struct TaskQueueEngineSwitchState {
 struct TaskQueueJob {
     std::string id;
     std::string taskqueue;
+    // Stall check (bt_stall.h). Set by ProcessSchedulerTick when a ready job is held back, cleared
+    // on every tick and when the job starts. Not saved: a restart recomputes them on the next tick.
+    std::string stallCause;     // why it did not start, in words ("" = not held back)
+    std::string stallWaitsFor;  // the job it waits for (a running holder or an earlier waiter)
     int num = 0; // transient numeric id (process correlation)
     std::string name;
     std::string summary;
@@ -968,10 +972,52 @@ inline TaskQueueRunJob TaskQueueRunJobFromJson(const nlohmann::json& job) {
 TaskQueueRetryDecision DecideTaskQueueRetry(const TaskQueueJob& job, const std::string& failureClass,
                                             int countedAttempts, bool allowRateLimitWait = true);
 
+// The reason a job is not running, as shown everywhere (rule R3: every job that does not start
+// has a reason). holdReason (engine down, paused queue, permit, ...) wins; otherwise the scheduler's
+// wait cause (queue full, engine limit, resource held, behind an earlier waiter). Empty = none.
+inline std::string JobShownHoldReason(const TaskQueueJob& job) {
+    return job.holdReason.empty() ? job.stallCause : job.holdReason;
+}
+
+// Read-only view used by the stall check (BtManager::TimerLoop, doc/bt-spec.md "stalled").
+// Copied under the queue lock, so the check never holds it while it decides.
+struct TaskQueueStallQueue {
+    bool found = false;
+    bool paused = false;
+    std::string pausedBy;   // "bt:<btId>", "user", ... (empty when not paused)
+    int64_t pausedAtMs = 0;
+};
+
+struct TaskQueueStallDep {
+    std::string id;
+    bool found = false;      // the dependency job exists (after lineage)
+    bool satisfied = false;  // the dependency already satisfies this link
+};
+
+struct TaskQueueStallJob {
+    bool found = false;
+    std::string id;
+    std::string taskqueue;
+    std::string state;
+    bool jobPaused = false;
+    std::string updatedAt;   // when the job last changed (text)
+    TaskQueueStallQueue queue;
+    std::string blockedBy;   // resource holder job id, empty when none
+    std::string holdReason;  // engine hold text, empty when none
+    bool retryScheduled = false;  // retryAtMs is still in the future (worked out on the tick clock)
+    std::string waitCause;        // why the scheduler holds the ready job back (TaskQueueJob::stallCause)
+    std::string waitsForJobId;    // the running job or earlier waiter it stands behind, empty when none
+    std::vector<TaskQueueStallDep> dependsOn;
+};
+
 struct TaskQueue {
     std::string name;
     int concurrency = 1;
     bool paused = false;
+    // Who paused the queue while paused: "bt:<btId>" (the tree's own `bt pause`) or "user"
+    // (`taskqueue pause` and others). Empty when not paused. Saved with the queue.
+    std::string pausedBy;
+    int64_t pausedAtMs = 0;
     int version = 0;
     std::string notifyFile;
     int maxTimeoutSec = 7200;
@@ -1095,6 +1141,9 @@ public:
     std::string TaskQueueUpdate(const std::string& id, const std::string& patchJson, TaskQueueCaller caller, std::string& outError);
     std::string TaskQueueCancel(const std::string& id, std::string& outError,
                                 const std::string& reason = "");
+    // TaskQueueCancel shared body. onlyPending=true refuses (outCancelled=false) a job that is not pending.
+    std::string TaskQueueCancelImpl(const std::string& id, std::string& outError,
+                                    const std::string& reason, bool onlyPending, bool* outCancelled);
     // Cancels all unfinished jobs (queued, pending, running, waiting_retry, paused).
     // Returns the number of jobs cancelled.
     int CancelAllActiveJobs(const std::string& reason);
@@ -1114,6 +1163,27 @@ public:
     // its process tree suspended and its timeout/idle clocks frozen.
     std::string TaskQueuePauseJob(const std::string& id, bool paused, std::string& outError);
     std::string TaskQueuePause(const std::string& taskqueue, bool paused, std::string& outError);
+    // Same as TaskQueuePause, but records who paused the queue (e.g. "bt:<btId>").
+    std::string TaskQueuePauseBy(const std::string& taskqueue, bool paused, const std::string& pausedBy,
+                                 std::string& outError);
+    // True when the queue exists and is paused. A missing queue is not paused.
+    bool TaskQueueIsPaused(const std::string& taskqueue) const;
+    // Who paused the queue ("" when not paused or the queue is missing).
+    std::string TaskQueuePausedBy(const std::string& taskqueue) const;
+    // Stall check: one job (found=false when the id is unknown) and one queue (found=false when missing).
+    bool TaskQueueStallJobInfo(const std::string& jobId, TaskQueueStallJob& out) const;
+    // Why a tree whose jobs are all held is waiting: the shown hold reason of its first held pending
+    // job. "" when one of its jobs runs, or when none is held (waiting/working is then not this).
+    std::string BtHeldReason(const std::string& btId) const;
+    std::string BtHeldReasonLocked(const std::string& btId) const;  // mutex_ held by the caller
+    bool TaskQueueStallQueueInfo(const std::string& taskqueue, TaskQueueStallQueue& out) const;
+    // Stall check: true while the scheduler thread runs and a process manager is set. Without
+    // them nothing is started, so the stall check must not judge work as stuck.
+    bool TaskQueueSchedulerRunning() const;
+    bool TaskQueueHasProcessManager() const;
+    // Cancels the job only while it is still pending, under the queue lock, so a job the scheduler
+    // started a moment ago is never killed. Returns false (and does nothing) otherwise.
+    bool TaskQueueCancelIfPending(const std::string& id, const std::string& reason, std::string& outError);
     std::string TaskQueueWait(const std::string& taskqueue, int sinceVersion, int timeoutMs, std::string& outError);
     std::string TaskQueuePurge(const std::string& taskqueue, const std::string& statesJson, std::string& outError);
     // Removes one job from its queue. force=false only removes finished jobs; force=true also
@@ -1412,8 +1482,11 @@ private:
     static bool RunsBefore(const TaskQueueJob& a, const TaskQueueJob& b);
     // 091-6 engine health. All helpers are called with mutex_ held.
     static bool JobEngineModel(const TaskQueueJob& job, std::string& engine, std::string& model);
+    // The one place that decides why a pending job is held: a down engine first, then a paused
+    // queue ("queue paused: <name>"). `queue` is the job's queue (nullptr: no queue check).
     std::string JobHoldReasonLocked(const TaskQueueJob& job, int64_t nowMs,
-                                    const engine_health::Store* preloadedHealth = nullptr) const;
+                                    const engine_health::Store* preloadedHealth = nullptr,
+                                    const TaskQueue* queue = nullptr) const;
     bool TryEngineSwitchLocked(TaskQueueJob& job, const std::string& engine,
                                const std::string& model, int64_t nowMs,
                                const engine_health::Store* preloadedHealth = nullptr);

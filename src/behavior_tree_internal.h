@@ -301,6 +301,9 @@ struct BtNode {
     bool fallbackLaunched = false;
     // Wait only for the supervisor: set when catch exceeds maxRetries, or once Auto has failed.
     bool escalateDirectToSv = false;
+    // Why the escalation went straight to the supervisor (a stalled failure's detail). Used as the
+    // reason when an unattended tree fails here. Saved with escalateDirectToSv (behavior_tree_state.cpp).
+    std::string escalateDirectReason;
     int ifBranch = 0; // 0 = not evaluated, 1 = then, 2 = else
     bool repeatWaitingUntil = false;
     BtEscalationPacket currentPacket;
@@ -396,7 +399,7 @@ struct BehaviorTree::Impl {
     bool HasWaitingEscalation(const BtNode& node, bool* userOut = nullptr,
                               bool* autoOut = nullptr) const;
     std::string WaitingTreeState() const;
-    void CollectNextWakeMs(const BtNode& node, int64_t& minWakeMs) const;
+    void CollectNextWakeMs(const BtNode& node, int64_t& minWakeMs, bool scheduledOnly = false) const;
     void CheckTimers(BehaviorTree& bt, BtNode& node, int64_t nowMs, bool& anyFired);
     void WakeEngineNodes(BehaviorTree& bt, BtNode& node, const std::string& engine,
                          const std::string& model, int64_t nowMs, int& wokenCount);

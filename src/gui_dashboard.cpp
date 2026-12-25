@@ -6776,6 +6776,15 @@ static std::vector<std::pair<std::string, std::string>> TaskQueueDepListJson(con
     return deps;
 }
 
+// Display text for a wait reason (a queue hold, a scheduler wait cause, or a card's waiting reason)
+// in the dashboard language. The reason itself stays English in the JSON.
+static std::wstring WaitReasonLabelWide(const std::string& reason) {
+    if (reason.empty()) return std::wstring();
+    const char* lang = g_uiLanguage == UiLanguage::Spanish ? "es"
+                       : g_uiLanguage == UiLanguage::English ? "en" : "ja";
+    return Utf8ToWide(pc::TriageWaitReasonText(lang, reason));
+}
+
 static std::wstring TaskQueueStateLabelJson(const std::string& state, const nlohmann::json& job,
                                             const std::unordered_map<std::string, std::string>& stateById,
                                             bool jobPaused = false) {
@@ -6808,6 +6817,11 @@ static std::wstring TaskQueueStateLabelJson(const std::string& state, const nloh
     if (state == "waitingForPermit") return Tr(L"許可待ち", L"Waiting for permit", L"Esperando permiso");
     if (state == "waiting") return Tr(L"実行待ち", L"Queued", L"En cola");
     if (state != "pending") return Utf8ToWide(state);
+    // A pending job that cannot start shows why (queue paused, engine limit, resource held, ...).
+    if (job.is_object()) {
+        const std::string hold = job.value("hold_reason", std::string());
+        if (!hold.empty()) return WaitReasonLabelWide(hold);
+    }
     bool waitingForDeps = false;
     for (const auto& dep : TaskQueueDepListJson(job)) {
         auto it = stateById.find(dep.first);
@@ -6865,6 +6879,14 @@ static std::wstring TaskQueueStateLabel(const std::string& state, const std::str
     if (state == "waitingForPermit") return Tr(L"許可待ち", L"Waiting for permit", L"Esperando permiso");
     if (state == "waiting") return Tr(L"実行待ち", L"Queued", L"En cola");
     if (state != "pending") return Utf8ToWide(state);
+    // A pending job that cannot start shows why (queue paused, engine limit, resource held, ...).
+    {
+        const nlohmann::json job = nlohmann::json::parse(jobJson, nullptr, false);
+        if (job.is_object()) {
+            const std::string hold = job.value("hold_reason", std::string());
+            if (!hold.empty()) return WaitReasonLabelWide(hold);
+        }
+    }
     bool waitingForDeps = false;
     for (const auto& dep : TaskQueueDepList(jobJson)) {
         auto it = stateById.find(dep.first);
@@ -10706,11 +10728,15 @@ static void ResolveTaskRowDrawColor(const DashboardState* st, int idx, bool sele
 static std::wstring DirectionStateLabelWide(const std::string& state,
                                             const std::string& supersededBy,
                                             bool isCard = true,
-                                            const std::string& directionKind = "") {
+                                            const std::string& directionKind = "",
+                                            const std::string& waitingReason = "") {
     if (!supersededBy.empty()) return Tr(L"継続", L"Continued", L"Continuado");
     if (!isCard && directionKind == "bt" && state == "planned") {
         return TaskStateLabelWide("standby");
     }
+    // A held card is waiting for a reason, not for its dependencies (that is what the task-level
+    // "waiting" means), so it shows the reason when there is one.
+    if (state == "waiting" && !waitingReason.empty()) return WaitReasonLabelWide(waitingReason);
     return TaskStateLabelWide(state);
 }
 
@@ -11216,7 +11242,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                     row.cells[3] = std::wstring(Tr(L"依存待ち", L"Waiting", L"En espera")) +
                                    L" (" + shortDeps + L")";
                 } else {
-                    row.cells[3] = DirectionStateLabelWide(pc::DirectionDisplayState(drow), drow.supersededBy, true, drow.directionKind);
+                    row.cells[3] = DirectionStateLabelWide(pc::DirectionDisplayState(drow), drow.supersededBy, true, drow.directionKind, drow.directionWaitingReason);
                 }
             } else {
                 row.cells[0] = L" " + std::wstring(drow.expanded ? L"\x25BE " : L"\x25B8 ") + LiveUiIdW(st, "direction:" + drow.directionId);
@@ -11225,7 +11251,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
                 row.cells[2] = drow.jobCount > 0
                     ? (dirKindTerm + L" (" + std::to_wstring(drow.jobCount) + L")")
                     : dirKindTerm;
-                row.cells[3] = DirectionStateLabelWide(pc::DirectionDisplayState(drow), drow.supersededBy, false, drow.directionKind);
+                row.cells[3] = DirectionStateLabelWide(pc::DirectionDisplayState(drow), drow.supersededBy, false, drow.directionKind, drow.directionWaitingReason);
             }
             row.cells[4] = TaskResultsSummary(drow.resultsCompact);
 

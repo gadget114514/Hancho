@@ -101,6 +101,7 @@ json NodeToJson(const BtNode& node, bool forceQueue = false) {
         }
         if (node.type == "escalate" && node.escalateDirectToSv) {
             st["escalateDirectToSv"] = true;
+            if (!node.escalateDirectReason.empty()) st["escalateDirectReason"] = node.escalateDirectReason;
         }
         if (node.type == "foreach" && node.foreachExpanded) st["foreachExpanded"] = true;
         if (forceQueue && !node.queueName.empty()) st["queueName"] = node.queueName;
@@ -302,6 +303,7 @@ void BehaviorTree::Impl::RestoreNodeStatus(BehaviorTree& bt,
         }
         if (node.type == "escalate") {
             node.escalateDirectToSv = st.value("escalateDirectToSv", false);
+            node.escalateDirectReason = st.value("escalateDirectReason", std::string());
         }
         if (!node.answer.empty()) {
             std::string ansKey = (!node.id.empty() ? node.id : node.nodeKey) + ".answer";

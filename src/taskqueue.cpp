@@ -2574,7 +2574,7 @@ static bool RetryClassKnown(const std::string& c) {
         "launch_error", "timeout", "idle_stall", "startup_hang", "exit_nonzero", "crash",
         "success_check_failed", "rate_limited", "auth_error", "permission_denied",
         "turn_or_context_limit", "tool_error_loop", "incomplete", "killed",
-        "dependency_blocked", "resource_conflict", "build_collision", "unknown",
+        "dependency_blocked", "resource_conflict", "build_collision", "stalled", "unknown",
     };
     for (const char* known : kClasses) {
         if (LowerAscii(c) == LowerAscii(known)) return true;
@@ -2926,6 +2926,9 @@ static TaskQueue ParseQueue(const std::string& content) {
     tq.name = JsonFieldStr(content, "name", "");
     tq.concurrency = static_cast<int>(JsonFieldInt(content, "concurrency", 1));
     tq.paused = JsonFieldBool(content, "paused", false);
+    // Files written before paused_by existed load with an empty pausedBy (treated as "user").
+    tq.pausedBy = tq.paused ? JsonFieldStr(content, "paused_by", "") : std::string();
+    tq.pausedAtMs = tq.paused ? JsonFieldInt(content, "paused_at_ms", 0) : 0;
     tq.version = static_cast<int>(JsonFieldInt(content, "version", 0));
     tq.notifyFile = JsonFieldStr(content, "notify_file", "");
     tq.maxTimeoutSec = static_cast<int>(JsonFieldInt(content, "max_timeout_sec", 7200));
@@ -4000,6 +4003,8 @@ void TaskQueueManager::SaveQueue(TaskQueue& tq) {
         << "  \"name\": \"" << JsonEscape(tq.name) << "\",\r\n"
         << "  \"concurrency\": " << tq.concurrency << ",\r\n"
         << "  \"paused\": " << (tq.paused ? "true" : "false") << ",\r\n"
+        << "  \"paused_by\": \"" << JsonEscape(tq.paused ? tq.pausedBy : std::string()) << "\",\r\n"
+        << "  \"paused_at_ms\": " << (tq.paused ? tq.pausedAtMs : 0) << ",\r\n"
         << "  \"version\": " << tq.version << ",\r\n"
         << "  \"notify_file\": \"" << JsonEscape(tq.notifyFile) << "\",\r\n"
         << "  \"max_timeout_sec\": " << tq.maxTimeoutSec << ",\r\n"
@@ -4119,7 +4124,9 @@ static std::string TimingFeedbackToJson(const TaskQueueJob& job) {
 }
 
 std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeInstructions) const {
-    const bool hasCountdown = job.retryAtMs > 0;
+    // A pending job is never served from the cache: its wait cause (stallCause) is set by the
+    // scheduler on each tick without marking the job changed.
+    const bool hasCountdown = job.retryAtMs > 0 || job.state == "pending";
     if (!hasCountdown) {
         const std::string& cached = includeInstructions ? job.cachedJsonFull_ : job.cachedJsonNoInstr_;
         if (!cached.empty()) return cached;
@@ -4231,7 +4238,9 @@ std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeIns
             << ",\"attempts_at_switch\":" << job.engineSwitchState.attemptsAtSwitch << "}";
     }
     if (job.engineWaitRetry) oss << ",\"engine_wait_retry\":true";
-    if (!job.holdReason.empty()) oss << ",\"hold_reason\":\"" << JsonEscape(job.holdReason) << "\"";
+    // hold_reason: why the job does not run (engine down, paused queue, or the scheduler's wait cause).
+    const std::string shownHold = JobShownHoldReason(job);
+    if (!shownHold.empty()) oss << ",\"hold_reason\":\"" << JsonEscape(shownHold) << "\"";
     if (!job.bt.id.empty()) {
         oss << ",\"bt\":{\"id\":\"" << JsonEscape(job.bt.id)
             << "\",\"node\":\"" << JsonEscape(job.bt.node)
@@ -4845,22 +4854,31 @@ bool TaskQueueManager::JobEngineModel(const TaskQueueJob& job, std::string& engi
 }
 
 std::string TaskQueueManager::JobHoldReasonLocked(const TaskQueueJob& job, int64_t nowMs,
-                                                  const engine_health::Store* preloadedHealth) const {
+                                                  const engine_health::Store* preloadedHealth,
+                                                  const TaskQueue* queue) const {
     if (job.state != "pending") return "";
-    std::string engine, model;
-    if (!JobEngineModel(job, engine, model)) return "";
-    engine_health::Store localStore;
-    const engine_health::Store* storePtr = preloadedHealth;
-    if (!storePtr) {
-        std::string err;
-        if (!engine_health::Load(engine_health::DefaultPath(), localStore, err)) return "";
-        storePtr = &localStore;
-    }
-    const engine_health::Store& store = *storePtr;
-    const engine_health::Entry* e = engine_health::Find(store, engine, model);
-    if (!e || !engine_health::IsDown(store, engine, model)) return "";
     (void)nowMs;
-    return e->HoldReason();
+    std::string engineReason;
+    std::string engine, model;
+    if (JobEngineModel(job, engine, model)) {
+        engine_health::Store localStore;
+        const engine_health::Store* storePtr = preloadedHealth;
+        bool loaded = storePtr != nullptr;
+        if (!storePtr) {
+            std::string err;
+            loaded = engine_health::Load(engine_health::DefaultPath(), localStore, err);
+            storePtr = &localStore;
+        }
+        if (loaded) {
+            const engine_health::Store& store = *storePtr;
+            const engine_health::Entry* e = engine_health::Find(store, engine, model);
+            if (e && engine_health::IsDown(store, engine, model)) engineReason = e->HoldReason();
+        }
+    }
+    if (!engineReason.empty()) return engineReason;
+    // A paused queue starts nothing: the job says so, with the queue's name.
+    if (queue && queue->paused) return "queue paused: " + queue->name;
+    return "";
 }
 
 bool TaskQueueManager::TryEngineSwitchLocked(TaskQueueJob& job, const std::string& engine,
@@ -6420,6 +6438,8 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
                 {"rev", r}
             };
             if (status.contains("result")) item["result"] = status["result"];
+        // A held card: its state is "waiting" and this says why (see DirectionStateLocked).
+        if (status.contains("waitingReason")) item["waitingReason"] = status["waitingReason"];
             if (record.contains("card") && record["card"].is_object()) {
                 const auto& card = record["card"];
                 item["card"] = {
@@ -7336,7 +7356,21 @@ std::string TaskQueueManager::TaskQueuePauseJob(const std::string& id, bool paus
 
 std::string TaskQueueManager::TaskQueueCancel(const std::string& id, std::string& outError,
                                             const std::string& reason) {
+    return TaskQueueCancelImpl(id, outError, reason, false, nullptr);
+}
+
+bool TaskQueueManager::TaskQueueCancelIfPending(const std::string& id, const std::string& reason,
+                                                std::string& outError) {
+    bool cancelled = false;
+    TaskQueueCancelImpl(id, outError, reason, true, &cancelled);
+    return cancelled;
+}
+
+std::string TaskQueueManager::TaskQueueCancelImpl(const std::string& id, std::string& outError,
+                                                  const std::string& reason, bool onlyPending,
+                                                  bool* outCancelled) {
     outError.clear();
+    if (outCancelled) *outCancelled = false;
     std::string resp;
     ProcessManager* pm = nullptr;
     int pid = 0;
@@ -7349,6 +7383,12 @@ std::string TaskQueueManager::TaskQueueCancel(const std::string& id, std::string
         TaskQueueJob* job = FindJob(id, &tq);
         if (!job) {
             outError = "job not found: " + id;
+            return BuildError(outError);
+        }
+        // Checked under the same lock as the cancel, so a job the scheduler started a moment ago
+        // is never cancelled by a caller that only meant to stop a pending one.
+        if (onlyPending && job->state != "pending") {
+            outError = "job '" + id + "' is not pending (" + job->state + ")";
             return BuildError(outError);
         }
         if (job->state == "cancelled") {
@@ -7382,6 +7422,7 @@ std::string TaskQueueManager::TaskQueueCancel(const std::string& id, std::string
         }
         NotifySchedulerLocked();
         resp = "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
+        if (outCancelled) *outCancelled = true;
         pm = pm_;
         remoteKill = remoteKillCb_;
     }
@@ -7660,6 +7701,11 @@ std::string TaskQueueManager::TaskQueueComplete(const std::string& id, const std
 }
 
 std::string TaskQueueManager::TaskQueuePause(const std::string& taskqueue, bool paused, std::string& outError) {
+    return TaskQueuePauseBy(taskqueue, paused, "user", outError);
+}
+
+std::string TaskQueueManager::TaskQueuePauseBy(const std::string& taskqueue, bool paused,
+                                               const std::string& pausedBy, std::string& outError) {
     outError.clear();
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = queues_.find(taskqueue);
@@ -7668,6 +7714,8 @@ std::string TaskQueueManager::TaskQueuePause(const std::string& taskqueue, bool 
         return BuildError(outError);
     }
     it->second.paused = paused;
+    it->second.pausedBy = paused ? (pausedBy.empty() ? std::string("user") : pausedBy) : std::string();
+    it->second.pausedAtMs = paused ? engine_health::NowEpochMs() : 0;
     it->second.version++;
     SaveQueue(it->second);
     if (!paused) NotifySchedulerLocked();
@@ -7678,6 +7726,98 @@ std::string TaskQueueManager::TaskQueuePause(const std::string& taskqueue, bool 
 } // namespace pc
 
 namespace pc {
+
+bool TaskQueueManager::TaskQueueIsPaused(const std::string& taskqueue) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = queues_.find(taskqueue);
+    return it != queues_.end() && it->second.paused;
+}
+
+std::string TaskQueueManager::TaskQueuePausedBy(const std::string& taskqueue) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = queues_.find(taskqueue);
+    if (it == queues_.end() || !it->second.paused) return "";
+    return it->second.pausedBy;
+}
+
+bool TaskQueueManager::TaskQueueStallJobInfo(const std::string& jobId, TaskQueueStallJob& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out = TaskQueueStallJob();
+    out.id = jobId;
+    const TaskQueueJob* j = FindJobConst(jobId);
+    if (!j) return false;
+    out.found = true;
+    out.taskqueue = j->taskqueue;
+    out.state = j->state;
+    out.jobPaused = j->paused;
+    out.updatedAt = j->updatedAt;
+    out.blockedBy = j->blockedBy;
+    out.holdReason = j->holdReason;
+    auto qit = queues_.find(j->taskqueue);
+    if (qit != queues_.end()) {
+        const TaskQueue& q = qit->second;
+        out.queue.found = true;
+        out.queue.paused = q.paused;
+        out.queue.pausedBy = q.pausedBy;
+        out.queue.pausedAtMs = q.pausedAtMs;
+    }
+    // Why the scheduler held this job back, as its last tick recorded it (the same rules as the
+    // tick itself, so they are not worked out a second time here). The job it stands behind is
+    // followed by the stall check like a dependency.
+    out.retryScheduled = j->retryAtMs > static_cast<int64_t>(GetNowTickMs());  // the tick clock, not epoch ms
+    out.waitCause = j->stallCause;
+    out.waitsForJobId = j->stallWaitsFor;
+    for (const auto& d : j->dependsOn) {
+        TaskQueueStallDep dep;
+        dep.id = d.id;
+        const TaskQueueJob* dj = ResolveDepJobLocked(d.id);
+        dep.found = dj != nullptr;
+        dep.satisfied = dj != nullptr && IsDepSatisfied(*dj, d.on);
+        out.dependsOn.push_back(dep);
+    }
+    return true;
+}
+
+bool TaskQueueManager::TaskQueueSchedulerRunning() const {
+    return schedulerRunning_.load();
+}
+
+bool TaskQueueManager::TaskQueueHasProcessManager() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pm_ != nullptr;
+}
+
+bool TaskQueueManager::TaskQueueStallQueueInfo(const std::string& taskqueue, TaskQueueStallQueue& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out = TaskQueueStallQueue();
+    auto it = queues_.find(taskqueue);
+    if (it == queues_.end()) return false;
+    out.found = true;
+    out.paused = it->second.paused;
+    out.pausedBy = it->second.pausedBy;
+    out.pausedAtMs = it->second.pausedAtMs;
+    return true;
+}
+
+std::string TaskQueueManager::BtHeldReason(const std::string& btId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return BtHeldReasonLocked(btId);
+}
+
+std::string TaskQueueManager::BtHeldReasonLocked(const std::string& btId) const {
+    if (btId.empty()) return "";
+    std::string reason;
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& j : tq.jobs) {
+            if (j.bt.id != btId || j.hidden || !j.supersededBy.empty()) continue;
+            // A job of the tree that runs means the tree is working, not held.
+            if (j.state == "running") return "";
+            if (reason.empty() && j.state == "pending") reason = JobShownHoldReason(j);
+        }
+    }
+    return reason;
+}
 
 std::string TaskQueueManager::StatusDigest(int maxItems, bool brief) const {
     if (maxItems < 1) maxItems = 1;
@@ -9646,7 +9786,9 @@ void TaskQueueManager::ProcessSchedulerTick() {
                     healthChanged = true;
                 }
                 const bool wasHeld = !j.holdReason.empty();
-                const std::string nextHold = JobHoldReasonLocked(j, now, healthPtr);
+                // One place decides the hold reason (JobHoldReasonLocked): a down engine first, then a
+                // paused queue. Rewritten only when the text changes, so an unchanged job is not saved again.
+                std::string nextHold = JobHoldReasonLocked(j, now, healthPtr, &tq);
                 if (nextHold != j.holdReason) {
                     j.holdReason = nextHold;
                     MarkJobChangedLocked(j);
@@ -9660,12 +9802,14 @@ void TaskQueueManager::ProcessSchedulerTick() {
                         MarkJobChangedLocked(j);
                     }
                 }
-                if (!j.holdReason.empty()) {
+                // Only a down engine is a reason to switch, and it is one in a paused queue too: the job
+                // must be ready to start on a working engine when the queue is resumed.
+                if (!JobHoldReasonLocked(j, now, healthPtr).empty()) {
                     std::string eng, mod;
                     if (JobEngineModel(j, eng, mod)) {
                         if (TryEngineSwitchLocked(j, eng, mod, now, healthPtr)) {
                             healthChanged = true;
-                            const std::string switchedHold = JobHoldReasonLocked(j, now, healthPtr);
+                            const std::string switchedHold = JobHoldReasonLocked(j, now, healthPtr, &tq);
                             if (switchedHold != j.holdReason) {
                                 j.holdReason = switchedHold;
                                 MarkJobChangedLocked(j);
@@ -9683,6 +9827,30 @@ void TaskQueueManager::ProcessSchedulerTick() {
         std::map<std::string, int> running;
         std::map<std::string, int> runningEngine;
         for (auto& [name, tq] : queues_) {
+            // Each tick says anew why a job is held back (or not): the stall check and the displays
+            // read these. A pending job that waits for a dependency or a retry time says so here too
+            // (rule R3: a job that does not start has a reason).
+            for (auto& j : tq.jobs) {
+                j.stallCause.clear();
+                j.stallWaitsFor.clear();
+                if (j.state != "pending") {
+                    // "queue paused" is only a reason while the job waits; it does not outlive that.
+                    if (j.holdReason.rfind("queue paused: ", 0) == 0) {
+                        j.holdReason.clear();
+                        MarkJobChangedLocked(j);
+                    }
+                    continue;
+                }
+                for (const auto& d : j.dependsOn) {
+                    const TaskQueueJob* dep = ResolveDepJobLocked(d.id);
+                    if (!dep || !IsDepSatisfied(*dep, d.on)) {
+                        j.stallCause = "waits for " + d.id;
+                        j.stallWaitsFor = d.id;
+                        break;
+                    }
+                }
+                if (j.stallCause.empty() && j.retryAtMs > now) j.stallCause = "retry scheduled";
+            }
             int r = 0;
             for (const auto& j : tq.jobs) {
                 if (j.state == "running") {
@@ -9716,15 +9884,45 @@ void TaskQueueManager::ProcessSchedulerTick() {
             const bool hasEng = JobEngineModel(job, jobEng, jobMod);
             const int engCap = hasEng ? EffectiveEngineMaxConcurrentLocked(jobEng) : 0;
             const bool engFull = (engCap > 0 && runningEngine[jobEng] >= engCap);
-            bool wait = running[tq.name] >= tq.concurrency ||
-                        engFull ||
-                        FindRunningResourceConflictLocked(job, holder, resource);
+            // Why the job waits, and the job it stands behind (recorded for the stall check).
+            std::string waitCause, waitsFor;
+            bool wait = false;
+            if (running[tq.name] >= tq.concurrency) {
+                wait = true;
+                waitCause = "queue " + tq.name + " is full (concurrency " + std::to_string(tq.concurrency) + ")";
+                for (const auto& other : tq.jobs) {
+                    if (other.state == "running") { waitsFor = other.id; break; }
+                }
+            } else if (engFull) {
+                wait = true;
+                waitCause = "engine " + jobEng + " is at its concurrency limit";
+                for (const auto& otherEntry : queues_) {
+                    for (const auto& other : otherEntry.second.jobs) {
+                        std::string oe, om;
+                        if (other.state == "running" && JobEngineModel(other, oe, om) && oe == jobEng) {
+                            waitsFor = other.id;
+                            break;
+                        }
+                    }
+                    if (!waitsFor.empty()) break;
+                }
+            } else if (FindRunningResourceConflictLocked(job, holder, resource)) {
+                wait = true;
+                waitCause = "resource " + resource + " is held by running job " + holder;
+                waitsFor = holder;
+            }
             for (size_t w = 0; !wait && locks && w < waiters.size(); ++w) {
-                wait = FindResourceConflict(job.resources, job.cwd, job.host,
-                                            waiters[w]->resources, waiters[w]->cwd,
-                                            waiters[w]->host, resource);
+                if (FindResourceConflict(job.resources, job.cwd, job.host,
+                                         waiters[w]->resources, waiters[w]->cwd,
+                                         waiters[w]->host, resource)) {
+                    wait = true;
+                    waitCause = "resource " + resource + " is wanted by earlier waiting job " + waiters[w]->id;
+                    waitsFor = waiters[w]->id;
+                }
             }
             if (wait) {
+                job.stallCause = waitCause;
+                job.stallWaitsFor = waitsFor;
                 if (!job.resources.empty()) {
                     if (job.resourceWaitStartMs == 0) {
                         std::string dummyHolder, dummyRes;
@@ -9762,6 +9960,8 @@ void TaskQueueManager::ProcessSchedulerTick() {
             job.resourceWaitStartMs = 0;
             job.attempts.push_back(a);
             job.state = "running";
+            job.stallCause.clear();
+            job.stallWaitsFor.clear();
             job.engineWaitRetry = false;
             // A job that actually starts on the switched engine is no longer "未開始";
             // recovery of the original engine must not rewrite its command.
@@ -11322,6 +11522,15 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
         if (!btState.empty()) {
             nlohmann::json out = {{"state", btState}};
             if (btState == "paused") out["paused"] = true;
+            // A running tree whose only active job is held shows as waiting, with the reason.
+            // The tree's own state stays "running".
+            if (btState == "running") {
+                const std::string held = BtHeldReasonLocked(boundBtId);
+                if (!held.empty()) {
+                    out["state"] = "waiting";
+                    out["waitingReason"] = held;
+                }
+            }
             const std::string detail = record.value("btDetail", std::string());
             if (!detail.empty()) out["detail"] = detail;
             return out;
@@ -11344,7 +11553,7 @@ nlohmann::json TaskQueueManager::DirectionStateLocked(const std::string& id,
         for (const auto& childId : childIds) {
             const nlohmann::json cs = DirectionStateLocked(childId, visiting);
             const std::string s = cs.value("state", "open");
-            if (s == "running" || IsWaitDecisionState(s) || s == "paused" || s == "open") {
+            if (s == "running" || s == "waiting" || IsWaitDecisionState(s) || s == "paused" || s == "open") {
                 anyRunning = true;
                 const bool childPaused = s == "paused" || cs.value("paused", false);
                 if (childPaused) anyPaused = true;
@@ -11723,6 +11932,13 @@ nlohmann::json TaskQueueManager::DirectionStateIndexedLocked(StateEvalIndex& idx
         if (!btState.empty()) {
             nlohmann::json out = {{"state", btState}};
             if (btState == "paused") out["paused"] = true;
+            if (btState == "running") {  // the same rule as DirectionStateLocked
+                const std::string held = BtHeldReasonLocked(boundBtId);
+                if (!held.empty()) {
+                    out["state"] = "waiting";
+                    out["waitingReason"] = held;
+                }
+            }
             const std::string detail = record->value("btDetail", std::string());
             if (!detail.empty()) out["detail"] = detail;
             return finish(std::move(out));
@@ -11740,7 +11956,7 @@ nlohmann::json TaskQueueManager::DirectionStateIndexedLocked(StateEvalIndex& idx
         for (const auto& childId : childIt->second) {
             const nlohmann::json cs = DirectionStateIndexedLocked(idx, childId, visiting);
             const std::string s = cs.value("state", "open");
-            if (s == "running" || IsWaitDecisionState(s) || s == "paused" || s == "open") {
+            if (s == "running" || s == "waiting" || IsWaitDecisionState(s) || s == "paused" || s == "open") {
                 anyRunning = true;
                 const bool childPaused = s == "paused" || cs.value("paused", false);
                 if (childPaused) anyPaused = true;
@@ -11874,7 +12090,7 @@ nlohmann::json TaskQueueManager::TaskStateIndexedLocked(StateEvalIndex& idx,
         const std::string s = ds.value("state", std::string("open"));
         const bool paused = ds.value("paused", false) || s == "paused";
         if (paused) anyPaused = true;
-        if (s == "running" || s == "paused" || s == "idle" || IsWaitDecisionState(s)) {
+        if (s == "running" || s == "waiting" || s == "paused" || s == "idle" || IsWaitDecisionState(s)) {
             anyRunning = true;
             if (s != "paused") anyUnpausedActive = true;
         } else if (s == "planned" || s == "open") {
@@ -11932,7 +12148,7 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
                                             uint64_t btStateRev) {
     outError.clear();
     static const std::vector<std::string> kStates = {
-        "planned", "open", "running", "paused", "failed", "cancelled", "succeeded", "closed"
+        "planned", "open", "running", "waiting", "paused", "failed", "cancelled", "succeeded", "closed"
     };
     if (!stateFilter.empty() && std::find(kStates.begin(), kStates.end(), stateFilter) == kStates.end()) {
         outError = "unknown direction state: " + stateFilter;
@@ -11992,6 +12208,8 @@ std::string TaskQueueManager::DirectionList(const std::string& taskIdFilter, con
             {"updatedAt", record.value("updatedAt", std::string())}
         };
         if (status.contains("result")) item["result"] = status["result"];
+        // A held card: its state is "waiting" and this says why (see DirectionStateLocked).
+        if (status.contains("waitingReason")) item["waitingReason"] = status["waitingReason"];
         if (record.contains("forcedState") && record["forcedState"].is_object()) {
             item["forcedState"] = record["forcedState"];
         }
@@ -12287,10 +12505,10 @@ std::string TaskQueueManager::DirectionForceState(const std::string& id, const s
                                                   const std::string& taskId, const std::string& by) {
     outError.clear();
     static const std::vector<std::string> kStates = {
-        "planned", "open", "running", "paused", "failed", "cancelled", "succeeded", "closed"
+        "planned", "open", "running", "waiting", "paused", "failed", "cancelled", "succeeded", "closed"
     };
     if (!clear && std::find(kStates.begin(), kStates.end(), state) == kStates.end()) {
-        outError = "state must be one of planned, open, running, paused, failed, cancelled, succeeded, closed";
+        outError = "state must be one of planned, open, running, waiting, paused, failed, cancelled, succeeded, closed";
         return BuildError(outError);
     }
     if (!result.empty() && result != "succeeded" && result != "failed" && result != "ignored") {
@@ -12384,7 +12602,9 @@ std::string TaskQueueManager::DirectionCloseMany(const std::string& state, const
     for (const auto& record : directionStore_.All()) {
         const std::string id = record.value("id", std::string());
         if (id.empty() || (record.contains("closed") && record["closed"].is_object())) continue;
-        if (DirectionStateLocked(id).value("state", std::string()) != state) continue;
+        // A held card shows "waiting", but it is active work: "running" still selects it.
+        const std::string shown = DirectionStateLocked(id).value("state", std::string());
+        if (shown != state && !(state == "running" && shown == "waiting")) continue;
         std::string at = record.value("updatedAt", std::string());
         for (const auto& [name, tq] : queues_) {
             (void)name;
@@ -13012,7 +13232,7 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
         const std::string s = ds.value("state", std::string("open"));
         const bool paused = ds.value("paused", false) || s == "paused";
         if (paused) anyPaused = true;
-        if (s == "running" || s == "paused" || s == "idle" || IsWaitDecisionState(s)) {
+        if (s == "running" || s == "waiting" || s == "paused" || s == "idle" || IsWaitDecisionState(s)) {
             anyRunning = true;
             if (s != "paused") anyUnpausedActive = true;
         } else if (s == "planned" || s == "open") {
@@ -13537,7 +13757,8 @@ nlohmann::json TaskQueueManager::TaskOpenWhyIndexedLocked(StateEvalIndex& idx,
                 if (taskStore_.Exists(blockedBy) || blockedBy.rfind("task_", 0) == 0) extra["taskId"] = blockedBy;
                 else extra["jobId"] = blockedBy;
             }
-            if (!job.holdReason.empty()) extra["holdReason"] = job.holdReason;
+            const std::string shownHold = JobShownHoldReason(job);
+            if (!shownHold.empty()) extra["holdReason"] = shownHold;
             if (job.retryAtMs > 0) extra["retryAtMs"] = job.retryAtMs;
             const std::string resourceWait = ResourceWaitLocked(job, allSat, nowMs);
             if (!resourceWait.empty()) extra["resource_wait"] = resourceWait;
@@ -13562,6 +13783,7 @@ nlohmann::json TaskQueueManager::TaskOpenWhyIndexedLocked(StateEvalIndex& idx,
             } else if (job.state == "pending") {
                 whyKind = "pending_job";
                 detail = "job " + job.id + " pending";
+                if (!shownHold.empty()) detail += ": " + shownHold;
             }
             if (!whyKind.empty()) addEntry(whyKind, job.id, detail, "job", extra);
         }
@@ -14614,6 +14836,8 @@ std::string TaskQueueManager::CardList(const std::string& taskId, std::string& o
             {"updatedAt", rec.value("updatedAt", std::string())}
         };
         if (status.contains("result")) item["result"] = status["result"];
+        // A held card: its state is "waiting" and this says why (see DirectionStateLocked).
+        if (status.contains("waitingReason")) item["waitingReason"] = status["waitingReason"];
         if (rec.contains("forcedState") && rec["forcedState"].is_object()) {
             item["forcedState"] = rec["forcedState"];
         }

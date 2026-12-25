@@ -169,7 +169,32 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 - `bt wait --id <id>` は完了、または `waitForLLM(SV)` / `waitForLLM(Auto)` / `waitingForUser`（escalate）で返る。
 - `bt get` は `pendingEstimateSec` と `plannedTasks` を返す。未開始ノードは provisional `planned` 行としてダッシュボード / CLI / Web UI に出る。
 - `bt retry --from <node>`、`bt resume`、`bt cancel`、`bt pause` で制御する。
+- `bt pause` は木の実行キュー（taskqueue）も止める。止めたのが `bt pause` で、かつ止める前は動いていた場合だけ、キューに `pausedBy`（`bt:<btId>`）と `pausedAtMs` を記録する。この記録はキューと一緒に保存・読込するので、Core 再起動後も残る。再開すると消える。`pausedBy` の無い古いキューファイルは従来どおり読める。
+  - `bt retry` は、`bt pause` が止めたキューなら、再開してから retry し、応答に `resumedQueue` と `note` を入れる。
+  - `taskqueue pause` などで止められたキュー、または記録が無いキューは、retry を拒否する。エラーにはキュー名と `hancho-cli taskqueue resume <name>` を入れる（黙って再開しない）。
+  - キューが止まっている間に開始できない pending の job には `hold_reason` として `queue paused: <キュー名>` が付く。キューを再開すると、この理由は消える。理由は `BtManager` でも `TaskQueueManager::JobHoldReasonLocked` の一か所で決まり、スケジューラが毎 tick 同じ値を書き直すことはない（値が変わったときだけ保存する）。
+  - 同じ規則を、木の作業を再開するすべての入口で使う（`PrepareTreeQueueForRestartLocked`）: `bt retry`、`bt resume`（`--answer` を含む）、計画済みカードの `CardRun`（既存の木を開始する場合）、`direction redo --run`（`CardRun` を呼ぶ）。順序は、木に何も変える前にキューを確認し、自分の `bt pause` が止めたキューなら再開して応答に `resumedQueue` を入れる。他人（`taskqueue pause` など）が止めたキューは拒否する。途中で失敗したら、そのキューを `bt:<btId>` として止め直す。
+  - `bt start --paused true` で始めた木が止めたキューは、すでに他人が止めていれば所有者を変えない（`bt pause` と同じ）。
+- 木の状態の表示: `state` は機械用の値で、`running` のまま変えない。実行中の木のすべての active な job が止まっていて、どれか 1 つに `hold_reason` があるとき、木の応答に `waitingReason`（その理由）と `displayState: "waiting"` を入れ、`bt get --compact` の本文に `waiting: <理由>` の行を足す。カード（direction）の `state` は同じ条件で `waiting`（`waitingReason` 付き）になる。表示は既存の「待ち」の状態を使う。
+- 待ちの理由の表示（`hold_reason`）: pending の job には、`hold_reason`（保留理由）か、スケジューラが記録した待ちの理由（`stallCause`: キューが満杯、エンジンの同時実行数上限、リソースを実行中の job が保持、先に待っている job の後ろ、依存先の完了待ち、再試行時刻待ち）のどちらかが必ず付く（規則 R3）。`stallCause` は保存しない。`taskqueue get` / `taskqueue list` / `task show`（`pending_job` の詳細）に出る。人向けの文は `TriageWaitReasonText` で ja / en / es に訳す。
 - 状態ファイル: `<data-dir>/behaviortrees/<btId>.json`。イベント: `<logs>/bt-<btId>.events.jsonl`。
+
+### 5.1 止まった作業（stalled）
+
+- 木が `running` のとき、Hancho は保存された状態だけから、毎秒その木が進んでいるかを判断する（`ClassifyBtProgress`、`src/bt_stall.h`）。判断は次のどれか（上から順に、最初に当たったもの）:
+  - **進行中（progressing）**: 木の job が 1 つ以上動いている、ノードに未来の時刻がある（`StallWakeMs`、`wait` など）、またはエンジン待ちがある。
+  - **待ち（waiting）**: 待っている job が、動いている別の job（依存先、資源の保持者、先に待っている job）を待つ。鎖をたどり、鎖の終わりが止まった作業なら、その最初の原因を示す。
+  - **意図的に止めた（stoppedOnPurpose）**: 鎖の終わりのキュー・木・job が一時停止中。誰が・いつから止めたかを示す。エスカレーションしない。
+  - **止まった（stuck）**: 上のどれでもない。Hancho は一度だけ扱う。
+  - 例外: 木が終わった job の結果を、まだ受け取っていない（キューは終えたが木は一覧に残している）場合は `Undelivered` とし、止まった作業とはしない。その結果は 60 秒後に、キューの実際の結果として木に渡す（LLM の最終回答の抽出は `mutex_` の外で行い、その後で木がまだその job を持つか確かめる）。
+- 止まった（stuck）と判断されてから `kStalledAfterMs`（60 秒、テストで変更可能な `stallAfterMs_`）続いたら、一度だけ扱う。扱いは次のとおり:
+  - 木の待ちの job があれば、それを `TaskQueueCancelIfPending` で取り消す（まだ pending のときだけ。開始された後なら何もしない）。
+  - 木に `stalled` の失敗を渡す。失敗の詳細には理由、job の id、取れる操作（`bt retry`、`bt cancel`、キューの再開）を入れる。木の catch と gate がそのまま引き継ぐ。`stalled` は catch のハンドラで再試行しない。gate に届いた場合は `escalateDirectToSv` で監督 LLM に直接渡す（理由 `escalateDirectReason` も保存する）。無人の木は同じ理由で失敗する。
+- 一度だけ: 同じ止まり方は一度しか扱わない。止まりが解けたら（進行中などに変わったら）記録を消す。止まった理由または job が変わった場合は、60 秒を数え直す。
+- 計時の例外: 前回見てから 10 秒以上空いた（計算機がスリープした、など）場合は、60 秒を数え直す。
+- スケジューラが動いていない、またはプロセス管理がない場合は、何も止まったとは判断しない。
+- 保存と読込: 判断は保存された状態と「最初に止まったと見た時刻」だけで行う。Core の再起動後は 60 秒を数え直す。
+- 作業中に job も時刻もエンジン待ちも持たないノードの確認（コードを読んで確認）: `exec` / `agent` は job を持つ。`wait` は `waitDeadlineMs` を持つ（時刻として進行中）。`retry` は `retryDeadlineMs` を持つ。`probe` は同じ tick で終わるか、エンジン待ちになる（`waitingForEngine`）。`escalate` は `waitForLLM` / `waitingUser` の状態で、`running` ではない。ワークスペースの取得も同じ tick で終わる。複合ノード（sequence、parallel など）は、動いている子の状態に従う。これらのどれも、作業中に止まったと判断されない。
 - 成果物: `<data-dir>/behaviortrees/<btId>/results/`。
 
 ## 6. routine とテンプレート

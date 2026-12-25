@@ -3002,6 +3002,10 @@ const char kAppJs_3[] = R"JS_3(    const d = new Date(text.includes('T') ? text 
     const queue = escapeHtml(job.taskqueue || job.queue || 'default');
     const cmd = escapeHtml(job.command || job.commandLine || job.cmd || '-');
     let stateBadge = `<span class="${getBadgeClass(job.state)}">${escapeHtml(job.state || 'unknown')}</span>`;
+    // A pending job that cannot start shows why (its queue is paused, a limit is full, ...).
+    if ((job.state || '') === 'pending' && job.hold_reason) {
+      stateBadge += ` <span class="text-muted">(${escapeHtml(job.hold_reason)})</span>`;
+    }
     const attempts = Array.isArray(job.attempts) ? job.attempts : [];
     const lastAttempt = attempts.length ? attempts[attempts.length - 1] : null;
     const exitValue = job.exit_code !== undefined ? job.exit_code
@@ -3370,6 +3374,7 @@ const char kAppJs_5[] = R"JS_5(            let za = ia; while (za < a.length && 
               isCard: !!dir.card,
               cardNumber: dir.card ? (dir.card.number || '') : '',
               waitingFor: Array.isArray(dir.waitingFor) ? dir.waitingFor : [],
+              waitingReason: dir.waitingReason || '',
               supersedes: dir.supersedes || '',
               supersededBy: dir.supersededBy || '',
               sortTs: dir.createdAt || dir.created_at || '',
@@ -3506,7 +3511,7 @@ const char kAppJs_5[] = R"JS_5(            let za = ia; while (za < a.length && 
               const cBadge = `<span class="${getBadgeClass(dispState)}">${escapeHtml(dispState)}</span>`;
               const cArrow = d.realJobs.length > 0 ? dArrow : '·';
               const cTitle = d.title ? `${d.cardNumber} ${D(d.title)}` : d.cardNumber;
-              const waitTxt = d.waitingFor.length > 0 ? `<span class="text-muted">(waiting: ${escapeHtml(d.waitingFor.join(', '))})</span> ` : '';
+              const waitTxt = d.waitingFor.length > 0 ? `<span class="text-muted">(waiting: ${escapeHtml(d.waitingFor.join(', '))})</span> ` : (dStLower === 'waiting' && d.waitingReason ? `<span class="text-muted">(${escapeHtml(d.waitingReason)})</span> ` : '');
               const dimStyle = (dStLower === 'planned' || d.supersededBy) ? ' style="opacity: 0.65;"' : '';
               const cBtn = `<button class="btn btn-sm btn-card-details" data-dir-id="${escapeHtml(d.id)}" data-task-id="${escapeHtml(gid)}">${escapeHtml(cardTermLabel(true))}</button>`;
               html += `<tr class="direction-heading-row card-direction-row" data-direction-id="${escapeHtml(dirKey)}" data-card-id="${escapeHtml(d.id)}" data-task-id="${escapeHtml(gid)}" data-card-number="${escapeHtml(d.cardNumber)}" data-card-state="${escapeHtml(dStLower)}"${dimStyle}>
@@ -3519,7 +3524,7 @@ const char kAppJs_5[] = R"JS_5(            let za = ia; while (za < a.length && 
             } else {
               const dRetryBtn = dStLower === 'failed'
                 ? `<button class="btn btn-sm btn-primary btn-job-retry" data-key="${escapeHtml(dirKey)}">Retry</button>` : '';
-              const dCancelBtn = (dStLower === 'running' || isWaitDecisionState(dStLower) || dStLower === 'paused')
+              const dCancelBtn = (dStLower === 'running' || dStLower === 'waiting' || isWaitDecisionState(dStLower) || dStLower === 'paused')
                 ? `<button class="btn btn-sm btn-danger btn-job-cancel" data-key="${escapeHtml(dirKey)}">Cancel</button>` : '';
 
               html += `<tr class="direction-heading-row" data-direction-id="${escapeHtml(dirKey)}">

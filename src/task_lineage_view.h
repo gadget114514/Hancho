@@ -34,6 +34,7 @@ struct TaskDisplayRow {
     std::string directionTitle;
     std::string directionState;
     std::string directionResult;   // final result when the direction is closed
+    std::string directionWaitingReason;  // why a held card waits (its state is "waiting"); empty otherwise
     std::string jobId;
     int indent = 0;
     bool expanded = false;
@@ -727,6 +728,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             std::string kind;
             std::string title;
             std::string state;
+            std::string waitingReason;
             std::string sortTs;
             bool isVirtualBt = false;
             bool isLegacyGroup = false;
@@ -771,6 +773,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             if (!t.empty()) d.title = t;
             const std::string st = dirRec.value("state", std::string());
             if (!st.empty()) d.state = st;
+            d.waitingReason = st == "waiting" ? dirRec.value("waitingReason", std::string()) : std::string();
             d.supersedes = dirRec.value("supersedes", std::string());
             d.supersededBy = dirRec.value("supersededBy", std::string());
             if (dirRec.contains("card") && dirRec["card"].is_object()) {
@@ -810,7 +813,10 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
                     d.dirRecord->value("state", std::string()) == "closed";
                 const bool directionForced = d.dirRecord && d.dirRecord->is_object() &&
                     d.dirRecord->contains("forcedState") && (*d.dirRecord)["forcedState"].is_object();
-                if (!directionClosed && !directionForced) d.state = j.value("state", std::string());
+                if (!directionClosed && !directionForced) {
+                    d.state = j.value("state", std::string());
+                    d.waitingReason = d.state == "waiting" ? j.value("waitingReason", std::string()) : std::string();
+                }
                 std::string vBtId;
                 if (j.contains("group") && j["group"].is_object()) vBtId = j["group"].value("id", "");
                 else if (jid.rfind("group:", 0) == 0) vBtId = jid.substr(6);
@@ -1154,7 +1160,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             std::vector<std::string> activeDirDescs;
             for (const auto& did : dirOrder) {
                 const DirMeta& d = dirMap[did];
-                if (d.state == "running" || IsWaitDecisionState(d.state) || d.state == "paused") {
+                if (d.state == "running" || d.state == "waiting" || IsWaitDecisionState(d.state) || d.state == "paused") {
                     std::string label = d.cardNumber.empty() ? (d.id.rfind("job:", 0) == 0 ? d.id.substr(4) : d.id) : d.cardNumber;
                     if (!d.title.empty()) label += ": " + d.title;
                     activeDirDescs.push_back(label);
@@ -1270,6 +1276,7 @@ inline std::vector<TaskDisplayRow> BuildTaskDisplayRows(
             dhdr.directionKind = d.kind;
             dhdr.directionTitle = d.title;
             dhdr.directionState = d.state;
+            dhdr.directionWaitingReason = d.waitingReason;
             dhdr.directionResult = d.dirRecord && d.dirRecord->is_object()
                 ? d.dirRecord->value("result", std::string()) : std::string();
             dhdr.indent = dirIndent;

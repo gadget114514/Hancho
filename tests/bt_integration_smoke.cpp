@@ -2,9 +2,1145 @@
 
 #include "bt_integration_smoke_common.h"
 #include "bt_templates.h"
+#include "behavior_tree_smoke_common.h"
+#include "bt_stall.h"
+#include "triage_text.h"
+#include <chrono>
 #include <functional>
+#include <thread>
 
 using namespace bt_int_test;
+
+// Stall check (doc/bt-spec.md, "stalled"): the decision, the once-per-stop tracker, and the tree
+// side that delivers the stalled failure. The decision and tracker take the time as an argument,
+// so no test waits.
+namespace stall_checks {
+
+TaskQueueStallJob Job(const std::string& id, const std::string& state) {
+    TaskQueueStallJob j;
+    j.found = true;
+    j.id = id;
+    j.state = state;
+    j.taskqueue = "q";
+    j.updatedAt = "2026-12-25T10:00:00";
+    return j;
+}
+
+// A dependency that exists (found) and is or is not satisfied yet.
+TaskQueueStallDep Dep(const std::string& id, bool satisfied) {
+    TaskQueueStallDep d;
+    d.id = id;
+    d.found = true;
+    d.satisfied = satisfied;
+    return d;
+}
+
+BtStallTree Tree(const std::string& id, const std::vector<std::string>& jobIds) {
+    BtStallTree t;
+    t.id = id;
+    t.state = "running";
+    t.queueName = "q";
+    t.queue.found = true;
+    t.jobIds = jobIds;
+    return t;
+}
+
+void ExpectKind(const BtStallVerdict& v, BtProgressKind kind, const std::string& label) {
+    Check(v.kind == kind, label + " (reason: " + v.reason + ")");
+}
+
+void RunDecisionChecks() {
+    using M = std::map<std::string, TaskQueueStallJob>;
+    const int64_t now = 100000;
+
+    {
+        M jobs = {{"j1", Job("j1", "running")}};
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::Progressing,
+                   "stall decision: a running job is progressing");
+    }
+    {
+        BtStallTree t = Tree("bt1", {});
+        t.nextWakeMs = now + 5000;
+        ExpectKind(ClassifyBtProgress(t, {}, now), BtProgressKind::Progressing,
+                   "stall decision: a timer in the future is progressing");
+        t.nextWakeMs = now - 1;
+        ExpectKind(ClassifyBtProgress(t, {}, now), BtProgressKind::Stuck,
+                   "stall decision: a timer already past is not progress");
+    }
+    {
+        BtStallTree t = Tree("bt1", {"j1"});
+        t.waitingForEngine = true;
+        M jobs = {{"j1", Job("j1", "pending")}};
+        jobs["j1"].holdReason = "engine down: agy/m1";
+        ExpectKind(ClassifyBtProgress(t, jobs, now), BtProgressKind::Progressing,
+                   "stall decision: a job held by an engine is progressing");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}, {"d1", Job("d1", "running")}};
+        jobs["j1"].dependsOn = {Dep("d1", false)};
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::Waiting,
+                   "stall decision: waits for a dependency that is running");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}, {"h1", Job("h1", "running")}};
+        jobs["j1"].blockedBy = "h1";
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::Waiting,
+                   "stall decision: waits for a lock held by a running job");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}, {"x9", Job("x9", "running")}};
+        jobs["j1"].waitsForJobId = "x9";
+        jobs["j1"].waitCause = "queue q is full (concurrency 1)";
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::Waiting,
+                   "stall decision: waits for capacity held by a running job");
+    }
+    {
+        // Behind an earlier waiter that is itself waiting for a running job: the chain is waiting.
+        M jobs = {{"j1", Job("j1", "pending")}, {"w1", Job("w1", "pending")}, {"r1", Job("r1", "running")}};
+        jobs["j1"].waitsForJobId = "w1";
+        jobs["j1"].waitCause = "resource res1 is wanted by earlier waiting job w1";
+        jobs["w1"].waitsForJobId = "r1";
+        jobs["w1"].waitCause = "resource res1 is held by running job r1";
+        const BtStallVerdict v = ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now);
+        ExpectKind(v, BtProgressKind::Waiting, "stall decision: a job behind a waiter follows the chain");
+        Check(v.reason.find("w1") != std::string::npos, "stall decision: the waiter is named in the reason");
+    }
+    {
+        // Behind a waiter that is stuck: the waiter's stuck verdict is the first cause.
+        M jobs = {{"j1", Job("j1", "pending")}, {"w1", Job("w1", "pending")}};
+        jobs["j1"].waitsForJobId = "w1";
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::Stuck,
+                   "stall decision: a job behind a stuck waiter is stuck");
+    }
+    {
+        // The scheduler's retry is judged from the flag the queue computed on its own clock, never
+        // from a timestamp the classifier would compare with epoch ms.
+        M jobs = {{"j1", Job("j1", "pending")}};
+        jobs["j1"].retryScheduled = true;
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::Progressing,
+                   "stall decision: a job with a retry scheduled is progressing");
+        jobs["j1"].retryScheduled = false;
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::Stuck,
+                   "stall decision: a job with no retry scheduled is not judged by its clock");
+    }
+    {
+        // A paused queue of the tree explains a job that does not run, even when the job looks stuck.
+        M jobs = {{"j1", Job("j1", "pending")}};
+        BtStallTree t = Tree("bt1", {"j1"});
+        t.queue.found = true;
+        t.queue.paused = true;
+        t.queue.pausedBy = "user";
+        t.queue.pausedAtMs = 1000;
+        const BtStallVerdict v = ClassifyBtProgress(t, jobs, now);
+        ExpectKind(v, BtProgressKind::StoppedOnPurpose, "stall decision: a paused queue is never stuck");
+        Check(v.stoppedBy == "user" && v.stoppedSinceMs == 1000, "stall decision: a paused queue names who and since when");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}, {"d1", Job("d1", "pending")}};
+        jobs["d1"].queue.found = true;
+        jobs["d1"].queue.paused = true;
+        jobs["d1"].queue.pausedBy = "user";
+        jobs["d1"].queue.pausedAtMs = 1000;
+        jobs["j1"].dependsOn = {Dep("d1", false)};
+        const BtStallVerdict v = ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now);
+        ExpectKind(v, BtProgressKind::StoppedOnPurpose,
+                   "stall decision: a dependency in a paused queue stops the chain (first cause)");
+        Check(v.stoppedBy == "user" && v.stoppedSinceMs == 1000,
+              "stall decision: the stop names who and since when");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}};
+        jobs["j1"].queue.found = true;
+        jobs["j1"].queue.paused = true;
+        jobs["j1"].queue.pausedBy = "bt:bt1";
+        jobs["j1"].queue.pausedAtMs = 2000;
+        const BtStallVerdict v = ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now);
+        ExpectKind(v, BtProgressKind::StoppedOnPurpose, "stall decision: a paused queue stops its job");
+        Check(v.stoppedBy == "bt:bt1", "stall decision: a bt pause is named as bt:<id>");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}};
+        jobs["j1"].jobPaused = true;
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::StoppedOnPurpose,
+                   "stall decision: a paused job is stopped on purpose");
+    }
+    {
+        BtStallTree t = Tree("bt1", {});
+        t.state = "paused";
+        t.updatedAt = "2026-12-25T10:00:00";
+        ExpectKind(ClassifyBtProgress(t, {}, now), BtProgressKind::StoppedOnPurpose,
+                   "stall decision: a paused tree is stopped on purpose");
+    }
+    {
+        BtStallTree t = Tree("bt1", {});
+        t.queue.paused = true;
+        t.queue.pausedBy = "bt:bt1";
+        ExpectKind(ClassifyBtProgress(t, {}, now), BtProgressKind::StoppedOnPurpose,
+                   "stall decision: a running tree with no job in a paused queue is stopped");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}};
+        const BtStallVerdict v = ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now);
+        ExpectKind(v, BtProgressKind::Stuck, "stall decision: a pending job with no reason is stuck");
+        Check(v.jobId == "j1", "stall decision: the stuck job is the tree's own job");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}, {"d1", Job("d1", "failed")}};
+        jobs["j1"].dependsOn = {Dep("d1", false)};
+        const BtStallVerdict v = ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now);
+        ExpectKind(v, BtProgressKind::Stuck, "stall decision: a failed dependency leaves the job stuck");
+        Check(v.reason.find("failed") != std::string::npos && v.jobId == "j1",
+              "stall decision: the first cause (failed dependency) is reported for the tree's job");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}, {"d1", Job("d1", "pending")}};
+        jobs["j1"].dependsOn = {Dep("d1", false)};
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::Stuck,
+                   "stall decision: a dependency that is itself stuck makes the chain stuck");
+    }
+    {
+        // Diamond: A waits for B and C, both wait for running D. Shared D is not a loop.
+        M jobs = {{"a", Job("a", "pending")}, {"b", Job("b", "pending")},
+                  {"c", Job("c", "pending")}, {"d", Job("d", "running")}};
+        jobs["a"].dependsOn = {Dep("b", false), Dep("c", false)};
+        jobs["b"].dependsOn = {Dep("d", false)};
+        jobs["c"].dependsOn = {Dep("d", false)};
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"a"}), jobs, now), BtProgressKind::Waiting,
+                   "stall decision: a shared dependency is not a loop");
+    }
+    {
+        BtStallTree t = Tree("bt1", {"gone"});
+        const BtStallVerdict v = ClassifyBtProgress(t, {}, now);
+        ExpectKind(v, BtProgressKind::Stuck, "stall decision: a job missing from its queue is stuck");
+        Check(v.jobId == "gone", "stall decision: the missing job is the one to fail");
+    }
+    {
+        M jobs = {{"j1", Job("j1", "pending")}};
+        jobs["j1"].retryScheduled = true;
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {"j1"}), jobs, now), BtProgressKind::Progressing,
+                   "stall decision: a job scheduled to retry later is progressing");
+    }
+    {
+        ExpectKind(ClassifyBtProgress(Tree("bt1", {}), {}, now), BtProgressKind::Stuck,
+                   "stall decision: a running tree with no job, timer or engine wait is stuck");
+    }
+}
+
+void RunTrackerChecks() {
+    // The timer observes a stuck tree every second. Stuck from 1000 ms: not handled at 59 s,
+    // handled once at 60 s, not again at 120 s.
+    BtStallTracker t;
+    const BtStallVerdict stuck = [] {
+        BtStallVerdict v;
+        v.kind = BtProgressKind::Stuck;
+        v.reason = "x";
+        return v;
+    }();
+    // Observes `v` every 1 s over [from, to]; returns how many times it was handled, and the time.
+    auto observeEverySecond = [](BtStallTracker& tr, const std::string& id, const BtStallVerdict& v,
+                                 int64_t from, int64_t to, int64_t& handledAt) {
+        int count = 0;
+        for (int64_t ms = from; ms <= to; ms += 1000) {
+            if (tr.Observe(id, v, ms)) {
+                ++count;
+                handledAt = ms;
+            }
+        }
+        return count;
+    };
+    int64_t handledAt = -1;
+    Check(observeEverySecond(t, "bt1", stuck, 1000, 59000, handledAt) == 0,
+          "stall tracker: stuck is not handled before 60 s (not at 59 s)");
+    Check(t.FirstSeenMs("bt1") == 1000, "stall tracker: keeps the time when the stop was first seen");
+    Check(observeEverySecond(t, "bt1", stuck, 60000, 120000, handledAt) == 1 && handledAt == 61000,
+          "stall tracker: stuck is handled once, at 60 s after the first sight, and not again at 120 s");
+
+    // Work moves again: the escalation closes; a new stop starts a new 60 s.
+    BtStallVerdict progressing;
+    progressing.kind = BtProgressKind::Progressing;
+    Check(!t.Observe("bt1", progressing, 130000), "stall tracker: progress is never handled");
+    Check(!t.Handled("bt1") && t.FirstSeenMs("bt1") == 0, "stall tracker: progress closes the stop");
+    Check(observeEverySecond(t, "bt1", stuck, 131000, 190000, handledAt) == 0,
+          "stall tracker: a new stop is not handled before 60 s");
+    Check(observeEverySecond(t, "bt1", stuck, 191000, 191000, handledAt) == 1,
+          "stall tracker: a new stop is handled at 60 s");
+
+    // A stop changes its reason: the wait starts again.
+    BtStallTracker changed;
+    BtStallVerdict other = stuck;
+    other.reason = "y";
+    Check(observeEverySecond(changed, "bt1", stuck, 0, 50000, handledAt) == 0, "stall tracker: reason x, not yet");
+    Check(observeEverySecond(changed, "bt1", other, 51000, 110000, handledAt) == 0 &&
+              observeEverySecond(changed, "bt1", other, 111000, 111000, handledAt) == 1,
+          "stall tracker: a changed stuck reason starts the 60 s again");
+
+    // A stuck job id that changes starts the wait again too.
+    BtStallTracker jobChanged;
+    BtStallVerdict jobA = stuck;
+    jobA.jobId = "a";
+    BtStallVerdict jobB = stuck;
+    jobB.jobId = "b";
+    Check(observeEverySecond(jobChanged, "bt1", jobA, 0, 50000, handledAt) == 0 &&
+              observeEverySecond(jobChanged, "bt1", jobB, 51000, 110000, handledAt) == 0,
+          "stall tracker: a different stuck job starts the 60 s again");
+
+    // The computer slept (no observation for more than 10 s): the 60 s start again.
+    BtStallTracker slept;
+    Check(observeEverySecond(slept, "bt1", stuck, 0, 30000, handledAt) == 0, "stall tracker: before the sleep");
+    Check(observeEverySecond(slept, "bt1", stuck, 90000, 149000, handledAt) == 0,
+          "stall tracker: after a sleep the 60 s start again (not at 90 s or 149 s)");
+    Check(observeEverySecond(slept, "bt1", stuck, 150000, 150000, handledAt) == 1,
+          "stall tracker: after a sleep the stop is handled 60 s after the wake");
+
+    // A purposely stopped tree never escalates.
+    BtStallTracker paused;
+    BtStallVerdict stopped;
+    stopped.kind = BtProgressKind::StoppedOnPurpose;
+    stopped.stoppedBy = "user";
+    bool anyHandled = false;
+    for (int64_t ms : {0LL, 60000LL, 600000LL, 3600000LL}) {
+        anyHandled = anyHandled || paused.Observe("bt2", stopped, ms);
+    }
+    Check(!anyHandled, "stall tracker: a stop on purpose never escalates");
+
+    // A queue paused on purpose: the decision reads it as stopped, so it never escalates, even
+    // after many minutes, and whether the pause came from bt pause or from a person.
+    BtStallTracker pausedQueue;
+    std::map<std::string, TaskQueueStallJob> pausedJobs = {{"j1", Job("j1", "pending")}};
+    pausedJobs["j1"].queue.found = true;
+    pausedJobs["j1"].queue.paused = true;
+    pausedJobs["j1"].queue.pausedBy = "user";
+    pausedJobs["j1"].queue.pausedAtMs = 1000;
+    const BtStallVerdict pausedVerdict = ClassifyBtProgress(Tree("bt4", {"j1"}), pausedJobs, 1000);
+    bool pausedHandled = false;
+    for (int64_t ms : {1000LL, 61000LL, 600000LL, 3600000LL}) {
+        pausedHandled = pausedHandled || pausedQueue.Observe("bt4", pausedVerdict, ms);
+    }
+    Check(pausedVerdict.kind == BtProgressKind::StoppedOnPurpose && !pausedHandled,
+          "stall tracker: a paused queue never escalates");
+
+    // Waiting and progress are never handled either.
+    BtStallTracker waiting;
+    BtStallVerdict wait;
+    wait.kind = BtProgressKind::Waiting;
+    Check(!waiting.Observe("bt3", wait, 0) && !waiting.Observe("bt3", wait, 600000),
+          "stall tracker: waiting is never handled");
+
+    // A core restart starts the 60 s again (the tracker is in memory only).
+    BtStallTracker restarted;
+    Check(observeEverySecond(restarted, "bt1", stuck, 500000, 559000, handledAt) == 0 &&
+              observeEverySecond(restarted, "bt1", stuck, 560000, 560000, handledAt) == 1,
+          "stall tracker: after a restart the 60 s start again (handled 60 s after the first sight)");
+
+    // Trees that are no longer observed are forgotten.
+    BtStallTracker retain;
+    retain.Observe("gone", stuck, 0);
+    retain.Retain({"alive"});
+    Check(retain.Size() == 0, "stall tracker: a tree not observed any more is forgotten");
+}
+
+// Saved state and a fresh load give the same verdict.
+void RunSaveLoadCheck(const bt_test::FakeEngineCatalog& catalog) {
+    const std::string def = R"({"id":"stall-save","root":{"type":"job","id":"step","summary":"s","command":"step","timeoutSec":60}})";
+    bt_test::FakeJobRunner runner;
+    BehaviorTree bt;
+    std::string err;
+    Check(bt.LoadDefinition(def, &catalog, err), "stall save/load: load: " + err);
+    bt.SetJobRunner(&runner);
+    bt.Start(1000);
+    Check(runner.startedJobs.size() == 1, "stall save/load: the job started");
+    if (runner.startedJobs.size() != 1) return;
+    const std::string jobId = runner.startedJobs[0].proposedJobId;
+
+    auto view = [](const BehaviorTree& tree) {
+        BtStallTree t = Tree(tree.Id(), tree.RunningJobIds());
+        t.state = tree.State();
+        t.nextWakeMs = tree.StallWakeMs();  // as BtManager does
+        t.waitingForEngine = tree.HasWaitingForEngine();
+        return t;
+    };
+    // The queue says the job is pending with no reason: the tree must read the same after a restart.
+    std::map<std::string, TaskQueueStallJob> jobs = {{jobId, Job(jobId, "pending")}};
+    const BtStallVerdict before = ClassifyBtProgress(view(bt), jobs, 5000);
+
+    BehaviorTree reloaded;
+    Check(reloaded.LoadFromStateJson(bt.ToStateJson(), &catalog, 5000, err), "stall save/load: reload: " + err);
+    const BtStallVerdict after = ClassifyBtProgress(view(reloaded), jobs, 5000);
+    Check(before.kind == after.kind && before.jobId == after.jobId && before.reason == after.reason,
+          "stall save/load: the same verdict after save and load");
+    ExpectKind(after, BtProgressKind::Stuck, "stall save/load: the reloaded job is still stuck");
+}
+
+// The tree side: the stalled failure goes through the tree's own catch and gate.
+void RunTreeDeliveryChecks(const bt_test::FakeEngineCatalog& catalog) {
+    const std::string reason = "stalled: job waits with no reason";
+
+    {
+        // No gate: the tree fails with the reason.
+        const std::string def = R"({"id":"stall-nogate","root":{"type":"job","id":"step","summary":"s","command":"step","timeoutSec":60}})";
+        bt_test::FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "stall tree no gate: load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        const std::string jobId = runner.startedJobs.empty() ? "" : runner.startedJobs[0].proposedJobId;
+        Check(!jobId.empty() && bt.FailStalled(jobId, reason, 5000), "stall tree no gate: delivered to the running job");
+        Check(bt.State() == "failed" && bt.NodeDetail("step").find(reason) != std::string::npos,
+              "stall tree no gate: the tree fails with the reason");
+        Check(!bt.FailStalled(jobId, reason, 6000), "stall tree no gate: a job that is not running is not failed again");
+    }
+    {
+        // Unattended gate behind a catch whose `*` handler would otherwise retry: no retry, and the
+        // tree fails with the stalled reason.
+        const std::string def = R"({
+            "id": "stall-unatt",
+            "vars": { "bt.unattended": "1" },
+            "root": {
+                "type": "catch",
+                "id": "guard",
+                "maxRetries": 1,
+                "child": { "type": "job", "id": "work", "summary": "work", "command": "work", "timeoutSec": 60 },
+                "handlers": [
+                    { "class": "*", "do": { "type": "set", "id": "mark", "var": "retried", "value": "1" }, "thenRetry": true }
+                ],
+                "otherwise": { "type": "escalate", "id": "gate", "question": "Stalled.", "expect": ["continue", "stop"], "timeoutSec": 500 }
+            }
+        })";
+        bt_test::FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "stall unattended: load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(runner.startedJobs.size() == 1, "stall unattended: the work job started once");
+        bt.FailStalled(runner.startedJobs.empty() ? "" : runner.startedJobs[0].proposedJobId, reason, 5000);
+        Check(runner.startedJobs.size() == 1 && bt.GetVar("retried").empty(),
+              "stall unattended: a catch handler never retries a stalled failure");
+        Check(bt.State() == "failed" && bt.NodeDetail("gate").find(reason) != std::string::npos,
+              "stall unattended: the unattended tree fails with the stalled reason");
+    }
+    {
+        // Same catch, attended: the gate goes straight to the supervisor, no retry.
+        const std::string def = R"({
+            "id": "stall-att",
+            "root": {
+                "type": "catch",
+                "id": "guard",
+                "maxRetries": 1,
+                "child": { "type": "job", "id": "work", "summary": "work", "command": "work", "timeoutSec": 60 },
+                "handlers": [
+                    { "class": "*", "do": { "type": "set", "id": "mark", "var": "retried", "value": "1" }, "thenRetry": true }
+                ],
+                "otherwise": { "type": "escalate", "id": "gate", "question": "Stalled.", "expect": ["continue", "stop"], "timeoutSec": 500 }
+            }
+        })";
+        bt_test::FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "stall attended: load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.FailStalled(runner.startedJobs.empty() ? "" : runner.startedJobs[0].proposedJobId, reason, 5000);
+        Check(runner.startedJobs.size() == 1 && bt.GetVar("retried").empty(),
+              "stall attended: no retry before the supervisor");
+        Check(bt.State().find("waitForLLM") != std::string::npos,
+              "stall attended: the gate waits for the supervisor, state " + bt.State());
+    }
+    {
+        // Nothing has a job id: the deepest running node fails with the same reason.
+        const std::string def = R"({"id":"stall-nojob","root":{"type":"job","id":"step","summary":"s","command":"step","timeoutSec":60}})";
+        bt_test::FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "stall no job id: load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(bt.FailStalled("", reason, 5000) && bt.State() == "failed" &&
+                  bt.NodeDetail("step").find(reason) != std::string::npos,
+              "stall no job id: the running node fails with the reason");
+    }
+}
+
+// The stall check reads the tree's own time limits and scheduled work: a wait is progress, a
+// timeout limit (and maxWallSec, which is on by default) is not.
+void RunStallWakeChecks(const bt_test::FakeEngineCatalog& catalog) {
+    {
+        const std::string def = R"({"id":"stall-wait-10m","root":{"type":"wait","id":"w","sec":600}})";
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "stall wake wait: load: " + err);
+        bt.Start(1000);
+        Check(bt.StallWakeMs() == 1000 + 600000, "stall wake: a wait of 10 minutes is scheduled work");
+    }
+    {
+        const std::string def = R"({"id":"stall-timeout","limits":{"maxWallSec":3600},
+            "root":{"type":"timeout","id":"lim","sec":600,
+                    "child":{"type":"job","id":"step","summary":"s","command":"step","timeoutSec":60}}})";
+        bt_test::FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "stall wake timeout: load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        Check(runner.startedJobs.size() == 1, "stall wake timeout: the job started");
+        Check(bt.NextWakeMs() > 0, "stall wake timeout: the tree's own limits are still timers");
+        Check(bt.StallWakeMs() == 0, "stall wake timeout: a time limit is not progress");
+    }
+}
+
+// The escalation that a stalled failure sends straight to the supervisor keeps its reason in the
+// saved state, so the reason survives a restart.
+void RunEscalateReasonSaveCheck(const bt_test::FakeEngineCatalog& catalog) {
+    const std::string reason = "stalled: job waits with no reason";
+    const std::string def = R"({
+        "id": "stall-reason-save",
+        "root": {
+            "type": "catch", "id": "guard", "maxRetries": 1,
+            "child": { "type": "job", "id": "work", "summary": "work", "command": "work", "timeoutSec": 60 },
+            "handlers": [ { "class": "*", "do": { "type": "set", "id": "mark", "var": "retried", "value": "1" }, "thenRetry": true } ],
+            "otherwise": { "type": "escalate", "id": "gate", "question": "Stalled.", "expect": ["continue", "stop"], "timeoutSec": 500 }
+        }
+    })";
+    bt_test::FakeJobRunner runner;
+    BehaviorTree bt;
+    std::string err;
+    Check(bt.LoadDefinition(def, &catalog, err), "stall reason save: load: " + err);
+    bt.SetJobRunner(&runner);
+    bt.Start(1000);
+    bt.FailStalled(runner.startedJobs.empty() ? "" : runner.startedJobs[0].proposedJobId, reason, 5000);
+    const std::string saved = bt.ToStateJson();
+    Check(saved.find("escalateDirectReason") != std::string::npos && saved.find(reason) != std::string::npos,
+          "stall reason save: the reason is saved with the escalation");
+    BehaviorTree reloaded;
+    Check(reloaded.LoadFromStateJson(saved, &catalog, 5000, err), "stall reason save: reload: " + err);
+    Check(reloaded.ToStateJson().find(reason) != std::string::npos,
+          "stall reason save: the reason is there after a load");
+}
+
+// --- real queues: why the scheduler holds a job back (the stall check reads it) ---
+
+int64_t WallMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Polls pred for up to timeoutMs (the scheduler runs on its own thread).
+template <typename Pred>
+bool PollUntil(Pred pred, int timeoutMs) {
+    for (int waited = 0; waited <= timeoutMs; waited += 50) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return pred();
+}
+
+// A job that keeps running for about a minute, with optional resources.
+std::string LongJob(const std::string& id, const std::string& resourcesJson) {
+    std::string j = R"({"id":")" + id +
+                    R"(","command":"cmd /c ping -n 60 127.0.0.1 > nul","summary":"hold","timeout_sec":120)";
+    if (!resourcesJson.empty()) j += R"(,"resources":)" + resourcesJson;
+    return j + "}";
+}
+
+void RunWaitCauseChecks() {
+    TestHarness h;
+    std::string err;
+    auto info = [&h](const std::string& id) {
+        TaskQueueStallJob j;
+        h.tqm.TaskQueueStallJobInfo(id, j);
+        return j;
+    };
+
+    {
+        // Queue full (concurrency 1): the second job stands behind the running one.
+        const std::string jobs = "[" + LongJob("wc-run", "") + "," + LongJob("wc-full", "") + "]";
+        const json added = json::parse(h.tqm.TaskQueueAdd("wc-full-q", jobs, 1, "", err), nullptr, false);
+        Check(added.value("ok", false), "wait cause queue: add ok: " + err);
+        Check(PollUntil([&] { return info("wc-run").state == "running"; }, 20000), "wait cause queue: the first job runs");
+        Check(PollUntil([&] { return !info("wc-full").waitCause.empty(); }, 5000),
+              "wait cause queue: the scheduler records why the second job waits");
+        const TaskQueueStallJob w = info("wc-full");
+        Check(w.waitsForJobId == "wc-run" && w.waitCause.find("full") != std::string::npos,
+              "wait cause queue: the second job stands behind the running job of its full queue");
+    }
+    {
+        // Resource held by a running job: the second job waits for that job.
+        const std::string jobs = "[" + LongJob("wr-hold", R"({"write":["@res-a"]})") + "," +
+                                 LongJob("wr-want", R"({"write":["@res-a"]})") + "]";
+        const json added = json::parse(h.tqm.TaskQueueAdd("wc-res-q", jobs, 3, "", err), nullptr, false);
+        Check(added.value("ok", false), "wait cause resource: add ok: " + err);
+        Check(PollUntil([&] { return info("wr-hold").state == "running"; }, 20000), "wait cause resource: the holder runs");
+        Check(PollUntil([&] { return !info("wr-want").waitCause.empty(); }, 5000),
+              "wait cause resource: the scheduler records why the second job waits");
+        const TaskQueueStallJob w = info("wr-want");
+        Check(w.waitsForJobId == "wr-hold" && w.waitCause.find("res-a") != std::string::npos,
+              "wait cause resource: a resource held by a running job names the holder");
+    }
+    {
+        // Resource wanted by an earlier waiter: "wq-l" needs only "x", which no running job holds,
+        // but "wq-w" (an earlier waiter, held back by "wq-run" on "r3") wants "x" too.
+        const std::string jobs = "[" + LongJob("wq-run", R"({"write":["@r3"]})") + "," +
+                                 LongJob("wq-w", R"({"write":["@x","@r3"]})") + "," +
+                                 LongJob("wq-l", R"({"write":["@x"]})") + "]";
+        const json added = json::parse(h.tqm.TaskQueueAdd("wc-wait-q", jobs, 3, "", err), nullptr, false);
+        Check(added.value("ok", false), "wait cause waiter: add ok: " + err);
+        Check(PollUntil([&] { return info("wq-run").state == "running"; }, 20000), "wait cause waiter: the holder runs (state " + info("wq-run").state + ", waits: " + info("wq-run").waitCause + ")");
+        Check(PollUntil([&] { return !info("wq-l").waitCause.empty(); }, 5000),
+              "wait cause waiter: the scheduler records why the third job waits");
+        const TaskQueueStallJob w = info("wq-l");
+        Check(w.waitsForJobId == "wq-w" && w.waitCause.find("earlier waiting job") != std::string::npos,
+              "wait cause waiter: a job that conflicts with an earlier waiter stands behind it");
+        const TaskQueueStallJob first = info("wq-w");
+        Check(first.waitsForJobId == "wq-run", "wait cause waiter: the earlier waiter names the holder it waits for");
+    }
+    // Cancel-if-pending: a pending job is cancelled; a job that is already running is not touched.
+    {
+        const json added = json::parse(h.tqm.TaskQueueAdd("wp-pause-q", "[" + LongJob("wp-held", "") + "]", 0, "", err),
+                                       nullptr, false);
+        Check(added.value("ok", false), "cancel if pending: add ok: " + err);
+        Check(PollUntil([&] { return info("wp-held").state == "running"; }, 20000), "cancel if pending: the holder runs");
+        h.tqm.TaskQueuePause("wp-pause-q", true, err);
+        const json queued = json::parse(h.tqm.TaskQueueAdd("wp-pause-q", "[" + LongJob("wp-pending", "") + "]", 0, "", err),
+                                        nullptr, false);
+        Check(queued.value("ok", false), "cancel if pending: second add ok: " + err);
+        Check(PollUntil([&] { return info("wp-pending").state == "pending"; }, 5000), "cancel if pending: the job waits");
+        Check(h.tqm.TaskQueueCancelIfPending("wp-pending", "stalled", err) && info("wp-pending").state == "cancelled",
+              "cancel if pending: a pending job is cancelled");
+        Check(!h.tqm.TaskQueueCancelIfPending("wp-held", "stalled", err) && info("wp-held").state == "running",
+              "cancel if pending: a running job is not cancelled");
+        Check(!h.tqm.TaskQueueCancelIfPending("no-such-job", "stalled", err),
+              "cancel if pending: an unknown job is not cancelled");
+        h.tqm.TaskQueuePause("wp-pause-q", false, err);
+    }
+    // Engine limit: the scheduler's engine rule is covered by its own queue tests (not here).
+    h.tqm.CancelAllActiveJobs("stall wait cause test");
+}
+
+// --- the manager: one stall pass per simulated second, on the real BtManager ---
+
+std::string StuckBtDef(const std::string& btId, const std::string& queue, bool gate) {
+    const std::string root = gate
+        ? R"({"type":"catch","id":"guard","maxRetries":1,
+              "child":{"type":"job","id":"step","summary":"s","command":"cmd /c exit 0","timeoutSec":60},
+              "handlers":[{"class":"*","do":{"type":"set","id":"mark","var":"retried","value":"1"},"thenRetry":true}],
+              "otherwise":{"type":"escalate","id":"gate","question":"Stalled.","expect":["continue","stop"],"timeoutSec":500}})"
+        : R"({"type":"job","id":"step","summary":"s","command":"cmd /c exit 0","timeoutSec":60})";
+    return R"({"id":")" + btId + R"(","taskqueue":")" + queue + R"(","root":)" + root + "}";
+}
+
+// Creates the queue (a dummy job, removed at once) and pauses it when `pause` is set.
+void PrepareStallQueue(TestHarness& h, const std::string& queue, bool pause) {
+    std::string err;
+    const std::string dummy = "dummy-" + queue;
+    h.tqm.TaskQueueAdd(queue, R"([{"id":")" + dummy +
+                              R"(","command":"cmd /c exit 0","summary":"dummy","timeout_sec":30}])", 1, "", err);
+    h.tqm.TaskQueueRemove(dummy, true, err);
+    if (pause) h.tqm.TaskQueuePause(queue, true, err);
+}
+
+// A tree whose job is stuck for real: it was started while its queue was paused, its job was
+// removed from the queue, and the queue was resumed. The tree still lists the job as running and
+// nothing can start it.
+void MakeStuckTree(TestHarness& h, const std::string& btId, const std::string& queue, bool gate) {
+    std::string err;
+    PrepareStallQueue(h, queue, true);
+    const json started = json::parse(h.btm->Start(StuckBtDef(btId, queue, gate)), nullptr, false);
+    Check(started.value("ok", false), "stall manager " + btId + ": start ok: " + started.dump());
+    h.tqm.RemoveJobsForTree(btId, err);
+    h.tqm.TaskQueuePause(queue, false, err);
+}
+
+std::string BtStateOf(TestHarness& h, const std::string& btId) {
+    const json got = json::parse(h.btm->Get(btId, false), nullptr, false);
+    if (got.contains("tree") && got["tree"].is_object()) return got["tree"].value("state", std::string());
+    return got.value("state", std::string());
+}
+
+// "id=state" of every tree that has not succeeded or been cancelled, for a failure message.
+std::string OpenTrees(TestHarness& h) {
+    std::string out;
+    const json list = json::parse(h.btm->List(), nullptr, false);
+    for (const auto& t : list.value("trees", json::array())) {
+        const std::string st = t.value("state", std::string());
+        if (st == "succeeded" || st == "cancelled") continue;
+        out += t.value("id", std::string()) + "=" + st + " [" + t.value("detail", std::string()) + "] ";
+    }
+    return out;
+}
+
+void RunManagerStallChecks() {
+    {
+        // These checks move the clock 10 minutes ahead, so the 60 s wait of a tree that an earlier
+        // test left open would look overdue. Close every open tree first.
+        TestHarness h;
+        const json list = json::parse(h.btm->List(), nullptr, false);
+        for (const auto& t : list.value("trees", json::array())) {
+            const std::string st = t.value("state", std::string());
+            if (st != "succeeded" && st != "cancelled") h.btm->Cancel(t.value("id", std::string()));
+        }
+    }
+    {
+        // Stuck and gated: nothing before 60 s, handled once at 60 s, and the tree then waits for
+        // the supervisor (the gate), not for a retry.
+        TestHarness h;
+        h.btm->SetStallForTest(kStalledAfterMs, false);
+        MakeStuckTree(h, "stall-gate", "stall-gate-q", true);
+        const int64_t t0 = WallMs();
+        int handled = 0;
+        int64_t handledAt = -1;
+        bool notYetAt59 = false;
+        for (int64_t ms = 0; ms <= 60000; ms += 1000) {
+            const int n = h.btm->RunStallPassForTest(t0 + ms);
+            handled += n;
+            if (n > 0) handledAt = ms;
+            if (ms == 59000) notYetAt59 = (handled == 0);
+        }
+        Check(notYetAt59, "stall manager: a stuck tree is not handled at 59 s");
+        Check(handled == 1 && handledAt == 60000, "stall manager: a stuck tree is handled once, at 60 s");
+        const std::string state = BtStateOf(h, "stall-gate");
+        Check(state.find("waitForLLM") != std::string::npos,
+              "stall manager: the stuck tree ends at the gate for the supervisor, state " + state);
+    }
+    {
+        // A paused queue never escalates, however long it stays paused.
+        TestHarness h;
+        h.btm->SetStallForTest(kStalledAfterMs, false);
+        PrepareStallQueue(h, "stall-paused-q", true);
+        const json started = json::parse(
+            h.btm->Start(StuckBtDef("stall-paused", "stall-paused-q", false)), nullptr, false);
+        Check(started.value("ok", false), "stall paused: start ok: " + started.dump());
+        const int64_t t0 = WallMs();
+        int handled = 0;
+        for (int64_t ms = 0; ms <= 600000; ms += 1000) handled += h.btm->RunStallPassForTest(t0 + ms);
+        Check(handled == 0, "stall paused: a paused queue never escalates (handled " + std::to_string(handled) +
+                                "; open trees " + OpenTrees(h) + ")");
+        Check(BtStateOf(h, "stall-paused") == "running", "stall paused: the tree stays running, not failed");
+    }
+    {
+        // The queue scheduler is not running: nothing can be judged stuck.
+        TestHarness h;
+        h.btm->SetStallForTest(kStalledAfterMs, false);
+        MakeStuckTree(h, "stall-off", "stall-off-q", false);
+        h.tqm.ShutdownTaskQueueManager();
+        const int64_t t0 = WallMs();
+        int handled = 0;
+        for (int64_t ms = 0; ms <= 61000; ms += 1000) handled += h.btm->RunStallPassForTest(t0 + ms);
+        Check(handled == 0, "stall scheduler off: nothing is judged stuck while the scheduler is not running");
+    }
+}
+
+// --- round 4: the hold reason, the queue rule at each restart, undelivered outcomes ---
+
+// The job as TaskQueueList shows it (hold_reason, rev, state), or an empty object.
+json JobRecord(TestHarness& h, const std::string& id) {
+    std::string err;
+    const json list = json::parse(h.tqm.TaskQueueList("", "", 0, err, "", "", true), nullptr, false);
+    if (list.is_object() && list.contains("jobs") && list["jobs"].is_array()) {
+        for (const auto& j : list["jobs"]) {
+            if (j.is_object() && j.value("id", std::string()) == id) return j;
+        }
+    }
+    return json::object();
+}
+
+std::string JobHold(TestHarness& h, const std::string& id) {
+    return JobRecord(h, id).value("hold_reason", std::string());
+}
+
+// A job that runs about a minute on engine r4-eng (the engine comes from -Engine in the command).
+// The script ignores its arguments; it is written to the data directory of this test.
+std::string EngineJob(const std::string& id) {
+    wchar_t tempBase[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tempBase);
+    const std::wstring script = std::wstring(tempBase) + L"pc_bt_int_smoke_" +
+                                std::to_wstring(GetCurrentProcessId()) + L"\\r4_hold.bat";
+    WriteFileAtomicWide(script, "@ping -n 60 127.0.0.1 >nul\r\n");
+    const json job = {{"id", id},
+                      {"command", QuoteCommandArg(WideToUtf8(script)) + " -Engine r4-eng -Model r4-m"},
+                      {"summary", "engine hold"},
+                      {"timeout_sec", 120}};
+    return job.dump();
+}
+
+// A one-job tree that succeeds at once.
+std::string QuickTree(const std::string& btId, const std::string& queue) {
+    return R"({"id":")" + btId + R"(","taskqueue":")" + queue +
+           R"(","root":{"type":"job","id":"step","summary":"s","command":"cmd.exe /c exit 0","timeoutSec":30}})";
+}
+
+json TreeNow(TestHarness& h, const std::string& btId) {
+    return json::parse(h.btm->Get(btId, false), nullptr, false);
+}
+
+// A pending job of a paused queue says why it waits; the reason is set once, not rewritten on every
+// tick, and goes when the queue is resumed.
+void RunQueuePauseReasonCheck() {
+    TestHarness h;
+    std::string err;
+    PrepareStallQueue(h, "r4-pause-q", true);
+    const json added = json::parse(h.tqm.TaskQueueAdd("r4-pause-q",
+        R"([{"id":"r4-p1","command":"cmd /c exit 0","summary":"paused","timeout_sec":30}])", 1, "", err),
+        nullptr, false);
+    Check(added.value("ok", false), "round4 pause reason: add ok: " + err);
+    Check(PollUntil([&] { return JobHold(h, "r4-p1") == "queue paused: r4-pause-q"; }, 5000),
+          "round4 pause reason: a pending job of a paused queue says why it waits");
+    const json before = JobRecord(h, "r4-p1");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));  // several scheduler ticks
+    const json after = JobRecord(h, "r4-p1");
+    Check(before.value("rev", int64_t(-1)) == after.value("rev", int64_t(-2)),
+          "round4 pause reason: the job is not saved again on every tick");
+    h.tqm.TaskQueuePause("r4-pause-q", false, err);
+    Check(PollUntil([&] { return JobHold(h, "r4-p1").empty(); }, 5000),
+          "round4 pause reason: the reason goes when the queue is resumed");
+}
+
+// Engine concurrency limit: the second job waits behind the first on the same engine, and says so.
+void RunEngineLimitWaitCheck() {
+    TestHarness h;
+    std::string err;
+    h.tqm.SetEngineMaxConcurrent("r4-eng", 1);
+    const std::string jobs = "[" + EngineJob("r4-e-a") + "," + EngineJob("r4-e-b") + "]";
+    const json added = json::parse(h.tqm.TaskQueueAdd("r4-eng-q", jobs, 4, "", err), nullptr, false);
+    Check(added.value("ok", false), "round4 engine limit: add ok: " + err);
+    Check(PollUntil([&] { return JobRecord(h, "r4-e-a").value("state", std::string()) == "running"; }, 20000),
+          "round4 engine limit: the first job runs");
+    Check(PollUntil([&] { return JobHold(h, "r4-e-b").find("concurrency limit") != std::string::npos; }, 5000),
+          "round4 engine limit: the second job says its engine is at the limit (hold_reason: " +
+              JobHold(h, "r4-e-b") + ")");
+    TaskQueueStallJob w;
+    h.tqm.TaskQueueStallJobInfo("r4-e-b", w);
+    Check(w.waitsForJobId == "r4-e-a" && w.waitCause.find("r4-eng") != std::string::npos,
+          "round4 engine limit: the second job stands behind the running job of that engine");
+    h.tqm.CancelAllActiveJobs("round 4 engine limit");
+}
+
+// A running tree whose only job is held shows as waiting with the reason; its own state stays running.
+void RunTreeWaitingCheck() {
+    TestHarness h;
+    std::string err;
+    PrepareStallQueue(h, "r4-wait-q", true);  // paused by a person
+    const json started = json::parse(h.btm->Start(QuickTree("r4-wait", "r4-wait-q")), nullptr, false);
+    Check(started.value("ok", false), "round4 tree waiting: start ok: " + started.dump());
+    Check(PollUntil([&] {
+              return TreeNow(h, "r4-wait").value("waitingReason", std::string()) == "queue paused: r4-wait-q";
+          }, 5000),
+          "round4 tree waiting: a held tree names the reason");
+    const json held = TreeNow(h, "r4-wait");
+    Check(held.value("state", std::string()) == "running" && held.value("displayState", std::string()) == "waiting",
+          "round4 tree waiting: the state stays running and the display says waiting");
+    h.tqm.TaskQueuePause("r4-wait-q", false, err);
+    Check(PollUntil([&] { return !TreeNow(h, "r4-wait").contains("waitingReason"); }, 15000),
+          "round4 tree waiting: the reason goes when the queue is resumed");
+}
+
+// Every entry point that restarts work in a tree (Retry here; Resume, CardRun and the redo path use
+// the same helper, PrepareTreeQueueForRestartLocked): own pause resumed and reported, a person's
+// pause refused, and a failed restart pauses the queue again.
+void RunRestartQueueRuleChecks() {
+    {
+        TestHarness h;
+        PrepareStallQueue(h, "r4-own-q", false);  // a pause needs a queue that exists
+        const json started = json::parse(h.btm->Start(QuickTree("r4-own", "r4-own-q"), true), nullptr, false);
+        Check(started.value("ok", false), "round4 retry own: start paused ok: " + started.dump());
+        Check(h.tqm.TaskQueueIsPaused("r4-own-q") && h.tqm.TaskQueuePausedBy("r4-own-q") == "bt:r4-own",
+              "round4 retry own: the tree's own pause holds the queue, recorded as bt:<id>");
+        const json retried = json::parse(h.btm->Retry("r4-own", "", false), nullptr, false);
+        Check(retried.value("ok", false), "round4 retry own: retry ok: " + retried.dump());
+        Check(retried.value("resumedQueue", std::string()) == "r4-own-q",
+              "round4 retry own: the reply says the queue was resumed");
+        Check(!h.tqm.TaskQueueIsPaused("r4-own-q"), "round4 retry own: the queue runs again");
+        const json done = json::parse(h.btm->Wait("r4-own", 0, 15000), nullptr, false);
+        Check(done.value("state", std::string()) == "succeeded",
+              "round4 retry own: the retried job starts and the tree succeeds: " + done.dump());
+    }
+    {
+        TestHarness h;
+        std::string err;
+        PrepareStallQueue(h, "r4-foreign-q", true);  // paused by a person
+        const json started = json::parse(h.btm->Start(QuickTree("r4-foreign", "r4-foreign-q"), true), nullptr, false);
+        Check(started.value("ok", false), "round4 retry foreign: start paused ok: " + started.dump());
+        Check(h.tqm.TaskQueuePausedBy("r4-foreign-q") == "user",
+              "round4 retry foreign: starting a paused tree keeps the owner of a queue someone else paused");
+        const json refused = json::parse(h.btm->Retry("r4-foreign", "", false), nullptr, false);
+        Check(!refused.value("ok", true) && refused.dump().find("paused by user") != std::string::npos &&
+                  refused.dump().find("taskqueue resume r4-foreign-q") != std::string::npos,
+              "round4 retry foreign: the retry is refused, naming the queue and the resume command: " + refused.dump());
+        Check(h.tqm.TaskQueueIsPaused("r4-foreign-q") && h.tqm.TaskQueuePausedBy("r4-foreign-q") == "user",
+              "round4 retry foreign: the person's pause is left alone");
+    }
+    {
+        TestHarness h;
+        PrepareStallQueue(h, "r4-fail-q", false);
+        const json started = json::parse(h.btm->Start(QuickTree("r4-fail", "r4-fail-q"), true), nullptr, false);
+        Check(started.value("ok", false), "round4 retry fails: start paused ok: " + started.dump());
+        const json failed = json::parse(h.btm->Retry("r4-fail", "no-such-node", false), nullptr, false);
+        Check(!failed.value("ok", true), "round4 retry fails: a retry from a missing node is refused");
+        Check(h.tqm.TaskQueueIsPaused("r4-fail-q") && h.tqm.TaskQueuePausedBy("r4-fail-q") == "bt:r4-fail",
+              "round4 retry fails: the queue is paused again by the tree, as before the retry");
+    }
+}
+
+// Stopped-work rule, pure part: a job the queue ended but the tree still lists is delivered, never
+// judged stuck; it is due once it has lasted kStalledAfterMs, and a paused queue does not hold it back.
+void RunUndeliveredChecks() {
+    std::map<std::string, TaskQueueStallJob> jobs;
+    jobs["u1"] = Job("u1", "succeeded");
+    BtStallVerdict v = ClassifyBtProgress(Tree("bt-u", {"u1"}), jobs, 1000);
+    Check(v.kind == BtProgressKind::Undelivered && v.jobId == "u1",
+          "undelivered: a job the queue ended is delivered, not judged stuck (reason: " + v.reason + ")");
+    BtStallTree paused = Tree("bt-u", {"u1"});
+    paused.queue.paused = true;
+    v = ClassifyBtProgress(paused, jobs, 1000);
+    Check(v.kind == BtProgressKind::Undelivered, "undelivered: a paused queue does not hold back the delivery");
+
+    const BtStallVerdict due = ClassifyBtProgress(Tree("bt-u", {"u1"}), jobs, 0);
+    BtStallTracker tracker;
+    int handled = 0;
+    int64_t handledAt = -1;
+    for (int64_t ms = 0; ms <= 120000; ms += 1000) {
+        if (tracker.Observe("bt-u", due, ms, kStalledAfterMs)) {
+            ++handled;
+            handledAt = ms;
+        }
+    }
+    Check(handled == 1 && handledAt == 60000, "undelivered: due once, at 60 s (handled " + std::to_string(handled) +
+                                                  " times, at " + std::to_string(handledAt) + " ms)");
+}
+
+// --- round 5: every restart entry point, a restart on the same data directory, and the wait text ---
+
+// A tree that waits at its gate (an escalation), then runs one quick job once answered.
+std::string GateTreeDef(const std::string& btId, const std::string& queue) {
+    return R"({"id":")" + btId + R"(","taskqueue":")" + queue +
+           R"(","root":{"type":"sequence","children":[)"
+           R"({"type":"escalate","id":"gate","question":"Proceed?","expect":["ship","abort"],"timeoutSec":500},)"
+           R"({"type":"job","id":"after","summary":"s","command":"cmd.exe /c exit 0","timeoutSec":30}]}})";
+}
+
+bool WaitsAtGate(TestHarness& h, const std::string& btId) {
+    return PollUntil([&] { return BtStateOf(h, btId).find("waitForLLM") != std::string::npos; }, 15000);
+}
+
+// Resume with an answer: the tree's own pause holds the queue and is resumed by the answer; a
+// pause by someone else is refused and nothing in the tree or the queue changes.
+void RunResumeAnswerChecks() {
+    {
+        TestHarness h;
+        std::string err;
+        PrepareStallQueue(h, "r5-res-own-q", false);
+        const json started = json::parse(h.btm->Start(GateTreeDef("r5-res-own", "r5-res-own-q")), nullptr, false);
+        Check(started.value("ok", false), "round5 resume own: start ok: " + started.dump());
+        Check(WaitsAtGate(h, "r5-res-own"), "round5 resume own: the tree waits at its gate");
+        h.tqm.TaskQueuePauseBy("r5-res-own-q", true, "bt:r5-res-own", err);
+        const json resumed = json::parse(h.btm->Resume("r5-res-own", "gate", "ship", "go", ""), nullptr, false);
+        Check(resumed.value("ok", false), "round5 resume own: the answer is accepted: " + resumed.dump());
+        Check(resumed.value("resumedQueue", std::string()) == "r5-res-own-q",
+              "round5 resume own: the reply says the queue was resumed");
+        Check(!h.tqm.TaskQueueIsPaused("r5-res-own-q"), "round5 resume own: the queue runs again");
+        const json done = json::parse(h.btm->Wait("r5-res-own", 0, 15000), nullptr, false);
+        Check(done.value("state", std::string()) == "succeeded",
+              "round5 resume own: the tree goes on to its job and succeeds: " + done.dump());
+    }
+    {
+        TestHarness h;
+        std::string err;
+        PrepareStallQueue(h, "r5-res-foreign-q", false);
+        const json started = json::parse(h.btm->Start(GateTreeDef("r5-res-foreign", "r5-res-foreign-q")), nullptr, false);
+        Check(started.value("ok", false), "round5 resume foreign: start ok: " + started.dump());
+        Check(WaitsAtGate(h, "r5-res-foreign"), "round5 resume foreign: the tree waits at its gate");
+        h.tqm.TaskQueuePause("r5-res-foreign-q", true, err);  // paused by a person
+        const json refused = json::parse(h.btm->Resume("r5-res-foreign", "gate", "ship", "go", ""), nullptr, false);
+        Check(!refused.value("ok", true) && refused.dump().find("paused by user") != std::string::npos &&
+                  refused.dump().find("taskqueue resume r5-res-foreign-q") != std::string::npos,
+              "round5 resume foreign: the answer is refused, naming the queue and the resume command: " + refused.dump());
+        Check(h.tqm.TaskQueueIsPaused("r5-res-foreign-q") && h.tqm.TaskQueuePausedBy("r5-res-foreign-q") == "user",
+              "round5 resume foreign: the person's pause is left alone");
+        Check(BtStateOf(h, "r5-res-foreign").find("waitForLLM") != std::string::npos,
+              "round5 resume foreign: the tree still waits at its gate");
+    }
+}
+
+// A planned tree (registered, not started) is the path CardRun takes for a planned card: CardRun
+// builds the card's BT and calls Start, and Start checks the queue before anything changes.
+void RunPlannedRestartChecks() {
+    {
+        TestHarness h;
+        std::string err;
+        const json tc = json::parse(h.tqm.TaskCreate("Round5 planned own", "", "", "", err, "{}"), nullptr, false);
+        const std::string taskId = tc.value("id", std::string());
+        PrepareStallQueue(h, "r5-plan-own-q", false);
+        const json reg = json::parse(h.btm->Register(QuickTree("r5-plan-own", "r5-plan-own-q"), taskId), nullptr, false);
+        Check(reg.value("ok", false) && reg.value("state", std::string()) == "planned",
+              "round5 planned own: the tree is registered as planned: " + reg.dump());
+        h.tqm.TaskQueuePauseBy("r5-plan-own-q", true, "bt:r5-plan-own", err);
+        const json started = json::parse(h.btm->Start(QuickTree("r5-plan-own", "r5-plan-own-q")), nullptr, false);
+        Check(started.value("ok", false), "round5 planned own: start of the planned tree ok: " + started.dump());
+        Check(started.value("resumedQueue", std::string()) == "r5-plan-own-q",
+              "round5 planned own: the reply says the queue was resumed");
+        Check(!h.tqm.TaskQueueIsPaused("r5-plan-own-q"), "round5 planned own: the queue runs again");
+        const json done = json::parse(h.btm->Wait("r5-plan-own", 0, 15000), nullptr, false);
+        Check(done.value("state", std::string()) == "succeeded", "round5 planned own: the tree succeeds: " + done.dump());
+    }
+    {
+        TestHarness h;
+        std::string err;
+        const json tc = json::parse(h.tqm.TaskCreate("Round5 planned foreign", "", "", "", err, "{}"), nullptr, false);
+        const std::string taskId = tc.value("id", std::string());
+        PrepareStallQueue(h, "r5-plan-foreign-q", false);
+        const json reg = json::parse(h.btm->Register(QuickTree("r5-plan-foreign", "r5-plan-foreign-q"), taskId),
+                                     nullptr, false);
+        Check(reg.value("ok", false), "round5 planned foreign: register ok: " + reg.dump());
+        h.tqm.TaskQueuePause("r5-plan-foreign-q", true, err);  // paused by a person
+        const json refused = json::parse(h.btm->Start(QuickTree("r5-plan-foreign", "r5-plan-foreign-q")), nullptr, false);
+        Check(!refused.value("ok", true) && refused.dump().find("paused by user") != std::string::npos,
+              "round5 planned foreign: starting it is refused, naming the pause owner: " + refused.dump());
+        Check(h.tqm.TaskQueuePausedBy("r5-plan-foreign-q") == "user",
+              "round5 planned foreign: the person's pause is left alone");
+        Check(TreeNow(h, "r5-plan-foreign").value("state", std::string()) == "planned",
+              "round5 planned foreign: the tree stays planned");
+    }
+}
+
+// CardRun on a planned card: the card's BT is registered (planned) under its card id, so CardRun
+// reuses that tree and the shared queue check runs before anything changes. The queue is the
+// card's default one, "bt-card-<task>-<number>".
+void RunCardRunPlannedChecks() {
+    const json cardDefaults = {
+        {"build", "cmd.exe /c echo BUILD_OK"},
+        {"test", "cmd.exe /c echo TEST_OK"},
+        {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+        {"escalateFallback", {{"afterSec", 300}}}
+    };
+    const auto cardBtDef = [](const std::string& taskId, const std::string& queue) {
+        return R"({"id":"card-)" + taskId + R"(-a1","taskqueue":")" + queue +
+               R"(","root":{"type":"job","id":"step","summary":"s","command":"cmd.exe /c exit 0","timeoutSec":30}})";
+    };
+    {
+        TestHarness h;
+        std::string err;
+        const json tc = json::parse(h.tqm.TaskCreate("Round5 card own", "", "", "", err, cardDefaults.dump()),
+                                    nullptr, false);
+        const std::string taskId = tc.value("id", std::string());
+        const json ca = json::parse(h.tqm.CardAdd(taskId, "a1", "Card A1", "Body A1", {}, "card", "", "", err),
+                                    nullptr, false);
+        Check(ca.value("ok", false), "round5 card run own: card added: " + err);
+        const std::string queue = "bt-card-" + taskId + "-a1";
+        PrepareStallQueue(h, queue, false);
+        const json reg = json::parse(h.btm->Register(cardBtDef(taskId, queue), taskId), nullptr, false);
+        Check(reg.value("ok", false) && reg.value("state", std::string()) == "planned",
+              "round5 card run own: the card's tree is planned: " + reg.dump());
+        h.tqm.TaskQueuePauseBy(queue, true, "bt:card-" + taskId + "-a1", err);  // own bt pause
+        const json run = json::parse(h.btm->CardRun(taskId, "a1", false, 1, false), nullptr, false);
+        Check(run.value("ok", false) && run.value("resumedQueue", std::string()) == queue,
+              "round5 card run own: the card starts and the reply says its queue was resumed: " + run.dump());
+        Check(!h.tqm.TaskQueueIsPaused(queue), "round5 card run own: the queue runs again");
+    }
+    {
+        TestHarness h;
+        std::string err;
+        const json tc = json::parse(h.tqm.TaskCreate("Round5 card foreign", "", "", "", err, cardDefaults.dump()),
+                                    nullptr, false);
+        const std::string taskId = tc.value("id", std::string());
+        const json ca = json::parse(h.tqm.CardAdd(taskId, "a1", "Card A1", "Body A1", {}, "card", "", "", err),
+                                    nullptr, false);
+        Check(ca.value("ok", false), "round5 card run foreign: card added: " + err);
+        const std::string queue = "bt-card-" + taskId + "-a1";
+        PrepareStallQueue(h, queue, false);
+        const json reg = json::parse(h.btm->Register(cardBtDef(taskId, queue), taskId), nullptr, false);
+        Check(reg.value("ok", false), "round5 card run foreign: the card's tree is planned: " + reg.dump());
+        h.tqm.TaskQueuePause(queue, true, err);  // paused by a person
+        const json refused = json::parse(h.btm->CardRun(taskId, "a1", false, 1, false), nullptr, false);
+        Check(!refused.value("ok", true) && refused.dump().find("paused by user") != std::string::npos &&
+                  refused.dump().find("taskqueue resume " + queue) != std::string::npos,
+              "round5 card run foreign: a card whose queue a person paused is refused: " + refused.dump());
+        Check(h.tqm.TaskQueuePausedBy(queue) == "user", "round5 card run foreign: the person's pause is left alone");
+        Check(TreeNow(h, "card-" + taskId + "-a1").value("state", std::string()) == "planned",
+              "round5 card run foreign: the card stays planned");
+    }
+}
+
+// Restart: a pause made by `bt pause` is kept by the saved files; a new core (new managers on the
+// same data directory) can still retry the tree, and the retry resumes the queue.
+void RunRestartRetryCheck() {
+    const std::string q = "r5-restart-q";
+    {
+        TestHarness h;
+        PrepareStallQueue(h, q, false);
+        const json started = json::parse(h.btm->Start(QuickTree("r5-restart", q), true), nullptr, false);
+        Check(started.value("ok", false), "round5 restart: start paused ok: " + started.dump());
+        Check(h.tqm.TaskQueuePausedBy(q) == "bt:r5-restart", "round5 restart: the tree's pause is recorded before the restart");
+    }  // the managers are destroyed here
+    {
+        TestHarness h;
+        Check(h.tqm.TaskQueueIsPaused(q) && h.tqm.TaskQueuePausedBy(q) == "bt:r5-restart",
+              "round5 restart: the queue pause and its owner are loaded after the restart");
+        Check(TreeNow(h, "r5-restart").value("state", std::string()) == "paused",
+              "round5 restart: the tree is still paused after the restart");
+        const json retried = json::parse(h.btm->Retry("r5-restart", "", false), nullptr, false);
+        Check(retried.value("ok", false) && retried.value("resumedQueue", std::string()) == q,
+              "round5 restart: the retry after the restart resumes the queue and says so: " + retried.dump());
+        const json done = json::parse(h.btm->Wait("r5-restart", 0, 15000), nullptr, false);
+        Check(done.value("state", std::string()) == "succeeded",
+              "round5 restart: the retried tree succeeds after the restart: " + done.dump());
+    }
+}
+
+// The wait text in ja / en / es for each kind of reason the queue records.
+void RunWaitReasonTextChecks() {
+    struct Case {
+        const char* reason;
+        const char* ja;
+        const char* en;
+        const char* es;
+    };
+    const Case cases[] = {
+        {"queue paused: q-one", "キュー q-one は一時停止中", "queue paused: q-one", "cola q-one en pausa"},
+        {"retry scheduled", "再試行の時刻を待機中", "retry scheduled", "reintento programado"},
+        {"waits for job-x", "job-x の完了待ち", "waits for job-x", "espera a job-x"},
+        {"queue q-two is full", "キュー q-two は満杯", "queue q-two is full", "cola q-two llena"},
+        {"engine e-one is at its concurrency limit", "エンジン e-one は同時実行数の上限", "engine e-one is at its concurrency limit",
+         "motor e-one al límite de concurrencia"},
+        {"resource r-one is held by running job j-one", "リソース r-one は実行中のジョブ j-one が使用中",
+         "resource r-one is held by running job j-one", "recurso r-one en uso por el trabajo j-one"},
+        {"resource r-one is wanted by earlier waiting job j-zero",
+         "リソース r-one は先に待機中のジョブ j-zero が必要", "resource r-one is wanted by earlier waiting job j-zero",
+         "recurso r-one lo necesita el trabajo j-zero que espera antes"},
+    };
+    for (const Case& c : cases) {
+        const std::string reason = c.reason;
+        Check(TriageWaitReasonText("ja", reason) == c.ja, "round5 wait text ja: " + reason + " -> " + TriageWaitReasonText("ja", reason));
+        Check(TriageWaitReasonText("en", reason) == c.en, "round5 wait text en: " + reason + " -> " + TriageWaitReasonText("en", reason));
+        Check(TriageWaitReasonText("es", reason) == c.es, "round5 wait text es: " + reason + " -> " + TriageWaitReasonText("es", reason));
+    }
+    Check(TriageWaitReasonText("ja", "something new") == "something new" &&
+              TriageWaitReasonText("es", "something new") == "something new",
+          "round5 wait text: an unknown reason is returned unchanged");
+}
+
+void RunAll() {
+    bt_test::FakeEngineCatalog catalog;
+    RunDecisionChecks();
+    RunTrackerChecks();
+    RunSaveLoadCheck(catalog);
+    RunTreeDeliveryChecks(catalog);
+    RunStallWakeChecks(catalog);
+    RunEscalateReasonSaveCheck(catalog);
+    RunWaitCauseChecks();
+    RunManagerStallChecks();
+    RunUndeliveredChecks();
+    RunQueuePauseReasonCheck();
+    RunEngineLimitWaitCheck();
+    RunTreeWaitingCheck();
+    RunRestartQueueRuleChecks();
+    RunResumeAnswerChecks();
+    RunPlannedRestartChecks();
+    RunCardRunPlannedChecks();
+    RunRestartRetryCheck();
+    RunWaitReasonTextChecks();
+}
+
+} // namespace stall_checks
 
 static const std::string kCardFallbackParams = R"({"escalateFallback":{"afterSec":300}})";
 
@@ -1271,6 +2407,8 @@ int main() {
                   "cross-task after-planned: manually started taskB card succeeded");
         }
     }
+
+    stall_checks::RunAll();
 
     RemoveDirRecursive(tempDirW);
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);
