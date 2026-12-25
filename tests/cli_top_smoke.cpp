@@ -297,6 +297,20 @@ void TestRenderingDiagnosticsWhyView() {
     Check(rendered.find("Next: Fix return code handling") != std::string::npos, "Render contains Next action");
     Check(rendered.find("Last activity: Run pytest tests/test_top.py (12s ago)") != std::string::npos, "Render contains Last activity");
     Check(rendered.find("LLM guess: assertion_failure") != std::string::npos, "Render contains LLM guess");
+
+    // A failure without a retry time or activity stores null there; rendering must not throw.
+    Check(FailureRetryAt(failureObj) == "2026-11-11 19:15:00", "FailureRetryAt returns the retry time");
+    failureObj["retryAt"] = nullptr;
+    failureObj["lastActivity"] = nullptr;
+    jFailed["attempts"][0]["failure"] = failureObj;
+    state.failedJobsData["jobs"][0] = jFailed;
+    state.diagJobDetail = jFailed;
+    std::string renderedNull;
+    bool threw = false;
+    try { renderedNull = RenderScreen(state, 80, 24, false); } catch (const std::exception&) { threw = true; }
+    Check(!threw, "Render does not throw on a null retryAt");
+    Check(renderedNull.find("Why: exit_nonzero (high)") != std::string::npos, "Render shows Why with a null retryAt");
+    Check(FailureRetryAt(failureObj).empty(), "FailureRetryAt is empty for null");
 }
 
 void TestRenderingMemoryView() {

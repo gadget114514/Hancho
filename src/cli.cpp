@@ -4649,7 +4649,7 @@ int PrintTaskQueueWhy(const std::string& respJson, bool jsonOutput, const std::s
     std::string confidence = lastFailure.value("confidence", std::string());
     std::string summary = lastFailure.value("summary", std::string());
     std::string action = lastFailure.value("suggestedAction", std::string());
-    std::string retryAt = lastFailure.value("retryAt", std::string());
+    std::string retryAt = pc::top::FailureRetryAt(lastFailure);
 
     std::cout << "Why: " << failureClass;
     if (!confidence.empty()) std::cout << " (" << confidence << ")";

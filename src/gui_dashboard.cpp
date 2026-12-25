@@ -8729,15 +8729,17 @@ static BtWaitDetails FetchBtWaitDetails(DashboardState* st, const std::string& g
             }
             if (!failure.empty()) {
                 anyFailure = true;
-                const std::string cls = failure.value("class", "");
-                const std::string summary = failure.value("summary", cls);
+                // DiagString, not value(): retryAt is null when there is no retry time, and value()
+                // throws on null, which stopped the context menu from opening.
+                const std::string cls = DiagString(failure, "class");
+                const std::string summary = DiagString(failure, "summary", cls);
                 if (LooksLikeLlmSideFailure(cls, summary)) d.llmSideCause = true;
                 out << L"\r\n" << Tr(L"・枝 ", L"- branch ", L"- rama ") << Utf8ToWide(jid)
                     << L" (" << Utf8ToWide(jstate) << L"): ";
                 if (!cls.empty()) out << Utf8ToWide(cls) << L" / ";
                 out << Utf8ToWide(summary);
-                const std::string action = failure.value("suggestedAction", "");
-                const std::string retryAt = failure.value("retryAt", "");
+                const std::string action = DiagString(failure, "suggestedAction");
+                const std::string retryAt = DiagString(failure, "retryAt");
                 if (!action.empty()) {
                     out << Tr(L" / 次の手: ", L" / next: ", L" / siguiente: ") << Utf8ToWide(action);
                 }
@@ -8746,7 +8748,7 @@ static BtWaitDetails FetchBtWaitDetails(DashboardState* st, const std::string& g
                 }
                 int64_t resets = 0;
                 if (failure.contains("detail") && failure["detail"].is_object()) {
-                    resets = failure["detail"].value("resetsAtEpochSec", int64_t{0});
+                    resets = DiagInt(failure["detail"], "resetsAtEpochSec");
                 }
                 if (resets > 0) out << L" (" << LocalClockFromEpochSec(resets) << L")";
                 out << L"\r\n";

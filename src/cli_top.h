@@ -213,6 +213,14 @@ inline const char* TabNameL(TopTab tab, const std::string& lang) {
 }
 
 // Formatting helpers
+// The retry time of a failure record, "" when there is none. The record stores null then, and
+// json::value() throws on null.
+inline std::string FailureRetryAt(const nlohmann::json& failure) {
+    if (!failure.is_object()) return "";
+    const auto it = failure.find("retryAt");
+    return it != failure.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
 inline std::string FormatBytes(int64_t bytes) {
     if (bytes < 0) bytes = 0;
     std::ostringstream ss;
@@ -1539,7 +1547,7 @@ inline std::string RenderScreen(const TopState& state, int width, int height, bo
                     std::string conf = lastFailure.value("confidence", "");
                     std::string summ = lastFailure.value("summary", "");
                     std::string act = lastFailure.value("suggestedAction", "");
-                    std::string retryAt = lastFailure.value("retryAt", "");
+                    std::string retryAt = FailureRetryAt(lastFailure);
 
                     out << "   " << bold("Why: ") << code("\x1b[31;1m") << fc << reset();
                     if (!conf.empty()) out << " (" << conf << ")";
