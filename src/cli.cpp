@@ -2872,6 +2872,9 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
       use `direction move` for jobs managed by a behavior tree.
   taskqueue cancel <id>
   taskqueue takeover --id <id> --reason "..."    (supervisor takes the job over; record why)
+       Record it before you do a worker's work yourself. For a card that has started, run
+       bt cancel --id <btid> first (a cancel after the takeover turns the job into cancelled),
+       then finish with taskqueue complete and direction close.
   taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]
        Finish a taken-over job. succeeded (default) lets dependent jobs advance; failed blocks them.
   taskqueue pause|resume <name>
@@ -3391,7 +3394,7 @@ void PrintCliUsageJson() {
         {"name": "supersede", "usage": "hancho-cli taskqueue supersede <id> --reason \"...\" [--id <newId>] [--command ...] [--summary ...] [--timeout-sec N] [--instructions-file ...] [--patch <json>]", "description": "Clone a finished, unsuccessful non-BT job into a new job with changes, linking it via supersedes and reason on the same queue and task."},
         {"name": "move", "usage": "hancho-cli taskqueue move <id> --to <taskId>", "description": "Move a standalone job into an open task. Only the task assignment changes; state, queue, dependencies and lineage are preserved. BT-managed jobs must be moved with direction move."},
         {"name": "cancel", "usage": "hancho-cli taskqueue cancel <id>", "description": "Cancel a job; a running attempt is killed and is not retried."},
-        {"name": "takeover", "usage": "hancho-cli taskqueue takeover --id <id> --reason <text>", "description": "Record that the supervisor takes a failed/blocked/waiting/pending/running job over instead of delegating again. The job becomes the terminal state takenOver with a takeover record {by, reason, at}, its process tree is stopped, and dependents stay pending until complete."},
+        {"name": "takeover", "usage": "hancho-cli taskqueue takeover --id <id> --reason <text>", "description": "Record that the supervisor takes a failed/blocked/waiting/pending/running job over instead of delegating again. The job becomes the terminal state takenOver with a takeover record {by, reason, at}, its process tree is stopped, and dependents stay pending until complete. Record it before you do a worker's work yourself. For a started card, run bt cancel first (a cancel after the takeover turns the job into cancelled), then takeover, complete and direction close."},
         {"name": "complete", "usage": "hancho-cli taskqueue complete --id <id> --reason <text> [--report <path>] [--result succeeded|failed]", "description": "Finish a taken-over job and record {completedAt, report, result, completionReason}. With succeeded (default), dependents advance as if the dependency succeeded; with failed, dependents are blocked. --reason is required."},
         {"name": "pause", "usage": "hancho-cli taskqueue pause <name>", "description": "Stop starting new jobs in the queue; running jobs continue."},
         {"name": "resume", "usage": "hancho-cli taskqueue resume <name>", "description": "Resume starting jobs in the queue."},
@@ -3475,7 +3478,7 @@ void PrintCliUsageJson() {
         {"name": "import", "usage": "hancho-cli direction import --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]", "description": "Import task cards from Markdown into the running core; no core restart is needed to reload revised cards."},
         {"name": "export", "usage": "hancho-cli direction export --task <id> [--file <md>] [--lang <en|ja|es>]", "description": "Export the task's cards as Markdown."},
         {"name": "translate", "usage": "hancho-cli direction translate --task <id> [--translate-cards <all|title|off>]", "description": "Translate stored non-English card titles and bodies to English."},
-        {"name": "takeover", "usage": "hancho-cli direction takeover <number|dir_<id>> [--task <id>] --reason \"...\"", "description": "Take a planned card over so the supervisor does the work itself; the card shows running until direction close finishes it."},
+        {"name": "takeover", "usage": "hancho-cli direction takeover <number|dir_<id>> [--task <id>] --reason \"...\"", "description": "Take a planned card over so the supervisor does the work itself; the card shows running until direction close finishes it. Only planned cards: for a started card, run bt cancel, then taskqueue takeover on its failed job."},
         {"name": "force-state", "usage": "hancho-cli direction force-state <number|dir_<id>> [--task <id>] --state <planned|open|running|paused|failed|cancelled|succeeded|closed> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]", "description": "Force the computed state of a direction (for example when a leftover BT row or an old job hides the real result). --clear returns to the computed state."},
         {"name": "close", "usage": "hancho-cli direction close <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"", "description": "Close a direction with a final result; also supports --state failed --before <timestamp> for bulk migration."},
         {"name": "reopen", "usage": "hancho-cli direction reopen <id> --reason \"...\"", "description": "Reopen a closed direction."},
@@ -10291,6 +10294,7 @@ if (subcmd == "start" || subcmd == "run") {
                     << "  export    --task <id> [--file <md>] [--lang <en|ja|es>]\n"
                     << "  translate --task <id> [--translate-cards <all|title|off>]\n"
                     << "  takeover  <number|dir_<id>> [--task <id>] --reason \"...\"   (supervisor does the card itself)\n"
+                    << "            planned cards only; for a started card: bt cancel, then taskqueue takeover on its failed job\n"
                     << "  force-state <number|dir_<id>> --state <state> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]   (override computed state)\n"
                     << "  close     <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"\n"
                     << "  reopen    <id> --reason \"...\"\n"
