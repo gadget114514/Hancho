@@ -1,4 +1,4 @@
-// Checks the rules in doc/core-invariants.md (R1..R9) against the real managers.
+// Checks the rules in doc/core-invariants.md (R1..R11) against the real managers.
 //
 // The step commands write what really happened to truth.txt, so the rules compare Hancho's
 // view with the facts instead of comparing one Hancho view with another.
@@ -32,6 +32,8 @@ struct CardCtx {
     int64_t effectSince = 0;   // R5: a retry/resume returned ok at this time
     int effectStarts = 0;
     std::string effectOp;
+    int64_t endedSince = 0;    // R4: the card has been shown as ended since this time
+    int linesAtEnd = -1;       // R4: lines in truth.txt shortly after the end
 };
 
 bool IsTerminal(const std::string& s) {
@@ -47,18 +49,29 @@ public:
         WriteFileAtomicWide(bat,
             "@echo off\r\n"
             "echo start %1 >>truth.txt\r\n"
+            // The step and its children hold this file open, so a second copy of the same step
+            // cannot open it while the first one is alive.
+            "set RC=\r\n"
+            "9>run_%1.lock (call :main %1)\r\n"
+            "if not defined RC echo %1 >>twice.txt\r\n"
+            "if not defined RC exit /b 1\r\n"
+            "exit /b %RC%\r\n"
+            ":main\r\n"
             "set P=ok\r\n"
             "if exist plan_%1.txt set /p P=<plan_%1.txt\r\n"
             "if \"%P%\"==\"slow\" ping -n 3 127.0.0.1 >nul\r\n"
+            "if \"%P%\"==\"late\" ping -n 6 127.0.0.1 >nul\r\n"
             "if \"%P%\"==\"hang\" ping -n 60 127.0.0.1 >nul\r\n"
             "if \"%P%\"==\"fail\" goto bad\r\n"
             "echo ok %1 >>truth.txt\r\n"
             "echo step %1 done\r\n"
+            "set RC=0\r\n"
             "exit /b 0\r\n"
             ":bad\r\n"
             "echo fail %1 >>truth.txt\r\n"
             "echo step %1 failed\r\n"
-            "exit /b 1\r\n");
+            "set RC=1\r\n"
+            "exit /b 0\r\n");
         step_ = QuoteCommandArg(WideToUtf8(bat));
         const json engines = {
             {"default", "test-worker"},
@@ -99,12 +112,15 @@ public:
     }
 
     void Run(int card) {
+        ForgetEnd(cards_[card]);
         const std::string r = h_->btm->CardRun(taskId_, cards_[card].number, false, 1, false);
         Log("run " + cards_[card].number + Result(r));
     }
 
     void Pause(int card, bool on) {
         CardCtx& c = cards_[card];
+        NoteFirstDone();
+        ForgetEnd(c);
         const std::string r = h_->btm->Pause(c.btId, on);
         Log(std::string(on ? "pause " : "unpause ") + c.number + Result(r));
         if (!Ok(r)) return;
@@ -117,6 +133,8 @@ public:
 
     void Retry(int card, const std::string& from) {
         CardCtx& c = cards_[card];
+        NoteFirstDone();
+        ForgetEnd(c);
         const std::string r = h_->btm->Retry(c.btId, from);
         Log("retry " + c.number + " from " + from + Result(r));
         if (!Ok(r)) return;
@@ -132,6 +150,7 @@ public:
     }
 
     void Cancel(int card) {
+        NoteFirstDone();
         const std::string r = h_->btm->Cancel(cards_[card].btId);
         Log("cancel " + cards_[card].number + Result(r));
         if (Ok(r)) { cards_[card].paused = false; cards_[card].effectSince = 0; }
@@ -143,7 +162,7 @@ public:
         const std::string r = h_->tqm.DirectionClose(cards_[card].dirId, "succeeded", "checked by hand", err,
                                                      nullptr, taskId_);
         Log("close " + cards_[card].number + Result(r));
-        if (Ok(r)) cards_[card].closedByHand = true;
+        if (Ok(r)) { cards_[card].closedByHand = true; firstDone_ = firstDone_ || card == 0; }
     }
 
     void Restart() {
@@ -185,15 +204,22 @@ public:
         return want(CardState(cards_[card]));
     }
 
-    bool WaitStep(int card, const std::string& line, int ms) {
+    bool WaitStep(int card, const std::string& line, int ms, int times = 1) {
         const int64_t end = NowMs() + ms;
         while (NowMs() < end && !failed_) {
-            if (Count(cards_[card], line) > 0) return true;
+            if (Count(cards_[card], line) >= times) return true;
             CheckRules();
             Sleep(100);
         }
         return false;
     }
+
+    // The scenario only checks something when this point is reached.
+    void Need(bool reached, const std::string& what) {
+        if (!reached) Violation("SETUP", "the scenario did not reach: " + what);
+    }
+
+    int Lines(int card, const std::string& line) const { return Count(cards_[card], line); }
 
     bool failed() const { return failed_; }
     std::string StateOf(int card) { return CardState(cards_[card]); }
@@ -246,8 +272,18 @@ private:
         c.effectOp = op;
     }
 
-    std::string Truth(const CardCtx& c) const {
-        std::ifstream f(c.cwd + L"\\truth.txt");
+    static void ForgetEnd(CardCtx& c) { c.endedSince = 0; c.linesAtEnd = -1; }
+
+    static bool DoneAsSuccess(const CardCtx& c, const std::string& state) {
+        return state == "succeeded" || (state == "closed" && c.closedByHand);
+    }
+    void NoteFirstDone() {
+        firstDone_ = firstDone_ || DoneAsSuccess(cards_[0], CardState(cards_[0]));
+    }
+
+    std::string Truth(const CardCtx& c) const { return ReadLines(c.cwd + L"\\truth.txt"); }
+    static std::string ReadLines(const std::wstring& path) {
+        std::ifstream f(path);
         std::string line, out;
         while (std::getline(f, line)) {
             while (!line.empty() && (line.back() == ' ' || line.back() == '\r')) line.pop_back();
@@ -294,6 +330,11 @@ private:
     }
 
     void CheckRules() {
+        // Read b's steps before a's state: a must already have succeeded when b starts.
+        const int startsOfNext = Count(cards_[1], "start");
+        NoteFirstDone();
+        if (startsOfNext > 0 && !firstDone_)
+            Violation("R10", "card b started, but card a has not succeeded (" + CardState(cards_[0]) + ")");
         for (auto& c : cards_) {
             const std::string state = CardState(c);
             const std::string tree = TreeState(c);
@@ -317,6 +358,19 @@ private:
             Rule("R3", c, !silent.empty() && running == 0 && !c.paused, 5000,
                  "job " + silent + " does not start and gives no reason");
             Rule("R4", c, IsTerminal(state) && live > 0, 3000, "ended as " + state + ", but a job is still alive");
+            if (!IsTerminal(state)) {
+                ForgetEnd(c);
+            } else {
+                const int lines = Count(c, "");
+                if (c.endedSince == 0) c.endedSince = NowMs();
+                // A step that is being stopped may still write a line.
+                if (c.linesAtEnd < 0 && NowMs() - c.endedSince >= 1000) c.linesAtEnd = lines;
+                if (c.linesAtEnd >= 0 && lines > c.linesAtEnd)
+                    Violation("R4", "card " + c.number + ": ended as " + state + ", but a step went on working");
+            }
+            const std::string twice = ReadLines(c.cwd + L"\\twice.txt");
+            if (!twice.empty())
+                Violation("R11", "card " + c.number + ": the same step ran twice at once (" + twice + ")");
             Rule("R9", c, !c.closedByHand && IsTerminal(tree) && state != tree, 3000,
                  "the tree is " + tree + ", but the card is shown as " + state);
             if (c.effectSince > 0) {
@@ -337,7 +391,7 @@ private:
         }
         const CardCtx& a = cards_[0];
         const std::string sa = CardState(a);
-        const bool aDone = sa == "succeeded" || (sa == "closed" && a.closedByHand);
+        const bool aDone = DoneAsSuccess(a, sa);
         const std::string sb = CardState(cards_[1]);
         Rule("R7", cards_[1], aDone && (sb == "planned" || sb == "waiting"), 5000,
              "card a ended successfully (" + sa + "), but this card did not start");
@@ -351,6 +405,7 @@ private:
     std::vector<CardCtx> cards_;
     std::vector<std::string> log_;
     std::map<std::string, int64_t> since_;
+    bool firstDone_ = false;   // R10: card a has succeeded, or was closed as a success, at least once
     bool failed_ = false;
 };
 
@@ -418,6 +473,50 @@ const std::vector<Scenario>& Scenarios() {
             w.Cancel(0); w.Watch(1000);
             w.Retry(0, "test"); w.Watch(9000);
         }},
+        {"10 failed build left alone", [](World& w) {
+            w.Plan(0, "build", "fail");
+            w.Run(0);
+            w.Need(w.WaitStep(0, "fail build", 15000), "the build fails");
+            w.Watch(12000);
+        }},
+        {"11 stopped steps do no more work", [](World& w) {
+            // A "late" step would write its result about 5 s after the start.
+            w.Plan(0, "build", "late");
+            w.Run(0); w.Limit(0, "build", 2);
+            w.Need(w.WaitStep(0, "start build", 10000), "the build starts");
+            w.Watch(8000);
+            if (w.Lines(0, "ok build") > 0) w.Violation("R4", "the build went on working after its time limit");
+            const int before = w.Lines(0, "start build");
+            w.Cancel(0); w.Limit(0, "build", 60);
+            w.Retry(0, "build");
+            w.Need(w.WaitStep(0, "start build", 10000, before + 1), "the build starts again");
+            w.Watch(500);
+            w.Cancel(0); w.Watch(8000);
+            if (w.Lines(0, "ok build") > 0) w.Violation("R4", "the build went on working after the cancel");
+        }},
+        {"12 (not used)", nullptr},
+        {"13 repeated operations", [](World& w) {
+            w.Plan(0, "impl", "slow"); w.Plan(0, "build", "slow"); w.Plan(0, "test", "slow");
+            w.Run(0);
+            w.Need(w.WaitStep(0, "start impl", 8000), "the first step starts");
+            for (int i = 0; i < 3; ++i) w.Retry(0, "impl");  // refused, or no second copy
+            // A pause lets the running step go on, so these retries meet a live step.
+            for (int i = 0; i < 3; ++i) { w.Pause(0, true); w.Retry(0, "impl"); }
+            w.Pause(0, true);
+            for (int i = 0; i < 3; ++i) w.Pause(0, false);
+            // A slow step takes about 2 s: cancel and retry just before, at and after its end.
+            int starts = w.Lines(0, "start build");
+            for (int delay : {1700, 1900, 2000, 2100, 2300}) {
+                w.Need(w.WaitStep(0, "start build", 30000, starts + 1), "the build starts");
+                if (w.failed()) return;
+                Sleep(delay);
+                starts = w.Lines(0, "start build");
+                w.Cancel(0);
+                w.Retry(0, "build"); w.Retry(0, "build");
+            }
+            w.Need(w.WaitFor(1, kEnded, 25000), "both cards end");
+            w.Watch(2000);
+        }},
     };
     return list;
 }
@@ -480,7 +579,7 @@ int main(int argc, char** argv) {
             [&](World& w) { RandomRun(w, static_cast<unsigned>(seed)); });
     } else {
         for (size_t i = 0; i < Scenarios().size(); ++i)
-            if (only.empty() || only.count(static_cast<int>(i) + 1) != 0)
+            if (Scenarios()[i].body && (only.empty() || only.count(static_cast<int>(i) + 1) != 0))
                 run(Scenarios()[i].name, L"s" + std::to_wstring(i + 1), Scenarios()[i].body);
     }
     SetCurrentDirectoryW(temp);
