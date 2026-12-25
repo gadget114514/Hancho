@@ -24,4 +24,8 @@ WCSP sessions to `ProcessManager` ConPTY jobs instead of spawning its own shells
 The console client is `wct.exe` (`../wct_main.cpp` / `../wct_client.cpp`); it
 relays the remote ConPTY to the current console without emulating it.
 
+Terminal queries in the output (DA, DSR, CPR) are answered by the server's headless
+emulator. A client whose own terminal answers them (`wct`) sets
+`FeatureAnswersQueries` in HELLO, and the server stays quiet while it is attached.
+
 The protocol reference is [`doc/obsoleted/wcsp.md`](../../doc/obsoleted/wcsp.md).

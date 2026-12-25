@@ -323,7 +323,8 @@ std::unique_ptr<RemoteSession> MakeSession(const Endpoint& endpoint) {
     config.host = endpoint.host;
     config.port = static_cast<uint16_t>(std::clamp(endpoint.port, 1, 65535));
     config.token = endpoint.token;
-    config.features = wcs::kDefaultFeatures;
+    // wct relays output to its own console, and that terminal answers DA/CPR/DSR.
+    config.features = wcs::kDefaultFeatures | wcs::FeatureAnswersQueries;
     config.connect_timeout_ms = 5000;
     return std::make_unique<RemoteSession>(std::move(config));
 }

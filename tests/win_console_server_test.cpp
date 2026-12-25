@@ -504,6 +504,45 @@ int main() {
         Check(waitFor(out2Mutex, out2, "WCS_LIVE_AFTER_REATTACH", 10000),
               "reattached client2 receives live output");
 
+        // After a resize ConPTY sends CPR queries and stalls ~500 ms on each until
+        // someone answers. client2 never answers, so the server must. PowerShell
+        // triggers one per line (cmd's echo does not): unanswered, 40 lines take 20 s.
+        client2.Resize(100, 30);
+        Sleep(300);
+        const std::string cmdLoop =
+            "powershell -NoProfile -Command \"1..40 | % { 'WCS_FAST_' + $_ + '_' }\"\r";
+        client2.Write(cmdLoop.data(), cmdLoop.size());
+        Check(waitFor(out2Mutex, out2, "WCS_FAST_40_", 10000),
+              "output after a resize is not stalled by unanswered CPR queries");
+
+        // A client that announces FeatureAnswersQueries replies itself, so the server
+        // must not: the query reaches the client and the shell stays blocked on it.
+        {
+            RemoteConfig cfgAns = cfg1;
+            cfgAns.features |= wcs::FeatureAnswersQueries;
+            std::mutex outAMutex;
+            std::string outA;
+            RemoteSession answering(cfgAns);
+            answering.SetOutputSink([&](const char* data, size_t len) {
+                std::lock_guard<std::mutex> lock(outAMutex);
+                outA.append(data, len);
+            });
+            TerminalStartOptions ansOpt;
+            ansOpt.shell = L"cmd";
+            ansOpt.cols = 90;
+            ansOpt.rows = 28;
+            Check(answering.Start(ansOpt, &err) &&
+                      (answering.NegotiatedFeatures() & wcs::FeatureAnswersQueries) != 0,
+                  "FeatureAnswersQueries is negotiated");
+            Check(waitFor(outAMutex, outA, "\x1b[c", 5000), "answering client receives DA1 query");
+            Check(!waitFor(outAMutex, outA, ">", 1000),
+                  "server leaves queries to the answering client");
+            const std::string da1 = "\x1b[?1;2c";
+            answering.WriteFront(da1.data(), da1.size());
+            Check(waitFor(outAMutex, outA, ">", 1500), "client's own DA1 reply unblocks the shell");
+            answering.TerminateSession();
+        }
+
         // FeatureSizeSync: client3 resizes -> client2 receives Peer RESIZED.
         RemoteSession client3(cfg1);
         Check(client3.Start(attOpt, &err), "client3 attaches to same session");

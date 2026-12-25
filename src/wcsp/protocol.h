@@ -65,6 +65,11 @@ enum Feature : uint32_t {
     FeatureSessionList      = 1u << 8,
     FeatureSizeSync         = 1u << 9,
     FeatureSessionControl   = 1u << 10,
+    // The client sits on a real terminal that replies to DA/DSR/CPR queries in
+    // the output stream (wct). Without it the server's headless emulator replies.
+    // Not a default feature: exactly one side must answer. No answer makes ConPTY
+    // stall ~500 ms per query; two answers inject stray keys into the shell.
+    FeatureAnswersQueries   = 1u << 11,
 };
 
 constexpr uint32_t kDefaultFeatures =

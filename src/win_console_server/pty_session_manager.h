@@ -68,10 +68,13 @@ public:
     bool GetSession(uint32_t sessionId, PtySessionSnapshot& outSnap) const;
 
     // Atomically captures current replay history and registers output/exit callbacks.
+    // answersQueries: this client replies to terminal queries (DA/DSR/CPR) itself, so
+    // the headless emulator stays quiet while it is attached.
     // Returns subscriber ID (> 0) on success, or -1 on failure.
     int AttachSubscriber(uint32_t sessionId,
                          OutputCallback onOutput,
                          ExitCallback onExit,
+                         bool answersQueries,
                          std::string& outReplay,
                          PtySessionSnapshot& outSnap,
                          std::string& outError);

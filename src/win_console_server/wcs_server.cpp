@@ -782,7 +782,8 @@ void WcsConnection::Run() {
         std::clamp<int>(hello.cols, wcs::kMinColumns, wcs::kMaxDimension));
     const uint16_t rows = static_cast<uint16_t>(
         std::clamp<int>(hello.rows, wcs::kMinRows, wcs::kMaxDimension));
-    const uint32_t negotiatedFeatures = hello.features & wcs::kDefaultFeatures;
+    const uint32_t negotiatedFeatures =
+        hello.features & (wcs::kDefaultFeatures | wcs::FeatureAnswersQueries);
     sizeSync_ = (negotiatedFeatures & wcs::FeatureSizeSync) != 0;
 
     const std::string lowerShell = ToLowerAscii(hello.shell);
@@ -859,6 +860,7 @@ void WcsConnection::Run() {
             sessionExited_ = true;
             if (wakeEvent_ != WSA_INVALID_EVENT) WSASetEvent(wakeEvent_);
         },
+        (negotiatedFeatures & wcs::FeatureAnswersQueries) != 0,
         replay, snap, subErr);
 
     if (subId_ <= 0) {
