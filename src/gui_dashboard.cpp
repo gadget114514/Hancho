@@ -599,6 +599,14 @@ static COLORREF BlendColor(COLORREF from, COLORREF to, float t) {
                mix(GetBValue(from), GetBValue(to)));
 }
 
+// Whether a list row is really selected, for NM_CUSTOMDRAW. CDIS_SELECTED cannot be used: in a
+// list with LVS_SHOWSELALWAYS the control can set it for rows that are not selected, and every
+// row then gets the selection color instead of its own.
+static bool IsListRowSelected(const NMLVCUSTOMDRAW* lvcd) {
+    return (ListView_GetItemState(lvcd->nmcd.hdr.hwndFrom, static_cast<int>(lvcd->nmcd.dwItemSpec),
+                                  LVIS_SELECTED) & LVIS_SELECTED) != 0;
+}
+
 // Thin row separator drawn in place of LVS_EX_GRIDLINES, softened toward the window background.
 static void DrawListRowSeparator(const NMLVCUSTOMDRAW* lvcd) {
     if (!lvcd) return;
@@ -10674,10 +10682,8 @@ static void RebuildProcRowColors(DashboardState* st) {
 
 // Resolves the background/text color of one task-list row for NM_CUSTOMDRAW: selection, cached
 // row color and end-blink highlight in one place so the item and subitem paint stages agree.
-static void ResolveTaskRowDrawColor(const DashboardState* st, HWND hwndList, int idx,
-                                    UINT uItemState, COLORREF& outBg, COLORREF& outFg) {
-    const bool selected = ((uItemState & CDIS_SELECTED) != 0) ||
-                          (idx >= 0 && (ListView_GetItemState(hwndList, idx, LVIS_SELECTED) & LVIS_SELECTED) != 0);
+static void ResolveTaskRowDrawColor(const DashboardState* st, int idx, bool selected,
+                                    COLORREF& outBg, COLORREF& outFg) {
     outBg = g_theme.panel;
     outFg = g_theme.listText;
     if (selected) {
@@ -17152,7 +17158,7 @@ static LRESULT CALLBACK LlmStreamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         return CDRF_DODEFAULT;
                     }
                     if (lvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-                        bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
+                        bool selected = IsListRowSelected(lvcd);
                         lvcd->clrText = g_theme.listText;
                         lvcd->clrTextBk = selected ? g_theme.rowSelected : g_theme.panel;
                         int idx = static_cast<int>(lvcd->nmcd.dwItemSpec);
@@ -29828,7 +29834,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         const int idx = static_cast<int>(lvcd->nmcd.dwItemSpec);
                         COLORREF bg = g_theme.panel;
                         COLORREF fg = g_theme.listText;
-                        ResolveTaskRowDrawColor(st, nmhdr->hwndFrom, idx, lvcd->nmcd.uItemState, bg, fg);
+                        ResolveTaskRowDrawColor(st, idx, IsListRowSelected(lvcd), bg, fg);
                         st->customDrawTaskRowIdx = idx;
                         st->customDrawTaskBg = bg;
                         st->customDrawTaskText = fg;
@@ -29848,7 +29854,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         }
                         COLORREF bg = g_theme.panel;
                         COLORREF fg = g_theme.listText;
-                        ResolveTaskRowDrawColor(st, nmhdr->hwndFrom, idx, lvcd->nmcd.uItemState, bg, fg);
+                        ResolveTaskRowDrawColor(st, idx, IsListRowSelected(lvcd), bg, fg);
                         lvcd->clrTextBk = bg;
                         lvcd->clrText = fg;
                         return CDRF_NEWFONT;
@@ -29975,7 +29981,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     }
                     if (lvcd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                         const int itemIdx = static_cast<int>(lvcd->nmcd.dwItemSpec);
-                        const bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
+                        const bool selected = IsListRowSelected(lvcd);
                         COLORREF bg = g_theme.panel;
                         COLORREF fg = g_theme.listText;
                         bool hasCustom = false;
@@ -30017,7 +30023,7 @@ static LRESULT CALLBACK DashboardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                         if (itemIdx == st->customDrawProcRowIdx) {
                             lvcd->clrTextBk = st->customDrawProcBg;
                             lvcd->clrText = st->customDrawProcText;
-                            const bool selected = (lvcd->nmcd.uItemState & CDIS_SELECTED) != 0;
+                            const bool selected = IsListRowSelected(lvcd);
                             if (lvcd->iSubItem == 5 && st->customDrawProcRunning &&
                                 !st->customDrawProcHasCustom && !selected) {
                                 lvcd->clrText = g_theme.muted;
