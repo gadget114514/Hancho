@@ -1,6 +1,8 @@
 // Headless integration smoke test for BtManager + TaskQueueManager + ProcessManager (Part 2).
 
 #include "bt_integration_smoke_common.h"
+
+#include <algorithm>
 #include "triage_manager.h"
 
 namespace bt_int_test {
@@ -156,10 +158,10 @@ void RunPart2IntegrationTests(const std::wstring& tempDirW, const std::string& t
                   cancelledSnap.state == "cancelled",
                   "Cancel(id) cancelled the underlying TaskQueueJob");
 
-            // Two parallel leaves in a concurrency-1 queue: the first runs, the second stays
-            // queued. Cancelling the tree must cancel that provisionally registered job too.
-            json queuedBt = {
-                {"id", "bt-cancel-queued"},
+            // Each child of a parallel node has its own queue, so both leaves run at the same time.
+            // Cancelling the tree must cancel both jobs.
+            json parallelBt = {
+                {"id", "bt-cancel-parallel"},
                 {"cwd", tempDirUtf8},
                 {"root", {
                     {"type", "parallel"},
@@ -173,34 +175,75 @@ void RunPart2IntegrationTests(const std::wstring& tempDirW, const std::string& t
                         },
                         {
                             {"type", "job"},
-                            {"id", "queued_ping"},
-                            {"summary", "Queued ping"},
+                            {"id", "second_ping"},
+                            {"summary", "Second ping"},
                             {"command", "ping -n 30 127.0.0.1"},
                             {"timeoutSec", 60}
                         }
                     })}
                 }}
             };
-            h.btm->Start(queuedBt.dump());
-            TaskQueueJob queuedSnap;
-            bool sawQueued = false;
-            for (int i = 0; i < 100; ++i) {
-                if (h.tqm.GetJobSnapshot("bt-cancel-queued-queued_ping-1", queuedSnap) &&
-                    (queuedSnap.state == "pending" || queuedSnap.state == "waiting")) {
-                    sawQueued = true;
-                    break;
+            const auto waitForJobState = [&h](const std::string& jobId,
+                                              const std::vector<std::string>& states) {
+                TaskQueueJob snap;
+                for (int i = 0; i < 250; ++i) {
+                    if (h.tqm.GetJobSnapshot(jobId, snap) &&
+                        std::find(states.begin(), states.end(), snap.state) != states.end()) {
+                        return true;
+                    }
+                    Sleep(20);
                 }
-                Sleep(20);
-            }
-            Check(sawQueued, "the second parallel leaf is registered while the first runs");
+                return false;
+            };
+            h.btm->Start(parallelBt.dump());
+            Check(waitForJobState("bt-cancel-parallel-first_ping-1", {"running"}) &&
+                      waitForJobState("bt-cancel-parallel-second_ping-1", {"running"}) &&
+                      waitForJobState("bt-cancel-parallel-first_ping-1", {"running"}),
+                  "both parallel leaves run at the same time");
+            json parallelCancelResp = json::parse(h.btm->Cancel("bt-cancel-parallel"), nullptr, false);
+            Check(parallelCancelResp.value("ok", false) &&
+                      parallelCancelResp.value("state", "") == "cancelled",
+                  "Cancel(id) marks a tree with parallel leaves cancelled");
+            Check(waitForJobState("bt-cancel-parallel-first_ping-1", {"cancelled"}) &&
+                      waitForJobState("bt-cancel-parallel-second_ping-1", {"cancelled"}),
+                  "Cancel(id) cancels the jobs of both parallel leaves");
+
+            // Two trees share one concurrency-1 queue: the first tree's job runs, the second tree's
+            // job stays queued. Cancelling the second tree must cancel that provisionally
+            // registered job too, and leave the first tree alone.
+            const auto sharedQueueBt = [&tempDirUtf8](const std::string& id) {
+                return json{
+                    {"id", id},
+                    {"cwd", tempDirUtf8},
+                    {"taskqueue", "bt-cancel-shared"},
+                    {"root", {
+                        {"type", "job"},
+                        {"id", "ping"},
+                        {"summary", "Ping in a shared queue"},
+                        {"command", "ping -n 30 127.0.0.1"},
+                        {"timeoutSec", 60}
+                    }}
+                };
+            };
+            h.btm->Start(sharedQueueBt("bt-cancel-front").dump());
+            Check(waitForJobState("bt-cancel-front-ping-1", {"running"}),
+                  "the first tree's job runs in the shared queue");
+            h.btm->Start(sharedQueueBt("bt-cancel-queued").dump());
+            Check(waitForJobState("bt-cancel-queued-ping-1", {"pending", "waiting"}),
+                  "the second tree's job is registered while the first runs");
             json queuedCancelResp = json::parse(h.btm->Cancel("bt-cancel-queued"), nullptr, false);
             Check(queuedCancelResp.value("ok", false) &&
                       queuedCancelResp.value("state", "") == "cancelled",
-                  "Cancel(id) marks a tree with queued leaves cancelled");
+                  "Cancel(id) marks a tree with a queued job cancelled");
             TaskQueueJob queuedAfter;
-            Check(h.tqm.GetJobSnapshot("bt-cancel-queued-queued_ping-1", queuedAfter) &&
+            Check(h.tqm.GetJobSnapshot("bt-cancel-queued-ping-1", queuedAfter) &&
                       queuedAfter.state == "cancelled",
                   "Cancel(id) also cancels provisionally registered queued jobs");
+            TaskQueueJob frontAfter;
+            Check(h.tqm.GetJobSnapshot("bt-cancel-front-ping-1", frontAfter) &&
+                      frontAfter.state == "running",
+                  "cancelling the queued tree leaves the first tree's job running");
+            h.btm->Cancel("bt-cancel-front");
         }
     }
 

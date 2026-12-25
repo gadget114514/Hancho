@@ -874,7 +874,7 @@ int main() {
             {"test", "cmd.exe /c echo TEST_OK"},
             {"cwd", tempDirUtf8},
             {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
-            {"escalateFallback", {{"afterSec", 1}, {"action", "fail"}}}
+            {"escalateFallback", {{"afterSec", 300}}}
         };
 
         const json tcA = json::parse(
@@ -942,14 +942,14 @@ int main() {
             {"test", "cmd.exe /c echo TEST_OK"},
             {"cwd", tempDirUtf8},
             {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
-            {"escalateFallback", {{"afterSec", 1}, {"action", "fail"}}}
+            {"escalateFallback", {{"afterSec", 300}}}
         };
         const json okDefaults = {
             {"build", "cmd.exe /c echo BUILD_OK"},
             {"test", "cmd.exe /c echo TEST_OK"},
             {"cwd", tempDirUtf8},
             {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
-            {"escalateFallback", {{"afterSec", 1}, {"action", "fail"}}}
+            {"escalateFallback", {{"afterSec", 300}}}
         };
 
         const json tcA = json::parse(
@@ -973,7 +973,18 @@ int main() {
         const json runA = json::parse(
             h.btm->CardRun(taskA, "a1", false, 1, false), nullptr, false);
         Check(runA.value("ok", false), "cross-task failure isolation: taskA card started");
-        const json waitA = json::parse(h.btm->Wait(runA.value("btId", std::string()), 0, 15000), nullptr, false);
+        const std::string btA = runA.value("btId", std::string());
+
+        // The failed build reaches the card's gate; the supervisor answers stop, which fails the card.
+        const json gateA = json::parse(h.btm->Wait(btA, 0, 15000), nullptr, false);
+        Check(gateA.value("ok", false) && gateA.contains("escalation") &&
+                  gateA["escalation"].is_object(),
+              "cross-task failure isolation: taskA card waits at its gate: " + gateA.dump());
+        const json stopA = json::parse(
+            h.btm->Resume(btA, "gate", "stop", "The build failed", ""), nullptr, false);
+        Check(stopA.value("ok", false),
+              "cross-task failure isolation: stop is accepted at the gate: " + stopA.dump());
+        const json waitA = json::parse(h.btm->Wait(btA, 0, 15000), nullptr, false);
         Check(waitA.value("ok", false) && waitA.value("state", std::string()) == "failed",
               "cross-task failure isolation: taskA card failed: " + waitA.dump());
 
@@ -994,7 +1005,7 @@ int main() {
             {"test", "cmd.exe /c echo TEST_OK"},
             {"cwd", tempDirUtf8},
             {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
-            {"escalateFallback", {{"afterSec", 1}, {"action", "fail"}}}
+            {"escalateFallback", {{"afterSec", 300}}}
         };
 
         const json tcA = json::parse(
