@@ -118,6 +118,7 @@ set(HANCHO_SOURCES
     src/gui_dashboard.cpp
     src/screenshot.cpp
     src/gui_ipmsg.cpp
+    src/trusted_peers.cpp
     src/gui_theme.cpp
     src/term_launch.cpp
     src/term_window.cpp
@@ -193,6 +194,7 @@ function(add_hancho_executable target rc_file)
         dwmapi
         windowscodecs
         crypt32
+        bcrypt
         ws2_32
         iphlpapi
         powrprof
@@ -894,6 +896,25 @@ target_link_libraries(data_dir_smoke PRIVATE
     shell32
     advapi32
     crypt32
+)
+
+# Headless test for the Chat trust list: password hashing, verification and JSON round trip (src/trusted_peers.cpp).
+add_executable(trusted_peers_smoke
+    tests/trusted_peers_smoke.cpp
+    src/trusted_peers.cpp
+)
+
+target_include_directories(trusted_peers_smoke PRIVATE
+    src
+    include
+)
+
+if(MSVC)
+    target_compile_options(trusted_peers_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(trusted_peers_smoke PRIVATE
+    bcrypt
 )
 
 # Headless test for the worker engine registry and output schema validator (src/worker_engines.cpp).
