@@ -1202,8 +1202,16 @@ namespace {
 // one second, so guessing is slow even when the client reconnects.
 bool TrustLogin(const std::shared_ptr<RemoteListener::State>& state, const nlohmann::json& reqDoc) {
     if (!reqDoc.is_object()) return false;
-    if (!reqDoc.contains("trust_name") || !reqDoc["trust_name"].is_string()) return false;
-    if (!reqDoc.contains("trust_password") || !reqDoc["trust_password"].is_string()) return false;
+    // A missing trust_name or trust_password counts as empty. The verifier decides:
+    // "trust everyone" must accept a request that carries no name or password at all.
+    std::string name;
+    std::string password;
+    if (reqDoc.contains("trust_name") && reqDoc["trust_name"].is_string()) {
+        name = reqDoc["trust_name"].get<std::string>();
+    }
+    if (reqDoc.contains("trust_password") && reqDoc["trust_password"].is_string()) {
+        password = reqDoc["trust_password"].get<std::string>();
+    }
     RemoteListener::TrustVerifier verifier;
     {
         std::lock_guard<std::mutex> lock(state->trustVerifierMutex);
@@ -1212,8 +1220,7 @@ bool TrustLogin(const std::shared_ptr<RemoteListener::State>& state, const nlohm
     if (!verifier) return false;
     bool ok = false;
     try {
-        ok = verifier(reqDoc["trust_name"].get<std::string>(),
-                      reqDoc["trust_password"].get<std::string>());
+        ok = verifier(name, password);
     } catch (...) {
         ok = false;
     }

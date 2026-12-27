@@ -544,6 +544,8 @@ static bool VerifyTrustLoginFromConfig(const std::string& name, const std::strin
     if (!cfg.is_object() || !cfg.contains("chat") || !cfg["chat"].is_object()) return false;
     // "Trust everyone" (Chat settings): accept any login without checking the password.
     if (cfg["chat"].value("trust_all", false)) return true;
+    // A login without a name never matches a trusted peer.
+    if (name.empty()) return false;
     for (const TrustedPeer& peer : TrustedPeersFromJson(cfg["chat"])) {
         if (peer.name == name) return VerifyTrustedPassword(peer, password);
     }
