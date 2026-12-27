@@ -6,6 +6,7 @@
 #include "event_schema.h"
 #include "ipmsg.h"
 #include "ipmsg_handler.h"
+#include "llm_config.h"
 #include "remote_hosts.h"
 #include "webui_server.h"
 #include "nlohmann/json.hpp"
@@ -541,6 +542,8 @@ static bool VerifyTrustLoginFromConfig(const std::string& name, const std::strin
     const std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
     nlohmann::json cfg = nlohmann::json::parse(ReadFileUtf8Wide(configPath), nullptr, false);
     if (!cfg.is_object() || !cfg.contains("chat") || !cfg["chat"].is_object()) return false;
+    // "Trust everyone" (Chat settings): accept any login without checking the password.
+    if (cfg["chat"].value("trust_all", false)) return true;
     for (const TrustedPeer& peer : TrustedPeersFromJson(cfg["chat"])) {
         if (peer.name == name) return VerifyTrustedPassword(peer, password);
     }
@@ -705,6 +708,21 @@ void IpcServer::StartIpmsg() {
                 ? block["handler"]
                 : nlohmann::json::object();
         IpmsgHandlerConfig handlerCfg = IpmsgHandlerConfig::FromJson(handlerBlock);
+        {
+            // Empty engine/model in the chat settings follow the supervisor LLM.
+            std::string supervisorEngine;
+            std::string supervisorModel;
+            llm::Config llmConfig;
+            std::string llmErr;
+            if (llm::Load(llm::DefaultPath(), llmConfig, llmErr)) {
+                const std::vector<llm::Entry> usable = llm::Usable(llmConfig, llm::kSupervisor);
+                if (!usable.empty()) {
+                    supervisorEngine = usable.front().engine;
+                    supervisorModel = usable.front().model;
+                }
+            }
+            ApplySupervisorDefaults(handlerCfg, supervisorEngine, supervisorModel);
+        }
         if (handlerCfg.agent.empty() || handlerCfg.agent == "noname-llm") {
             const std::string nick = cfg.nickname.empty() ? std::string("noname") : cfg.nickname;
             handlerCfg.agent = nick + "-llm";

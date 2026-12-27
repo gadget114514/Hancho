@@ -26,7 +26,7 @@ class TaskQueueManager;
 // config.json "chat": { ..., "handler": { ... } }
 struct IpmsgHandlerConfig {
     bool enabled = false;
-    std::string engine = "agy";      // worker engine (WorkerEngineRegistry)
+    std::string engine;              // empty: follow the supervisor LLM (ApplySupervisorDefaults)
     std::string model;               // "" = engine default
     std::string agent;               // handle messages to this agent ("" = unaddressed ones)
     std::string cwd;                 // worker working directory ("" = data dir)
@@ -41,6 +41,12 @@ struct IpmsgHandlerConfig {
     static IpmsgHandlerConfig FromJson(const nlohmann::json& j);
     nlohmann::json ToJson() const;
 };
+
+// Fills an empty engine from the supervisor LLM (its first usable entry), and "agy" when
+// there is none. The model is taken from the supervisor only together with the engine,
+// so an engine set in the chat settings is never paired with another engine's model.
+void ApplySupervisorDefaults(IpmsgHandlerConfig& cfg, const std::string& supervisorEngine,
+                             const std::string& supervisorModel);
 
 // Runs the worker jobs for received messages and sends their answers back.
 // One instance per core; the message callback only queues work so the IpmsgNode

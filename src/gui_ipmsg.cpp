@@ -9,6 +9,7 @@
 #include "ipc_client.h"
 #include "nlohmann/json.hpp"
 #include "trusted_peers.h"
+#include "remote_hosts.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -299,6 +300,19 @@ enum ControlId : int {
     IDC_BTN_TRUST_SAVE = 2175,
     IDC_BTN_TRUST_REMOVE = 2176,
     IDC_TRUST_HINT = 2177,
+    IDC_HOST_LIST = 2180,
+    IDC_HOST_NAME_LABEL = 2181,
+    IDC_HOST_NAME = 2182,
+    IDC_HOST_ADDR_LABEL = 2183,
+    IDC_HOST_ADDR = 2184,
+    IDC_HOST_TRUST_LABEL = 2185,
+    IDC_HOST_TRUST = 2186,
+    IDC_HOST_PASS_LABEL = 2187,
+    IDC_HOST_PASS = 2188,
+    IDC_BTN_HOST_SAVE = 2189,
+    IDC_BTN_HOST_REMOVE = 2190,
+    IDC_HOST_HINT = 2191,
+    IDC_TRUST_ALL = 2192,
 };
 
 struct DialogState {
@@ -426,6 +440,23 @@ struct DialogState {
     HWND btnTrustSave = nullptr;
     HWND btnTrustRemove = nullptr;
     HWND trustHint = nullptr;
+
+    // Remote hosts tab: the hosts this PC connects to (hosts.json).
+    std::vector<pc::RemoteHost> hostEntries;
+    std::vector<HWND> pageHosts;
+    HWND hostList = nullptr;
+    HWND hostNameLabel = nullptr;
+    HWND hostName = nullptr;
+    HWND hostAddrLabel = nullptr;
+    HWND hostAddr = nullptr;
+    HWND hostTrustLabel = nullptr;
+    HWND hostTrust = nullptr;
+    HWND hostPassLabel = nullptr;
+    HWND hostPass = nullptr;
+    HWND btnHostSave = nullptr;
+    HWND btnHostRemove = nullptr;
+    HWND hostHint = nullptr;
+    HWND trustAll = nullptr;  // "trust everyone": login without the password check
 };
 
 DialogState* g_state = nullptr;
@@ -440,7 +471,7 @@ int S(int value) {
 bool IsCheckboxControl(const DialogState* st, HWND h) {
     if (!st || !h) return false;
     return h == st->setEnabled || h == st->setHandlerEnabled || h == st->setAutoReply ||
-           h == st->setSkipPermissions || h == st->trustEnabled;
+           h == st->setSkipPermissions || h == st->trustEnabled || h == st->trustAll;
 }
 
 COLORREF BlendColor(COLORREF from, COLORREF to, float t) {
@@ -629,7 +660,23 @@ LRESULT CALLBACK ChatListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
     }
     LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-    if (msg != WM_NCDESTROY && msg != WM_DESTROY) PaintThemedListScrollBars(hwnd);
+    // Pointer movement does not change the scroll position. Repainting the bars on every
+    // move redrew the list frame under the pointer, so only repaint for other messages.
+    switch (msg) {
+        case WM_MOUSEMOVE:
+        case WM_NCMOUSEMOVE:
+        case WM_SETCURSOR:
+        case WM_NCHITTEST:
+        case WM_MOUSELEAVE:
+        case WM_NCMOUSELEAVE:
+        case WM_MOUSEHOVER:
+        case WM_NCDESTROY:
+        case WM_DESTROY:
+            return res;
+        default:
+            break;
+    }
+    PaintThemedListScrollBars(hwnd);
     return res;
 }
 
@@ -1022,10 +1069,12 @@ void LayoutLog(DialogState* st, const RECT& pr) {
 // list never sits under the warning, the apply status or the download row.
 void LayoutTrustColumn(DialogState* st, const RECT& pr, int x, int w) {
     if (w < S(160)) return;
-    const int fieldX = x + S(76);
-    const int fieldW = (std::max)(S(60), w - S(76));
+    // Wide enough for the "照合するパスワード" label.
+    const int labelW = S(124);
+    const int fieldX = x + labelW;
+    const int fieldW = (std::max)(S(60), w - labelW);
     // Rows below the list: name, address, password, enabled, buttons, hint.
-    const int tailH = S(30) * 4 + S(36) + S(48);
+    const int tailH = S(30) * 5 + S(36) + S(48);
     int listH = pr.bottom - pr.top - S(24) - S(8) - tailH;
     if (listH < S(60)) listH = S(60);
     int y = pr.top;
@@ -1033,16 +1082,18 @@ void LayoutTrustColumn(DialogState* st, const RECT& pr, int x, int w) {
     y += S(24);
     Place(st->trustList, x, y, w, listH);
     y += listH + S(8);
-    Place(st->trustNameLabel, x, y + S(3), S(70), S(20));
+    Place(st->trustNameLabel, x, y + S(3), labelW - S(6), S(20));
     Place(st->trustName, fieldX, y, fieldW, S(24));
     y += S(30);
-    Place(st->trustAddrLabel, x, y + S(3), S(70), S(20));
+    Place(st->trustAddrLabel, x, y + S(3), labelW - S(6), S(20));
     Place(st->trustAddr, fieldX, y, fieldW, S(24));
     y += S(30);
-    Place(st->trustPassLabel, x, y + S(3), S(70), S(20));
+    Place(st->trustPassLabel, x, y + S(3), labelW - S(6), S(20));
     Place(st->trustPass, fieldX, y, fieldW, S(24));
     y += S(30);
     Place(st->trustEnabled, x, y, S(200), S(24));
+    y += S(30);
+    Place(st->trustAll, x, y, w, S(24));
     y += S(30);
     Place(st->btnTrustSave, x, y, S(120), S(28));
     Place(st->btnTrustRemove, x + S(128), y, S(90), S(28));
@@ -1111,6 +1162,39 @@ void LayoutSettings(DialogState* st, const RECT& pr) {
     LayoutTrustColumn(st, pr, rightX, rightW);
 }
 
+// Remote hosts page: the host list fills the top, its fields and buttons sit below it.
+void LayoutHosts(DialogState* st, const RECT& pr) {
+    const int w = pr.right - pr.left;
+    if (w < S(200)) return;
+    const int x = pr.left;
+    const int labelW = S(124);
+    const int fieldX = x + labelW;
+    const int fieldW = (std::max)(S(60), w - labelW);
+    // Rows below the list: name, address, trust name, password, buttons, hint.
+    const int tailH = S(30) * 4 + S(36) + S(48);
+    int listH = pr.bottom - pr.top - S(8) - tailH;
+    if (listH < S(60)) listH = S(60);
+    int y = pr.top;
+    Place(st->hostList, x, y, w, listH);
+    y += listH + S(8);
+    Place(st->hostNameLabel, x, y + S(3), labelW - S(6), S(20));
+    Place(st->hostName, fieldX, y, fieldW, S(24));
+    y += S(30);
+    Place(st->hostAddrLabel, x, y + S(3), labelW - S(6), S(20));
+    Place(st->hostAddr, fieldX, y, fieldW, S(24));
+    y += S(30);
+    Place(st->hostTrustLabel, x, y + S(3), labelW - S(6), S(20));
+    Place(st->hostTrust, fieldX, y, fieldW, S(24));
+    y += S(30);
+    Place(st->hostPassLabel, x, y + S(3), labelW - S(6), S(20));
+    Place(st->hostPass, fieldX, y, fieldW, S(24));
+    y += S(30);
+    Place(st->btnHostSave, x, y, S(120), S(28));
+    Place(st->btnHostRemove, x + S(128), y, S(90), S(28));
+    y += S(36);
+    Place(st->hostHint, x, y, w, S(48));
+}
+
 void LayoutCurrentPage(DialogState* st) {
     if (!st || !st->hwnd) return;
     RECT rc = {};
@@ -1124,6 +1208,7 @@ void LayoutCurrentPage(DialogState* st) {
     RECT pr = PageRect(st);
     if (st->currentPage == 1) LayoutLog(st, pr);
     else if (st->currentPage == 2) LayoutSettings(st, pr);
+    else if (st->currentPage == 3) LayoutHosts(st, pr);
     else LayoutChat(st, pr);
 }
 
@@ -1138,6 +1223,7 @@ void ShowPage(DialogState* st, int page) {
     show(st->pageChat, page == 0);
     show(st->pageLog, page == 1);
     show(st->pageSettings, page == 2);
+    show(st->pageHosts, page == 3);
     if (page == 0) UpdateReplyDetailVisibility(st);
     LayoutCurrentPage(st);
 }
@@ -2075,6 +2161,23 @@ void RefreshTrustList(DialogState* st, const std::string& selectName = std::stri
     TrustListSelectionChanged(st);
 }
 
+// Writes only chat.trusted_peers to the config. The other Settings fields keep their saved
+// values until "適用", so a trusted peer change is stored at once without applying them.
+bool SaveTrustedPeersNow(DialogState* st) {
+    nlohmann::json patch = {{"chat", {{"trusted_peers", TrustedPeersToJson(st->trustPeers)}}}};
+    nlohmann::json resp;
+    if (!IpcCall({{"action", "config_set"}, {"config", patch}}, resp) ||
+        !resp.value("ok", false)) {
+        std::string err = JsonError(resp, "IPC request failed");
+        MessageBoxW(st->hwnd, Utf8ToWide(err).c_str(),
+                    T(L"信頼リストを保存できません", L"Could not save trusted peers",
+                      L"No se pudo guardar la lista de confianza"),
+                    MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    return true;
+}
+
 void DoSaveTrustPeer(DialogState* st) {
     if (!st) return;
     const std::string name = Trim(GetTextUtf8(st->trustName));
@@ -2102,11 +2205,11 @@ void DoSaveTrustPeer(DialogState* st) {
     }
     SetTextUtf8(st->trustPass, std::string());
     RefreshTrustList(st, name);
-    if (st->setStatus) {
+    if (SaveTrustedPeersNow(st) && st->setStatus) {
         SetWindowTextW(st->setStatus,
-                       T(L"信頼リストを変更しました。「適用」で保存します",
-                         L"Trusted peers changed. Press Apply to save",
-                         L"Lista cambiada. Pulsa Aplicar para guardar"));
+                       T(L"信頼リストを保存しました",
+                         L"Trusted peers saved",
+                         L"Lista de confianza guardada"));
     }
 }
 
@@ -2119,12 +2222,176 @@ void DoRemoveTrustPeer(DialogState* st) {
     SetTextUtf8(st->trustAddr, std::string());
     SetTextUtf8(st->trustPass, std::string());
     RefreshTrustList(st);
-    if (st->setStatus) {
+    if (SaveTrustedPeersNow(st) && st->setStatus) {
         SetWindowTextW(st->setStatus,
-                       T(L"信頼リストを変更しました。「適用」で保存します",
-                         L"Trusted peers changed. Press Apply to save",
-                         L"Lista cambiada. Pulsa Aplicar para guardar"));
+                       T(L"信頼リストを保存しました",
+                         L"Trusted peers saved",
+                         L"Lista de confianza guardada"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Remote hosts page: the hosts this PC connects to, with the trust name and the password
+// used to log in. Stored in hosts.json, the app settings file.
+// ---------------------------------------------------------------------------
+
+void ShowHostError(HWND owner, const std::wstring& text) {
+    MessageBoxW(owner, text.c_str(), T(L"接続先", L"Remote hosts", L"Equipos remotos"),
+                MB_ICONWARNING | MB_OK);
+}
+
+void RefreshHostList(DialogState* st, const std::string& selectName) {
+    if (!st || !st->hostList) return;
+    SendMessageW(st->hostList, LB_RESETCONTENT, 0, 0);
+    int select = -1;
+    for (size_t i = 0; i < st->hostEntries.size(); ++i) {
+        const pc::RemoteHost& h = st->hostEntries[i];
+        std::string label = h.name + "  " + h.address;
+        if (!h.trustName.empty()) label += "  [" + h.trustName + "]";
+        SendMessageW(st->hostList, LB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(Utf8ToWide(label).c_str()));
+        if (!selectName.empty() && h.name == selectName) select = static_cast<int>(i);
+    }
+    if (select >= 0) SendMessageW(st->hostList, LB_SETCURSEL, select, 0);
+}
+
+void CreateHostControls(DialogState* st) {
+    HWND hwnd = st->hwnd;
+    st->hostList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                   WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY |
+                                       LBS_NOINTEGRALHEIGHT,
+                                   0, 0, 10, 10, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HOST_LIST)),
+                                   GetModuleHandleW(nullptr), nullptr);
+    st->hostNameLabel = MakeStatic(hwnd, IDC_HOST_NAME_LABEL, T(L"接続先名", L"Host name", L"Nombre"));
+    st->hostName = MakeEdit(hwnd, IDC_HOST_NAME, ES_AUTOHSCROLL);
+    st->hostAddrLabel = MakeStatic(hwnd, IDC_HOST_ADDR_LABEL, T(L"アドレス", L"Address", L"Dirección"));
+    st->hostAddr = MakeEdit(hwnd, IDC_HOST_ADDR, ES_AUTOHSCROLL);
+    SendMessageW(st->hostAddr, EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(T(L"例: 192.168.1.20:9137", L"e.g. 192.168.1.20:9137",
+                                            L"p. ej. 192.168.1.20:9137")));
+    st->hostTrustLabel = MakeStatic(hwnd, IDC_HOST_TRUST_LABEL,
+                                    T(L"信頼名", L"Trust name", L"Nombre de confianza"));
+    st->hostTrust = MakeEdit(hwnd, IDC_HOST_TRUST, ES_AUTOHSCROLL);
+    st->hostPassLabel = MakeStatic(hwnd, IDC_HOST_PASS_LABEL,
+                                   T(L"照合するパスワード", L"Password to verify",
+                                     L"Contraseña a comprobar"));
+    st->hostPass = MakeEdit(hwnd, IDC_HOST_PASS, ES_AUTOHSCROLL | ES_PASSWORD);
+    SendMessageW(st->hostPass, EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(T(L"変更するときだけ入力", L"Type only to change it",
+                                            L"Escribe solo para cambiarla")));
+    st->btnHostSave = MakeButton(hwnd, IDC_BTN_HOST_SAVE,
+                                 T(L"追加・更新", L"Add / update", L"Añadir / actualizar"));
+    st->btnHostRemove = MakeButton(hwnd, IDC_BTN_HOST_REMOVE,
+                                   T(L"削除", L"Remove", L"Quitar"));
+    st->hostHint = MakeStatic(hwnd, IDC_HOST_HINT,
+        T(L"信頼リストに登録した信頼名とパスワードを、接続先ごとに入れます。\n"
+          L"パスワードは hosts.json（アプリの設定ファイル）に平文で保存されます。",
+          L"Enter the trust name and the password registered in the trusted peers list.\n"
+          L"The password is stored in plain text in hosts.json (the app settings file).",
+          L"Introduce el nombre de confianza y la contraseña registrados en la lista de confianza.\n"
+          L"La contraseña se guarda en texto plano en hosts.json (archivo de ajustes)."));
+    st->pageHosts = {st->hostList, st->hostNameLabel, st->hostName, st->hostAddrLabel,
+                     st->hostAddr, st->hostTrustLabel, st->hostTrust, st->hostPassLabel,
+                     st->hostPass, st->btnHostSave, st->btnHostRemove, st->hostHint};
+}
+
+void LoadHostPage(DialogState* st) {
+    if (!st) return;
+    pc::HostRegistry registry;
+    std::string err;
+    if (!registry.Load(err)) ShowHostError(st->hwnd, Utf8ToWide(err));
+    st->hostEntries = registry.List();
+    RefreshHostList(st, std::string());
+}
+
+void HostListSelectionChanged(DialogState* st) {
+    if (!st || !st->hostList) return;
+    const int sel = static_cast<int>(SendMessageW(st->hostList, LB_GETCURSEL, 0, 0));
+    if (sel < 0 || sel >= static_cast<int>(st->hostEntries.size())) return;
+    const pc::RemoteHost& h = st->hostEntries[static_cast<size_t>(sel)];
+    SetTextUtf8(st->hostName, h.name);
+    SetTextUtf8(st->hostAddr, h.address);
+    SetTextUtf8(st->hostTrust, h.trustName);
+    SetTextUtf8(st->hostPass, std::string());
+}
+
+void DoSaveRemoteHost(DialogState* st) {
+    if (!st) return;
+    pc::RemoteHost host;
+    host.name = Trim(GetTextUtf8(st->hostName));
+    host.address = Trim(GetTextUtf8(st->hostAddr));
+    host.trustName = Trim(GetTextUtf8(st->hostTrust));
+    const std::string password = GetTextUtf8(st->hostPass);
+
+    pc::HostRegistry registry;
+    std::string err;
+    if (!registry.Load(err)) {
+        ShowHostError(st->hwnd, Utf8ToWide(err));
+        return;
+    }
+    pc::RemoteHost current;
+    if (registry.Get(host.name, current)) {
+        // Keep the stored fields that this page does not edit.
+        host.tokenEnv = current.tokenEnv;
+        host.tokenCredential = current.tokenCredential;
+        host.enabled = current.enabled;
+        host.trustPassword = current.trustPassword;
+    }
+    if (!password.empty()) host.trustPassword = password;
+    if (host.trustName.empty()) {
+        ShowHostError(st->hwnd, T(L"信頼名を入力してください。", L"Enter a trust name.",
+                                  L"Introduce un nombre de confianza."));
+        return;
+    }
+    if (host.trustPassword.empty()) {
+        ShowHostError(st->hwnd, T(L"パスワードを入力してください。", L"Enter a password.",
+                                  L"Introduce una contraseña."));
+        return;
+    }
+    if (!registry.Add(host, err)) {
+        ShowHostError(st->hwnd, Utf8ToWide(err));
+        return;
+    }
+    SetTextUtf8(st->hostPass, std::string());
+    st->hostEntries = registry.List();
+    RefreshHostList(st, host.name);
+}
+
+void DoRemoveRemoteHost(DialogState* st) {
+    if (!st || !st->hostList) return;
+    const int sel = static_cast<int>(SendMessageW(st->hostList, LB_GETCURSEL, 0, 0));
+    if (sel < 0 || sel >= static_cast<int>(st->hostEntries.size())) return;
+    const std::string name = st->hostEntries[static_cast<size_t>(sel)].name;
+    pc::HostRegistry registry;
+    std::string err;
+    if (!registry.Load(err) || !registry.Remove(name, err)) {
+        ShowHostError(st->hwnd, Utf8ToWide(err));
+        return;
+    }
+    SetTextUtf8(st->hostName, std::string());
+    SetTextUtf8(st->hostAddr, std::string());
+    SetTextUtf8(st->hostTrust, std::string());
+    SetTextUtf8(st->hostPass, std::string());
+    st->hostEntries = registry.List();
+    RefreshHostList(st, std::string());
+}
+
+// Writes only chat.trust_all, so the switch takes effect at once without applying the
+// other Settings fields.
+bool SaveTrustAllNow(DialogState* st) {
+    nlohmann::json patch = {{"chat", {{"trust_all", GetCheck(st->trustAll)}}}};
+    nlohmann::json resp;
+    if (!IpcCall({{"action", "config_set"}, {"config", patch}}, resp) ||
+        !resp.value("ok", false)) {
+        std::string err = JsonError(resp, "IPC request failed");
+        MessageBoxW(st->hwnd, Utf8ToWide(err).c_str(),
+                    T(L"信頼リストを保存できません", L"Could not save trusted peers",
+                      L"No se pudo guardar la lista de confianza"),
+                    MB_ICONWARNING | MB_OK);
+        return false;
+    }
+    return true;
 }
 
 void LoadSettings(DialogState* st) {
@@ -2194,6 +2461,7 @@ void LoadSettings(DialogState* st) {
     SetCheck(st->setSkipPermissions, handler.value("skip_permissions", false));
     st->trustPeers = TrustedPeersFromJson(chat);
     RefreshTrustList(st);
+    SetCheck(st->trustAll, chat.value("trust_all", false));
 }
 
 void SaveWindowPlacement(DialogState* st) {
@@ -2387,6 +2655,9 @@ void ApplyFont(DialogState* st) {
     push(st->trustAddrLabel); push(st->trustAddr); push(st->trustPassLabel); push(st->trustPass);
     push(st->trustEnabled); push(st->btnTrustSave); push(st->btnTrustRemove); push(st->trustHint);
     push(st->btnApply); push(st->setStatus); push(st->setWarning);
+    push(st->hostList); push(st->hostNameLabel); push(st->hostName); push(st->hostAddrLabel);
+    push(st->hostAddr); push(st->hostTrustLabel); push(st->hostTrust); push(st->hostPassLabel);
+    push(st->hostPass); push(st->btnHostSave); push(st->btnHostRemove); push(st->hostHint);
     for (HWND h : all) {
         SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(st->font), TRUE);
     }
@@ -2619,9 +2890,15 @@ void CreateSettingsControls(DialogState* st) {
     st->setEngineLabel = MakeStatic(hwnd, IDC_SET_ENGINE_LABEL,
                                     T(L"エンジン", L"Engine", L"Motor"));
     st->setEngine = MakeEdit(hwnd, IDC_SET_ENGINE, ES_AUTOHSCROLL);
+    SendMessageW(st->setEngine, EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(T(L"空欄なら監督 LLM の設定", L"Empty = supervisor LLM",
+                                            L"Vacío = LLM supervisor")));
     st->setModelLabel = MakeStatic(hwnd, IDC_SET_MODEL_LABEL,
                                    T(L"モデル", L"Model", L"Modelo"));
     st->setModel = MakeEdit(hwnd, IDC_SET_MODEL, ES_AUTOHSCROLL);
+    SendMessageW(st->setModel, EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(T(L"空欄なら監督 LLM の設定", L"Empty = supervisor LLM",
+                                            L"Vacío = LLM supervisor")));
     st->setAgentLabel = MakeStatic(hwnd, IDC_SET_AGENT_LABEL,
                                    T(L"エージェント", L"Agent name", L"Nombre del agente"));
     st->setAgent = MakeEdit(hwnd, IDC_SET_AGENT, ES_AUTOHSCROLL);
@@ -2667,10 +2944,12 @@ void CreateSettingsControls(DialogState* st) {
                                     T(L"アドレス", L"Address", L"Dirección"));
     st->trustAddr = MakeEdit(hwnd, IDC_TRUST_ADDR, ES_AUTOHSCROLL);
     SendMessageW(st->trustAddr, EM_SETCUEBANNER, TRUE,
-                 reinterpret_cast<LPARAM>(T(L"空欄なら任意のアドレス", L"Empty = any address",
-                                            L"Vacío = cualquier dirección")));
+                 reinterpret_cast<LPARAM>(T(L"メモ用。接続の照合には使いません",
+                                            L"Memo only. Not checked on login",
+                                            L"Solo nota. No se comprueba al conectar")));
     st->trustPassLabel = MakeStatic(hwnd, IDC_TRUST_PASS_LABEL,
-                                    T(L"パスワード", L"Password", L"Contraseña"));
+                                    T(L"照合するパスワード", L"Password to verify",
+                                      L"Contraseña a comprobar"));
     st->trustPass = MakeEdit(hwnd, IDC_TRUST_PASS, ES_AUTOHSCROLL | ES_PASSWORD);
     SendMessageW(st->trustPass, EM_SETCUEBANNER, TRUE,
                  reinterpret_cast<LPARAM>(T(L"変更するときだけ入力", L"Type only to change it",
@@ -2678,17 +2957,20 @@ void CreateSettingsControls(DialogState* st) {
     st->trustEnabled = MakeCheck(hwnd, IDC_TRUST_ENABLED,
                                  T(L"有効", L"Enabled", L"Activado"));
     SetCheck(st->trustEnabled, true);
+    st->trustAll = MakeCheck(hwnd, IDC_TRUST_ALL,
+        T(L"全員を信頼する（照合しない・危険）", L"Trust everyone (no check, dangerous)",
+          L"Confiar en todos (sin comprobar, peligroso)"));
     st->btnTrustSave = MakeButton(hwnd, IDC_BTN_TRUST_SAVE,
                                   T(L"追加・更新", L"Add / update", L"Añadir / actualizar"));
     st->btnTrustRemove = MakeButton(hwnd, IDC_BTN_TRUST_REMOVE,
                                     T(L"削除", L"Remove", L"Quitar"));
     st->trustHint = MakeStatic(hwnd, IDC_TRUST_HINT,
         T(L"パスワードは PBKDF2 のハッシュだけを保存し、平文は残しません。\n"
-          L"信頼リストの照合は、まだ通信では使われていません。",
+          L"リモートからのログイン（trust_name と trust_password）の照合に使われます。",
           L"Only a PBKDF2 hash of each password is saved, never the password itself.\n"
-          L"Peers are not yet checked against this list on the network.",
+          L"The list is used to check remote logins (trust_name and trust_password).",
           L"Solo se guarda un hash PBKDF2 de cada contraseña.\n"
-          L"Aún no se comprueba esta lista en la red."));
+          L"La lista se usa para comprobar los inicios de sesión remotos (trust_name y trust_password)."));
     AddControlHelp(hwnd, st->trustList,
         T(L"信頼するホストの一覧です。選ぶと下の欄に内容が入ります。",
           L"Trusted hosts. Select one to load it into the fields below.",
@@ -2713,8 +2995,8 @@ void CreateSettingsControls(DialogState* st) {
                         st->setSkipPermissions,
                         st->trustLabel, st->trustList, st->trustNameLabel, st->trustName,
                         st->trustAddrLabel, st->trustAddr, st->trustPassLabel, st->trustPass,
-                        st->trustEnabled, st->btnTrustSave, st->btnTrustRemove, st->trustHint,
-                        st->btnApply, st->setStatus, st->setWarning};
+                        st->trustEnabled, st->trustAll, st->btnTrustSave, st->btnTrustRemove,
+                        st->trustHint, st->btnApply, st->setStatus, st->setWarning};
 }
 
 // ---------------------------------------------------------------------------
@@ -2797,12 +3079,13 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (st->hwndTab) {
                 SetWindowTheme(st->hwndTab, L"", L"");
                 SetWindowSubclass(st->hwndTab, TabSubclassProc, 1, 0);
-                const wchar_t* labels[3] = {
+                const wchar_t* labels[4] = {
                     T(L"チャット", L"Chat", L"Chat"),
                     T(L"ログ", L"Log", L"Registro"),
-                    T(L"設定", L"Settings", L"Ajustes")
+                    T(L"設定", L"Settings", L"Ajustes"),
+                    T(L"接続先", L"Remote hosts", L"Equipos remotos")
                 };
-                for (int i = 0; i < 3; ++i) {
+                for (int i = 0; i < 4; ++i) {
                     TCITEMW item = {};
                     item.mask = TCIF_TEXT;
                     item.pszText = const_cast<wchar_t*>(labels[i]);
@@ -2813,6 +3096,7 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             CreateChatControls(st);
             CreateLogControls(st);
             CreateSettingsControls(st);
+            CreateHostControls(st);
             ApplyFont(st);
             ApplyDialogTheme(st, true);
             ShowPage(st, 0);
@@ -2972,6 +3256,10 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 if (code == LBN_SELCHANGE) TrustListSelectionChanged(st);
                 return 0;
             }
+            if (id == IDC_HOST_LIST) {
+                if (code == LBN_SELCHANGE) HostListSelectionChanged(st);
+                return 0;
+            }
             if (id == IDC_COMPOSE_TO) {
                 if (code == CBN_SELCHANGE) {
                     const int sel = ComboBox_GetCurSel(st->composeTo);
@@ -3003,6 +3291,8 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (code != BN_CLICKED) return 0;
             if (IsCheckboxControl(st, reinterpret_cast<HWND>(lParam))) {
                 SetCheck(reinterpret_cast<HWND>(lParam), !GetCheck(reinterpret_cast<HWND>(lParam)));
+                // The trust-all switch is stored at once, like the trusted peers list.
+                if (id == IDC_TRUST_ALL) SaveTrustAllNow(st);
                 // IDC_SET_ENABLED also applies the change immediately below.
                 if (id != IDC_SET_ENABLED) return 0;
             }
@@ -3065,6 +3355,12 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 case IDC_BTN_TRUST_REMOVE:
                     DoRemoveTrustPeer(st);
                     break;
+                case IDC_BTN_HOST_SAVE:
+                    DoSaveRemoteHost(st);
+                    break;
+                case IDC_BTN_HOST_REMOVE:
+                    DoRemoveRemoteHost(st);
+                    break;
                 case IDC_BTN_APPLY:
                     DoApplySettings(st);
                     break;
@@ -3103,6 +3399,7 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 ShowPage(st, page);
                 if (page == 1) LoadLog(st);
                 else if (page == 2) LoadSettings(st);
+                else if (page == 3) LoadHostPage(st);
                 return 0;
             }
             if (hdr->idFrom == IDC_PEERS && hdr->code == LVN_ITEMCHANGED) {

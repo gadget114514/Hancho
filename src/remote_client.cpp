@@ -1104,7 +1104,8 @@ bool CallHost(const RemoteHost& host, const std::string& requestJson,
     if (!host.trustName.empty()) {
         // Trusted-peer login: the password is sent with the request, and the server
         // checks it once per connection. No token is used.
-        const std::string password = ResolveHostToken(host);
+        const std::string password =
+            host.trustPassword.empty() ? ResolveHostToken(host) : host.trustPassword;
         if (password.empty()) {
             outError = "no trust password for host '" + host.name + "' (set " +
                        (host.tokenEnv.empty() ? DefaultHostTokenEnv(host.name) : host.tokenEnv) +

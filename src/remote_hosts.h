@@ -27,6 +27,9 @@ struct RemoteHost {
     // Trusted-peer login. When set, the request carries trust_name and the password
     // (read like a token: token_env, then the credential) instead of a token.
     std::string trustName;
+    // Password for the trusted-peer login, kept as plain text in hosts.json (app settings file).
+    // Used before the token environment variable and the Credential Manager.
+    std::string trustPassword;
     bool enabled = true;
 };
 

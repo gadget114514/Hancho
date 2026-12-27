@@ -88,6 +88,7 @@ bool ParseHosts(const std::string& text, std::vector<RemoteHost>& out, std::stri
         host.tokenEnv = item.value("token_env", std::string());
         host.tokenCredential = item.value("token_credential", std::string());
         host.trustName = item.value("trust_name", std::string());
+        host.trustPassword = item.value("trust_password", std::string());
         host.enabled = item.value("enabled", true);
 
         std::string err;
@@ -271,6 +272,7 @@ bool HostRegistry::Save(std::string& outError) const {
         if (!host.tokenEnv.empty()) item["token_env"] = host.tokenEnv;
         if (!host.tokenCredential.empty()) item["token_credential"] = host.tokenCredential;
         if (!host.trustName.empty()) item["trust_name"] = host.trustName;
+        if (!host.trustPassword.empty()) item["trust_password"] = host.trustPassword;
         if (!host.enabled) item["enabled"] = false;
         doc["hosts"].push_back(std::move(item));
     }
