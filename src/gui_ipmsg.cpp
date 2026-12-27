@@ -1017,16 +1017,22 @@ void LayoutLog(DialogState* st, const RECT& pr) {
 }
 
 // Right-hand column of the Settings page, beside the LLM handler rows.
-void LayoutTrustColumn(DialogState* st, const RECT& pr, int x, int top, int bottom) {
-    const int w = pr.right - x;
-    if (w < S(200)) return;
+// Right-hand column of the Settings page: the trusted peers list and its fields.
+// It takes the full page height and shares no rows with the left column, so the
+// list never sits under the warning, the apply status or the download row.
+void LayoutTrustColumn(DialogState* st, const RECT& pr, int x, int w) {
+    if (w < S(160)) return;
     const int fieldX = x + S(76);
     const int fieldW = (std::max)(S(60), w - S(76));
-    int y = top;
+    // Rows below the list: name, address, password, enabled, buttons, hint.
+    const int tailH = S(30) * 4 + S(36) + S(48);
+    int listH = pr.bottom - pr.top - S(24) - S(8) - tailH;
+    if (listH < S(60)) listH = S(60);
+    int y = pr.top;
     Place(st->trustLabel, x, y, w, S(20));
     y += S(24);
-    Place(st->trustList, x, y, w, S(130));
-    y += S(138);
+    Place(st->trustList, x, y, w, listH);
+    y += listH + S(8);
     Place(st->trustNameLabel, x, y + S(3), S(70), S(20));
     Place(st->trustName, fieldX, y, fieldW, S(24));
     y += S(30);
@@ -1041,62 +1047,68 @@ void LayoutTrustColumn(DialogState* st, const RECT& pr, int x, int top, int bott
     Place(st->btnTrustSave, x, y, S(120), S(28));
     Place(st->btnTrustRemove, x + S(128), y, S(90), S(28));
     y += S(36);
-    Place(st->trustHint, x, y, w, (std::max)(S(20), bottom - y));
+    Place(st->trustHint, x, y, w, S(48));
 }
 
 void LayoutSettings(DialogState* st, const RECT& pr) {
     const int w = pr.right - pr.left;
     if (w < 60) return;
     const int x = pr.left;
+    // Left column: the chat and handler settings. Right column: the trusted peers.
+    // Every row of the left column stays inside leftW, so nothing crosses into the
+    // trusted peers column.
+    const int leftW = (std::max)(S(300), (std::min)(S(420), w - S(260)));
+    const int rightX = x + leftW + S(16);
+    const int rightW = pr.right - rightX;
     int y = pr.top;
 
-    Place(st->setEnabled, x, y, S(320), S(24));
+    Place(st->setEnabled, x, y, leftW, S(24));
     y += S(30);
     Place(st->setPortLabel, x, y + S(3), S(70), S(20));
     Place(st->setPort, x + S(76), y, S(90), S(24));
     y += S(30);
     Place(st->setNickLabel, x, y + S(3), S(70), S(20));
-    Place(st->setNick, x + S(76), y, S(300), S(24));
+    Place(st->setNick, x + S(76), y, leftW - S(76), S(24));
     y += S(30);
     Place(st->setGroupLabel, x, y + S(3), S(70), S(20));
-    Place(st->setGroup, x + S(76), y, S(300), S(24));
+    Place(st->setGroup, x + S(76), y, leftW - S(76), S(24));
     y += S(30);
     Place(st->setHostsLabel, x, y + S(3), S(70), S(20));
-    Place(st->setHosts, x + S(76), y, (std::max)(S(200), w - S(80)), S(24));
+    Place(st->setHosts, x + S(76), y, leftW - S(76), S(24));
     y += S(30);
     Place(st->setDownloadLabel, x, y + S(3), S(70), S(20));
-    const int browseX = pr.right - S(96);
+    const int browseX = x + leftW - S(94);
     Place(st->setDownload, x + S(76), y,
-          (std::max)(S(120), browseX - x - S(84)), S(24));
+          (std::max)(S(60), browseX - S(6) - (x + S(76))), S(24));
     Place(st->btnBrowseDownload, browseX, y, S(94), S(24));
     y += S(40);
-    const int trustTop = y;
 
-    Place(st->setHandlerEnabled, x, y, S(360), S(24));
+    Place(st->setHandlerEnabled, x, y, leftW, S(24));
     y += S(30);
     Place(st->setEngineLabel, x, y + S(3), S(70), S(20));
     Place(st->setEngine, x + S(76), y, S(160), S(24));
     y += S(30);
     Place(st->setModelLabel, x, y + S(3), S(70), S(20));
-    Place(st->setModel, x + S(76), y, S(260), S(24));
+    Place(st->setModel, x + S(76), y, leftW - S(76), S(24));
     y += S(30);
     Place(st->setAgentLabel, x, y + S(3), S(70), S(20));
-    Place(st->setAgent, x + S(76), y, S(260), S(24));
+    Place(st->setAgent, x + S(76), y, leftW - S(76), S(24));
     y += S(30);
-    Place(st->setAutoReply, x, y, S(300), S(24));
+    Place(st->setAutoReply, x, y, leftW, S(24));
     y += S(30);
-    Place(st->setSkipPermissions, x, y, S(360), S(24));
+    Place(st->setSkipPermissions, x, y, leftW, S(24));
     y += S(40);
 
     Place(st->btnApply, x, y, S(110), S(28));
-    Place(st->setStatus, x + S(120), y + S(5), (std::max)(S(120), w - S(130)), S(20));
+    Place(st->setStatus, x + S(120), y + S(5), (std::max)(S(60), leftW - S(120)), S(20));
     y += S(40);
 
     int warnTop = y;
     int warnBottom = pr.bottom - S(4);
     if (warnBottom - warnTop < S(36)) warnTop = warnBottom - S(36);
-    Place(st->setWarning, x, warnTop, w, warnBottom - warnTop);
-    LayoutTrustColumn(st, pr, x + S(380), trustTop, warnTop);
+    Place(st->setWarning, x, warnTop, leftW, warnBottom - warnTop);
+
+    LayoutTrustColumn(st, pr, rightX, rightW);
 }
 
 void LayoutCurrentPage(DialogState* st) {
