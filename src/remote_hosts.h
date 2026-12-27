@@ -24,6 +24,9 @@ struct RemoteHost {
     std::string address;        // host:port, [ipv6]:port, or ws://host:port
     std::string tokenEnv;       // environment variable holding the token
     std::string tokenCredential;// Windows Credential Manager target
+    // Trusted-peer login. When set, the request carries trust_name and the password
+    // (read like a token: token_env, then the credential) instead of a token.
+    std::string trustName;
     bool enabled = true;
 };
 

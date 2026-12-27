@@ -2680,7 +2680,7 @@ REMOTE HOSTS:
   hosts list
       Show remote hosts registered in <data dir>/hosts.json. Tokens are never
       printed; list reports whether one is available.
-  hosts add <name> <address> [--token-env VAR] [--token-credential TARGET]
+  hosts add <name> <address> [--token-env VAR] [--token-credential TARGET] [--trust-name NAME]
       Register a host (address: host:port or ws://host:port). The token is read
       from VAR (default HANCHO_TOKEN_<NAME>), then the Windows Credential Manager
       target (default Hancho/host/<name>).
@@ -7397,6 +7397,7 @@ static void PrintHostsHelp() {
 "Options for 'hosts add':\n"
 "  --token-env <VAR>          Environment variable holding the host token\n"
 "  --token-credential <NAME>  Credential Manager target for the host token\n"
+"  --trust-name <NAME>        Log in as this trusted peer with the host password (Chat settings)\n"
 "  --disabled                 Register the host in disabled state\n"
 "  --json, -j                 Output JSON\n";
 }
@@ -7444,19 +7445,20 @@ int RunHostsCommand(const std::vector<std::string>& args, bool jsonOutput) {
         size_t positional = 0;
         for (size_t i = 3; i < args.size(); ++i) {
             if (!args[i].empty() && args[i][0] == '-') continue;
-            if (i > 3 && (args[i - 1] == "--token-env" || args[i - 1] == "--token-credential")) continue;
+            if (i > 3 && (args[i - 1] == "--token-env" || args[i - 1] == "--token-credential" || args[i - 1] == "--trust-name")) continue;
             if (positional == 0) host.name = args[i];
             else if (positional == 1) host.address = args[i];
             ++positional;
         }
         host.tokenEnv = flagValue("--token-env", "");
         host.tokenCredential = flagValue("--token-credential", "");
+        host.trustName = flagValue("--trust-name", "");
         for (size_t i = 3; i < args.size(); ++i) {
             if (args[i] == "--disabled") host.enabled = false;
         }
         if (host.name.empty() || host.address.empty()) {
-            if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"usage: hancho-cli hosts add <name> <address> [--token-env VAR] [--token-credential TARGET]\"}\n";
-            else std::cerr << "Usage: hancho-cli hosts add <name> <address> [--token-env VAR] [--token-credential TARGET]\n";
+            if (jsonOutput) std::cout << "{\"ok\":false,\"error\":\"usage: hancho-cli hosts add <name> <address> [--token-env VAR] [--token-credential TARGET] [--trust-name NAME]\"}\n";
+            else std::cerr << "Usage: hancho-cli hosts add <name> <address> [--token-env VAR] [--token-credential TARGET] [--trust-name NAME]\n";
             return 1;
         }
         if (!registry.Add(host, err)) {

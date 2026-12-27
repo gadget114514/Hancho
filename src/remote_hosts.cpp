@@ -87,6 +87,7 @@ bool ParseHosts(const std::string& text, std::vector<RemoteHost>& out, std::stri
         host.address = item.value("address", std::string());
         host.tokenEnv = item.value("token_env", std::string());
         host.tokenCredential = item.value("token_credential", std::string());
+        host.trustName = item.value("trust_name", std::string());
         host.enabled = item.value("enabled", true);
 
         std::string err;
@@ -269,6 +270,7 @@ bool HostRegistry::Save(std::string& outError) const {
         item["address"] = host.address;
         if (!host.tokenEnv.empty()) item["token_env"] = host.tokenEnv;
         if (!host.tokenCredential.empty()) item["token_credential"] = host.tokenCredential;
+        if (!host.trustName.empty()) item["trust_name"] = host.trustName;
         if (!host.enabled) item["enabled"] = false;
         doc["hosts"].push_back(std::move(item));
     }
@@ -328,6 +330,7 @@ std::string HostRegistry::ToJson(bool includeResolvedTokenPresence) const {
         item["name"] = host.name;
         item["address"] = host.address;
         item["enabled"] = host.enabled;
+        if (!host.trustName.empty()) item["trust_name"] = host.trustName;
         item["token_env"] = HostTokenEnvName(host);
         item["token_credential"] = host.tokenCredential.empty()
                                        ? DefaultHostTokenCredential(host.name)

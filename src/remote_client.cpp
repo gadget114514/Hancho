@@ -1101,6 +1101,27 @@ bool CallHost(const RemoteHost& host, const std::string& requestJson,
         outError = "host '" + host.name + "' is disabled";
         return false;
     }
+    if (!host.trustName.empty()) {
+        // Trusted-peer login: the password is sent with the request, and the server
+        // checks it once per connection. No token is used.
+        const std::string password = ResolveHostToken(host);
+        if (password.empty()) {
+            outError = "no trust password for host '" + host.name + "' (set " +
+                       (host.tokenEnv.empty() ? DefaultHostTokenEnv(host.name) : host.tokenEnv) +
+                       " or the credential)";
+            return false;
+        }
+        nlohmann::json trustReq = nlohmann::json::parse(requestJson, nullptr, false);
+        if (!trustReq.is_object()) {
+            outError = "invalid JSON request";
+            return false;
+        }
+        trustReq["trust_name"] = host.trustName;
+        trustReq["trust_password"] = password;
+        return WebSocketRequest(host.address, std::string(), trustReq.dump(), outResponse,
+                                outError, timeoutMs);
+    }
+
     const std::string token = ResolveHostToken(host);
 
     std::string request = requestJson;
@@ -1146,6 +1167,8 @@ struct RemoteListener::State {
     HttpHandler httpHandler;
     mutable std::mutex upgradeValidatorMutex;
     UpgradeValidator upgradeValidator;
+    mutable std::mutex trustVerifierMutex;
+    TrustVerifier trustVerifier;
 
     mutable std::mutex clientSocketsMutex;
     std::vector<socket_t> clientSockets;
@@ -1172,6 +1195,39 @@ struct RemoteListener::State {
 };
 
 namespace {
+
+// Trusted-peer login. The request carries trust_name and trust_password. This is
+// checked only until the connection is authenticated, and a failed attempt waits
+// one second, so guessing is slow even when the client reconnects.
+bool TrustLogin(const std::shared_ptr<RemoteListener::State>& state, const nlohmann::json& reqDoc) {
+    if (!reqDoc.is_object()) return false;
+    if (!reqDoc.contains("trust_name") || !reqDoc["trust_name"].is_string()) return false;
+    if (!reqDoc.contains("trust_password") || !reqDoc["trust_password"].is_string()) return false;
+    RemoteListener::TrustVerifier verifier;
+    {
+        std::lock_guard<std::mutex> lock(state->trustVerifierMutex);
+        verifier = state->trustVerifier;
+    }
+    if (!verifier) return false;
+    bool ok = false;
+    try {
+        ok = verifier(reqDoc["trust_name"].get<std::string>(),
+                      reqDoc["trust_password"].get<std::string>());
+    } catch (...) {
+        ok = false;
+    }
+    if (!ok) std::this_thread::sleep_for(std::chrono::seconds(1));
+    return ok;
+}
+
+// The password must not reach the handler, the audit log or any stored request.
+void StripTrustPassword(std::string& requestJson) {
+    if (requestJson.find("trust_password") == std::string::npos) return;
+    nlohmann::json doc = nlohmann::json::parse(requestJson, nullptr, false);
+    if (!doc.is_object()) return;
+    doc.erase("trust_password");
+    requestJson = doc.dump();
+}
 
 void HandleRemoteClient(std::shared_ptr<RemoteListener::State> state, socket_t client,
                         sockaddr_storage peer) {
@@ -1272,17 +1328,21 @@ void HandleRemoteClient(std::shared_ptr<RemoteListener::State> state, socket_t c
         while (!request.empty() && (request.back() == '\r' || request.back() == '\n')) request.pop_back();
 
         const std::string token = RequestToken(request);
-        std::string failure;
-        if (!state->token.empty()) {
-            if (token != state->token) failure = "invalid or missing token";
-        } else if (!loopback) {
-            failure = "authentication required for remote connections";
+        bool authed = (state->token.empty() && loopback) ||
+                      (!state->token.empty() && token == state->token);
+        if (!authed) {
+            nlohmann::json plainDoc = nlohmann::json::parse(request, nullptr, false);
+            authed = TrustLogin(state, plainDoc);
         }
-        if (!failure.empty()) {
-            const std::string body = JsonError(failure);
+        if (!authed) {
+            const std::string body = JsonError(state->token.empty()
+                ? "authentication required for remote connections"
+                : "invalid or missing token");
             SendAll(client, body.data(), body.size(), error);
             return;
         }
+        std::string forwarded = request;
+        StripTrustPassword(forwarded);
 
         std::string response;
         if (!state->BeginHandler()) return;
@@ -1292,7 +1352,7 @@ void HandleRemoteClient(std::shared_ptr<RemoteListener::State> state, socket_t c
                 std::lock_guard<std::mutex> lock(state->handlerMutex);
                 handlerCopy = state->handler;
             }
-            if (handlerCopy) response = handlerCopy(request, peerText);
+            if (handlerCopy) response = handlerCopy(forwarded, peerText);
         } catch (...) {
             response = JsonError("internal error while handling the request");
         }
@@ -1480,18 +1540,21 @@ void HandleRemoteClient(std::shared_ptr<RemoteListener::State> state, socket_t c
             nlohmann::json reqDoc = nlohmann::json::parse(request, nullptr, false);
 
             std::string failure;
-            if (!state->token.empty()) {
-                if (!authShared->load()) {
-                    std::string tok = RequestToken(request);
-                    if (tok == state->token) {
-                        authShared->store(true);
-                    } else {
-                        failure = "invalid or missing token";
-                    }
+            if (!authShared->load()) {
+                if (!state->token.empty() && RequestToken(request) == state->token) {
+                    authShared->store(true);
+                } else if (TrustLogin(state, reqDoc)) {
+                    authShared->store(true);
+                } else if (state->token.empty()) {
+                    failure = "authentication required for remote connections";
+                } else {
+                    failure = "invalid or missing token";
                 }
-            } else if (!loopback && !authShared->load()) {
-                failure = "authentication required for remote connections";
             }
+            // The password is only needed for the login above; never pass it on.
+            if (reqDoc.is_object()) reqDoc.erase("trust_password");
+            std::string forwarded = request;
+            StripTrustPassword(forwarded);
 
             std::string action;
             if (reqDoc.is_object()) {
@@ -1500,11 +1563,10 @@ void HandleRemoteClient(std::shared_ptr<RemoteListener::State> state, socket_t c
 
             std::string response;
             if (action == "auth") {
+                // Only the token or an already authenticated connection counts. An empty
+                // token used to accept anyone here, which was wrong for remote peers.
                 std::string tok = RequestToken(request);
-                if (!state->token.empty() && tok == state->token) {
-                    authShared->store(true);
-                    response = "{\"ok\":true,\"action\":\"auth\"}";
-                } else if (state->token.empty()) {
+                if (authShared->load() || (!state->token.empty() && tok == state->token)) {
                     authShared->store(true);
                     response = "{\"ok\":true,\"action\":\"auth\"}";
                 } else {
@@ -1697,7 +1759,7 @@ void HandleRemoteClient(std::shared_ptr<RemoteListener::State> state, socket_t c
                 }
                 if (handlerCopy) {
                     try {
-                        response = handlerCopy(request, peerText);
+                        response = handlerCopy(forwarded, peerText);
                     } catch (...) {
                         response = JsonError("internal error while handling the request");
                     }
@@ -1789,6 +1851,11 @@ void RemoteListener::SetHttpHandler(HttpHandler httpHandler) {
 void RemoteListener::SetUpgradeValidator(UpgradeValidator validator) {
     std::lock_guard<std::mutex> lock(state_->upgradeValidatorMutex);
     state_->upgradeValidator = std::move(validator);
+}
+
+void RemoteListener::SetTrustVerifier(TrustVerifier verifier) {
+    std::lock_guard<std::mutex> lock(state_->trustVerifierMutex);
+    state_->trustVerifier = std::move(verifier);
 }
 
 bool RemoteListener::Start(const std::string& bindHost, uint16_t port, const std::string& token,

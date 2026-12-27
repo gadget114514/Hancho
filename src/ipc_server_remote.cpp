@@ -1,4 +1,5 @@
 #include "ipc_server.h"
+#include "trusted_peers.h"
 
 #include "bt_manager.h"
 #include "common.h"
@@ -534,6 +535,18 @@ void IpcServer::InstallRemoteCallbacks() {
         });
 }
 
+// Checks a trusted-peer login against chat.trusted_peers in config.json. Read on
+// every attempt, so edits made in the Chat settings apply without a restart.
+static bool VerifyTrustLoginFromConfig(const std::string& name, const std::string& password) {
+    const std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    nlohmann::json cfg = nlohmann::json::parse(ReadFileUtf8Wide(configPath), nullptr, false);
+    if (!cfg.is_object() || !cfg.contains("chat") || !cfg["chat"].is_object()) return false;
+    for (const TrustedPeer& peer : TrustedPeersFromJson(cfg["chat"])) {
+        if (peer.name == name) return VerifyTrustedPassword(peer, password);
+    }
+    return false;
+}
+
 void IpcServer::StartRemoteListener() {
     InstallRemoteCallbacks();
 
@@ -555,6 +568,11 @@ void IpcServer::StartRemoteListener() {
 
     const std::string token = ResolveServerToken();
     auto listener = std::make_unique<remote::RemoteListener>();
+    listener->SetTrustVerifier([](const std::string& name, const std::string& password) {
+        const bool ok = VerifyTrustLoginFromConfig(name, password);
+        WriteAuditLog(ok ? "TRUST_LOGIN_OK" : "TRUST_LOGIN_FAILED", "name=" + name);
+        return ok;
+    });
     listener->SetHandler([this](const std::string& requestJson, const std::string& peer) {
         const std::string action = JsonGetString(requestJson, "action", "");
         WriteAuditLog("IPC_REMOTE_REQ", peer + " action=" + action);
@@ -589,7 +607,8 @@ void IpcServer::StartRemoteListener() {
         return;
     }
     WriteAuditLog("IPC_REMOTE_LISTEN",
-                  listener->Endpoint() + (token.empty() ? " (loopback only)" : " (token required)"));
+                  listener->Endpoint() + (token.empty() ? " (trusted peers only for remote clients)"
+                                                        : " (token or trusted peer login)"));
     remoteListener_ = std::move(listener);
 }
 

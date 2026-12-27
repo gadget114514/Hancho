@@ -1,9 +1,12 @@
 #include "trusted_peers.h"
 
+#include <cstddef>
+
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
-
 #pragma comment(lib, "bcrypt.lib")
+#endif
 
 namespace pc {
 namespace {
@@ -61,6 +64,7 @@ bool FromHex(const std::string& hex, std::vector<uint8_t>& out) {
     return true;
 }
 
+#ifdef _WIN32
 bool RandomBytes(std::vector<uint8_t>& out, size_t count) {
     out.assign(count, 0);
     return BCRYPT_SUCCESS(BCryptGenRandom(nullptr, out.data(), static_cast<ULONG>(out.size()),
@@ -84,6 +88,15 @@ bool DerivePbkdf2(const std::string& password, const std::vector<uint8_t>& salt,
     BCryptCloseAlgorithmProvider(alg, 0);
     return BCRYPT_SUCCESS(status);
 }
+#else
+// Trusted-peer passwords are only supported on Windows (bcrypt). Elsewhere no
+// hash can be made or checked, so trust login always fails closed.
+bool RandomBytes(std::vector<uint8_t>&, size_t) { return false; }
+bool DerivePbkdf2(const std::string&, const std::vector<uint8_t>&, uint32_t,
+                  std::vector<uint8_t>&) {
+    return false;
+}
+#endif
 
 } // namespace
 

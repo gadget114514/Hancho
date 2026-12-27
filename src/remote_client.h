@@ -49,6 +49,10 @@ public:
     // listener keeps the conservative loopback-only check.
     using UpgradeValidator = std::function<bool(const std::string& hostVal,
                                                 const std::string& originVal)>;
+    // Checks a trusted-peer login: a request that carries trust_name and trust_password.
+    // Returns true only for a known, enabled peer with the right password.
+    using TrustVerifier = std::function<bool(const std::string& name,
+                                             const std::string& password)>;
 
     RemoteListener();
     ~RemoteListener();
@@ -56,6 +60,8 @@ public:
     void SetHandler(Handler handler);
     void SetHttpHandler(HttpHandler httpHandler);
     void SetUpgradeValidator(UpgradeValidator validator);
+    // Without a verifier, only the token (or loopback) authenticates a connection.
+    void SetTrustVerifier(TrustVerifier verifier);
 
     // bindHost empty or "*" means 0.0.0.0. token empty means "loopback only".
     bool Start(const std::string& bindHost, uint16_t port, const std::string& token,

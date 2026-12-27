@@ -77,6 +77,7 @@ set(HANCHO_CORE_SOURCES
     src/ipc_client.cpp
     src/ephemeral_core.cpp
     src/remote_client.cpp
+    src/trusted_peers.cpp
     src/remote_hosts.cpp
     src/card_markdown.cpp
     src/memory_cli.cpp
@@ -118,7 +119,6 @@ set(HANCHO_SOURCES
     src/gui_dashboard.cpp
     src/screenshot.cpp
     src/gui_ipmsg.cpp
-    src/trusted_peers.cpp
     src/gui_theme.cpp
     src/term_launch.cpp
     src/term_window.cpp
@@ -241,6 +241,7 @@ add_executable(hancho-cli
     src/ipc_client.cpp
     src/ephemeral_core.cpp
     src/remote_client.cpp
+    src/trusted_peers.cpp
     src/remote_hosts.cpp
     src/event_adapter.cpp
     src/memory_cli.cpp
@@ -1496,6 +1497,7 @@ add_executable(bt_ipc_smoke
     src/ipmsg_handler.cpp
     src/webui_assets.cpp
     src/remote_client.cpp
+    src/trusted_peers.cpp
     src/remote_hosts.cpp
     src/bt_manager.cpp
     src/bt_manager_api.cpp
@@ -1588,6 +1590,7 @@ add_executable(routine_smoke
     src/ipmsg_handler.cpp
     src/webui_assets.cpp
     src/remote_client.cpp
+    src/trusted_peers.cpp
     src/remote_hosts.cpp
     src/bt_manager.cpp
     src/bt_manager_api.cpp
@@ -1853,6 +1856,7 @@ add_executable(webui_smoke
     src/webui_server.cpp
     src/webui_assets.cpp
     src/remote_client.cpp
+    src/trusted_peers.cpp
     src/remote_hosts.cpp
     src/common.cpp
     src/platform/platform_windows.cpp
@@ -1890,6 +1894,7 @@ add_executable(webui_config_smoke
     src/ipmsg_handler.cpp
     src/webui_assets.cpp
     src/remote_client.cpp
+    src/trusted_peers.cpp
     src/remote_hosts.cpp
     src/bt_manager.cpp
     src/bt_manager_api.cpp
@@ -2104,6 +2109,7 @@ else()
         src/webui_assets.cpp
         src/ipc_client_posix.cpp
         src/remote_client.cpp
+        src/trusted_peers.cpp
         src/remote_hosts.cpp
         src/mcp_server.cpp
         src/llm_stream.cpp
@@ -2149,6 +2155,7 @@ else()
         src/ephemeral_core.cpp
         src/ipc_client_posix.cpp
         src/remote_client.cpp
+        src/trusted_peers.cpp
         src/remote_hosts.cpp
         src/event_adapter.cpp
         src/memory_cli.cpp
@@ -2212,6 +2219,7 @@ else()
         src/webui_server.cpp
         src/webui_assets.cpp
         src/remote_client.cpp
+        src/trusted_peers.cpp
         src/remote_hosts.cpp
         src/common_posix.cpp
         src/platform/platform_posix.cpp
