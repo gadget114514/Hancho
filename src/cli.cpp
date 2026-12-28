@@ -6882,7 +6882,16 @@ static bool WriteTaskQueueRunReport(const std::string& reportPath, const std::st
 // CI one-shot (doc/obsoleted/design-v3.md 2.3, doc/ci-cards.md): register the queue/BT,
 // wait until it drains/finishes, then write a JUnit report and return 0 (succeeded),
 // 1 (failure) or 2 (cancelled/interrupted/timed out).
-static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool jsonOutput) {
+// remoteHost (from --host) sends every core request to that host instead of the local core.
+// The file is still read and expanded here, so the host receives the expanded request.
+static bool SendRunRequest(const std::string& remoteHost, const std::string& reqJson,
+                           std::string& outResp, std::string& outErr, bool autoStartGui) {
+    if (remoteHost.empty()) return SendIpcRequest(reqJson, outResp, outErr, autoStartGui);
+    return remote::CallHost(remoteHost, reqJson, outResp, outErr);
+}
+
+static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool jsonOutput,
+                                   const std::string& remoteHost) {
     using json = nlohmann::json;
 
     std::string file;
@@ -7011,7 +7020,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
         }
         std::string resp;
         std::string err;
-        if (!SendIpcRequest(startReq.dump(), resp, err, true)) return fail(err);
+        if (!SendRunRequest(remoteHost, startReq.dump(), resp, err, true)) return fail(err);
         json started = json::parse(resp, nullptr, false);
         if (started.is_discarded() || !started.is_object() || !started.value("ok", false)) {
             return fail(started.is_object() ? started.value("error", std::string("bt_start failed"))
@@ -7030,7 +7039,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
             lreq["taskqueue"] = tqName;
             lreq["bt"] = btId;
             std::string lresp, lerr;
-            if (!SendIpcRequest(lreq.dump(), lresp, lerr, true)) return;
+            if (!SendRunRequest(remoteHost, lreq.dump(), lresp, lerr, true)) return;
             json listed = json::parse(lresp, nullptr, false);
             if (listed.is_object() && listed.value("ok", false) &&
                 listed.contains("jobs") && listed["jobs"].is_array()) {
@@ -7061,7 +7070,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
                     creq["action"] = "bt_cancel";
                     creq["id"] = btId;
                     std::string cresp, cerr;
-                    SendIpcRequest(creq.dump(), cresp, cerr, true);
+                    SendRunRequest(remoteHost, creq.dump(), cresp, cerr, true);
                     btState = "cancelled";
                     btDetail = "timed out";
                     break;
@@ -7076,7 +7085,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
             wreq["timeoutMs"] = waitMs;
             wreq["compact"] = true;
             std::string wresp, werr;
-            if (!SendIpcRequest(wreq.dump(), wresp, werr, true)) {
+            if (!SendRunRequest(remoteHost, wreq.dump(), wresp, werr, true)) {
                 if (jsonOutput) {
                     json out = {{"ok", false}, {"error", werr}, {"exitCode", 2}};
                     std::cout << out.dump() << "\n";
@@ -7205,7 +7214,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
         }
         std::string resp;
         std::string err;
-        if (!SendIpcRequest(req.dump(), resp, err, true)) return fail(err);
+        if (!SendRunRequest(remoteHost, req.dump(), resp, err, true)) return fail(err);
         json added = json::parse(resp, nullptr, false);
         if (added.is_discarded() || !added.is_object() || !added.value("ok", false)) {
             return fail(added.is_object() ? added.value("error", std::string("taskqueue_add failed"))
@@ -7247,7 +7256,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
             req["taskqueue"] = tqName;
             std::string resp;
             std::string err;
-            if (!SendIpcRequest(req.dump(), resp, err, true)) return fail(err);
+            if (!SendRunRequest(remoteHost, req.dump(), resp, err, true)) return fail(err);
             json listed = json::parse(resp, nullptr, false);
             if (listed.is_discarded() || !listed.is_object() || !listed.value("ok", false)) {
                 return fail(listed.is_object() ? listed.value("error", std::string("taskqueue_list failed"))
@@ -7293,12 +7302,12 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
                 if (!directionId.empty()) {
                     json creq = {{"action", "taskqueue_cancel"}, {"id", "direction:" + directionId}};
                     std::string cresp, cerr;
-                    SendIpcRequest(creq.dump(), cresp, cerr, true);
+                    SendRunRequest(remoteHost, creq.dump(), cresp, cerr, true);
                 } else {
                     for (const auto& jid : addedJobIds) {
                         json creq = {{"action", "taskqueue_cancel"}, {"id", jid}};
                         std::string cresp, cerr;
-                        SendIpcRequest(creq.dump(), cresp, cerr, true);
+                        SendRunRequest(remoteHost, creq.dump(), cresp, cerr, true);
                     }
                 }
                 waitMs = 0;
@@ -7314,7 +7323,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
         req["timeout_ms"] = waitMs;
         std::string resp;
         std::string err;
-        if (!SendIpcRequest(req.dump(), resp, err, true)) {
+        if (!SendRunRequest(remoteHost, req.dump(), resp, err, true)) {
             // Losing the server mid-run means the run was interrupted.
             if (jsonOutput) {
                 json out;
@@ -9401,7 +9410,7 @@ if (subcmd == "run") {
                 break;
             }
         }
-        if (queueRun) return RunTaskQueueFileCommand(args, jsonOutput);
+        if (queueRun) return RunTaskQueueFileCommand(args, jsonOutput, remoteHost);
     }
 
 if (subcmd == "start" || subcmd == "run") {
