@@ -8,7 +8,7 @@ Built around that one idea: a multi-agent process dashboard, a task queue with d
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.11.0).
+Check the version with `hancho-cli.exe --version` (current: 0.12.11).
 
 ### Who is this for?
 
@@ -113,8 +113,10 @@ Behavior tree leaf types are aligned around modern terminology:
 - **3-Row KPI Cards & Settings KPI Tab**: The dashboard features dedicated KPI rows for Processes, Tasks, and Jobs. Each row can be shown or hidden independently via the **KPI** tab in the Settings dialog (`Show Process KPI row`, `Show Task KPI row`, `Show Job KPI row`).
 - **Routine Management Dialog**: The `Routines` (`ルーチン`) button on the toolbar opens the Routine Management dialog (`IDC_BTN_ROUTINES`) to inspect definitions, view run history, check stale inputs, and trigger runs.
 - **Task List Collapse All (`全部閉じる`) & Stable Expand State**: The `Collapse All` (`全部閉じる`, `IDC_BTN_COLLAPSE_ALL_TASKS`) button on the toolbar collapses all task and direction groups. Expanding or collapsing groups is preserved stably across background refresh ticks and queue updates (`taskExpandedOverrides`).
+- **Chat peer filter & reply header**: The Chat window has a peer filter above the message list, so messages can be shown for one peer at a time. A reply's header also shows the peer's host when the nickname differs from the host name.
+- **WinConsoleServer connect address**: When the remote listener is enabled, the WinConsoleServer GUI shows the host:port addresses clients can connect to (the machine's LAN IPv4 addresses when listening on a wildcard address), updating as the port or the remote checkbox changes.
 
-For CI pipelines (Jenkins, GitHub Actions self-hosted runners), see [CI Guide](doc/ci.md): opt-in `run --ephemeral`, `run --bt`, `--wait-scope direction`, `--cancel-on-exit`, `--follow`, `--logs-dir`, `--report-output`, `--timeout`, `HANCHO_AUTOSTART`, and `HANCHO_NO_DIALOGS`. Without those flags, interactive defaults remain unchanged.
+For CI pipelines (Jenkins, GitHub Actions self-hosted runners), see [CI Guide](doc/ci.md): opt-in `run --ephemeral`, `run --bt`, `--wait-scope direction`, `--cancel-on-exit`, `--follow`, `--logs-dir`, `--report-output`, `--timeout`, `HANCHO_AUTOSTART`, and `HANCHO_NO_DIALOGS`. Without those flags, interactive defaults remain unchanged. With `--host <name>`, `run --file` and `run --bt` go to that remote core and `--logs-dir` fetches the job logs from it; `--ephemeral`, `--seed-from`, `--triage` and `--cancel-on-exit` are local-core only and are rejected together with `--host`.
 
 In v0.10.0, terminology was aligned around `task` → `direction` → `job` → `attempt`, `exec` / `agent` BT nodes, `agent` lists, `peer` / `host` in Chat, and `run_agent` / `agent stream|probe|health` (with all 0.9.x names kept as aliases; see [doc/terminology.md](doc/terminology.md)). Note: rolling back to 0.9.x drops lineage/task/direction links and 0.9.x cannot run BTs written with `exec`/`agent`.
 

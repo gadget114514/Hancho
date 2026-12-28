@@ -1854,6 +1854,15 @@ void EnterReplyMode(DialogState* st, int idx) {
     st->replyPeerKey = peerKey;
     st->replyToId = m.value("id", 0ULL);
     st->replyLabel = PeerText(m);
+    if (m.contains("peer") && m["peer"].is_object()) {
+        const auto& p = m["peer"];
+        const std::string nick = p.value("nickname", std::string());
+        const std::string host = p.value("host", std::string());
+        if (!nick.empty() && !host.empty() && host != nick) {
+            st->replyLabel += L"  ";
+            st->replyLabel += Utf8ToWide(host);
+        }
+    }
     if (st->composeTo) {
         std::wstring label = T(L"返信: ", L"Reply to: ", L"Responder a: ");
         label += st->replyLabel;

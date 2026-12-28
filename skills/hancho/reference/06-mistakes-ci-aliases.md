@@ -30,6 +30,7 @@ Unless you pass the CI options or environment variables, the default behavior (a
 - **Shared core**: `HANCHO_AUTOSTART=off` (or `--no-autostart`), `HANCHO_NO_DIALOGS=1`, and `--wait-scope direction --cancel-on-exit`.
 - **Progress, logs, reports, and time limits**: `--follow` (one line of progress at a time, plus the last 20 lines on failure), `--logs-dir <dir>`, `--report <junit.xml>` + `--report-output` (`<system-out>` output), `--timeout <seconds>` (cancels and exits with code 2 when exceeded), `--task <id>`.
 - **Headless auto start**: `HANCHO_AUTOSTART=headless` (or `off` / `gui`).
+- **Remote core (`--host <name>`)**: `run --file` / `run --bt` go to that remote core, and `--logs-dir <dir>` fetches the job logs from it (`taskqueue_log_read`). `--ephemeral`, `--seed-from`, `--triage` and `--cancel-on-exit` are local-core only and are rejected together with `--host`.
 
 ## Aliases (up to 0.9.x)
 

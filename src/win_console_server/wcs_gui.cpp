@@ -1,8 +1,18 @@
 #include "win_console_server/wcs_gui.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <commctrl.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -33,6 +43,7 @@ enum {
     IDC_EDIT_TOKEN_CFG = 1011,
     IDC_BTN_REGEN_TOKEN = 1012,
     IDC_BTN_SAVE_RESTART = 1013,
+    IDC_STATIC_CONNECT = 1014,
     IDM_TRAY_OPEN = 2001,
     IDM_TRAY_OPEN_TERM = 2002,
     IDM_TRAY_EXIT = 2003,
@@ -131,6 +142,7 @@ struct GuiState {
     HWND btnKill = nullptr;
     HWND btnOpenTerm = nullptr;
     HWND chkRemote = nullptr;
+    HWND lblConnect = nullptr;
     HWND editPort = nullptr;
     HWND editTokenCfg = nullptr;
     HWND btnRegenToken = nullptr;
@@ -170,6 +182,89 @@ void RemoveTrayIcon(GuiState* st) {
     st->trayAdded = false;
 }
 
+std::vector<std::string> LocalIpv4Addresses() {
+    std::vector<std::string> out;
+    ULONG size = 16 * 1024;
+    std::vector<unsigned char> buf(size);
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG rc = GetAdaptersAddresses(AF_INET,
+                                    GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                        GAA_FLAG_SKIP_DNS_SERVER,
+                                    nullptr, addrs, &size);
+    if (rc == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(size);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        rc = GetAdaptersAddresses(AF_INET,
+                                  GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                      GAA_FLAG_SKIP_DNS_SERVER,
+                                  nullptr, addrs, &size);
+    }
+    if (rc != NO_ERROR) return out;
+
+    for (auto* adapter = addrs; adapter; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp) continue;
+        if (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (auto* ua = adapter->FirstUnicastAddress; ua; ua = ua->Next) {
+            const sockaddr* sa = ua->Address.lpSockaddr;
+            if (!sa || sa->sa_family != AF_INET) continue;
+            char ip[INET_ADDRSTRLEN]{};
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(sa);
+            if (!inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) continue;
+            std::string s(ip);
+            if (s.rfind("169.254.", 0) == 0) continue;
+            if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+        }
+    }
+    return out;
+}
+
+// Connectable host:port list for the remote listener. A wildcard bind (0.0.0.0 / ::)
+// is replaced by this machine's LAN IPv4 addresses; a specific bind address is kept.
+std::wstring FormatConnectAddresses(const std::string& bindHost, uint16_t port) {
+    std::vector<std::string> hosts;
+    if (!bindHost.empty() && bindHost != "0.0.0.0" && bindHost != "::") {
+        hosts.push_back(bindHost);
+    } else {
+        hosts = LocalIpv4Addresses();
+        if (hosts.empty()) hosts.push_back("127.0.0.1");
+    }
+    std::wstring out;
+    for (const auto& h : hosts) {
+        if (!out.empty()) out += L", ";
+        const bool ipv6 = h.find(':') != std::string::npos;
+        out += Utf8ToWide(ipv6 ? "[" + h + "]" : h) + L":" + std::to_wstring(port);
+    }
+    return out;
+}
+
+void UpdateConnectAddress(GuiState* st) {
+    if (!st || !st->lblConnect) return;
+    const bool checked =
+        (SendMessageW(st->chkRemote, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    if (!checked) {
+        SetWindowTextW(st->lblConnect, L"");
+        ShowWindow(st->lblConnect, SW_HIDE);
+        return;
+    }
+    bool live = st->server && st->server->IsRunning() && st->server->RemoteEnabled();
+    std::string bindHost;
+    uint16_t port = 0;
+    if (live) {
+        bindHost = st->server->BindHost();
+        port = st->server->Port();
+    } else {
+        wchar_t portBuf[32]{};
+        GetWindowTextW(st->editPort, portBuf, 32);
+        int p = _wtoi(portBuf);
+        if (p <= 0 || p > 65535) p = 9139;
+        port = static_cast<uint16_t>(p);
+    }
+    std::wstring text = L"Connect to: " + FormatConnectAddresses(bindHost, port);
+    if (!live) text += L"  (after Save && Restart)";
+    SetWindowTextW(st->lblConnect, text.c_str());
+    ShowWindow(st->lblConnect, SW_SHOW);
+}
+
 void UpdateConnectionInfo(GuiState* st) {
     if (!st || !st->server) return;
     std::wstring epText;
@@ -193,6 +288,7 @@ void UpdateConnectionInfo(GuiState* st) {
     SendMessageW(st->chkRemote, BM_SETCHECK,
                  st->server->RemoteEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
     SetWindowTextW(st->editPort, std::to_wstring(st->server->Port()).c_str());
+    UpdateConnectAddress(st);
 
     AddTrayIcon(st);
 }
@@ -479,7 +575,10 @@ void InitControls(HWND hwnd, GuiState* st) {
     MakeCtrl(hwnd, L"STATIC", L"Port:", 0, x + 280, y + 2, 40, 20, 0, st->font);
     st->editPort = MakeCtrl(hwnd, L"EDIT", L"", WS_BORDER | ES_NUMBER,
                             x + 324, y - 1, 80, 24, IDC_EDIT_PORT, st->font);
-    y += 30;
+    y += 28;
+    st->lblConnect = MakeCtrl(hwnd, L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS,
+                              x, y, 592, 20, IDC_STATIC_CONNECT, st->font);
+    y += 26;
     MakeCtrl(hwnd, L"STATIC", L"Token:", 0, x, y + 3, 55, 20, 0, st->font);
     st->editTokenCfg = MakeCtrl(hwnd, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL,
                                 x + 60, y, 300, 24, IDC_EDIT_TOKEN_CFG, st->font);
@@ -569,6 +668,12 @@ LRESULT CALLBACK WcsGuiWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 case IDC_BTN_SAVE_RESTART:
                     SaveAndRestartServer(st);
                     return 0;
+                case IDC_CHK_REMOTE:
+                    if (HIWORD(wParam) == BN_CLICKED) UpdateConnectAddress(st);
+                    return 0;
+                case IDC_EDIT_PORT:
+                    if (HIWORD(wParam) == EN_CHANGE) UpdateConnectAddress(st);
+                    return 0;
                 case IDM_TRAY_OPEN:
                     ShowWindowFromTray(st);
                     return 0;
@@ -632,7 +737,7 @@ int RunWcsGui(WcsServer& server,
     st.stopEvent = stopEvent;
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{0, 0, 622, 470};
+    RECT rc{0, 0, 622, 496};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(

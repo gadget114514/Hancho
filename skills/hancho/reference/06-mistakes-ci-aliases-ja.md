@@ -30,6 +30,7 @@ CI オプション・環境変数を付けない限り、既定のふるまい�
 - **共有コア**: `HANCHO_AUTOSTART=off`（または `--no-autostart`）、`HANCHO_NO_DIALOGS=1`、および `--wait-scope direction --cancel-on-exit`。
 - **進捗・ログ・レポート・制限時間**: `--follow`（進捗 1 行ずつ + 失敗末尾 20 行）、`--logs-dir <dir>`、`--report <junit.xml>` + `--report-output`（`<system-out>` 出力）、`--timeout <秒>`（超過時はキャンセルして終了コード 2）、`--task <id>`。
 - **ヘッドレス自動起動**: `HANCHO_AUTOSTART=headless`（または `off` / `gui`）。
+- **リモートコア（`--host <名前>`）**: `run --file` / `run --bt` はそのリモートコアに送られ、`--logs-dir <dir>` はリモートコアからジョブのログを取得します（`taskqueue_log_read`）。`--ephemeral`、`--seed-from`、`--triage`、`--cancel-on-exit` はローカルコア専用で、`--host` と併用するとエラーになります。
 
 ## 別名（0.9.x まで）
 

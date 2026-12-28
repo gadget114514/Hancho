@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.11.0）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.12.11）。
 
 ### 対象ユーザー
 
@@ -98,8 +98,10 @@ BT の末端ノード名を用語刷新に揃えました:
 - **3 行 KPI カードと設定の KPI タブ**: プロセス、タスク、ジョブの各 KPI 行を独立して表示。設定ダイアログの「KPI」タブから各行の表示／非表示を個別に切り替えられます（「プロセス KPI 行を表示」「タスク KPI 行を表示」「ジョブ KPI 行を表示」）。
 - **ルーチン管理ダイアログ**: ツールバーの「ルーチン」ボタン（`IDC_BTN_ROUTINES`）からルーチン管理ダイアログを開き、定義確認、実行履歴、入力鮮度チェック、実行を行えます。
 - **タスク一覧の「全部閉じる」と展開状態の保持**: ツールバーの「全部閉じる」（`IDC_BTN_COLLAPSE_ALL_TASKS`）ボタンで、すべてのタスク・direction グループを一括で折りたためます。展開／折りたたみ状態は一覧の定期更新後も安定して保持されます（`taskExpandedOverrides`）。
+- **チャットの相手フィルタと返信見出し**: チャットウィンドウのメッセージ一覧の上に相手フィルタを付け、1 人の相手のメッセージだけを表示できます。返信の見出しには、ニックネームとホスト名が違うとき相手のホストも表示します。
+- **WinConsoleServer の接続先表示**: リモート待ち受けを有効にすると、WinConsoleServer の GUI がクライアントから接続できる host:port を表示します（ワイルドカード待ち受けのときはこのマシンの LAN IPv4 アドレス）。ポートやリモートのチェックを変えると表示が更新されます。
 
-CI（Jenkins や GitHub Actions のセルフホストランナー）での利用は [CI ガイド](doc/ci-ja.md)（[English](doc/ci.md)）を参照してください。`run --ephemeral`、`run --bt`、`--wait-scope direction`、`--cancel-on-exit`、`--follow`、`--logs-dir`、`--report-output`、`--timeout`、`HANCHO_AUTOSTART`、`HANCHO_NO_DIALOGS` はすべてオプトインで、付けなければ従来の既定動作のままです。
+CI（Jenkins や GitHub Actions のセルフホストランナー）での利用は [CI ガイド](doc/ci-ja.md)（[English](doc/ci.md)）を参照してください。`run --ephemeral`、`run --bt`、`--wait-scope direction`、`--cancel-on-exit`、`--follow`、`--logs-dir`、`--report-output`、`--timeout`、`HANCHO_AUTOSTART`、`HANCHO_NO_DIALOGS` はすべてオプトインで、付けなければ従来の既定動作のままです。`--host <name>` を付けると `run --file` / `run --bt` はそのリモートコアに送られ、`--logs-dir` はリモートコアからジョブのログを取得します。`--ephemeral`、`--seed-from`、`--triage`、`--cancel-on-exit` はローカルコア専用で、`--host` と併用するとエラーになります。
 
 0.10.0 では用語を `task` → `direction` → `job` → `attempt`、BT ノード `exec` / `agent`、`agent` リスト、Chat の `peer` / `host`、`run_agent` / `agent stream|probe|health` に揃えました（0.9.x の旧名も別名として引き続き利用できます。詳しくは [doc/terminology.md](doc/terminology.md)）。注意: 0.9.x に戻すと系譜・タスク・direction のつながりは消え、`exec`/`agent` で書いた BT は 0.9.x では動きません。
 

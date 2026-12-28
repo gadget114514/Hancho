@@ -44,7 +44,7 @@ hancho-cli.exe chat wait --peer builder --since 41 --timeout 120
 hancho-cli.exe chat handler
 ```
 
-`audience`: `human` = shown to a person (not passed to the LLM handler); `peer` = another LLM or Hancho may process it (alias: `agent`); if omitted, it is `human`. Between peers, use `--from-peer` / `--to-peer` / `--reply-to` (aliases: `--from-agent` / `--to-agent`), and loop by using the `last_id` from `chat wait` as the next `--since`. Incoming messages are handled by the answering LLM as hidden jobs in `handler.taskqueue` (default `chat`).
+`audience`: `human` = shown to a person (not passed to the LLM handler); `peer` = another LLM or Hancho may process it (alias: `agent`); if omitted, it is `human`. Between peers, use `--from-peer` / `--to-peer` / `--reply-to` (aliases: `--from-agent` / `--to-agent`), and loop by using the `last_id` from `chat wait` as the next `--since`. Incoming messages are handled by the answering LLM as hidden jobs in `handler.taskqueue` (default `chat`). The Chat window also has a peer filter above the message list; a reply header shows the peer's host when it differs from the nickname.
 
 ### Investigation, memory, usage, and export
 

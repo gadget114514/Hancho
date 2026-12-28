@@ -6114,7 +6114,7 @@ static void PrintRunHelp() {
 "  --count-superseded         Include superseded jobs in summary counts\n"
 "  --ephemeral                Use an isolated ephemeral data directory (local core only)\n"
 "  --seed-from <dir>          Seed ephemeral data dir from <dir> (local core only)\n"
-"  --triage                   Enable failure triage during the run\n"
+"  --triage                   Enable failure triage during the run (local core only)\n"
 "  --json, -j                 Output JSON\n\n"
 "Without CI flags, `run` accepts the same options as `hancho-cli start --help`.\n";
 }
@@ -7043,9 +7043,9 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
         return fail("--cancel-on-exit cannot be used with --host: the client process is not "
                     "visible on the remote host, so cancellation on exit cannot work.");
     }
-    if (!remoteHost.empty() && (ephemeral || !seedFrom.empty())) {
-        return fail("--ephemeral and --seed-from cannot be used with --host: the ephemeral "
-                    "core and seed data are local-only.");
+    if (!remoteHost.empty() && (ephemeral || !seedFrom.empty() || triage)) {
+        return fail("--ephemeral, --seed-from and --triage cannot be used with --host: the "
+                    "ephemeral core and its options are local-only.");
     }
 
     if (!btFile.empty()) {
