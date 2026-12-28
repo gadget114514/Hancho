@@ -12,9 +12,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace pc {
@@ -479,19 +482,27 @@ void TriageManager::Refresh() {
             json instructions = json::object();
             if (getErr.empty() && got.is_object() && got.value("ok", false))
                 instructions = GetObject(GetObject(got, "job"), "instructions");
-            // An empty cached entry also remembers "this job has no instructions text", so the
+            // A null entry also remembers "this job has no instructions text", so the
             // once-a-second refresh does not keep asking the task queue for it.
             cached = instructionsCache_.emplace(
-                cacheKey, GetString(instructions, "text").empty() ? std::string() : instructions.dump()).first;
+                cacheKey, GetString(instructions, "text").empty() ? json() : instructions).first;
             while (instructionsCache_.size() > 500) instructionsCache_.erase(instructionsCache_.begin());
         }
-        if (cached->second.empty()) continue;
-        job["instructions"] = json::parse(cached->second, nullptr, false);
+        if (cached->second.is_null()) continue;
+        job["instructions"] = cached->second;
     }
     TriageInputs inputs;
     inputs.jobs = jobs;
     inputs.config = config;
     inputs.now = GetCurrentTimestampStr();
+    // The stored direction cards, so a card whose failure has not changed keeps its log excerpts.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        inputs.existingCards = json::array();
+        for (const auto& card : store_["cards"]) {
+            if (GetString(card, "kind") == "direction_failure") inputs.existingCards.push_back(card);
+        }
+    }
     // 102-10: direction records drive per-direction cards. DirectionState is read outside our
     // mutex, so the lock order stays TaskQueueManager -> DirectionStore.
     inputs.directions = json::array();
@@ -511,30 +522,34 @@ void TriageManager::Refresh() {
 
     // 102-7: a pre-0.10 failure has no direction record; its implicit direction (job:<jobId>) is
     // considered closed when the old per-job card already carries a decision.
-    json legacyCards;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        legacyCards = store_["cards"];
-    }
-    for (const auto& card : legacyCards) {
-        const std::string legacyState = GetString(card, "state");
-        if (!TriageLegacyDecisionIsClosed(legacyState)) continue;
-        const std::string jobId = GetString(GetObject(card, "target"), "jobId");
-        if (jobId.empty()) continue;
-        TaskQueueJob snapshot;
-        if (!tqm_.GetJobSnapshot(jobId, snapshot) || !snapshot.directionId.empty()) continue;
-        const std::string dirId = "job:" + jobId;
-        json record;
-        if (tqm_.DirectionGet(dirId, record) && record.is_object() &&
-            record.contains("closed") && record["closed"].is_object()) continue;
-        const json decision = GetObject(card, "decision");
-        const std::string reason = GetString(decision, "reason", "legacy triage decision");
-        json closeDecision = {{"candidateId", GetString(decision, "candidateId")},
-                              {"result", GetString(decision, "result")},
-                              {"reason", reason}, {"by", GetString(decision, "by")}};
-        std::string closeErr;
-        tqm_.DirectionClose(dirId, legacyState == "ignored" ? "ignored" : "succeeded",
-                            reason, closeErr, closeDecision);
+    // Runs once (the first refresh after start): the decisions it closes are final.
+    if (!legacyMigrationDone_) {
+        json legacyCards;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            legacyCards = store_["cards"];
+        }
+        for (const auto& card : legacyCards) {
+            const std::string legacyState = GetString(card, "state");
+            if (!TriageLegacyDecisionIsClosed(legacyState)) continue;
+            const std::string jobId = GetString(GetObject(card, "target"), "jobId");
+            if (jobId.empty()) continue;
+            TaskQueueJob snapshot;
+            if (!tqm_.GetJobSnapshot(jobId, snapshot) || !snapshot.directionId.empty()) continue;
+            const std::string dirId = "job:" + jobId;
+            json record;
+            if (tqm_.DirectionGet(dirId, record) && record.is_object() &&
+                record.contains("closed") && record["closed"].is_object()) continue;
+            const json decision = GetObject(card, "decision");
+            const std::string reason = GetString(decision, "reason", "legacy triage decision");
+            json closeDecision = {{"candidateId", GetString(decision, "candidateId")},
+                                  {"result", GetString(decision, "result")},
+                                  {"reason", reason}, {"by", GetString(decision, "by")}};
+            std::string closeErr;
+            tqm_.DirectionClose(dirId, legacyState == "ignored" ? "ignored" : "succeeded",
+                                reason, closeErr, closeDecision);
+        }
+        legacyMigrationDone_ = true;
     }
 
     if (btm_) {
@@ -624,7 +639,8 @@ void TriageManager::Refresh() {
         supervisorModel_ = supervisorModel;
         supervisorTimeoutSec_ = static_cast<int>(std::clamp<long long>(supervisorTimeout, 60, 7200));
         language_ = language.empty() ? "en" : language;
-        const json before = store_;
+        // Set by each step that changes the store; the file is written once, at the end, only when needed.
+        bool dirty = false;
         // triage_mode: off is a data-directory wide switch: no new cards, and any card left
         // pending from an earlier run is closed without a decision.
         if (mode == "off") {
@@ -633,10 +649,13 @@ void TriageManager::Refresh() {
                 card["state"] = "resolved";
                 card["resolvedReason"] = "triage_off";
                 card["updatedAt"] = inputs.now;
+                dirty = true;
             }
         }
-        ApplyTriageKindSettings(store_, fresh, config, inputs.now);
-        const std::vector<std::string> addedCardIds = MergeTriageCards(store_, fresh, inputs.now);
+        dirty = ApplyTriageKindSettings(store_, fresh, config, inputs.now) || dirty;
+        bool mergeChanged = false;
+        const std::vector<std::string> addedCardIds = MergeTriageCards(store_, fresh, inputs.now, &mergeChanged);
+        dirty = dirty || mergeChanged;
         for (const std::string& addedId : addedCardIds) {
             for (const auto& card : store_["cards"]) {
                 if (GetString(card, "id") != addedId ||
@@ -656,8 +675,8 @@ void TriageManager::Refresh() {
         for (const auto& job : jobs) {
             if (GetString(job, "taskqueue") == "_supervisor") supervisorJobs.push_back(job);
         }
-        UpdateHandoffsLocked(supervisorJobs);
-        UpdateOutcomesLocked(jobs, inputs.btStates, inputs.btFailures);
+        dirty = UpdateHandoffsLocked(supervisorJobs) || dirty;
+        dirty = UpdateOutcomesLocked(jobs, inputs.btStates, inputs.btFailures) || dirty;
         for (auto& card : store_["cards"]) {
             if (GetString(card, "state") != "pending") continue;
             const std::string cardId = GetString(card, "id");
@@ -666,13 +685,14 @@ void TriageManager::Refresh() {
                 TriageNeedsLlm(card, mode_, llmMode_)) {
                 card["adviceState"] = "requested";
                 card["updatedAt"] = inputs.now;
+                dirty = true;
             }
             std::string by, whyNot;
             const std::string choice = TriageAutoChoice(store_, card, mode_, by, whyNot);
             if (!choice.empty()) automatic.emplace_back(cardId, choice, by);
         }
         // Refresh runs every few seconds and on every triage_list; only write when something changed.
-        if (store_ != before) SaveLocked();
+        if (dirty) SaveLocked();
     }
 
     for (auto& entry : lineageLogs) {
@@ -997,14 +1017,27 @@ std::string TriageManager::List(const std::string& requestedState, int64_t since
     if (state != "pending" && state != "all" && state != "acted" && state != "ignored" && state != "resolved" &&
         state != "open" && state != "follow_up")
         return Error("state must be pending, all, acted, ignored, resolved, open, or follow_up").dump();
-    if (sinceVersion >= 0 && static_cast<uint64_t>(sinceVersion) == storeRev_) {
+    // A card that shows elapsed time (a resource wait, a running holder) is not in the store's version:
+    // its seconds move on every second. Such a list is built on each call and never cached.
+    bool live = false;
+    for (const auto& card : store_["cards"]) {
+        if (CardHasLiveElapsed(card)) { live = true; break; }
+    }
+    if (!live && sinceVersion >= 0 && static_cast<uint64_t>(sinceVersion) == storeRev_) {
         return json{{"ok", true}, {"version", storeRev_}, {"unchanged", true}}.dump();
     }
     // 102-8: a triage_list is pure output of the card store plus the current mode, so it can be
-    // reused until any of those change (every mutation of store_ goes through SaveLocked).
-    const std::string cacheKey = std::to_string(storeRev_) + "|" + mode_ + "|" + llmMode_ + "|" + state +
-                                 (includeVersion ? "|v" : "");
-    if (!listCache_.empty() && listCacheKey_ == cacheKey) return listCache_;
+    // reused until any of those change. Every change of the store bumps storeRev_, which empties the cache.
+    if (listCacheRev_ != storeRev_) {
+        listCache_.clear();
+        listCacheRev_ = storeRev_;
+    }
+    const std::string cacheKey = mode_ + "|" + llmMode_ + "|" + state + (includeVersion ? "|v" : "");
+    if (!live) {
+        const auto hit = listCache_.find(cacheKey);
+        if (hit != listCache_.end()) return hit->second;
+    }
+    const std::time_t nowSec = std::time(nullptr);
     json cards = json::array();
     int pendingTask = 0;
     int pendingProcess = 0;
@@ -1045,8 +1078,11 @@ std::string TriageManager::List(const std::string& requestedState, int64_t since
         const json decision = GetObject(*card, "decision");
         if (cardState == "acted" && decision.contains("reviewed") && decision["reviewed"].is_boolean() &&
             !decision["reviewed"].get<bool>()) ++autoUnreviewed;
-        if (state == "all" || cardState == state || lifecycle == state || (state == "open" && lifecycle != "done"))
-            cards.push_back(*card);
+        if (state == "all" || cardState == state || lifecycle == state || (state == "open" && lifecycle != "done")) {
+            json item = *card;
+            if (CardHasLiveElapsed(item)) ApplyLiveElapsed(item, nowSec);
+            cards.push_back(std::move(item));
+        }
         const std::string jobId = CardTargetJob(*card);
         if (!jobId.empty() && !jobs.contains(jobId)) {
             json summary = {{"cardId", GetString(*card, "id")}, {"state", cardState}, {"lifecycle", lifecycle}};
@@ -1068,19 +1104,22 @@ std::string TriageManager::List(const std::string& requestedState, int64_t since
                     {"withSupervisor", withSupervisor}, {"handling", handling}, {"running", running},
                     {"waitingBranch", waitingBranch}, {"waitingNext", waitingNext},
                     {"followUp", followUp}, {"done", done}, {"open", open}};
-    listCacheKey_ = cacheKey;
     json out = {{"ok", true}, {"cards", std::move(cards)}, {"counts", std::move(counts)},
                 {"jobs", std::move(jobs)}, {"mode", mode_}, {"llmMode", llmMode_}};
     if (includeVersion) out["version"] = storeRev_;
-    listCache_ = out.dump();
-    return listCache_;
+    std::string text = out.dump();
+    if (!live) listCache_[cacheKey] = text;
+    return text;
 }
 
 std::string TriageManager::Get(const std::string& id) {
     RefreshIfStale();
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& card : store_["cards"]) {
-        if (GetString(card, "id") == id) return json{{"ok", true}, {"card", card}}.dump();
+        if (GetString(card, "id") != id) continue;
+        json item = card;
+        if (CardHasLiveElapsed(item)) ApplyLiveElapsed(item, std::time(nullptr));
+        return json{{"ok", true}, {"card", std::move(item)}}.dump();
     }
     return Error("triage card not found: " + id).dump();
 }
@@ -1552,19 +1591,37 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
     return json{{"ok", true}, {"card", std::move(updated)}, {"result", result}}.dump();
 }
 
-void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates, const json& btFailures) {
+bool TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates, const json& btFailures) {
     const std::string now = GetCurrentTimestampStr();
-    std::map<std::string, std::string> cardIdByKey;
-    std::map<std::string, json> oldOutcomes;
-    for (const auto& card : store_["cards"])
-        if (!GetString(card, "key").empty()) cardIdByKey[GetString(card, "key")] = GetString(card, "id");
-    for (const auto& card : store_["cards"])
-        oldOutcomes[GetString(card, "id")] = GetObject(card, "outcome");
+    json& cards = store_["cards"];
+    // The fields this function writes, as they were on entry (per card, in card order). Comparing them at
+    // the end tells whether anything changed, without copying the whole store.
+    static const char* const kOutcomeFields[] = {"outcome", "previousCardId", "manual", "lifecycle", "updatedAt"};
+    auto fieldOf = [](const json& card, const char* field) {
+        return card.is_object() && card.contains(field) ? card[field] : json();
+    };
+    std::vector<json> before;
+    before.reserve(cards.size());
+    for (const auto& card : cards) {
+        json snapshot = json::object();
+        for (const char* field : kOutcomeFields) snapshot[field] = fieldOf(card, field);
+        before.push_back(std::move(snapshot));
+    }
 
-    std::map<std::string, std::string> previousByKey;
-    for (auto& card : store_["cards"]) {
+    const TriageJobIndex jobIndex = BuildTriageJobIndex(jobs);
+    std::unordered_map<std::string, std::string> cardIdByKey;
+    std::unordered_map<std::string, json*> cardById;
+    for (auto& card : cards) {
+        const std::string key = GetString(card, "key");
+        const std::string id = GetString(card, "id");
+        if (!key.empty()) cardIdByKey[key] = id;
+        if (!id.empty()) cardById.emplace(id, &card);
+    }
+
+    std::unordered_map<std::string, std::string> previousByKey;
+    for (auto& card : cards) {
         if (!TracksOutcome(card)) continue;
-        json outcome = TriageOutcome(card, jobs, btStates, btFailures);
+        json outcome = TriageOutcome(card, jobIndex, btStates, btFailures);
         if (!outcome.is_object()) {
             card.erase("outcome");
             continue;
@@ -1588,10 +1645,10 @@ void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates,
     }
 
     // Closure depends on other cards (failed branches and retry successors), so recompute until stable.
-    const size_t maxPasses = store_["cards"].size() + 1;
+    const size_t maxPasses = cards.size() + 1;
     for (size_t pass = 0; pass < maxPasses; ++pass) {
         bool changed = false;
-        for (auto& card : store_["cards"]) {
+        for (auto& card : cards) {
             if (!TracksOutcome(card)) continue;
             json outcome = GetObject(card, "outcome");
             if (outcome.empty()) continue;
@@ -1603,10 +1660,8 @@ void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates,
                 outcome["nextCardId"] = TriageCardIdFromKey(nextKey);
                 // A failure that was not given a card (absorbed by a tree or kind off) has nothing to close.
                 if (next != cardIdByKey.end()) {
-                    auto nextCard = std::find_if(store_["cards"].begin(), store_["cards"].end(), [&](const json& candidate) {
-                        return GetString(candidate, "id") == next->second;
-                    });
-                    nextClosed = nextCard != store_["cards"].end() && IsClosedCard(*nextCard);
+                    const auto nextCard = cardById.find(next->second);
+                    nextClosed = nextCard != cardById.end() && IsClosedCard(*nextCard->second);
                 }
             }
             json branch = GetObject(outcome, "branch");
@@ -1622,10 +1677,8 @@ void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates,
                         // Waiting for a card that will never exist would keep the branch open forever.
                         if (cardId == cardIdByKey.end()) continue;
                         item["cardId"] = cardId->second;
-                        auto failedCard = std::find_if(store_["cards"].begin(), store_["cards"].end(), [&](const json& candidate) {
-                            return GetString(candidate, "id") == cardId->second;
-                        });
-                        if (failedCard == store_["cards"].end() || !IsClosedCard(*failedCard)) branchClosed = false;
+                        const auto failedCard = cardById.find(cardId->second);
+                        if (failedCard == cardById.end() || !IsClosedCard(*failedCard->second)) branchClosed = false;
                     } else if (state != "succeeded" && state != "cancelled" && state != "closed" &&
                                state != "takenOver") {
                         branchClosed = false;
@@ -1653,8 +1706,8 @@ void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates,
         if (!changed) break;
     }
 
-    for (auto& card : store_["cards"]) {
-        const std::string id = GetString(card, "id");
+    for (size_t index = 0; index < cards.size(); ++index) {
+        json& card = cards[index];
         const auto previous = previousByKey.find(GetString(card, "key"));
         if (previous != previousByKey.end()) card["previousCardId"] = previous->second;
 
@@ -1678,10 +1731,8 @@ void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates,
         } else if (outcomeState == "rerunning") lifecycle = "running";
         else if (outcomeState == "failed_again") {
             const std::string nextId = GetString(outcome, "nextCardId");
-            auto next = std::find_if(store_["cards"].begin(), store_["cards"].end(), [&](const json& candidate) {
-                return !nextId.empty() && GetString(candidate, "id") == nextId;
-            });
-            lifecycle = next == store_["cards"].end() || !IsClosedCard(*next) ? "waiting_next" : "waiting_branch";
+            const auto next = nextId.empty() ? cardById.end() : cardById.find(nextId);
+            lifecycle = next == cardById.end() || !IsClosedCard(*next->second) ? "waiting_next" : "waiting_branch";
         } else if (outcomeState == "not_rerun") lifecycle = "follow_up";
         else if (outcome.is_object() && outcome.contains("complete") && !outcome["complete"].get<bool>())
             lifecycle = "waiting_branch";
@@ -1693,16 +1744,29 @@ void TriageManager::UpdateOutcomesLocked(const json& jobs, const json& btStates,
         if (outcome.is_object()) {
             json current = outcome;
             current.erase("at");
-            json prior = oldOutcomes[id];
+            json previousOutcome = before[index]["outcome"];
+            if (!previousOutcome.is_object()) previousOutcome = json::object();
+            json prior = previousOutcome;
             prior.erase("at");
             if (current != prior) {
                 card["outcome"]["at"] = now;
                 card["updatedAt"] = now;
-            } else if (oldOutcomes[id].contains("at")) {
-                card["outcome"]["at"] = oldOutcomes[id]["at"];
+            } else if (previousOutcome.contains("at")) {
+                card["outcome"]["at"] = previousOutcome["at"];
             }
         }
     }
+
+    bool changed = false;
+    for (size_t index = 0; index < cards.size() && !changed; ++index) {
+        for (const char* field : kOutcomeFields) {
+            if (fieldOf(cards[index], field) != before[index][field]) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    return changed;
 }
 
 std::string TriageManager::MarkManual(const std::string& id) {
@@ -1746,16 +1810,21 @@ std::string TriageManager::MarkManual(const std::string& id) {
     return json{{"ok", true}, {"card", card}, {"prompt", prompt}}.dump();
 }
 
-void TriageManager::UpdateHandoffsLocked(const json& supervisorJobs) {
+bool TriageManager::UpdateHandoffsLocked(const json& supervisorJobs) {
+    // The state of each supervisor job by id (the first job with an id wins).
+    std::unordered_map<std::string, std::string> stateById;
+    for (const auto& job : supervisorJobs) {
+        const std::string id = GetString(job, "id");
+        if (!id.empty()) stateById.emplace(id, GetString(job, "state"));
+    }
+    bool changed = false;
     for (auto& card : store_["cards"]) {
         json handoff = GetObject(card, "handoff");
         const std::string jobId = GetString(handoff, "jobId");
         const std::string old = GetString(handoff, "state");
         if (jobId.empty() || (old != "running" && old != "queued")) continue;
         std::string state;
-        for (const auto& job : supervisorJobs) {
-            if (GetString(job, "id") == jobId) { state = GetString(job, "state"); break; }
-        }
+        if (const auto found = stateById.find(jobId); found != stateById.end()) state = found->second;
         std::string next = old;
         if (state == "running") next = "running";
         else if (state == "succeeded") next = GetString(card, "state") == "pending" ? "done_undecided" : "done";
@@ -1777,8 +1846,10 @@ void TriageManager::UpdateHandoffsLocked(const json& supervisorJobs) {
             }
             card["handoff"] = handoff;
             card["updatedAt"] = GetCurrentTimestampStr();
+            changed = true;
         }
     }
+    return changed;
 }
 
 std::string TriageManager::Handoff(const std::vector<std::string>& ids, bool allPending) {

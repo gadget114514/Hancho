@@ -81,10 +81,11 @@ private:
     // starts immediately instead of waiting behind the task queue.
     void StartAdviceProcess(const nlohmann::json& card, const std::string& adviceId,
                             const std::string& engineName, const std::string& modelName);
-    void UpdateHandoffsLocked(const nlohmann::json& supervisorJobs);
+    // Both return true when they changed the store (the caller saves it).
+    bool UpdateHandoffsLocked(const nlohmann::json& supervisorJobs);
     // Follows each handled card's job to the end of its lifecycle (rerunning, succeeded, failed again,
     // cancelled, not rerun) and links a card to the card that follows it.
-    void UpdateOutcomesLocked(const nlohmann::json& jobs, const nlohmann::json& btStates,
+    bool UpdateOutcomesLocked(const nlohmann::json& jobs, const nlohmann::json& btStates,
                               const nlohmann::json& btFailures);
     std::string DecideInternal(const std::string& id, const std::string& candidateId,
                                const std::string& reason, const nlohmann::json& params,
@@ -118,18 +119,22 @@ private:
     std::string supervisorModel_;
     int supervisorTimeoutSec_ = 1800;
     std::string language_ = "en";
-    // Captured instructions text per "jobId#rev", so the once-a-second refresh does not
-    // re-fetch it from the task queue for every failed job.
-    std::unordered_map<std::string, std::string> instructionsCache_;
+    // Captured instructions per "jobId#rev", so the once-a-second refresh does not re-fetch them from
+    // the task queue for every failed job. Null when the job has no instructions text.
+    // Owned by Refresh (refreshMutex_).
+    std::unordered_map<std::string, nlohmann::json> instructionsCache_;
+    // The pre-0.10 legacy direction-close migration runs once, on the first refresh.
+    bool legacyMigrationDone_ = false;
     // 102-8: only jobs/directions reported by taskqueue_changes are inspected; these maps keep
     // the last known snapshot for everything else.
     std::unordered_map<std::string, nlohmann::json> jobsById_;
     std::unordered_map<std::string, nlohmann::json> directionsById_;
     uint64_t lastTaskRev_ = 0;
-    // triage_list is rebuilt only when the card store, the mode or the requested state changes.
+    // triage_list output per request key. Guarded by mutex_. Cleared whenever storeRev_ changes, so it is
+    // only reused while the card store (and mode) are unchanged.
     uint64_t storeRev_ = 1;
-    std::string listCacheKey_;
-    std::string listCache_;
+    std::unordered_map<std::string, std::string> listCache_;
+    uint64_t listCacheRev_ = 0;
     // Cards whose decision is in progress (action running, not yet recorded). A second decision for
     // the same card is refused, so a person's click and an automatic decision cannot both act on it.
     std::unordered_set<std::string> deciding_;

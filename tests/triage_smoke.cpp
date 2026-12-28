@@ -10,7 +10,9 @@
 
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 using namespace pc;
@@ -60,6 +62,26 @@ static json FindInfoItem(const json& card, const char* section, const char* key)
     for (const auto& item : items)
         if (item.is_object() && item.value("k", std::string()) == key) return item;
     return json::object();
+}
+
+// Removes a temporary test directory and everything in it (one level of subdirectories is enough here).
+static void RemoveDirectoryTreeForTest(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring name = fd.cFileName;
+            if (name == L"." || name == L"..") continue;
+            const std::wstring full = dir + L"\\" + name;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                RemoveDirectoryTreeForTest(full);
+            } else {
+                DeleteFileW(full.c_str());
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir.c_str());
 }
 
 static bool StructuredInfo(const json& card) {
@@ -1458,6 +1480,231 @@ int main() {
 
         SetDataDirectoryOverride(L"");
         removeDirRecursive(removeDirRecursive, tempDir);
+    }
+
+    // PF-06a: running times are computed when a card is read, not stored; log reads are bounded; a direction
+    // card whose failure stamp is unchanged keeps its log excerpts.
+    {
+        json store = {{"schema", "hancho.triage/1"}, {"cards", json::array()}, {"autoRetries", json::array()}};
+        const json holderJob = {
+            {"id", "job-holder"}, {"name", "Holder"}, {"summary", "Hold lock"},
+            {"taskqueue", "main"}, {"state", "running"},
+            {"attempts", json::array({json{{"n", 1}, {"start", "2026-11-14 11:55:00"}}})},
+            {"resources", {{"write", json::array({"build_lock"})}}},
+            {"cwd", "C:/work"}, {"host", ""}
+        };
+        const json waiterJob = {
+            {"id", "job-waiter"}, {"name", "Waiter"}, {"summary", "Wait for lock"},
+            {"taskqueue", "main"}, {"state", "pending"},
+            {"created_at", "2026-11-14 11:56:00"},
+            {"resource_wait", "job-holder: build_lock"},
+            {"resources", {{"write", json::array({"build_lock"})}}},
+            {"cwd", "C:/work"}, {"host", ""}
+        };
+        TriageInputs in1;
+        in1.jobs = json::array({holderJob, waiterJob});
+        in1.now = now;
+        bool changed1 = false;
+        bool changed2 = false;
+        MergeTriageCards(store, BuildTriageCandidates(in1), in1.now, &changed1);
+        TriageInputs in2 = in1;
+        in2.now = "2026-11-14 12:00:05";
+        MergeTriageCards(store, BuildTriageCandidates(in2), in2.now, &changed2);
+        json waitCard = json::object();
+        for (const auto& c : store["cards"]) {
+            if (c.value("kind", std::string()) == "resource_wait") waitCard = c;
+        }
+        const std::string storedText = waitCard.dump();
+        Check(changed1 && !changed2 && !waitCard.empty() &&
+              storedText.find("elapsedSec") == std::string::npos &&
+              storedText.find("runningSec") == std::string::npos &&
+              storedText.find("approximately") == std::string::npos && CardHasLiveElapsed(waitCard),
+              "PF-06a: resource_wait card stores start times only; an unchanged refresh leaves the store unchanged");
+
+        // Elapsed seconds are computed from the stored start times when the card is read:
+        // 12:00:42 - 11:56:00 = 282 s waiting, 12:00:42 - 11:55:00 = 342 s for the holder.
+        std::tm readTm = {};
+        readTm.tm_year = 126;
+        readTm.tm_mon = 10;
+        readTm.tm_mday = 14;
+        readTm.tm_hour = 12;
+        readTm.tm_min = 0;
+        readTm.tm_sec = 42;
+        readTm.tm_isdst = -1;
+        json live = waitCard;
+        ApplyLiveElapsed(live, std::mktime(&readTm));
+        const json waitingItem = FindInfoItem(live, "conditions", "waitingSince");
+        const json holderItem = FindInfoItem(live, "environment", "resourceHolder");
+        Check(waitingItem.value("v", json::object()).value("elapsedSec", -1LL) == 282 &&
+              holderItem.value("v", json::object()).value("runningSec", -1LL) == 342,
+              "PF-06a: ApplyLiveElapsed computes waiting and holder seconds from the stored start times");
+    }
+
+    {
+        wchar_t tempBase[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempBase);
+        const std::wstring tempDir =
+            std::wstring(tempBase) + L"pc_triage_pf06a_" + std::to_wstring(GetCurrentProcessId());
+        CreateDirectoryW(tempDir.c_str(), nullptr);
+        SetDataDirectoryOverride(tempDir);
+        {
+            ProcessManager pm;
+            TaskQueueManager tqm;
+            tqm.SetProcessManager(&pm);
+            BtManager btm(pm, tqm);
+            TriageManager tm(pm, tqm, &btm);
+
+            // A persistent resource wait that started 100 s ago. List() and Get() show the elapsed seconds,
+            // computed at read time, while the store (and so the version) does not move.
+            const std::time_t startedAt = std::time(nullptr) - 100;
+            std::tm startedTm = {};
+            localtime_s(&startedTm, &startedAt);
+            char startedText[32] = {};
+            std::strftime(startedText, sizeof startedText, "%Y-%m-%d %H:%M:%S", &startedTm);
+            const json waitingItem = {{"k", "waitingSince"}, {"v", {{"at", startedText}}},
+                                      {"text", std::string("waiting since ") + startedText}};
+            const json holderItem = {{"k", "resourceHolder"},
+                                     {"v", {{"resource", "build_lock"}, {"lockMode", "write"},
+                                            {"holderStartedAt", startedText}}},
+                                     {"text", "holder"}};
+            tm.AddCard({
+                {"key", "test:pf06a-live-wait"},
+                {"id", "card-pf06a-live"},
+                {"kind", "resource_wait"},
+                {"state", "pending"},
+                {"persistent", true},
+                {"target", {{"jobId", "job-pf06a"}}},
+                {"candidates", json::array()},
+                {"info", {{"conditions", json::array({waitingItem})},
+                          {"environment", json::array({holderItem})}}}
+            });
+            const json first = json::parse(tm.List("pending", -1, true), nullptr, false);
+            const uint64_t rev1 = first.value("version", uint64_t{0});
+            const json firstCard = FindCard(first.value("cards", json::array()), "test:pf06a-live-wait");
+            const long long waitedFirst = FindInfoItem(firstCard, "conditions", "waitingSince")
+                                              .value("v", json::object()).value("elapsedSec", -1LL);
+            const long long heldFirst = FindInfoItem(firstCard, "environment", "resourceHolder")
+                                            .value("v", json::object()).value("runningSec", -1LL);
+            Check(waitedFirst >= 100 && waitedFirst <= 110 && heldFirst >= 100 && heldFirst <= 110,
+                  "PF-06a: List() returns the elapsed seconds of a live resource wait");
+
+            Sleep(1100);
+            const json second = json::parse(tm.List("pending", static_cast<int64_t>(rev1), true), nullptr, false);
+            const json secondCard = FindCard(second.value("cards", json::array()), "test:pf06a-live-wait");
+            const long long waitedSecond = FindInfoItem(secondCard, "conditions", "waitingSince")
+                                               .value("v", json::object()).value("elapsedSec", -1LL);
+            Check(second.value("version", uint64_t{0}) == rev1 && !second.value("unchanged", false) &&
+                  waitedSecond > waitedFirst,
+                  "PF-06a: a live resource wait keeps the version and reports growing elapsed seconds");
+
+            const json got = json::parse(tm.Get("card-pf06a-live"), nullptr, false);
+            Check(FindInfoItem(got.value("card", json::object()), "conditions", "waitingSince")
+                      .value("v", json::object()).value("elapsedSec", -1LL) >= waitedSecond,
+                  "PF-06a: Get() returns the elapsed seconds of a live resource wait");
+
+            std::string cardsText;
+            {
+                std::ifstream cardsFile(tempDir + L"\\triage\\cards.json", std::ios::binary);
+                cardsText.assign(std::istreambuf_iterator<char>(cardsFile), std::istreambuf_iterator<char>());
+            }
+            Check(!cardsText.empty() && cardsText.find("elapsedSec") == std::string::npos &&
+                  cardsText.find("holderStartedAt") != std::string::npos,
+                  "PF-06a: cards.json stores the start time and no elapsed seconds");
+
+            btm.Shutdown();
+            tqm.ShutdownTaskQueueManager();
+        }
+        SetDataDirectoryOverride(L"");
+        RemoveDirectoryTreeForTest(tempDir);
+    }
+
+    {
+        wchar_t tempDir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempDir);
+        wchar_t bigPath[MAX_PATH] = {};
+        wchar_t lastPath[MAX_PATH] = {};
+        GetTempFileNameW(tempDir, L"tbg", 0, bigPath);
+        GetTempFileNameW(tempDir, L"tlt", 0, lastPath);
+        // About 3.6 MB: evidence near the start (inside the read bound) and evidence at line 70000 (beyond it).
+        {
+            std::ofstream big(bigPath, std::ios::binary);
+            for (int i = 1; i <= 80000; ++i) {
+                if (i == 10) big << "EARLY MARK\n";
+                else big << "filler line " << i << " padding padding padding\n";
+            }
+            for (int i = 1; i <= 8; ++i) big << "TAIL " << i << "\n";
+        }
+        {
+            std::ofstream last(lastPath, std::ios::binary);
+            last << "LAST A\nLAST B\n";
+        }
+        json bounded = TimeoutJob(3);
+        bounded["id"] = "job-bounded";
+        bounded["attempts"].back()["log_file"] = WideToUtf8(bigPath);
+        bounded["failure"]["evidence"] = json::array({{{"log", WideToUtf8(bigPath)}, {"line", 10}},
+                                                      {{"log", WideToUtf8(bigPath)}, {"line", 70000}}});
+        json preferred = TimeoutJob(3);
+        preferred["id"] = "job-prefers-last";
+        preferred["attempts"].back()["log_file"] = WideToUtf8(bigPath);
+        preferred["attempts"].back()["last_lines_file"] = WideToUtf8(lastPath);
+        TriageInputs in;
+        in.jobs = json::array({bounded, preferred});
+        in.now = now;
+        const json cards = BuildTriageCandidates(in);
+        const json card = FindCard(cards, "job:job-bounded#1");
+        const json tailLines = FindInfoItem(card, "cause", "lastOutput").value("v", json::object())
+                                   .value("lines", json::array());
+        int evidenceCount = 0;
+        long long evidenceLine = -1;
+        for (const auto& item : card.value("info", json::object()).value("cause", json::array())) {
+            if (item.value("k", std::string()) != "evidence") continue;
+            ++evidenceCount;
+            evidenceLine = item.value("v", json::object()).value("line", -1LL);
+        }
+        Check(tailLines.size() == 8 && tailLines.front() == "TAIL 1" && tailLines.back() == "TAIL 8",
+              "PF-06a: a log of several MB yields its last 8 lines from a bounded tail read");
+        Check(evidenceCount == 1 && evidenceLine == 10,
+              "PF-06a: evidence inside the read bound is kept; evidence beyond it is not read");
+        const json preferredCard = FindCard(cards, "job:job-prefers-last#1");
+        const json lastOutput = FindInfoItem(preferredCard, "cause", "lastOutput").value("v", json::object());
+        Check(lastOutput.value("file", std::string()) == WideToUtf8(lastPath) &&
+              lastOutput.value("lines", json::array()) == json::array({"LAST A", "LAST B"}),
+              "PF-06a: the last-lines file is read before the full log");
+        DeleteFileW(bigPath);
+        DeleteFileW(lastPath);
+    }
+
+    {
+        wchar_t tempDir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempDir);
+        wchar_t logPath[MAX_PATH] = {};
+        GetTempFileNameW(tempDir, L"tdl", 0, logPath);
+        {
+            std::ofstream out(logPath, std::ios::binary);
+            out << "FIRST OUTPUT\n";
+        }
+        json job = TimeoutJob(3);
+        job["id"] = "job-dir-log";
+        job["direction_id"] = "dir-log";
+        job["attempts"].back()["log_file"] = WideToUtf8(logPath);
+        TriageInputs in;
+        in.jobs = json::array({job});
+        in.now = now;
+        const json first = FindCard(BuildTriageCandidates(in), "dir:dir-log");
+        Check(FindInfoItem(first, "cause", "failedJob").value("v", json::object())
+                  .value("logExcerpt", std::string()).find("FIRST OUTPUT") != std::string::npos,
+              "PF-06a: a direction card carries the log excerpt of its failed job");
+        {
+            std::ofstream out(logPath, std::ios::binary | std::ios::trunc);
+            out << "SECOND OUTPUT\n";
+        }
+        in.existingCards = json::array({first});
+        const json second = FindCard(BuildTriageCandidates(in), "dir:dir-log");
+        const std::string excerpt = FindInfoItem(second, "cause", "failedJob").value("v", json::object())
+                                        .value("logExcerpt", std::string());
+        Check(excerpt.find("FIRST OUTPUT") != std::string::npos && excerpt.find("SECOND OUTPUT") == std::string::npos,
+              "PF-06a: an unchanged failure stamp reuses the stored log excerpt instead of reading the log again");
+        DeleteFileW(logPath);
     }
 
     return g_failures == 0 ? 0 : 1;

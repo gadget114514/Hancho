@@ -90,22 +90,77 @@ std::string TrimWhitespace(std::string value) {
     return value.substr(first, last - first + 1);
 }
 
-std::vector<std::string> ReadLines(const std::string& path) {
+// Log reads are bounded: a refresh never loads a whole log into memory. Evidence line numbers count
+// from the start of the file, so the evidence read takes the head; the last-output read takes the tail.
+constexpr size_t kEvidenceReadBytes = 2 * 1024 * 1024;
+constexpr size_t kTailReadBytes = 128 * 1024;
+
+// Splits text into lines (a trailing '\r' is dropped). With `dropPartialLast`, an unterminated
+// last line is left out: the read stopped inside it.
+std::vector<std::string> SplitLines(const std::string& text, bool dropPartialLast) {
     std::vector<std::string> lines;
-    if (path.empty()) return lines;
-    std::ifstream input(Utf8ToWide(path), std::ios::binary);
-    if (!input) return lines;
-    std::string line;
-    while (std::getline(input, line)) {
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        const bool terminated = end != std::string::npos;
+        if (!terminated) {
+            if (dropPartialLast) break;
+            end = text.size();
+        }
+        std::string line = text.substr(start, end - start);
         if (!line.empty() && line.back() == '\r') line.pop_back();
         lines.push_back(std::move(line));
+        if (!terminated) break;
+        start = end + 1;
     }
+    return lines;
+}
+
+// The first kEvidenceReadBytes of a file, as lines.
+std::vector<std::string> ReadLines(const std::string& path) {
+    if (path.empty()) return {};
+    std::ifstream input(Utf8ToWide(path), std::ios::binary);
+    if (!input) return {};
+    std::string text(kEvidenceReadBytes, '\0');
+    input.read(text.data(), static_cast<std::streamsize>(text.size()));
+    const size_t got = static_cast<size_t>(input.gcount());
+    text.resize(got);
+    return SplitLines(text, got == kEvidenceReadBytes);
+}
+
+// The lines of a log for evidence lookups, reused while the file's stamp (mtime, size) is unchanged,
+// so a failed job's log is read once per change rather than once per card or per refresh.
+const std::vector<std::string>& CachedEvidenceLines(const std::string& path) {
+    struct Entry {
+        FileStamp stamp;
+        std::vector<std::string> lines;
+    };
+    thread_local std::unordered_map<std::string, Entry> cache;
+    const FileStamp stamp = GetFileStampWide(Utf8ToWide(path));
+    const auto found = cache.find(path);
+    if (found != cache.end() && found->second.stamp == stamp) return found->second.lines;
+    // Bounded: at most 8 logs (each up to kEvidenceReadBytes) are kept per thread.
+    if (cache.size() >= 8) cache.clear();
+    Entry& entry = cache[path];
+    entry.stamp = stamp;
+    entry.lines = ReadLines(path);
+    return entry.lines;
+}
+
+// The last maxLines lines of a file, read from its end in one bounded read.
+std::vector<std::string> TailLines(const std::string& path, size_t maxLines) {
+    if (path.empty()) return {};
+    // The bounded read may start in the middle of a line: one extra line is requested and the
+    // first line of the result is then dropped when it is more than maxLines.
+    std::vector<std::string> lines = SplitLines(
+        ReadFileTailLinesWide(Utf8ToWide(path), maxLines + 1, kTailReadBytes), false);
+    if (lines.size() > maxLines) lines.erase(lines.begin(), lines.end() - static_cast<std::ptrdiff_t>(maxLines));
     return lines;
 }
 
 json EvidenceAt(const std::string& path, long long lineNumber) {
     if (path.empty() || lineNumber <= 0) return json();
-    const auto lines = ReadLines(path);
+    const std::vector<std::string>& lines = CachedEvidenceLines(path);
     if (static_cast<size_t>(lineNumber) > lines.size()) return json();
     const size_t match = static_cast<size_t>(lineNumber - 1);
     const size_t first = match > 3 ? match - 3 : 0;
@@ -115,19 +170,20 @@ json EvidenceAt(const std::string& path, long long lineNumber) {
     return {{"file", path}, {"line", lineNumber}, {"startLine", first + 1}, {"lines", context}};
 }
 
+// The last output lines of an attempt: the last-lines file the runner keeps is tried first, and the
+// full log is read only when that file is missing or empty. Both reads are bounded to the file's end.
 json TailOutput(const json& attempt) {
-    std::string path = String(attempt, "log_file");
-    if (path.empty()) path = String(attempt, "logFile");
-    auto lines = ReadLines(path);
+    std::string path = String(attempt, "last_lines_file");
+    if (path.empty()) path = String(attempt, "lastLinesFile");
+    auto lines = TailLines(path, 8);
     if (lines.empty()) {
-        path = String(attempt, "last_lines_file");
-        if (path.empty()) path = String(attempt, "lastLinesFile");
-        lines = ReadLines(path);
+        path = String(attempt, "log_file");
+        if (path.empty()) path = String(attempt, "logFile");
+        lines = TailLines(path, 8);
     }
     if (lines.empty()) return json();
     json output = json::array();
-    const size_t first = lines.size() > 8 ? lines.size() - 8 : 0;
-    for (size_t i = first; i < lines.size(); ++i) output.push_back(Clip(lines[i]));
+    for (const auto& line : lines) output.push_back(Clip(line));
     return {{"file", path}, {"lines", output}};
 }
 
@@ -135,18 +191,38 @@ bool AttemptRange(const json& attempt, std::time_t& start, std::time_t& end) {
     return ParseTime(String(attempt, "start"), start) && ParseTime(String(attempt, "end"), end) && end >= start;
 }
 
-json ConcurrencyAtFailure(const json& jobs, const std::string& jobId, const json& attempt) {
-    std::time_t failedStart = 0, failedEnd = 0;
-    if (!AttemptRange(attempt, failedStart, failedEnd)) return json();
-    std::vector<std::string> overlapping;
+// One job's attempt time ranges, parsed once per list rather than once per failed job.
+struct JobAttemptSpan {
+    std::string id;
+    std::vector<std::pair<std::time_t, std::time_t>> ranges;
+};
+
+// One span per distinct job id (the first occurrence), in list order.
+std::vector<JobAttemptSpan> BuildAttemptSpans(const json& jobs) {
+    std::vector<JobAttemptSpan> spans;
     std::unordered_set<std::string> seen;
     for (const auto& other : jobs) {
         const std::string id = String(other, "id");
-        if (!other.is_object() || id.empty() || id == jobId || !seen.insert(id).second) continue;
-        for (const auto& otherAttempt : Array(other, "attempts")) {
+        if (!other.is_object() || id.empty() || !seen.insert(id).second) continue;
+        JobAttemptSpan span{id, {}};
+        for (const auto& attempt : Array(other, "attempts")) {
             std::time_t start = 0, end = 0;
-            if (AttemptRange(otherAttempt, start, end) && start <= failedEnd && end >= failedStart) {
-                overlapping.push_back(id);
+            if (AttemptRange(attempt, start, end)) span.ranges.emplace_back(start, end);
+        }
+        spans.push_back(std::move(span));
+    }
+    return spans;
+}
+
+json ConcurrencyAtFailure(const std::vector<JobAttemptSpan>& spans, const std::string& jobId, const json& attempt) {
+    std::time_t failedStart = 0, failedEnd = 0;
+    if (!AttemptRange(attempt, failedStart, failedEnd)) return json();
+    std::vector<std::string> overlapping;
+    for (const auto& span : spans) {
+        if (span.id == jobId) continue;
+        for (const auto& [start, end] : span.ranges) {
+            if (start <= failedEnd && end >= failedStart) {
+                overlapping.push_back(span.id);
                 break;
             }
         }
@@ -235,14 +311,6 @@ bool IsFinishedJobState(const std::string& state) {
            state == "closed" || state == "takenOver";
 }
 
-bool SupersededJob(const std::string& id, const json& jobs) {
-    if (id.empty()) return false;
-    for (const auto& other : jobs) {
-        if (other.is_object() && String(other, "supersedes") == id) return true;
-    }
-    return false;
-}
-
 std::string LogExcerpt(const json& job) {
     json output = TailOutput(LastAttempt(job));
     if (output.is_null()) output = TailOutput(Object(FailureFor(job), "lastAttempt"));
@@ -263,7 +331,61 @@ std::string PreviousFailureClass(const json& job) {
     return FailureClass(Object(attempts[attempts.size() - 2], "failure"));
 }
 
-json BuildJobFailureCard(const json& job, const TriageInputs& in) {
+// Lookups over one job list, built once per triage build. Each per-job check used to scan the whole
+// list (O(F*N)); with these maps a check is a hash lookup.
+struct JobLookup {
+    std::unordered_map<std::string, const json*> byId;      // first job with each id
+    std::unordered_set<std::string> superseded;             // ids that some job names in "supersedes"
+    // job id -> ids of the jobs that wait on it (blocked_by, or depends_on while pending/blocked).
+    std::unordered_map<std::string, std::vector<std::string>> waitingOn;
+    std::unordered_map<std::string, int> failedBySignature;  // name + '\x1f' + failure class -> failed jobs
+    std::vector<JobAttemptSpan> spans;
+};
+
+JobLookup BuildJobLookup(const json& jobs) {
+    JobLookup lookup;
+    if (!jobs.is_array()) return lookup;
+    for (const auto& job : jobs) {
+        if (!job.is_object()) continue;
+        const std::string id = String(job, "id");
+        if (!id.empty()) lookup.byId.emplace(id, &job);
+        const std::string supersedes = String(job, "supersedes");
+        if (!supersedes.empty()) lookup.superseded.insert(supersedes);
+        if (String(job, "state") == "failed") {
+            ++lookup.failedBySignature[String(job, "name", id) + '\x1f' + FailureClass(FailureFor(job))];
+        }
+        if (id.empty()) continue;
+        std::unordered_set<std::string> targets;
+        const std::string blockedBy = String(job, "blocked_by");
+        if (!blockedBy.empty()) targets.insert(blockedBy);
+        const std::string state = String(job, "state");
+        if (state == "pending" || state == "blocked") {
+            for (const auto& dep : Array(job, "depends_on")) {
+                const std::string depId = dep.is_string() ? dep.get<std::string>() : String(dep, "id");
+                if (!depId.empty()) targets.insert(depId);
+            }
+        }
+        for (const auto& target : targets) {
+            if (target != id) lookup.waitingOn[target].push_back(id);
+        }
+    }
+    lookup.spans = BuildAttemptSpans(jobs);
+    return lookup;
+}
+
+// The job with this id, or nullptr. An empty id falls back to a scan (jobs without an id match it).
+const json* FindJob(const JobLookup& lookup, const json& jobs, const std::string& id) {
+    if (!id.empty()) {
+        const auto it = lookup.byId.find(id);
+        return it == lookup.byId.end() ? nullptr : it->second;
+    }
+    for (const auto& other : jobs) {
+        if (String(other, "id") == id) return &other;
+    }
+    return nullptr;
+}
+
+json BuildJobFailureCard(const json& job, const TriageInputs& in, const JobLookup& lookup) {
     const json attempts = Array(job, "attempts");
     const json last = LastAttempt(job);
     const json failure = FailureFor(job);
@@ -402,25 +524,8 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
     AddItem(info["background"], "attemptHistory", attemptHistory,
             "attempt history: " + attemptHistory.dump());
     json dependents = json::array();
-    std::unordered_set<std::string> depIds;
-    for (const auto& other : in.jobs) {
-        if (!other.is_object()) continue;
-        const std::string oid = String(other, "id");
-        if (oid.empty() || oid == jobId) continue;
-        const std::string ost = String(other, "state");
-        bool isBlockedByThis = (String(other, "blocked_by") == jobId);
-        if (!isBlockedByThis && (ost == "pending" || ost == "blocked")) {
-            for (const auto& dep : Array(other, "depends_on")) {
-                if ((dep.is_string() && dep.get<std::string>() == jobId) ||
-                    (dep.is_object() && String(dep, "id") == jobId)) {
-                    isBlockedByThis = true;
-                    break;
-                }
-            }
-        }
-        if (isBlockedByThis && depIds.insert(oid).second) {
-            dependents.push_back(oid);
-        }
+    if (const auto waiting = lookup.waitingOn.find(jobId); waiting != lookup.waitingOn.end()) {
+        for (const auto& oid : waiting->second) dependents.push_back(oid);
     }
     const long long blockingCount = static_cast<long long>(dependents.size());
     if (!dependents.empty())
@@ -441,8 +546,9 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
         std::string holderId = resourceWait.substr(0, resourceWait.find(':'));
         const size_t space = holderId.find(" (queued ahead)");
         if (space != std::string::npos) holderId.resize(space);
-        json holder = json::object();
-        for (const auto& other : in.jobs) if (String(other, "id") == holderId) { holder = other; break; }
+        const json* holderJob = FindJob(lookup, in.jobs, holderId);
+        const json emptyJob = json::object();
+        const json& holder = holderJob ? *holderJob : emptyJob;
         std::string lockMode = "unknown";
         const size_t colon = resourceWait.find(':');
         const std::string resourceName = TrimWhitespace(colon == std::string::npos ? resourceWait : resourceWait.substr(colon + 1));
@@ -454,19 +560,19 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
         json value = {{"resource", resourceWait}, {"holderId", holderId}, {"lockMode", lockMode}};
         const std::string holderState = String(holder, "state");
         if (!holderState.empty()) value["holderState"] = holderState;
+        // Only the fixed start time is stored; the running seconds are computed when the card is read.
         const json holderAttempts = Array(holder, "attempts");
         if (!holderAttempts.empty()) {
             std::time_t holderStart = 0;
             if (ParseTime(String(holderAttempts.back(), "start"), holderStart))
-                value["holderRunningSec"] = std::max<long long>(0, static_cast<long long>(std::time(nullptr) - holderStart));
+                value["holderStartedAt"] = String(holderAttempts.back(), "start");
         }
         AddItem(info["environment"], "resourceHolder", value,
                 "resource wait: " + resourceWait + " (" + holderId + ", " + lockMode + " lock" +
                 (holderState.empty() ? "" : ", " + holderState) + ")");
-        std::time_t queued = 0, now = 0;
-        if (ParseTime(String(job, "created_at"), queued) && ParseTime(in.now, now))
-            AddItem(info["conditions"], "waitingSince", {{"at", String(job, "created_at")},
-                    {"elapsedSec", std::max<long long>(0, static_cast<long long>(now - queued))}},
+        std::time_t queued = 0;
+        if (ParseTime(String(job, "created_at"), queued))
+            AddItem(info["conditions"], "waitingSince", {{"at", String(job, "created_at")}},
                     "waiting since: " + String(job, "created_at"));
     }
 
@@ -511,7 +617,7 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
     const long long retryDelay = Number(job, "retry_delay_sec");
     if (retryDelay > 0) AddItem(info["conditions"], "retryDelaySec", retryDelay,
                                  "retry delay: " + std::to_string(retryDelay) + "s");
-    const json concurrency = ConcurrencyAtFailure(in.jobs, jobId, last);
+    const json concurrency = ConcurrencyAtFailure(lookup.spans, jobId, last);
     if (concurrency.is_object()) {
         AddItem(info["environment"], "concurrencyAtFailure", concurrency,
                 "concurrent jobs at failure: " + std::to_string(concurrency.value("count", 0)) +
@@ -679,12 +785,9 @@ json BuildJobFailureCard(const json& job, const TriageInputs& in) {
     bool promoteHint = false;
     if (!failureClass.empty()) {
         int sameSigFailures = 0;
-        for (const auto& other : in.jobs) {
-            if (!other.is_object() || String(other, "state") != "failed") continue;
-            if (String(other, "name", String(other, "id")) == name &&
-                FailureClass(FailureFor(other)) == failureClass) {
-                sameSigFailures++;
-            }
+        if (const auto found = lookup.failedBySignature.find(name + '\x1f' + failureClass);
+            found != lookup.failedBySignature.end()) {
+            sameSigFailures = found->second;
         }
         if (sameSigFailures >= 2) {
             promoteHint = true;
@@ -850,8 +953,20 @@ std::string BuildDirectionFailureStamp(const DirectionFailure& dir) {
 }
 
 json BuildDirectionFailureCard(const DirectionFailure& dir, const TriageInputs& in,
-                               const json* repeatedBadge) {
+                               const json* repeatedBadge, const json* priorCard) {
     const std::string key = "dir:" + dir.id;
+    const std::string failureStamp = BuildDirectionFailureStamp(dir);
+    // The stored card for this failure generation already has each failed job's log excerpt. The stamp
+    // changes with every new attempt of a failed job, so reusing the excerpts never shows an old log.
+    std::unordered_map<std::string, std::string> priorExcerpts;
+    if (priorCard && priorCard->is_object() &&
+        String(Object(*priorCard, "target"), "failureStamp") == failureStamp) {
+        for (const auto& item : Array(Object(*priorCard, "info"), "cause")) {
+            if (String(item, "k") != "failedJob") continue;
+            const json value = InfoValue(item);
+            priorExcerpts[String(value, "id")] = String(value, "logExcerpt");
+        }
+    }
     json info = {{"intent", json::array()}, {"cause", json::array()}, {"background", json::array()},
                  {"environment", json::array()}, {"conditions", json::array()},
                  {"reason", json::array()}};
@@ -866,12 +981,13 @@ json BuildDirectionFailureCard(const DirectionFailure& dir, const TriageInputs& 
         const std::string jobId = String(*job, "id");
         const json failure = FailureFor(*job);
         const json last = LastAttempt(*job);
+        const auto prior = priorExcerpts.find(jobId);
         json item = {{"id", jobId},
                      {"summary", String(*job, "summary")},
                      {"failureClass", FailureClass(failure)},
                      {"exitCode", last.contains("exit_code") && last["exit_code"].is_number()
                          ? last["exit_code"] : json(-1)},
-                     {"logExcerpt", LogExcerpt(*job)}};
+                     {"logExcerpt", prior != priorExcerpts.end() ? prior->second : LogExcerpt(*job)}};
         if (queue.empty()) queue = String(*job, "taskqueue");
         AddItem(info["cause"], "failedJob", item,
                 "failed job " + jobId + " (" + String(item, "failureClass") + "): " +
@@ -973,7 +1089,7 @@ json BuildDirectionFailureCard(const DirectionFailure& dir, const TriageInputs& 
     if (!dir.btId.empty()) target["btId"] = dir.btId;
     if (!dir.taskId.empty()) target["taskId"] = dir.taskId;
     if (!queue.empty()) target["queue"] = queue;
-    target["failureStamp"] = BuildDirectionFailureStamp(dir);
+    target["failureStamp"] = failureStamp;
     if (repeatedBadge && repeatedBadge->is_object()) {
         target["repeatedFailureCount"] = Number(*repeatedBadge, "failedCount", 0);
         target["lineageRoot"] = String(*repeatedBadge, "rootId");
@@ -1072,6 +1188,17 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
     }
     const json btFailures = in.btFailures.is_array() ? in.btFailures : json::array();
     const json btStates = in.btStates.is_object() ? in.btStates : json::object();
+    // Built once per call: the per-job checks below are lookups, not scans of the whole list.
+    const JobLookup lookup = BuildJobLookup(jobs);
+    const JobLookup fullLookup = BuildJobLookup(in.jobs);
+    // The cards already stored, by key, for direction cards (see BuildDirectionFailureCard).
+    std::unordered_map<std::string, const json*> priorByKey;
+    if (in.existingCards.is_array()) {
+        for (const auto& card : in.existingCards) {
+            const std::string key = String(card, "key");
+            if (!key.empty()) priorByKey.emplace(key, &card);
+        }
+    }
 
     auto foreachParentKey = [](const std::string& nodeKey) -> std::string {
         const size_t lb = nodeKey.find('[');
@@ -1116,7 +1243,7 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
                 g.parentKey = parentKey;
                 g.failedJobs.push_back(&job);
             } else {
-                fresh.push_back(BuildJobFailureCard(job, in));
+                fresh.push_back(BuildJobFailureCard(job, in, fullLookup));
             }
         }
 
@@ -1190,8 +1317,9 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
             std::string holderId = resourceWait.substr(0, resourceWait.find(':'));
             const size_t queuedMark = holderId.find(" (queued ahead)");
             if (queuedMark != std::string::npos) holderId.resize(queuedMark);
-            json holder = json::object();
-            for (const auto& other : jobs) if (String(other, "id") == holderId) { holder = other; break; }
+            const json* holderJob = FindJob(lookup, jobs, holderId);
+            const json emptyJob = json::object();
+            const json& holder = holderJob ? *holderJob : emptyJob;
             const std::string holderState = String(holder, "state");
             std::string lockMode = "unknown";
             const std::string resourceName = TrimWhitespace(resourceWait.find(':') == std::string::npos ? resourceWait : resourceWait.substr(resourceWait.find(':') + 1));
@@ -1202,17 +1330,17 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
             if (!holderState.empty()) holderValue["state"] = holderState;
             const json holderAttempts = Array(holder, "attempts");
             if (!holderAttempts.empty()) {
+                // The start time is stored; runningSec is computed when the card is read.
                 std::time_t started = 0;
                 if (ParseTime(String(holderAttempts.back(), "start"), started))
-                    holderValue["runningSec"] = std::max<long long>(0, static_cast<long long>(std::time(nullptr) - started));
+                    holderValue["holderStartedAt"] = String(holderAttempts.back(), "start");
             }
             AddItem(info["environment"], "resourceHolder", holderValue,
                     "holder job " + holderId + (holderState.empty() ? "" : " [" + holderState + "]") + " (" + lockMode + " lock)");
-            std::time_t created = 0, now = 0;
-            if (ParseTime(String(job, "created_at"), created) && ParseTime(in.now, now)) {
-                const long long waited = std::max<long long>(0, static_cast<long long>(now - created));
-                AddItem(info["conditions"], "waitingSince", {{"at", String(job, "created_at")}, {"elapsedSec", waited}},
-                        "waiting since " + String(job, "created_at") + " (approximately " + std::to_string(waited) + "s)");
+            std::time_t created = 0;
+            if (ParseTime(String(job, "created_at"), created)) {
+                AddItem(info["conditions"], "waitingSince", {{"at", String(job, "created_at")}},
+                        "waiting since " + String(job, "created_at"));
             }
             AddItem(info["reason"], "resourceConflict", {{"lockMode", lockMode}, {"resource", resourceWait}},
                     lockMode == "write" ? "A write lock conflicts with another lock." :
@@ -1405,14 +1533,14 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
         } else {
             finished = !dir.jobs.empty();
             for (const json* job : dir.jobs) {
-                if (SupersededJob(String(*job, "id"), jobs)) continue;
+                if (lookup.superseded.count(String(*job, "id"))) continue;
                 if (!IsFinishedJobState(String(*job, "state"))) { finished = false; break; }
             }
         }
         if (!finished) continue;
         DirectionFailure ready = dir;
         for (const json* job : dir.jobs) {
-            if (String(*job, "state") != "failed" || SupersededJob(String(*job, "id"), jobs)) continue;
+            if (String(*job, "state") != "failed" || lookup.superseded.count(String(*job, "id"))) continue;
             // quickfix jobs are the triage LLM's own one-line fixes. Their failure is reported back to that
             // LLM through its run; a card per failed quickfix starts another run, which issues another quickfix.
             if (String(*job, "taskqueue") == "quickfix") continue;
@@ -1422,7 +1550,9 @@ nlohmann::json BuildTriageCandidates(const TriageInputs& in) {
         const json* badge = nullptr;
         auto badgeIt = repeatedByDirection.find(dir.id);
         if (badgeIt != repeatedByDirection.end()) badge = &badgeIt->second;
-        fresh.push_back(BuildDirectionFailureCard(ready, in, badge));
+        const json* prior = nullptr;
+        if (const auto priorIt = priorByKey.find("dir:" + dir.id); priorIt != priorByKey.end()) prior = priorIt->second;
+        fresh.push_back(BuildDirectionFailureCard(ready, in, badge, prior));
     }
 
     for (const auto& failure : btFailures) {
@@ -1516,11 +1646,10 @@ nlohmann::json BuildProcessTriageCandidates(const nlohmann::json& processes) {
         AddItem(info["reason"], "processEndReason", state, "process ended in state " + state);
         const std::string log = String(process, "log_file");
         if (!log.empty()) {
-            auto lines = ReadLines(log);
+            const auto lines = TailLines(log, 8);
             if (!lines.empty()) {
                 json tail = json::array();
-                const size_t first = lines.size() > 8 ? lines.size() - 8 : 0;
-                for (size_t i = first; i < lines.size(); ++i) tail.push_back(Clip(lines[i]));
+                for (const auto& line : lines) tail.push_back(Clip(line));
                 AddItem(info["cause"], "lastOutput", {{"file", log}, {"lines", tail}},
                         "last log lines: " + tail.dump());
             }
@@ -1573,13 +1702,18 @@ nlohmann::json BuildRoutineStaleFailureCard(const std::string& name, const std::
 
 std::vector<std::string> MergeTriageCards(nlohmann::json& store,
                                           nlohmann::json fresh,
-                                          const std::string& now) {
-    if (!store.is_object()) store = json::object();
-    if (String(store, "schema").empty()) store["schema"] = "hancho.triage/1";
-    if (!store.contains("cards") || !store["cards"].is_array()) store["cards"] = json::array();
-    if (!store.contains("autoRetries") || !store["autoRetries"].is_array()) store["autoRetries"] = json::array();
+                                          const std::string& now,
+                                          bool* changed) {
+    bool dirty = false;
+    if (!store.is_object()) { store = json::object(); dirty = true; }
+    if (String(store, "schema").empty()) { store["schema"] = "hancho.triage/1"; dirty = true; }
+    if (!store.contains("cards") || !store["cards"].is_array()) { store["cards"] = json::array(); dirty = true; }
+    if (!store.contains("autoRetries") || !store["autoRetries"].is_array()) { store["autoRetries"] = json::array(); dirty = true; }
 
     json& cards = store["cards"];
+    // Card position by key (the first card with each key), so a fresh card is found without a scan.
+    std::unordered_map<std::string, size_t> indexByKey;
+    for (size_t i = 0; i < cards.size(); ++i) indexByKey.emplace(String(cards[i], "key"), i);
     // A pending or ignored escalation card from before runs were keyed adopts the first run that fails after
     // the upgrade, so one failure does not get two cards. Cards that were acted on do not adopt: a new run
     // after them is a new failure.
@@ -1588,10 +1722,7 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
             const std::string key = String(candidate, "key");
             const std::string legacy = LegacyEscalationKey(key);
             if (legacy.empty()) continue;
-            const bool exists = std::any_of(cards.begin(), cards.end(), [&](const json& card) {
-                return String(card, "key") == key;
-            });
-            if (exists) continue;
+            if (indexByKey.count(key)) continue;
             const std::string run = String(Object(candidate, "target"), "startedAt");
             const auto adoptable = std::find_if(cards.begin(), cards.end(), [&](const json& card) {
                 const std::string state = String(card, "state");
@@ -1603,6 +1734,7 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
             // Record the run on the adopted card so a later re-failure is seen as a new run.
             if (!(*adoptable)["target"].is_object()) (*adoptable)["target"] = json::object();
             (*adoptable)["target"]["startedAt"] = run;
+            dirty = true;
             candidate["key"] = legacy;
             candidate["id"] = TriageCardIdFromKey(legacy);
         }
@@ -1622,6 +1754,7 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
         if (!key.empty() && keys.find(key) == keys.end()) {
             card["state"] = "resolved";
             card["updatedAt"] = now;
+            dirty = true;
         }
     }
 
@@ -1631,14 +1764,15 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
             if (!candidate.is_object()) continue;
             const std::string key = String(candidate, "key");
             if (key.empty()) continue;
-            auto found = std::find_if(cards.begin(), cards.end(), [&](const json& card) {
-                return String(card, "key") == key;
-            });
+            const auto foundIt = indexByKey.find(key);
+            auto found = foundIt == indexByKey.end() ? cards.end() : cards.begin() + static_cast<std::ptrdiff_t>(foundIt->second);
             if (found == cards.end()) {
                 json item = candidate;
                 item["state"] = "pending";
                 item["updatedAt"] = now;
+                indexByKey.emplace(key, cards.size());
                 cards.push_back(std::move(item));
+                dirty = true;
                 added.push_back(String(candidate, "id", TriageCardIdFromKey(key)));
             } else if (String(*found, "state") == "resolved" &&
                        String(*found, "resolvedReason") == "kind_disabled") {
@@ -1647,6 +1781,7 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
                 item["updatedAt"] = now;
                 item.erase("resolvedReason");
                 *found = std::move(item);
+                dirty = true;
                 added.push_back(String(candidate, "id", TriageCardIdFromKey(key)));
             } else if (String(*found, "state") == "pending") {
                 const json advice = Object(*found, "advice");
@@ -1686,6 +1821,7 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
                 if (!outcome.empty()) (*found)["outcome"] = outcome;
                 if (!previousCardId.is_null()) (*found)["previousCardId"] = previousCardId;
                 if (!lifecycle.is_null()) (*found)["lifecycle"] = lifecycle;
+                dirty = true;
             } else if (String(*found, "kind") == "direction_failure" &&
                        String(*found, "state") == "acted") {
                 const std::string oldStamp = String(Object(*found, "target"), "failureStamp");
@@ -1715,6 +1851,7 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
                     (*found).erase("handoff");
                     (*found).erase("manual");
                     if (!history.empty()) (*found)["decisionHistory"] = std::move(history);
+                    dirty = true;
                     added.push_back(String(*found, "id"));
                 }
             }
@@ -1739,11 +1876,13 @@ std::vector<std::string> MergeTriageCards(nlohmann::json& store,
         // cards to evict, retain the additional open card until one can be safely removed.
         if (oldestDone == cards.end()) break;
         cards.erase(oldestDone);
+        dirty = true;
     }
+    if (changed) *changed = dirty;
     return added;
 }
 
-void ApplyTriageKindSettings(nlohmann::json& store, nlohmann::json& fresh,
+bool ApplyTriageKindSettings(nlohmann::json& store, nlohmann::json& fresh,
                              const nlohmann::json& config, const std::string& now) {
     const json kinds = Object(config, "triage_kinds");
     auto enabled = [&](const std::string& kind) {
@@ -1757,13 +1896,54 @@ void ApplyTriageKindSettings(nlohmann::json& store, nlohmann::json& fresh,
             return !enabled(String(card, "kind"));
         }), fresh.end());
     }
-    if (!store.is_object() || !store.contains("cards") || !store["cards"].is_array()) return;
+    if (!store.is_object() || !store.contains("cards") || !store["cards"].is_array()) return false;
+    bool dirty = false;
     for (auto& card : store["cards"]) {
         if (String(card, "state") != "pending" || Bool(card, "persistent") ||
             enabled(String(card, "kind"))) continue;
         card["state"] = "resolved";
         card["resolvedReason"] = "kind_disabled";
         card["updatedAt"] = now;
+        dirty = true;
+    }
+    return dirty;
+}
+
+bool CardHasLiveElapsed(const json& card) {
+    for (const auto& section : Object(card, "info")) {
+        if (!section.is_array()) continue;
+        for (const auto& item : section) {
+            if (!item.is_object()) continue;
+            const std::string k = String(item, "k");
+            const json v = InfoValue(item);
+            if (!v.is_object()) continue;
+            if (k == "waitingSince" && v.contains("at")) return true;
+            if (k == "resourceHolder" && v.contains("holderStartedAt")) return true;
+        }
+    }
+    return false;
+}
+
+void ApplyLiveElapsed(json& card, std::time_t now) {
+    if (!card.is_object() || !card.contains("info") || !card["info"].is_object()) return;
+    const std::string kind = String(card, "kind");
+    for (auto& section : card["info"]) {
+        if (!section.is_array()) continue;
+        for (auto& item : section) {
+            if (!item.is_object() || !item.contains("v") || !item["v"].is_object()) continue;
+            json& v = item["v"];
+            const std::string k = String(item, "k");
+            if (k == "waitingSince" && v.contains("at")) {
+                std::time_t queued = 0;
+                if (ParseTime(String(v, "at"), queued))
+                    v["elapsedSec"] = std::max<long long>(0, static_cast<long long>(now - queued));
+            } else if (k == "resourceHolder" && v.contains("holderStartedAt")) {
+                std::time_t started = 0;
+                if (ParseTime(String(v, "holderStartedAt"), started))
+                    v[kind == "resource_wait" ? "runningSec" : "holderRunningSec"] =
+                        std::max<long long>(0, static_cast<long long>(now - started));
+            }
+        }
     }
 }
 
@@ -1939,7 +2119,10 @@ json BuildTriageCardLogDigests(const json& card) {
 
 } // namespace
 
-std::string BuildTriageAdvicePacket(const nlohmann::json& card, const std::string& language) {
+std::string BuildTriageAdvicePacket(const nlohmann::json& storedCard, const std::string& language) {
+    // Elapsed times are read now, not as they were when the card was stored.
+    json card = storedCard;
+    ApplyLiveElapsed(card, std::time(nullptr));
     json packet = {{"schema", "hancho.triage-advice/1"},
                    {"language", language.empty() ? "en" : language},
                    {"card", {{"id", String(card, "id")}, {"key", String(card, "key")},
@@ -1971,14 +2154,6 @@ std::string BuildTriageAdvicePacket(const nlohmann::json& card, const std::strin
 }
 
 namespace {
-
-bool DependsOn(const json& job, const std::string& id) {
-    for (const auto& dep : Array(job, "depends_on")) {
-        if (dep.is_string() && dep.get<std::string>() == id) return true;
-        if (dep.is_object() && String(dep, "id") == id) return true;
-    }
-    return false;
-}
 
 long long TriageCardAttempt(const json& card) {
     const std::string key = String(card, "key");
@@ -2020,7 +2195,7 @@ json TriageOutcomeForJob(const json& card, const json& job, const std::string& c
 }
 
 // Jobs downstream of jobId (direct and indirect dependents): the branch its outcome leads to.
-json TriageBranch(const std::string& jobId, const json& jobs) {
+json TriageBranch(const std::string& jobId, const TriageJobIndex& index) {
     std::vector<std::string> frontier = {jobId};
     std::unordered_set<std::string> seen = {jobId};
     json list = json::array();
@@ -2028,9 +2203,12 @@ json TriageBranch(const std::string& jobId, const json& jobs) {
     while (!frontier.empty()) {
         const std::string current = frontier.back();
         frontier.pop_back();
-        for (const auto& job : jobs.is_array() ? jobs : json::array()) {
+        const auto dependents = index.dependents.find(current);
+        if (dependents == index.dependents.end()) continue;
+        for (const json* jobPtr : dependents->second) {
+            const json& job = *jobPtr;
             const std::string id = String(job, "id");
-            if (id.empty() || seen.count(id) || !DependsOn(job, current)) continue;
+            if (id.empty() || seen.count(id)) continue;
             seen.insert(id);
             frontier.push_back(id);
             // A closed job is finished (a person closed it), so it counts as a closed dependent.
@@ -2062,6 +2240,30 @@ json TriageBranch(const std::string& jobId, const json& jobs) {
 } // namespace
 
 nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& jobs,
+                             const nlohmann::json& btStates, const nlohmann::json& btFailures) {
+    return TriageOutcome(card, BuildTriageJobIndex(jobs), btStates, btFailures);
+}
+
+TriageJobIndex BuildTriageJobIndex(const nlohmann::json& jobs) {
+    TriageJobIndex index;
+    if (!jobs.is_array()) return index;
+    for (const auto& job : jobs) {
+        if (!job.is_object()) continue;
+        const std::string id = String(job, "id");
+        if (!id.empty()) index.byId.emplace(id, &job);
+    }
+    for (const auto& job : jobs) {
+        if (!job.is_object() || String(job, "id").empty()) continue;
+        std::unordered_set<std::string> targets;
+        for (const auto& dep : Array(job, "depends_on")) {
+            const std::string depId = dep.is_string() ? dep.get<std::string>() : String(dep, "id");
+            if (!depId.empty() && targets.insert(depId).second) index.dependents[depId].push_back(&job);
+        }
+    }
+    return index;
+}
+
+nlohmann::json TriageOutcome(const nlohmann::json& card, const TriageJobIndex& index,
                              const nlohmann::json& btStates, const nlohmann::json& btFailures) {
     const json target = Object(card, "target");
     const std::string jobId = String(target, "jobId");
@@ -2112,13 +2314,12 @@ nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& j
             for (const auto& tracked : Array(target, "failedJobIds")) {
                 const std::string id = tracked.is_string() ? tracked.get<std::string>() : std::string();
                 if (id.empty()) continue;
-                for (const auto& candidate : jobs.is_array() ? jobs : json::array()) {
-                    if (String(candidate, "id") != id) continue;
-                    const std::string endAt = String(LastAttempt(candidate), "end",
-                                                     String(candidate, "updated_at"));
-                    if (!endAt.empty() && endAt > decidedAt) return true;
-                    break;
-                }
+                const auto hit = index.byId.find(id);
+                if (hit == index.byId.end()) continue;
+                const json& candidate = *hit->second;
+                const std::string endAt = String(LastAttempt(candidate), "end",
+                                                 String(candidate, "updated_at"));
+                if (!endAt.empty() && endAt > decidedAt) return true;
             }
             return false;
         };
@@ -2151,10 +2352,9 @@ nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& j
         for (const auto& tracked : Array(target, "failedJobIds")) {
             const std::string id = tracked.is_string() ? tracked.get<std::string>() : std::string();
             if (id.empty()) continue;
-            json trackedJob;
-            for (const auto& candidate : jobs.is_array() ? jobs : json::array())
-                if (String(candidate, "id") == id) { trackedJob = candidate; break; }
-            if (trackedJob.empty()) { ++done; continue; }
+            const auto hit = index.byId.find(id);
+            if (hit == index.byId.end()) { ++done; continue; }
+            const json& trackedJob = *hit->second;
             const std::string js = String(trackedJob, "state");
             if (js == "failed") ++failed;
             else if (IsFinishedJobState(js)) ++done;
@@ -2186,13 +2386,12 @@ nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& j
 
     if (jobId.empty() || kind != "job_failure") return nullptr;
     json job;
-    for (const auto& candidate : jobs.is_array() ? jobs : json::array())
-        if (String(candidate, "id") == jobId) { job = candidate; break; }
+    if (const auto hit = index.byId.find(jobId); hit != index.byId.end()) job = *hit->second;
     if (!job.is_object() || job.empty())
         return {{"state", "gone"}, {"detail", "the job no longer exists"}, {"complete", true}};
     json out = TriageOutcomeForJob(card, job, state);
     if (out.is_null()) return out;
-    const json branch = TriageBranch(jobId, jobs);
+    const json branch = TriageBranch(jobId, index);
     if (branch["total"].get<int>() > 0) out["branch"] = branch;
     const json bt = Object(job, "bt");
     if (!bt.empty()) {
@@ -2212,7 +2411,10 @@ nlohmann::json TriageOutcome(const nlohmann::json& card, const nlohmann::json& j
 std::string BuildTriageHandoffInstructions(const nlohmann::json& cards, const std::string& cli,
                                            const std::string& language, bool interactive) {
     json list = json::array();
-    for (const auto& card : cards.is_array() ? cards : json::array()) {
+    for (const auto& storedCard : cards.is_array() ? cards : json::array()) {
+        // Elapsed times are read now, not as they were when the card was stored.
+        json card = storedCard;
+        ApplyLiveElapsed(card, std::time(nullptr));
         json candidates = json::array();
         for (const auto& candidate : Array(card, "candidates")) {
             candidates.push_back({{"id", String(candidate, "id")}, {"label", String(candidate, "label")},
