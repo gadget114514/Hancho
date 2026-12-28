@@ -3262,21 +3262,52 @@ TaskQueueCounts TaskQueueManager::GetJobCounts() const {
 
     // True when a job can never run: it is blocked, or a dependency has finished in a way that
     // will never satisfy it (e.g. the upstream job failed). Pending upstream jobs are checked recursively.
-    std::function<bool(const TaskQueueJob&, int)> isNeverRunnable =
-        [this, &isNeverRunnable](const TaskQueueJob& j, int depth) -> bool {
+    // Memoized per job id, so a shared upstream is walked once instead of once per path (exponential on
+    // diamond ladders). A result is stored only when it does not depend on the recursion itself: a cycle
+    // cut or the depth cap sets `tainted`, and such a false is not kept. A true always rests on a real
+    // path to a never-runnable job, so it is kept.
+    std::unordered_map<std::string, bool> neverRunnableMemo;
+    std::unordered_set<std::string> neverRunnableStack;
+    std::function<bool(const TaskQueueJob&, int, bool&)> isNeverRunnable =
+        [this, &isNeverRunnable, &neverRunnableMemo, &neverRunnableStack](
+            const TaskQueueJob& j, int depth, bool& tainted) -> bool {
         if (j.state == "blocked") return true;
-        if (j.state != "pending" || depth > 64) return false;
+        if (j.state != "pending") return false;
+        if (depth > 64) {
+            tainted = true;
+            return false;
+        }
+        const auto memo = neverRunnableMemo.find(j.id);
+        if (memo != neverRunnableMemo.end()) return memo->second;
+        if (!neverRunnableStack.insert(j.id).second) {  // cycle
+            tainted = true;
+            return false;
+        }
+        bool childTainted = false;
+        bool result = false;
         for (const auto& d : j.dependsOn) {
             const TaskQueueJob* dep = ResolveDepJobLocked(d.id);
-            if (!dep) return true;
+            if (!dep) { result = true; break; }
             if (IsDepSatisfied(*dep, d.on)) continue;
             if (dep->state == "running" || dep->state == "pending") {
-                if (isNeverRunnable(*dep, depth + 1)) return true;
+                if (isNeverRunnable(*dep, depth + 1, childTainted)) { result = true; break; }
                 continue;
             }
-            return true;  // finished or blocked upstream that does not satisfy this dependency
+            // finished or blocked upstream that does not satisfy this dependency
+            result = true;
+            break;
         }
-        return false;
+        neverRunnableStack.erase(j.id);
+        if (result || !childTainted) {
+            neverRunnableMemo[j.id] = result;
+        } else {
+            tainted = true;
+        }
+        return result;
+    };
+    auto neverRunnable = [&isNeverRunnable](const TaskQueueJob& j) {
+        bool tainted = false;
+        return isNeverRunnable(j, 0, tainted);
     };
 
     for (const auto& [name, tq] : queues_) {
@@ -3330,15 +3361,16 @@ TaskQueueCounts TaskQueueManager::GetJobCounts() const {
                         break;
                     }
                 }
+                const bool never = neverRunnable(job);
                 if (allSat) {
                     counts.waiting++;
                 } else {
                     counts.pending++;
-                    if (isNeverRunnable(job, 0)) counts.neverRunnablePending++;
+                    if (never) counts.neverRunnablePending++;
                 }
                 // Only jobs that can still run count toward the remaining time.
                 const int64_t budget = job.estimateSec > 0 ? job.estimateSec : job.timeoutSec;
-                if (budget > 0 && !isNeverRunnable(job, 0)) {
+                if (budget > 0 && !never) {
                     counts.sumRemainingSec += budget;
                     anyRemain = true;
                 }
@@ -3885,6 +3917,19 @@ void TaskQueueManager::LoadQueues() {
     }
     RecountArmedPowerJobsLocked();
     jobIndexDirty_ = true;
+    RebuildProcessIdIndexLocked();
+}
+
+void TaskQueueManager::RebuildProcessIdIndexLocked() {
+    processIdToJobId_.clear();
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& job : tq.jobs) {
+            if (job.attempts.empty()) continue;
+            const int pid = job.attempts.back().processId;
+            if (pid > 0) processIdToJobId_[pid] = job.id;
+        }
+    }
 }
 
 void TaskQueueManager::InitRevLocked() {
@@ -4454,7 +4499,7 @@ int CountLineageFailuresFrom(const std::vector<LineageFailureNode>& nodes,
 
 } // namespace
 
-std::string TaskQueueManager::TaskSummaryJsonLocked(const TaskQueueJob& job) const {
+std::string TaskQueueManager::TaskSummaryJsonLocked(const TaskQueueJob& job, StateEvalIndex& idx) const {
     const std::string effectiveTaskId = job.taskId.empty() ? job.id : job.taskId;
     nlohmann::json taskObj = nlohmann::json::object();
     taskObj["id"] = effectiveTaskId;
@@ -4462,12 +4507,12 @@ std::string TaskQueueManager::TaskSummaryJsonLocked(const TaskQueueJob& job) con
     if (taskStore_.Get(effectiveTaskId, record)) {
         taskObj["title"] = record.value("title", std::string());
     }
-    const nlohmann::json status = TaskStateLocked(effectiveTaskId);
+    const nlohmann::json status = TaskStateIndexedLocked(idx, effectiveTaskId);
     taskObj["state"] = status.value("state", std::string());
     return taskObj.dump();
 }
 
-std::string TaskQueueManager::TaskSummaryJsonCachedLocked(const TaskQueueJob& job) const {
+std::string TaskQueueManager::TaskSummaryJsonCachedLocked(const TaskQueueJob& job, StateEvalIndex& idx) const {
     if (taskSummaryCacheRev_ != currentRev_) {
         taskSummaryCache_.clear();
         taskSummaryCacheRev_ = currentRev_;
@@ -4475,7 +4520,7 @@ std::string TaskQueueManager::TaskSummaryJsonCachedLocked(const TaskQueueJob& jo
     const std::string effectiveTaskId = job.taskId.empty() ? job.id : job.taskId;
     auto it = taskSummaryCache_.find(effectiveTaskId);
     if (it != taskSummaryCache_.end()) return it->second;
-    std::string json = TaskSummaryJsonLocked(job);
+    std::string json = TaskSummaryJsonLocked(job, idx);
     taskSummaryCache_.emplace(effectiveTaskId, json);
     return json;
 }
@@ -5019,12 +5064,99 @@ bool TaskQueueManager::FindQueuedResourceConflictLocked(const TaskQueueJob& job,
     return false;
 }
 
-std::string TaskQueueManager::ResourceWaitLocked(const TaskQueueJob& job, bool allSat, int64_t nowMs) const {
+TaskQueueManager::ResourceWaitIndex TaskQueueManager::BuildResourceWaitIndexLocked(int64_t nowMs) const {
+    ResourceWaitIndex rw;
+    if (!resourceLocksEnabled_.load()) return rw;
+    bool anyResources = false;
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& job : tq.jobs) {
+            if (!job.resources.empty()) { anyResources = true; break; }
+        }
+        if (anyResources) break;
+    }
+    if (!anyResources) return rw;
+
+    // Engine health is loaded once for the call; IsReadyLocked would otherwise load it for every job.
+    engine_health::Store health;
+    std::string healthErr;
+    const bool haveHealth = engine_health::Load(engine_health::DefaultPath(), health, healthErr);
+    auto makeEntry = [](const TaskQueueJob& job) {
+        ResourceWaitIndex::Entry e;
+        e.job = &job;
+        e.host = job.host;
+        for (const auto& r : job.resources.write) {
+            e.norm.writeRaw.push_back(r);
+            e.norm.write.push_back(NormalizeResource(r, job.cwd, job.host));
+        }
+        for (const auto& r : job.resources.read) {
+            e.norm.readRaw.push_back(r);
+            e.norm.read.push_back(NormalizeResource(r, job.cwd, job.host));
+        }
+        return e;
+    };
+    // Same order and same tests as FindRunningResourceConflictLocked / FindQueuedResourceConflictLocked.
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& other : tq.jobs) {
+            if (other.state == "running" && !other.resources.empty()) rw.running.push_back(makeEntry(other));
+        }
+    }
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        if (tq.paused) continue;
+        for (const auto& other : tq.jobs) {
+            if (other.resources.empty()) continue;
+            if (!IsReadyLocked(other, nowMs, haveHealth ? &health : nullptr)) continue;
+            rw.queued.push_back(makeEntry(other));
+        }
+    }
+    return rw;
+}
+
+std::string TaskQueueManager::ResourceWaitLocked(const TaskQueueJob& job, bool allSat,
+                                                 const ResourceWaitIndex& rw) const {
     if (job.state != "pending") return "";
-    std::string holder, resource;
-    if (FindRunningResourceConflictLocked(job, holder, resource)) return holder + ": " + resource;
-    if (allSat && FindQueuedResourceConflictLocked(job, nowMs, holder, resource)) {
-        return holder + " (queued ahead): " + resource;
+    if (!resourceLocksEnabled_.load() || job.resources.empty()) return "";
+
+    // The waiting job's own paths, normalized once here.
+    ResourceNorm mine;
+    for (const auto& r : job.resources.write) {
+        mine.writeRaw.push_back(r);
+        mine.write.push_back(NormalizeResource(r, job.cwd, job.host));
+    }
+    for (const auto& r : job.resources.read) {
+        mine.readRaw.push_back(r);
+        mine.read.push_back(NormalizeResource(r, job.cwd, job.host));
+    }
+
+    // FindResourceConflict(a = job, b = other): the same three checks, on normalized paths.
+    auto conflict = [&mine, &job](const ResourceWaitIndex::Entry& other, std::string& outResource) {
+        if (other.job->id == job.id) return false;
+        if (job.host != other.host) return false;  // a path on one host never conflicts with another host
+        auto check = [](const std::vector<std::string>& x, const std::vector<std::string>& xRaw,
+                        const std::vector<std::string>& y, std::string& out) {
+            for (size_t i = 0; i < x.size(); ++i) {
+                for (const auto& r : y) {
+                    if (ResourcesOverlap(x[i], r)) { out = xRaw[i]; return true; }
+                }
+            }
+            return false;
+        };
+        return check(mine.write, mine.writeRaw, other.norm.write, outResource) ||
+               check(mine.write, mine.writeRaw, other.norm.read, outResource) ||
+               check(mine.read, mine.readRaw, other.norm.write, outResource);
+    };
+
+    std::string resource;
+    for (const auto& other : rw.running) {
+        if (conflict(other, resource)) return other.job->id + ": " + resource;
+    }
+    if (allSat) {
+        for (const auto& other : rw.queued) {
+            if (other.job->id == job.id || !RunsBefore(*other.job, job)) continue;
+            if (conflict(other, resource)) return other.job->id + " (queued ahead): " + resource;
+        }
     }
     return "";
 }
@@ -6217,7 +6349,7 @@ std::string TaskQueueManager::TaskQueueList(const std::string& taskqueue, const 
         }
     }
 
-    struct ListedJob { std::string queue; TaskQueueJob job; std::string finishedAt; };
+    struct ListedJob { std::string queue; const TaskQueueJob* job; std::string finishedAt; };
     std::vector<ListedJob> unfinished;
     std::vector<ListedJob> finished;
     const int64_t cutoff = GetNowEpochSec() - sinceSec;
@@ -6255,19 +6387,19 @@ std::string TaskQueueManager::TaskQueueList(const std::string& taskqueue, const 
             }
             if (IsFinishedJobState(job.state)) {
                 const std::string finAt = !job.updatedAt.empty() ? job.updatedAt : job.createdAt;
-                finished.push_back({name, job, finAt});
+                finished.push_back({name, &job, finAt});
             } else {
-                unfinished.push_back({name, job, ""});
+                unfinished.push_back({name, &job, ""});
             }
         }
     }
     std::stable_sort(unfinished.begin(), unfinished.end(), [](const ListedJob& a, const ListedJob& b) {
-        if (a.job.createdAt != b.job.createdAt) return a.job.createdAt > b.job.createdAt;
+        if (a.job->createdAt != b.job->createdAt) return a.job->createdAt > b.job->createdAt;
         return false;
     });
     std::stable_sort(finished.begin(), finished.end(), [](const ListedJob& a, const ListedJob& b) {
         if (a.finishedAt != b.finishedAt) return a.finishedAt > b.finishedAt;
-        return a.job.id > b.job.id;
+        return a.job->id > b.job->id;
     });
     if (!before.empty()) {
         // Cursor pagination steps through older finished items without repeating unfinished ones.
@@ -6277,7 +6409,7 @@ std::string TaskQueueManager::TaskQueueList(const std::string& taskqueue, const 
         std::vector<ListedJob> older;
         older.reserve(finished.size());
         for (auto& item : finished) {
-            if (IsOlderThanCursor(item.finishedAt, item.job.id, cursorTs, cursorId)) {
+            if (IsOlderThanCursor(item.finishedAt, item.job->id, cursorTs, cursorId)) {
                 older.push_back(std::move(item));
             }
         }
@@ -6290,7 +6422,7 @@ std::string TaskQueueManager::TaskQueueList(const std::string& taskqueue, const 
         more = true;
         remaining = static_cast<int64_t>(finished.size()) - effectiveLimit;
         finished.resize(static_cast<size_t>(effectiveLimit));
-        nextBefore = MakeBeforeCursor(finished.back().finishedAt, finished.back().job.id);
+        nextBefore = MakeBeforeCursor(finished.back().finishedAt, finished.back().job->id);
     }
     std::vector<ListedJob> listed;
     listed.reserve(unfinished.size() + finished.size());
@@ -6300,23 +6432,30 @@ std::string TaskQueueManager::TaskQueueList(const std::string& taskqueue, const 
     oss << "{\"ok\":true,\"jobs\":[";
     bool first = true;
     const int64_t nowMs = static_cast<int64_t>(GetNowTickMs());
+    // One state index and one resource index for the whole list (built only when something is listed).
+    StateEvalIndex idx;
+    ResourceWaitIndex resourceIndex;
+    if (!listed.empty()) {
+        idx = BuildStateEvalIndexLocked();
+        resourceIndex = BuildResourceWaitIndexLocked(nowMs);
+    }
     for (const auto& item : listed) {
         if (!first) oss << ",";
         first = false;
         // Same resource_wait field the graph reports, so hint consumers reading the list see it too.
         // Null when the job is not waiting on a resource; the list is the only place it is added.
         bool allSat = true;
-        for (const auto& d : item.job.dependsOn) {
+        for (const auto& d : item.job->dependsOn) {
             const TaskQueueJob* dep = ResolveDepJobLocked(d.id);
             if (!dep || !IsDepSatisfied(*dep, d.on)) { allSat = false; break; }
         }
-        std::string resourceWait = ResourceWaitLocked(item.job, allSat, nowMs);
-        std::string jj = JobToJson(item.job, false);
+        std::string resourceWait = ResourceWaitLocked(*item.job, allSat, resourceIndex);
+        std::string jj = JobToJson(*item.job, false);
         if (!jj.empty() && jj.back() == '}') jj.pop_back();
         oss << jj << ",\"resource_wait\":";
         if (resourceWait.empty()) oss << "null";
         else oss << "\"" << JsonEscape(resourceWait) << "\"";
-        oss << ",\"task\":" << TaskSummaryJsonCachedLocked(item.job) << "}";
+        oss << ",\"task\":" << TaskSummaryJsonCachedLocked(*item.job, idx) << "}";
     }
     oss << "],\"more\":" << (more ? "true" : "false")
         << ",\"next_before\":\"" << JsonEscape(nextBefore) << "\""
@@ -6361,13 +6500,15 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
     StateEvalIndex idx;
     const bool useIndex = !changedJobs.empty() || includeAll;
     if (useIndex) idx = BuildStateEvalIndexLocked();
+    // Resource candidates are needed only when a job is listed.
+    ResourceWaitIndex resourceIndex;
+    if (!changedJobs.empty()) resourceIndex = BuildResourceWaitIndexLocked(static_cast<int64_t>(GetNowTickMs()));
 
     std::ostringstream oss;
     oss << "{\"ok\":true,\"rev\":" << currentRev_ << ",\"boot\":\"" << JsonEscape(bootId_) << "\"";
     if (isReset) oss << ",\"reset\":true";
 
     oss << ",\"jobs\":[";
-    const int64_t nowMs = static_cast<int64_t>(GetNowTickMs());
     for (size_t i = 0; i < changedJobs.size(); ++i) {
         if (i > 0) oss << ",";
         const TaskQueueJob& job = *changedJobs[i];
@@ -6376,13 +6517,13 @@ std::string TaskQueueManager::TaskQueueChanges(uint64_t since, bool includeHidde
             const TaskQueueJob* dep = ResolveDepJobLocked(d.id);
             if (!dep || !IsDepSatisfied(*dep, d.on)) { allSat = false; break; }
         }
-        std::string resourceWait = ResourceWaitLocked(job, allSat, nowMs);
+        std::string resourceWait = ResourceWaitLocked(job, allSat, resourceIndex);
         std::string jj = JobToJson(job, false);
         if (!jj.empty() && jj.back() == '}') jj.pop_back();
         oss << jj << ",\"resource_wait\":";
         if (resourceWait.empty()) oss << "null";
         else oss << "\"" << JsonEscape(resourceWait) << "\"";
-        oss << ",\"task\":" << TaskSummaryJsonCachedLocked(job) << "}";
+        oss << ",\"task\":" << TaskSummaryJsonCachedLocked(job, idx) << "}";
     }
     oss << "]";
 
@@ -6518,10 +6659,11 @@ std::string TaskQueueManager::TaskQueueGet(const std::string& id, bool includeIn
 
     std::string jj = JobToJson(job, includeInstructions);
     if (!jj.empty() && jj.back() == '}') jj.pop_back();
+    StateEvalIndex summaryIdx = BuildStateEvalIndexLocked();
     std::ostringstream oss;
     oss << "{\"ok\":true,\"source_changed\":" << (sourceChanged ? "true" : "false")
         << ",\"source_missing\":" << (sourceMissing ? "true" : "false")
-        << ",\"job\":" << jj << ",\"task\":" << TaskSummaryJsonLocked(job)
+        << ",\"job\":" << jj << ",\"task\":" << TaskSummaryJsonLocked(job, summaryIdx)
         << ",\"repeatedFailures\":" << repeatedFailures << "}}";
     return oss.str();
 }
@@ -7965,10 +8107,11 @@ std::string TaskQueueManager::StatusDigest(int maxItems, bool brief) const {
     int failedTasks = 0;
     int runningTasks = 0;
     std::vector<std::pair<std::string, nlohmann::json>> taskRows;
+    StateEvalIndex idx = BuildStateEvalIndexLocked();
     for (const auto& record : taskStore_.All()) {
         const std::string id = record.value("id", std::string());
         if (id.empty()) continue;
-        const nlohmann::json status = TaskStateLocked(id);
+        const nlohmann::json status = TaskStateIndexedLocked(idx, id);
         const std::string state = status.value("state", std::string());
         if (IsFinishedTaskState(state)) continue;
         ++openTasks;
@@ -8510,8 +8653,50 @@ void TaskQueueManager::ReevaluateAll() {
 }
 
 void TaskQueueManager::ReevaluateDependents(const std::string& jobId) {
-    (void)jobId;
-    ReevaluateAll();
+    // Reverse dependency map over every queue: dependency id -> ids of the jobs that name it.
+    std::unordered_map<std::string, std::vector<std::string>> dependentsOf;
+    size_t edges = 0;
+    for (const auto& [name, tq] : queues_) {
+        (void)name;
+        for (const auto& job : tq.jobs) {
+            for (const auto& d : job.dependsOn) {
+                dependentsOf[d.id].push_back(job.id);
+                ++edges;
+            }
+        }
+    }
+    // ResolveDepJobLocked follows supersededBy forward, so a job's dependents are the jobs that name its
+    // own id or the id of any job it supersedes (directly or through a chain).
+    auto lineageOf = [this](const std::string& id) {
+        std::vector<std::string> ids{id};
+        std::string cur = id;
+        for (int step = 0; step < 1000; ++step) {
+            const TaskQueueJob* j = FindJobConst(cur);
+            if (!j || j->supersedes.empty()) break;
+            ids.push_back(j->supersedes);
+            cur = j->supersedes;
+        }
+        return ids;
+    };
+    // Worklist: a job whose state changed re-evaluates its own dependents. Each step only touches jobs
+    // reachable from jobId, not every job 64 times. The cap stops a dependency cycle from looping.
+    std::deque<std::string> changed{jobId};
+    size_t steps = 0;
+    const size_t maxSteps = 64 * (edges + 1);
+    while (!changed.empty() && steps < maxSteps) {
+        const std::string cur = changed.front();
+        changed.pop_front();
+        for (const auto& lid : lineageOf(cur)) {
+            const auto it = dependentsOf.find(lid);
+            if (it == dependentsOf.end()) continue;
+            for (const auto& depJobId : it->second) {
+                if (++steps >= maxSteps) break;
+                TaskQueue* q = nullptr;
+                TaskQueueJob* dj = FindJob(depJobId, &q);
+                if (dj && q && ReevaluateJob(*q, *dj)) changed.push_back(depJobId);
+            }
+        }
+    }
 }
 
 void TaskQueueManager::CheckQueueNotices(TaskQueue& tq) {
@@ -8553,27 +8738,22 @@ namespace pc {
 
 namespace {
 
-void CollectUpstream(const std::map<std::string, TaskQueue>& queues, const std::string& id, std::set<std::string>& keep) {
+// findJob: id -> job or nullptr (FindJobConst), so each step is a lookup rather than a scan of every queue.
+void CollectUpstream(const std::function<const TaskQueueJob*(const std::string&)>& findJob,
+                     const std::string& id, std::set<std::string>& keep) {
     if (!keep.insert(id).second) return;
-    for (const auto& [name, tq] : queues) {
-        (void)name;
-        for (const auto& job : tq.jobs) {
-            if (job.id != id) continue;
-            for (const auto& d : job.dependsOn) CollectUpstream(queues, d.id, keep);
-        }
-    }
+    const TaskQueueJob* job = findJob(id);
+    if (!job) return;
+    for (const auto& d : job->dependsOn) CollectUpstream(findJob, d.id, keep);
 }
 
-void CollectDownstream(const std::map<std::string, TaskQueue>& queues, const std::string& id, std::set<std::string>& keep) {
+// dependentsOf: dependency id -> ids of the jobs that name it (built once per graph call).
+void CollectDownstream(const std::unordered_map<std::string, std::vector<std::string>>& dependentsOf,
+                       const std::string& id, std::set<std::string>& keep) {
     if (!keep.insert(id).second) return;
-    for (const auto& [name, tq] : queues) {
-        (void)name;
-        for (const auto& job : tq.jobs) {
-            for (const auto& d : job.dependsOn) {
-                if (d.id == id) CollectDownstream(queues, job.id, keep);
-            }
-        }
-    }
+    const auto it = dependentsOf.find(id);
+    if (it == dependentsOf.end()) return;
+    for (const auto& dependentId : it->second) CollectDownstream(dependentsOf, dependentId, keep);
 }
 
 } // namespace
@@ -8582,20 +8762,36 @@ std::string TaskQueueManager::TaskQueueGraph(const std::string& taskqueue, const
     outError.clear();
     std::lock_guard<std::mutex> lock(mutex_);
 
+    // Dependents of every job, built once: dependency id -> ids of the jobs that name it (one entry per
+    // dependent job). Used for the downstream walk and for each job's "dependents" field.
+    std::unordered_map<std::string, std::vector<std::string>> dependentsOf;
+    for (const auto& [n2, tq2] : queues_) {
+        (void)n2;
+        for (const auto& j2 : tq2.jobs) {
+            for (const auto& d2 : j2.dependsOn) {
+                auto& list = dependentsOf[d2.id];
+                if (list.empty() || list.back() != j2.id) list.push_back(j2.id);
+            }
+        }
+    }
+
     std::set<std::string> keep;
     if (!root.empty()) {
         if (!FindJobConst(root)) {
             outError = "job not found: " + root;
             return BuildError(outError);
         }
-        CollectUpstream(queues_, root, keep);
-        CollectDownstream(queues_, root, keep);
+        const std::function<const TaskQueueJob*(const std::string&)> findJob =
+            [this](const std::string& id) { return FindJobConst(id); };
+        CollectUpstream(findJob, root, keep);
+        CollectDownstream(dependentsOf, root, keep);
     }
 
     std::ostringstream oss;
     oss << "{\"ok\":true,\"resource_locks\":" << (resourceLocksEnabled_.load() ? "true" : "false") << ",\"jobs\":[";
     bool first = true;
     int64_t now = static_cast<int64_t>(GetNowTickMs());
+    const ResourceWaitIndex resourceIndex = BuildResourceWaitIndexLocked(now);
     for (const auto& [name, tq] : queues_) {
         if (!taskqueue.empty() && name != taskqueue) continue;
         for (const auto& job : tq.jobs) {
@@ -8611,16 +8807,10 @@ std::string TaskQueueManager::TaskQueueGraph(const std::string& taskqueue, const
                 }
             }
             bool ready = (job.state == "pending") && allSat && job.retryAtMs <= now;
-            std::string resourceWait = ResourceWaitLocked(job, allSat, now);
+            std::string resourceWait = ResourceWaitLocked(job, allSat, resourceIndex);
             std::vector<std::string> dependents;
-            for (const auto& [n2, tq2] : queues_) {
-                (void)n2;
-                for (const auto& j2 : tq2.jobs) {
-                    for (const auto& d2 : j2.dependsOn) {
-                        if (d2.id == job.id) { dependents.push_back(j2.id); break; }
-                    }
-                }
-            }
+            const auto depIt = dependentsOf.find(job.id);
+            if (depIt != dependentsOf.end()) dependents = depIt->second;
 
             std::string jj = JobToJson(job, false);
             if (!jj.empty() && jj.back() == '}') jj.pop_back();
@@ -10008,6 +10198,7 @@ void TaskQueueManager::ProcessSchedulerTick() {
                 pid = pm_->StartProcess(item.req, err);
                 if (pid > 0) {
                     job.attempts.back().processId = pid;
+                    processIdToJobId_[pid] = job.id;
                     running[tq.name]++;
                 }
             }
@@ -10706,170 +10897,193 @@ void TaskQueueManager::OnProcessFinished(int processId, int exitCode, const std:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         bool handled = false;
-        for (auto& [name, tq] : queues_) {
-            (void)name;
-            for (auto& job : tq.jobs) {
-                if (job.attempts.empty()) continue;
-                TaskQueueAttempt& a = job.attempts.back();
-                if (a.processId != processId) continue;
-                if (job.state == "takenOver") {
-                    // The takeover stopped this process. Only the attempt ends here; the job stays the
-                    // supervisor's. Without this the end would be recorded as a plain run under the
-                    // same job id, and that record would hide the taken-over job.
-                    handled = true;
-                    if (a.end.empty()) {
-                        a.end = GetCurrentTimestampStr();
-                        a.reason = "killed";
-                        a.exitCode = exitCode;
-                        a.checkDetail = "taken over";
-                        MarkJobChangedLocked(job);
-                        SaveQueue(tq);
-                    }
-                    break;
-                }
-                if (job.state != "running" && job.state != "cancelled") continue;
+        // Candidates: the job that processIdToJobId_ names, when its latest attempt still runs this
+        // process and it is running, cancelled or taken over. Otherwise every job (plain runs, a hint
+        // left stale by a retry or a restore, and a reused process id all take the full scan).
+        std::vector<std::pair<TaskQueue*, TaskQueueJob*>> candidates;
+        bool hinted = false;
+        const auto hint = processIdToJobId_.find(processId);
+        if (hint != processIdToJobId_.end()) {
+            TaskQueue* hintQueue = nullptr;
+            TaskQueueJob* hintJob = FindJob(hint->second, &hintQueue);
+            if (hintJob && hintQueue && !hintJob->attempts.empty() &&
+                hintJob->attempts.back().processId == processId &&
+                (hintJob->state == "running" || hintJob->state == "cancelled" ||
+                 hintJob->state == "takenOver")) {
+                candidates.emplace_back(hintQueue, hintJob);
+                hinted = true;
+            }
+        }
+        if (!hinted) {
+            for (auto& [name, tq] : queues_) {
+                (void)name;
+                for (auto& job : tq.jobs) candidates.emplace_back(&tq, &job);
+            }
+        }
+        processIdToJobId_.erase(processId);
+        for (const auto& cand : candidates) {
+            TaskQueue& tq = *cand.first;
+            TaskQueueJob& job = *cand.second;
+            if (job.attempts.empty()) continue;
+            TaskQueueAttempt& a = job.attempts.back();
+            if (a.processId != processId) continue;
+            if (job.state == "takenOver") {
+                // The takeover stopped this process. Only the attempt ends here; the job stays the
+                // supervisor's. Without this the end would be recorded as a plain run under the
+                // same job id, and that record would hide the taken-over job.
                 handled = true;
-
-                if (!job.batch.empty() && pm_) {
-                    pm_->GetBatchResults(processId, a.batchResults);
-                }
-
-                std::wstring logPath = GetAttemptLogPathWide(job.id, a.n);
-                std::string logText = ReadFileUtf8Wide(logPath);
-                if (!logText.empty()) {
-                    std::wstring tailPath = PathJoinWide(GetTaskQueueLogDirWide(),
-                        Utf8ToWide(SanitizeFileNameComponent(job.id)) + L"." + std::to_wstring(a.n) + L".tail.txt");
-                    WriteFileAtomicWide(tailPath, GetTailLines(logText, 50));
-                    a.lastLinesFile = WideToUtf8(tailPath);
-                }
-
-                // Inputs for the classifier: attempt facts, normalized events and the log tail.
-                TaskQueueFailureInput fin;
-                FillFailureInputBase(fin, job, a);
-                fin.endKind = endKind;
-                fin.exitCode = exitCode;
-                fin.cancelled = (job.state == "cancelled");
-                fin.logFile = WideToUtf8(logPath);
-                FillFailureLog(fin, logText);
-                fin.fallbackEventsFile = WideToUtf8(GetTaskEventsFileWide(tq.name));
-                fin.fallbackEventSeq = static_cast<uint64_t>(tq.version + 1);
-                ProcessSnapshot snap;
-                if (pm_ && pm_->GetSnapshot(processId, snap)) {
-                    fin.elapsedSec = static_cast<int64_t>(snap.elapsedMs / 1000);
-                    fin.cpuSec = snap.cpuTimeMs > 0 ? (static_cast<double>(snap.cpuTimeMs) / 1000.0) : 0.0;
-                    if (!snap.activity.empty() || !snap.activityTarget.empty()) {
-                        fin.lastActivity = snap.activity;
-                        fin.lastActivityTarget = snap.activityTarget;
-                        if (snap.activitySinceEpochMs > 0) {
-                            int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::system_clock::now().time_since_epoch()).count();
-                            fin.lastActivitySinceSec = nowMs > snap.activitySinceEpochMs
-                                ? (nowMs - snap.activitySinceEpochMs) / 1000 : 0;
-                        }
-                    } else {
-                        // Plain commands have no activity events. The gap between the last output
-                        // and the end of the attempt still tells a timeout that cut off a job still
-                        // printing apart from one that had gone quiet (triage uses it).
-                        const uint64_t endTick = snap.endTickMs > 0 ? snap.endTickMs : 0;
-                        const uint64_t lastTick = snap.lastOutputTickMs > 0 ? snap.lastOutputTickMs : snap.startTickMs;
-                        if (snap.state == ProcState::Running) {
-                            fin.lastActivity = "output";
-                            fin.lastActivitySinceSec = static_cast<int64_t>(snap.idleMs / 1000);
-                        } else if (endTick > 0 && lastTick > 0 && endTick >= lastTick) {
-                            fin.lastActivity = "output";
-                            fin.lastActivitySinceSec = static_cast<int64_t>((endTick - lastTick) / 1000);
-                        }
-                    }
-                    fin.eventsFile = HanchoEventsFilePathForStream(snap.streamFilePath);
-                    if (!fin.eventsFile.empty()) {
-                        fin.events = ReadHanchoEventsFile(fin.eventsFile, 500, "", 0);
-                    }
-                    if (!snap.processTreeSnapshot.empty()) {
-                        nlohmann::json pt = nlohmann::json::array();
-                        for (const auto& item : snap.processTreeSnapshot) {
-                            pt.push_back({
-                                {"name", item.name},
-                                {"pid", item.pid},
-                                {"cpuSec", item.cpuSec}
-                            });
-                        }
-                        fin.processTree = std::move(pt);
-                    }
-                }
-
-                if (fin.stderrText.empty()) {
-                    std::wstring stderrFile = PathJoinWide(GetTaskQueueLogDirWide(),
-                        Utf8ToWide(SanitizeFileNameComponent(job.id)) + L"." + std::to_wstring(a.n) + L".stderr.log");
-                    if (std::filesystem::exists(stderrFile)) {
-                        fin.stderrText = ReadFileUtf8Wide(stderrFile);
-                    }
-                }
-
-                if (job.state == "cancelled") {
+                if (a.end.empty()) {
                     a.end = GetCurrentTimestampStr();
                     a.reason = "killed";
                     a.exitCode = exitCode;
-                    a.checkDetail = "cancelled";
-                    job.updatedAt = a.end;
+                    a.checkDetail = "taken over";
                     MarkJobChangedLocked(job);
-                    fin.checkDetail = "cancelled";
-                    a.failure = ClassifyTaskQueueFailure(fin);
-                    tq.version++;
-                    std::ostringstream evs;
-                    evs << "{\"version\":" << tq.version
-                        << ",\"seq\":" << tq.version
-                        << ",\"type\":\"jobCancelled\",\"taskqueue\":\"" << JsonEscape(tq.name)
-                        << "\",\"job_id\":\"" << JsonEscape(job.id)
-                        << "\",\"attempt\":" << a.n
-                        << ",\"timestamp\":\"" << GetCurrentTimestampStr() << "\"";
-                    if (!job.taskId.empty()) evs << ",\"task_id\":\"" << JsonEscape(job.taskId) << "\"";
-                    std::string failureJson = TaskQueueFailureDiagnosticToJson(a.failure);
-                    if (!failureJson.empty()) evs << ",\"failure\":" << failureJson;
-                    evs << "}\r\n";
-                    std::string ev = evs.str();
-                    const std::wstring eventsPath = GetTaskEventsFileWide(tq.name);
-                    BufferedLogAppender& appender = eventAppenders_[tq.name];
-                    if (appender.IsOpen() && appender.Path() != eventsPath) appender.Close();
-                    bool written = appender.Open(eventsPath) && appender.Append(ev);
-                    if (!written) {
-                        appender.Close();
-                        AppendToLogFileWide(eventsPath, ev);
-                    }
-                    if (!tq.notifyFile.empty()) {
-                        std::string notify = ev;
-                        if (notify.size() >= 2 && notify[notify.size()-2]=='\r' && notify[notify.size()-1]=='\n') notify = notify.substr(0, notify.size()-2);
-                        WriteFileAtomicWide(Utf8ToWide(tq.notifyFile), notify);
-                    }
                     SaveQueue(tq);
-                    CheckQueueNotices(tq);
-                    AppendRunRecordForAttempt(tq, job, a, fin, logText);
-                    NotifySchedulerLocked();
-                    return;
                 }
-
-                if (pm_) {
-                    LlmAgentState agentState;
-                    std::vector<LlmStreamEvent> unusedEvents;
-                    if (pm_->GetAgentStream(processId, 0, "", 0, unusedEvents, agentState) &&
-                        !agentState.toolCounts.empty()) {
-                        a.toolCounts = std::move(agentState.toolCounts);
-                    }
-                }
-                if (a.toolCounts.empty() && !job.requiredTools.empty() && !logPath.empty()) {
-                    a.toolCounts = CollectToolCountsFromLog(WideToUtf8(logPath));
-                }
-                std::string detail;
-                bool ok = EvaluateSuccess(job, a, endKind, exitCode, WideToUtf8(logPath), detail, &logText);
-                fin.success = ok;
-                fin.checkDetail = detail;
-                std::string reason;
-                if (ok) reason = "ok";
-                else if (endKind == "completed") reason = "checkFailed";
-                else reason = endKind;
-                ApplyAttemptOutcome(tq, job, ok, reason, exitCode, detail, ok ? nullptr : &fin);
-                AppendRunRecordForAttempt(tq, job, a, fin, logText);
                 break;
             }
+            if (job.state != "running" && job.state != "cancelled") continue;
+            handled = true;
+
+            if (!job.batch.empty() && pm_) {
+                pm_->GetBatchResults(processId, a.batchResults);
+            }
+
+            std::wstring logPath = GetAttemptLogPathWide(job.id, a.n);
+            std::string logText = ReadFileUtf8Wide(logPath);
+            if (!logText.empty()) {
+                std::wstring tailPath = PathJoinWide(GetTaskQueueLogDirWide(),
+                    Utf8ToWide(SanitizeFileNameComponent(job.id)) + L"." + std::to_wstring(a.n) + L".tail.txt");
+                WriteFileAtomicWide(tailPath, GetTailLines(logText, 50));
+                a.lastLinesFile = WideToUtf8(tailPath);
+            }
+
+            // Inputs for the classifier: attempt facts, normalized events and the log tail.
+            TaskQueueFailureInput fin;
+            FillFailureInputBase(fin, job, a);
+            fin.endKind = endKind;
+            fin.exitCode = exitCode;
+            fin.cancelled = (job.state == "cancelled");
+            fin.logFile = WideToUtf8(logPath);
+            FillFailureLog(fin, logText);
+            fin.fallbackEventsFile = WideToUtf8(GetTaskEventsFileWide(tq.name));
+            fin.fallbackEventSeq = static_cast<uint64_t>(tq.version + 1);
+            ProcessSnapshot snap;
+            if (pm_ && pm_->GetSnapshot(processId, snap)) {
+                fin.elapsedSec = static_cast<int64_t>(snap.elapsedMs / 1000);
+                fin.cpuSec = snap.cpuTimeMs > 0 ? (static_cast<double>(snap.cpuTimeMs) / 1000.0) : 0.0;
+                if (!snap.activity.empty() || !snap.activityTarget.empty()) {
+                    fin.lastActivity = snap.activity;
+                    fin.lastActivityTarget = snap.activityTarget;
+                    if (snap.activitySinceEpochMs > 0) {
+                        int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                        fin.lastActivitySinceSec = nowMs > snap.activitySinceEpochMs
+                            ? (nowMs - snap.activitySinceEpochMs) / 1000 : 0;
+                    }
+                } else {
+                    // Plain commands have no activity events. The gap between the last output
+                    // and the end of the attempt still tells a timeout that cut off a job still
+                    // printing apart from one that had gone quiet (triage uses it).
+                    const uint64_t endTick = snap.endTickMs > 0 ? snap.endTickMs : 0;
+                    const uint64_t lastTick = snap.lastOutputTickMs > 0 ? snap.lastOutputTickMs : snap.startTickMs;
+                    if (snap.state == ProcState::Running) {
+                        fin.lastActivity = "output";
+                        fin.lastActivitySinceSec = static_cast<int64_t>(snap.idleMs / 1000);
+                    } else if (endTick > 0 && lastTick > 0 && endTick >= lastTick) {
+                        fin.lastActivity = "output";
+                        fin.lastActivitySinceSec = static_cast<int64_t>((endTick - lastTick) / 1000);
+                    }
+                }
+                fin.eventsFile = HanchoEventsFilePathForStream(snap.streamFilePath);
+                if (!fin.eventsFile.empty()) {
+                    fin.events = ReadHanchoEventsFile(fin.eventsFile, 500, "", 0);
+                }
+                if (!snap.processTreeSnapshot.empty()) {
+                    nlohmann::json pt = nlohmann::json::array();
+                    for (const auto& item : snap.processTreeSnapshot) {
+                        pt.push_back({
+                            {"name", item.name},
+                            {"pid", item.pid},
+                            {"cpuSec", item.cpuSec}
+                        });
+                    }
+                    fin.processTree = std::move(pt);
+                }
+            }
+
+            if (fin.stderrText.empty()) {
+                std::wstring stderrFile = PathJoinWide(GetTaskQueueLogDirWide(),
+                    Utf8ToWide(SanitizeFileNameComponent(job.id)) + L"." + std::to_wstring(a.n) + L".stderr.log");
+                if (std::filesystem::exists(stderrFile)) {
+                    fin.stderrText = ReadFileUtf8Wide(stderrFile);
+                }
+            }
+
+            if (job.state == "cancelled") {
+                a.end = GetCurrentTimestampStr();
+                a.reason = "killed";
+                a.exitCode = exitCode;
+                a.checkDetail = "cancelled";
+                job.updatedAt = a.end;
+                MarkJobChangedLocked(job);
+                fin.checkDetail = "cancelled";
+                a.failure = ClassifyTaskQueueFailure(fin);
+                tq.version++;
+                std::ostringstream evs;
+                evs << "{\"version\":" << tq.version
+                    << ",\"seq\":" << tq.version
+                    << ",\"type\":\"jobCancelled\",\"taskqueue\":\"" << JsonEscape(tq.name)
+                    << "\",\"job_id\":\"" << JsonEscape(job.id)
+                    << "\",\"attempt\":" << a.n
+                    << ",\"timestamp\":\"" << GetCurrentTimestampStr() << "\"";
+                if (!job.taskId.empty()) evs << ",\"task_id\":\"" << JsonEscape(job.taskId) << "\"";
+                std::string failureJson = TaskQueueFailureDiagnosticToJson(a.failure);
+                if (!failureJson.empty()) evs << ",\"failure\":" << failureJson;
+                evs << "}\r\n";
+                std::string ev = evs.str();
+                const std::wstring eventsPath = GetTaskEventsFileWide(tq.name);
+                BufferedLogAppender& appender = eventAppenders_[tq.name];
+                if (appender.IsOpen() && appender.Path() != eventsPath) appender.Close();
+                bool written = appender.Open(eventsPath) && appender.Append(ev);
+                if (!written) {
+                    appender.Close();
+                    AppendToLogFileWide(eventsPath, ev);
+                }
+                if (!tq.notifyFile.empty()) {
+                    std::string notify = ev;
+                    if (notify.size() >= 2 && notify[notify.size()-2]=='\r' && notify[notify.size()-1]=='\n') notify = notify.substr(0, notify.size()-2);
+                    WriteFileAtomicWide(Utf8ToWide(tq.notifyFile), notify);
+                }
+                SaveQueue(tq);
+                CheckQueueNotices(tq);
+                AppendRunRecordForAttempt(tq, job, a, fin, logText);
+                NotifySchedulerLocked();
+                return;
+            }
+
+            if (pm_) {
+                LlmAgentState agentState;
+                std::vector<LlmStreamEvent> unusedEvents;
+                if (pm_->GetAgentStream(processId, 0, "", 0, unusedEvents, agentState) &&
+                    !agentState.toolCounts.empty()) {
+                    a.toolCounts = std::move(agentState.toolCounts);
+                }
+            }
+            if (a.toolCounts.empty() && !job.requiredTools.empty() && !logPath.empty()) {
+                a.toolCounts = CollectToolCountsFromLog(WideToUtf8(logPath));
+            }
+            std::string detail;
+            bool ok = EvaluateSuccess(job, a, endKind, exitCode, WideToUtf8(logPath), detail, &logText);
+            fin.success = ok;
+            fin.checkDetail = detail;
+            std::string reason;
+            if (ok) reason = "ok";
+            else if (endKind == "completed") reason = "checkFailed";
+            else reason = endKind;
+            ApplyAttemptOutcome(tq, job, ok, reason, exitCode, detail, ok ? nullptr : &fin);
+            AppendRunRecordForAttempt(tq, job, a, fin, logText);
+            break;
             if (handled) break;
         }
 
@@ -12663,11 +12877,12 @@ std::string TaskQueueManager::DirectionCloseMany(const std::string& state, const
     }
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::string> ids;
+    StateEvalIndex idx = BuildStateEvalIndexLocked();
     for (const auto& record : directionStore_.All()) {
         const std::string id = record.value("id", std::string());
         if (id.empty() || (record.contains("closed") && record["closed"].is_object())) continue;
         // A held card shows "waiting", but it is active work: "running" still selects it.
-        const std::string shown = DirectionStateLocked(id).value("state", std::string());
+        const std::string shown = DirectionStateIndexedLocked(idx, id).value("state", std::string());
         if (shown != state && !(state == "running" && shown == "waiting")) continue;
         std::string at = record.value("updatedAt", std::string());
         for (const auto& [name, tq] : queues_) {
@@ -13703,8 +13918,11 @@ nlohmann::json TaskQueueManager::TaskOpenWhyIndexedLocked(StateEvalIndex& idx,
         }
     }
 
+    // Shared snapshot in the same (id) order as All(), without a deep copy of every record.
+    const auto dirSnapshot = directionStore_.AllSnapshot();
     std::unordered_map<std::string, std::string> numberToDirId;
-    for (const auto& rec : directionStore_.All()) {
+    for (const auto& [dirKey, rec] : *dirSnapshot) {
+        (void)dirKey;
         if (rec.value("taskId", std::string()) != taskId) continue;
         if (!rec.contains("card") || !rec["card"].is_object()) continue;
         const std::string num = rec["card"].value("number", std::string());
@@ -13794,6 +14012,7 @@ nlohmann::json TaskQueueManager::TaskOpenWhyIndexedLocked(StateEvalIndex& idx,
     }
 
     const int64_t nowMs = GetNowTickMs();
+    const ResourceWaitIndex resourceIndex = BuildResourceWaitIndexLocked(nowMs);
     for (const auto& [name, tq] : queues_) {
         (void)name;
         for (const auto& job : tq.jobs) {
@@ -13824,7 +14043,7 @@ nlohmann::json TaskQueueManager::TaskOpenWhyIndexedLocked(StateEvalIndex& idx,
             const std::string shownHold = JobShownHoldReason(job);
             if (!shownHold.empty()) extra["holdReason"] = shownHold;
             if (job.retryAtMs > 0) extra["retryAtMs"] = job.retryAtMs;
-            const std::string resourceWait = ResourceWaitLocked(job, allSat, nowMs);
+            const std::string resourceWait = ResourceWaitLocked(job, allSat, resourceIndex);
             if (!resourceWait.empty()) extra["resource_wait"] = resourceWait;
             std::string whyKind;
             std::string detail;
@@ -14856,12 +15075,14 @@ std::string TaskQueueManager::CardList(const std::string& taskId, std::string& o
             b["card"].value("number", std::string()));
     });
 
+    // One state index for the whole list (replaces an unindexed state walk per card and dependency).
+    StateEvalIndex idx = BuildStateEvalIndexLocked();
     nlohmann::json cards = nlohmann::json::array();
     for (const auto& rec : cardRecs) {
         const std::string dirId = rec.value("id", std::string());
         const auto& card = rec["card"];
         const std::string num = card.value("number", std::string());
-        const nlohmann::json status = DirectionStateLocked(dirId);
+        const nlohmann::json status = DirectionStateIndexedLocked(idx, dirId);
         const std::string state = status.value("state", std::string("planned"));
 
         nlohmann::json afterArr = nlohmann::json::array();
@@ -14876,7 +15097,7 @@ std::string TaskQueueManager::CardList(const std::string& taskId, std::string& o
                     waitingFor.push_back(depNum);
                     continue;
                 }
-                const nlohmann::json depStatus = DirectionStateLocked(it->second);
+                const nlohmann::json depStatus = DirectionStateIndexedLocked(idx, it->second);
                 if (!IsDirectionSatisfiedForCardDep(depStatus)) {
                     waitingFor.push_back(depNum);
                 }
@@ -15219,6 +15440,8 @@ std::vector<std::string> TaskQueueManager::GetAutoRunReadyCards(const std::strin
             b["card"].value("number", std::string()));
     });
 
+    // One state index for the whole pass (replaces an unindexed state walk per card and dependency).
+    StateEvalIndex idx = BuildStateEvalIndexLocked();
     for (const auto& rec : cardRecs) {
         if (rec.value("kind", std::string()) != "card") continue;
         if (rec.contains("closed") && !rec["closed"].is_null()) continue;
@@ -15229,7 +15452,7 @@ std::vector<std::string> TaskQueueManager::GetAutoRunReadyCards(const std::strin
         if (!hasCardAfter && !includeTaskChainedRoots) continue;
 
         const std::string dirId = rec.value("id", std::string());
-        const nlohmann::json status = DirectionStateLocked(dirId);
+        const nlohmann::json status = DirectionStateIndexedLocked(idx, dirId);
         if (status.value("state", std::string("planned")) != "planned") continue;
 
         bool allSatisfied = true;
@@ -15238,7 +15461,7 @@ std::vector<std::string> TaskQueueManager::GetAutoRunReadyCards(const std::strin
                 if (!dep.is_string()) { allSatisfied = false; break; }
                 auto it = numberToDirId.find(dep.get<std::string>());
                 if (it == numberToDirId.end()) { allSatisfied = false; break; }
-                const nlohmann::json depStatus = DirectionStateLocked(it->second);
+                const nlohmann::json depStatus = DirectionStateIndexedLocked(idx, it->second);
                 if (!IsDirectionSatisfiedForCardDep(depStatus)) {
                     allSatisfied = false;
                     break;

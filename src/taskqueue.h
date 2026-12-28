@@ -1443,13 +1443,12 @@ private:
         size_t index = 0;
     };
     void RebuildJobIndexLocked() const;
+    // Refills processIdToJobId_ from every job's latest attempt (after the queues are loaded).
+    void RebuildProcessIdIndexLocked();
     TaskQueueJob* FindJob(const std::string& id, TaskQueue** outQueue);
     const TaskQueueJob* FindJobConst(const std::string& id) const;
     // Follow supersededBy links to the newest existing job in the dependency's lineage.
     const TaskQueueJob* ResolveDepJobLocked(const std::string& depId, const TaskQueue* extraQueue = nullptr) const;
-    // Compact {"id","title","state"} summary for TaskQueueList / TaskQueueGet (no "title" for implicit tasks).
-    std::string TaskSummaryJsonLocked(const TaskQueueJob& job) const;
-    std::string TaskSummaryJsonCachedLocked(const TaskQueueJob& job) const;
     // Monotonic revision and tombstones (card 102-2).
     void InitRevLocked();
     uint64_t BumpRevLocked();
@@ -1483,9 +1482,6 @@ private:
     // A ready job that starts before job (RunsBefore) and conflicts with it: job waits behind it.
     bool FindQueuedResourceConflictLocked(const TaskQueueJob& job, int64_t nowMs, std::string& outHolder,
                                           std::string& outResource) const;
-    // resource_wait text for a job ("holder: resource" or "holder (queued ahead): resource"); empty when none.
-    // Only pending jobs can wait. allSat: all dependencies are satisfied. Caller holds mutex_.
-    std::string ResourceWaitLocked(const TaskQueueJob& job, bool allSat, int64_t nowMs) const;
     bool IsReadyLocked(const TaskQueueJob& job, int64_t nowMs,
                        const engine_health::Store* preloadedHealth = nullptr) const;
     static bool RunsBefore(const TaskQueueJob& a, const TaskQueueJob& b);
@@ -1538,6 +1534,32 @@ private:
         uint64_t cycleCount = 0;
     };
     StateEvalIndex BuildStateEvalIndexLocked() const;
+    // Compact {"id","title","state"} summary for TaskQueueList / TaskQueueGet (no "title" for implicit tasks).
+    // The index variants use the caller's StateEvalIndex (one build per list call, not one per job).
+    std::string TaskSummaryJsonLocked(const TaskQueueJob& job, StateEvalIndex& idx) const;
+    std::string TaskSummaryJsonCachedLocked(const TaskQueueJob& job, StateEvalIndex& idx) const;
+
+    // Resource paths of one job, normalized once per list/graph call. NormalizeResource can read the
+    // disk (it walks up to the git root), so the per-pair comparison must not repeat it.
+    struct ResourceNorm {
+        std::vector<std::string> write, read;          // normalized
+        std::vector<std::string> writeRaw, readRaw;    // as declared (reported as the conflicting resource)
+    };
+    struct ResourceWaitIndex {
+        struct Entry {
+            const TaskQueueJob* job = nullptr;
+            std::string host;
+            ResourceNorm norm;
+        };
+        std::vector<Entry> running;  // state "running", any queue, in queues_ order
+        std::vector<Entry> queued;   // ready pending jobs of unpaused queues, in queues_ order
+    };
+    // Builds the candidate lists once for a call at nowMs. Caller holds mutex_.
+    ResourceWaitIndex BuildResourceWaitIndexLocked(int64_t nowMs) const;
+    // resource_wait text for a job ("holder: resource" or "holder (queued ahead): resource"); empty when none.
+    // Only pending jobs can wait. allSat: all dependencies are satisfied. Caller holds mutex_.
+    std::string ResourceWaitLocked(const TaskQueueJob& job, bool allSat, const ResourceWaitIndex& rw) const;
+
     nlohmann::json TaskStateLocked(const std::string& taskId) const;
     nlohmann::json TaskStateLocked(const std::string& taskId, const std::string& excludeDirectionId,
                                    std::set<std::string>& visiting) const;
@@ -1632,6 +1654,9 @@ private:
     int armedPowerJobs_ = 0;
     mutable std::unordered_map<std::string, JobIndexEntry> jobIndex_;
     mutable bool jobIndexDirty_ = true;
+    // OS process id -> id of the job whose latest attempt runs that process (guarded by mutex_).
+    // A hint only: OnProcessFinished checks the job's last attempt and falls back to a full scan.
+    std::unordered_map<int, std::string> processIdToJobId_;
     std::map<std::string, TaskQueueOrigin> btOrigins_; // behavior tree id -> who started it
     std::map<std::string, std::string> lastNotice_; // taskqueue -> last emitted notice type
     int nextJobNum_ = 1;

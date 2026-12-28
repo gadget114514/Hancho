@@ -9720,6 +9720,104 @@ int main() {
         std::filesystem::remove_all(pfDir, pfEc);
     }
 
+    // ---- 7. PF-04b: indexed state, memoized never-runnable count, dependents map, process-id hint ----
+    {
+        std::wstring pbDir = std::wstring(tmp) + L"pc_tq_pf04b_" + std::to_wstring(GetCurrentProcessId());
+        std::error_code pbEc;
+        std::filesystem::remove_all(pbDir, pbEc);
+        CreateDirectoryW(pbDir.c_str(), nullptr);
+        SetDataDirectoryOverride(pbDir);
+        {
+            ProcessManager pbPm;
+            TaskQueueManager pbTqm;
+            pbTqm.SetProcessManager(&pbPm);
+            pbPm.SetProcessFinishedCallback([&pbTqm](int pid, int ec, const std::string& kind) {
+                pbTqm.OnProcessFinished(pid, ec, kind);
+            });
+            std::string e;
+            auto findJob = [](const nlohmann::json& doc, const std::string& id) -> nlohmann::json {
+                if (!doc.is_object() || !doc.contains("jobs") || !doc["jobs"].is_array()) return nlohmann::json();
+                for (const auto& j : doc["jobs"]) {
+                    if (j.is_object() && j.value("id", std::string()) == id) return j;
+                }
+                return nlohmann::json();
+            };
+
+            // a. PB_F fails; PB_X waits on it (success) and is blocked; PB_Y waits on X (done), which is
+            //    blocked, so PB_Y can never run.
+            const std::string fJobs = "["
+                "{\"id\":\"PB_F\",\"command\":\"cmd /c exit 1\",\"summary\":\"F\",\"timeoutSec\":30,\"maxAttempts\":1},"
+                "{\"id\":\"PB_X\",\"command\":\"cmd /c exit 0\",\"summary\":\"X\",\"timeoutSec\":30,\"dependsOn\":[\"PB_F\"]},"
+                "{\"id\":\"PB_Y\",\"command\":\"cmd /c exit 0\",\"summary\":\"Y\",\"timeoutSec\":30,"
+                "\"dependsOn\":[{\"id\":\"PB_X\",\"on\":\"done\"}]}"
+                "]";
+            Check(JsonGetBool(pbTqm.TaskQueueAdd("pbq1", fJobs, 1, "", e), "ok", false),
+                  "PF-04b: failure chain added: " + e);
+            Check(WaitForState(pbTqm, "PB_F", "failed", 20000), "PF-04b: PB_F fails");
+            Check(WaitForState(pbTqm, "PB_X", "blocked", 10000), "PF-04b: PB_X is blocked by the failed PB_F");
+
+            // b. Ladder: 24 levels, each job depends on both jobs of the level below, the root PB_R is
+            //    running. Without the never-runnable memo this walk is 2^24 paths per call.
+            std::string lJobs = "["
+                "{\"id\":\"PB_R\",\"command\":\"ping -n 30 127.0.0.1\",\"summary\":\"R\",\"timeoutSec\":120}";
+            for (int lvl = 0; lvl < 24; ++lvl) {
+                for (const char side : {'a', 'b'}) {
+                    const std::string id = "PB_L" + std::to_string(lvl) + side;
+                    const std::string deps = (lvl == 0)
+                        ? std::string("[\"PB_R\"]")
+                        : "[\"PB_L" + std::to_string(lvl - 1) + "a\",\"PB_L" + std::to_string(lvl - 1) + "b\"]";
+                    lJobs += ",{\"id\":\"" + id + "\",\"command\":\"cmd /c exit 0\",\"summary\":\"L\",\"timeoutSec\":30,"
+                             "\"dependsOn\":" + deps + "}";
+                }
+            }
+            lJobs += "]";
+            Check(JsonGetBool(pbTqm.TaskQueueAdd("pbq2", lJobs, 1, "", e), "ok", false), "PF-04b: ladder added: " + e);
+            Check(WaitForState(pbTqm, "PB_R", "running", 15000), "PF-04b: ladder root PB_R runs");
+
+            const auto t0 = std::chrono::steady_clock::now();
+            const TaskQueueCounts lc = pbTqm.GetJobCounts();
+            const double countMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            Check(lc.running == 1, "PF-04b: GetJobCounts sees the one running job");
+            Check(lc.blocked == 1, "PF-04b: GetJobCounts sees the blocked PB_X");
+            Check(lc.pending == 49, "PF-04b: GetJobCounts counts 48 ladder jobs and PB_Y as pending: " + std::to_string(lc.pending));
+            Check(lc.neverRunnablePending == 1,
+                  "PF-04b: only PB_Y is never runnable (ladder jobs wait on a running job): " +
+                      std::to_string(lc.neverRunnablePending));
+            Check(countMs < 1500.0, "PF-04b: GetJobCounts on a 24-level diamond ladder is fast (" +
+                                        std::to_string(static_cast<long long>(countMs)) + " ms)");
+
+            // c. Graph: root PB_Y keeps its upstream (PB_X, PB_F) and its dependents, and nothing from pbq2.
+            const nlohmann::json gj = nlohmann::json::parse(pbTqm.TaskQueueGraph("", "PB_Y", e), nullptr, false);
+            const nlohmann::json gF = findJob(gj, "PB_F");
+            const nlohmann::json gX = findJob(gj, "PB_X");
+            const nlohmann::json gY = findJob(gj, "PB_Y");
+            Check(gF.is_object() && gF["dependents"] == nlohmann::json::array({"PB_X"}),
+                  "PF-04b: graph dependents of PB_F are [PB_X]");
+            Check(gX.is_object() && gX["dependents"] == nlohmann::json::array({"PB_Y"}),
+                  "PF-04b: graph dependents of PB_X are [PB_Y]");
+            Check(gY.is_object() && gY["dependents"].empty(), "PF-04b: graph PB_Y has no dependents");
+            Check(gY.is_object() && gY["waiting_for"] == nlohmann::json::array({"PB_X"}),
+                  "PF-04b: graph PB_Y waits for PB_X");
+            Check(findJob(gj, "PB_R").is_null() && findJob(gj, "PB_L0a").is_null(),
+                  "PF-04b: graph with a root leaves out unrelated jobs");
+
+            // d. Retry: PB_RETRY fails on both attempts, so its process ends twice; each end must reach the
+            //    job through the process-id hint (or the full scan) and the job must finish as failed.
+            const std::string rJobs = "["
+                "{\"id\":\"PB_RETRY\",\"command\":\"cmd /c exit 1\",\"summary\":\"retry\",\"timeoutSec\":30,\"maxAttempts\":2},"
+                "{\"id\":\"PB_OK\",\"command\":\"cmd /c exit 0\",\"summary\":\"ok\",\"timeoutSec\":30}"
+                "]";
+            Check(JsonGetBool(pbTqm.TaskQueueAdd("pbq3", rJobs, 1, "", e), "ok", false), "PF-04b: retry jobs added: " + e);
+            Check(WaitForState(pbTqm, "PB_RETRY", "failed", 30000), "PF-04b: PB_RETRY fails after its second attempt");
+            Check(WaitForState(pbTqm, "PB_OK", "succeeded", 20000), "PF-04b: PB_OK succeeds (its process end is matched)");
+
+            Check(JsonGetBool(pbTqm.TaskQueueCancel("PB_R", e), "ok", false), "PF-04b: ladder root cancelled");
+            Check(WaitForState(pbTqm, "PB_R", "cancelled", 15000), "PF-04b: PB_R is cancelled");
+        }
+        SetDataDirectoryOverride(dir);
+        std::filesystem::remove_all(pbDir, pbEc);
+    }
+
     std::printf("%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILURES", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
