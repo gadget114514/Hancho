@@ -1341,6 +1341,31 @@ int main() {
                   "2026-12-23: a real rate-limit error line is still classified from the log");
         }
         {
+            // GC-02: log-wording rules apply only to LLM worker jobs. A failed plain test job
+            // whose passing test names mention rate_limit must stay exit_nonzero.
+            TaskQueueFailureInput in = makeBase();
+            in.command = "cmd /c build\\Release\\taskqueue_smoke.exe";
+            in.endKind = "failed";
+            in.exitCode = 1;
+            in.logText = "[PASS] halves to 2 on rate_limit\n[PASS] rate_limited\n";
+            auto d = ClassifyTaskQueueFailure(in);
+            Check(d.failureClass == "exit_nonzero",
+                  "GC-02: plain job with rate_limit wording in log is exit_nonzero (got " +
+                      d.failureClass + ")");
+            Check(d.suggestedAction == "retry", "GC-02: plain job keeps the exit_nonzero action");
+        }
+        {
+            TaskQueueFailureInput in = makeBase();
+            in.command = "cmd /c build\\Release\\smoke.exe";
+            in.endKind = "failed";
+            in.exitCode = 1;
+            in.logText = "Error: authentication failed\n";
+            auto d = ClassifyTaskQueueFailure(in);
+            Check(d.failureClass == "exit_nonzero",
+                  "GC-02: plain job with auth wording in log is exit_nonzero (got " +
+                      d.failureClass + ")");
+        }
+        {
             TaskQueueFailureInput in = makeBase();
             in.endKind = "failed";
             in.exitCode = 1;

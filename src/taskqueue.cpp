@@ -1847,7 +1847,9 @@ TaskQueueFailureDiagnostic ClassifyTaskQueueFailure(const TaskQueueFailureInput&
         return d;
     }
     {
-        int line = FindLogLineNoCase(in, kRatePattern);
+        // GC-02: the log-wording rule applies only to LLM worker jobs, like the permission
+        // rule above. A plain job whose passing test names mention rate_limit is not rate limited.
+        int line = workerJob ? FindLogLineNoCase(in, kRatePattern) : 0;
         if (line > 0) {
             d.failureClass = "rate_limited";
             d.confidence = "medium";
@@ -1874,7 +1876,8 @@ TaskQueueFailureDiagnostic ClassifyTaskQueueFailure(const TaskQueueFailureInput&
         return d;
     }
     {
-        int line = FindLogLineNoCase(in, kAuthPattern);
+        // GC-02: same agent-job guard as the rate-limit log rule.
+        int line = workerJob ? FindLogLineNoCase(in, kAuthPattern) : 0;
         if (line > 0) {
             d.failureClass = "auth_error";
             d.confidence = "high";

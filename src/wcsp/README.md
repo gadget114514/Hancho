@@ -17,9 +17,12 @@ Local changes made when importing them into Hancho:
 - Removed the WinConsoleServer `version.h` dependency. `hello.name` is now
   `"Hancho/" PC_VERSION` (or plain `"Hancho"` when `PC_VERSION` is not defined).
 
-The server side lives in `../term_server.h` / `../term_server.cpp`; it attaches
-WCSP sessions to `ProcessManager` ConPTY jobs instead of spawning its own shells
-(except for the `cmd` / `powershell` / `bash` compatibility modes).
+The server side lives in `../win_console_server/wcs_server.h` /
+`../win_console_server/wcs_server.cpp` and
+`../win_console_server/pty_session_manager.h` /
+`../win_console_server/pty_session_manager.cpp`; it attaches WCSP sessions to
+ConPTY jobs instead of spawning its own shells (except for the
+`cmd` / `powershell` / `bash` compatibility modes).
 
 The console client is `wct.exe` (`../wct_main.cpp` / `../wct_client.cpp`); it
 relays the remote ConPTY to the current console without emulating it.
