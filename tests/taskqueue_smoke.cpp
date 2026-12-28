@@ -4074,9 +4074,16 @@ int main() {
         Check(JsonGetBool(addOther, "ok", false), "0916: other-engine job added: " + errAdd + " " + addOther);
         Sleep(700);
         Check(GetState(ehTqm, "EH-HELD") == "pending", "0916: down engine's job stays pending");
-        std::string heldJson = ehTqm.TaskQueueGet("EH-HELD", false, 0, errAdd);
-        Check(heldJson.find("engine down: hangdummy/m1") != std::string::npos,
-              "0916: list shows the hold reason");
+        // The scheduler tick writes the hold reason asynchronously; poll for it (up to 5 s)
+        // instead of relying on the fixed 700 ms sleep above, which is flaky under load.
+        std::string heldJson;
+        bool sawHoldReason = false;
+        for (int attempt = 0; attempt < 50 && !sawHoldReason; ++attempt) {
+            heldJson = ehTqm.TaskQueueGet("EH-HELD", false, 0, errAdd);
+            sawHoldReason = heldJson.find("engine down: hangdummy/m1") != std::string::npos;
+            if (!sawHoldReason) Sleep(100);
+        }
+        Check(sawHoldReason, "0916: list shows the hold reason");
         Check(WaitForState(ehTqm, "EH-OTHER", "succeeded", 8000),
               "0916: other engine's job succeeds");
         Check(eh::Reset(healthPath, "hangdummy", "m1", eh::NowEpochMs()),
