@@ -84,6 +84,8 @@ private:
         bool started = false;
         int64_t addedMs = 0;
         nlohmann::json message;
+        std::string engine;         // engine the job runs on
+        std::string resumeSession;  // engine session this job continues; empty = a new one
     };
 
     void ThreadLoop();

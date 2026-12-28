@@ -10,6 +10,7 @@
 #include "nlohmann/json.hpp"
 #include "trusted_peers.h"
 #include "remote_hosts.h"
+#include "llm_config.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -230,6 +231,7 @@ const wchar_t* kPropDataDir = L"HanchoIpmsgDataDir";
 constexpr UINT_PTR TIMER_POLL = 1;
 constexpr UINT_PTR TIMER_PEERS = 2;
 constexpr UINT_PTR TIMER_RELOAD = 3;
+constexpr UINT_PTR TIMER_TOAST = 4;  // hides the in-window notice for new messages
 constexpr int kChatAppIconResourceId = 2;
 
 enum ControlId : int {
@@ -313,6 +315,7 @@ enum ControlId : int {
     IDC_BTN_HOST_REMOVE = 2190,
     IDC_HOST_HINT = 2191,
     IDC_TRUST_ALL = 2192,
+    IDC_CHAT_TOAST = 2193,
 };
 
 struct DialogState {
@@ -387,6 +390,10 @@ struct DialogState {
 
     std::vector<nlohmann::json> peersJson;
     std::vector<nlohmann::json> messagesJson;
+    uint64_t seenIncomingId = 0;      // newest incoming message id already seen
+    bool inboxBaselineDone = false;   // the first load only sets the baseline; no toast
+    HWND toast = nullptr;             // in-window notice for new incoming messages
+    std::vector<std::string> logPaths; // attachment path of each log row ("" if none)
     nlohmann::json selectedMessage;
     std::vector<std::string> attachFiles;
     bool fileDragPending = false;
@@ -771,6 +778,16 @@ void ApplyDialogTheme(DialogState* st, bool force = false) {
                 SetWindowTheme(child, L"", L"");
                 SendMessageW(child, WM_THEMECHANGED, 0, 0);
             }
+        }
+    }
+    // Edit boxes keep the classic border in both themes. The themed Explorer border of an edit
+    // box draws a thick frame while the mouse is over it (the settings page showed this).
+    for (HWND child = GetWindow(st->hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        wchar_t cls[64] = {};
+        GetClassNameW(child, cls, 64);
+        if (_wcsicmp(cls, L"Edit") == 0) {
+            SetWindowTheme(child, L"", L"");
+            InvalidateRect(child, nullptr, TRUE);
         }
     }
     ApplyThemedChatList(st->peers);
@@ -1451,6 +1468,25 @@ bool FocusMessageById(DialogState* st, uint64_t id) {
     return false;
 }
 
+// Shows the in-window notice at the bottom right of the dialog for a few seconds.
+void ShowChatToast(DialogState* st, int count, const nlohmann::json& msg) {
+    if (!st || !st->toast) return;
+    std::wstring text = count > 1
+        ? T(L"新着 ", L"New: ", L"Nuevos: ") + std::to_wstring(count) +
+              T(L" 件 ", L" messages ", L" mensajes ")
+        : T(L"新着: ", L"New message: ", L"Nuevo mensaje: ");
+    text += PeerText(msg) + L" - " + PreviewOf(msg.value("text", std::string()), 60);
+    SetWindowTextW(st->toast, text.c_str());
+    RECT client{};
+    GetClientRect(st->hwnd, &client);
+    const int width = std::min<int>(S(440), static_cast<int>(client.right) - S(16));
+    const int height = S(30);
+    SetWindowPos(st->toast, HWND_TOP, client.right - width - S(8),
+                 client.bottom - height - S(8), width, height, SWP_NOACTIVATE);
+    ShowWindow(st->toast, SW_SHOWNOACTIVATE);
+    SetTimer(st->hwnd, TIMER_TOAST, 5000, nullptr);
+}
+
 void LoadMessages(DialogState* st) {
     if (!st) return;
     nlohmann::json req = {
@@ -1490,6 +1526,30 @@ void LoadMessages(DialogState* st) {
             Utf8ToWide(m.value("status", std::string()))
         };
         InsertRow(st->messages, cells, static_cast<LPARAM>(i));
+    }
+
+    // New incoming messages: toast the newest one and scroll the list to its row. The first
+    // load only sets the baseline, so existing messages are not announced.
+    int newCount = 0;
+    size_t newestRow = 0;
+    uint64_t newestId = 0;
+    for (size_t i = 0; i < st->messagesJson.size(); ++i) {
+        const auto& m = st->messagesJson[i];
+        if (MsgFlow(m) == "out") continue;
+        const uint64_t id = m.value("id", 0ULL);
+        if (st->inboxBaselineDone && id > st->seenIncomingId) {
+            ++newCount;
+            if (id > newestId) {
+                newestId = id;
+                newestRow = i;
+            }
+        }
+        st->seenIncomingId = std::max(st->seenIncomingId, id);
+    }
+    st->inboxBaselineDone = true;
+    if (newCount > 0 && st->messages) {
+        ListView_EnsureVisible(st->messages, static_cast<int>(newestRow), FALSE);
+        ShowChatToast(st, newCount, st->messagesJson[newestRow]);
     }
 
     if (selectedId) {
@@ -2046,6 +2106,24 @@ LRESULT CALLBACK ReceivedFilesProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 // Log
 // ---------------------------------------------------------------------------
 
+// Opens the saved attachment of a log row (file_sent / file_received) in its default app.
+void OpenLogAttachment(DialogState* st, int row) {
+    if (!st || row < 0 || static_cast<size_t>(row) >= st->logPaths.size()) return;
+    const std::string& path = st->logPaths[static_cast<size_t>(row)];
+    if (path.empty()) {
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    const std::wstring wpath = Utf8ToWide(path);
+    if (GetFileAttributesW(wpath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(st->hwnd, wpath.c_str(),
+                    T(L"ファイルが見つかりません", L"File not found", L"Archivo no encontrado"),
+                    MB_ICONWARNING | MB_OK);
+        return;
+    }
+    ShellExecuteW(nullptr, L"open", wpath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 void LoadLog(DialogState* st) {
     if (!st) return;
     std::string since = "7d";
@@ -2071,6 +2149,7 @@ void LoadLog(DialogState* st) {
     if (!IpcCall(req, resp)) return;
     st->logDir = resp.value("log_dir", std::string());
     if (st->logList) ListView_DeleteAllItems(st->logList);
+    st->logPaths.clear();
     if (!resp.contains("entries") || !resp["entries"].is_array()) return;
     int count = 0;
     for (const auto& e : resp["entries"]) {
@@ -2080,12 +2159,15 @@ void LoadLog(DialogState* st) {
             if (e["peer"].is_object()) peer = PeerText(e["peer"]);
             else if (e["peer"].is_string()) peer = Utf8ToWide(e["peer"].get<std::string>());
         }
+        const std::string attachPath = e.value("path", std::string());
+        st->logPaths.push_back(attachPath);
         std::wstring detail = Utf8ToWide(e.value("text", std::string()));
         if (detail.empty()) {
             std::string status = e.value("status", std::string());
-            std::string path = e.value("path", std::string());
             std::string error = e.value("error", std::string());
-            detail = Utf8ToWide(!status.empty() ? status : (!path.empty() ? path : error));
+            // A file row shows its saved path; double-click opens it.
+            detail = Utf8ToWide(!attachPath.empty() ? attachPath
+                                : (!status.empty() ? status : error));
         }
         std::string fromStr = e.value("from_peer", std::string());
         if (fromStr.empty()) fromStr = e.value("from_agent", std::string());
@@ -2394,6 +2476,40 @@ bool SaveTrustAllNow(DialogState* st) {
     return true;
 }
 
+// Selects an engine in the Chat handler combo box. Unknown values (for example the old
+// default "agy") select the first entry, claude.
+void SelectHandlerEngine(DialogState* st, const std::string& engine) {
+    int idx = ComboBox_FindStringExact(st->setEngine, -1, Utf8ToWide(engine).c_str());
+    if (idx == CB_ERR) idx = 0;
+    ComboBox_SetCurSel(st->setEngine, idx);
+}
+
+// Refills the model list with the models of the LLM list (llms.json): the worker (agent),
+// consult and supervisor categories, duplicates removed. The model box is editable, so a
+// model that is not in the list can still be typed.
+void RefillHandlerModels(DialogState* st) {
+    const std::string typed = GetTextUtf8(st->setModel);
+    llm::Config cfg;
+    std::string err;
+    if (!llm::Load(llm::DefaultPath(), cfg, err)) cfg = llm::Config();
+
+    std::vector<std::string> models;
+    for (const char* list : {"worker", "consult", "supervisor"}) {
+        for (const llm::Entry& e : cfg.List(list)) {
+            if (e.model.empty()) continue;
+            if (std::find(models.begin(), models.end(), e.model) == models.end()) {
+                models.push_back(e.model);
+            }
+        }
+    }
+
+    ComboBox_ResetContent(st->setModel);
+    for (const std::string& m : models) {
+        ComboBox_AddString(st->setModel, Utf8ToWide(m).c_str());
+    }
+    SetTextUtf8(st->setModel, typed);
+}
+
 void LoadSettings(DialogState* st) {
     if (!st) return;
     nlohmann::json resp;
@@ -2449,8 +2565,9 @@ void LoadSettings(DialogState* st) {
     nlohmann::json handler = nlohmann::json::object();
     if (chat.contains("handler") && chat["handler"].is_object()) handler = chat["handler"];
     SetCheck(st->setHandlerEnabled, handler.value("enabled", false));
-    SetTextUtf8(st->setEngine, handler.value("engine", std::string("agy")));
+    SelectHandlerEngine(st, handler.value("engine", std::string("claude")));
     SetTextUtf8(st->setModel, handler.value("model", std::string()));
+    RefillHandlerModels(st);
     {
         std::string agent = handler.value("agent", std::string());
         if (agent.empty()) agent = AutoAgentName(chat.value("nickname", std::string()));
@@ -2850,6 +2967,9 @@ void CreateLogControls(DialogState* st) {
     AddColumn(st->logList, 4, T(L"送信先", L"To", L"Para"), S(120));
     AddColumn(st->logList, 5, T(L"本文 / 状態", L"Text / status", L"Texto / estado"), S(380));
     st->logCount = MakeStatic(hwnd, IDC_LOG_COUNT, L"");
+    // In-window notice for new incoming messages (ShowChatToast). Created last so it sits on top.
+    st->toast = MakeStatic(hwnd, IDC_CHAT_TOAST, L"", SS_CENTERIMAGE | SS_NOPREFIX | SS_LEFT);
+    ShowWindow(st->toast, SW_HIDE);
 
     st->pageLog = {st->logSinceLabel, st->logSince, st->logSearchLabel, st->logSearch,
                    st->logEventLabel, st->logEvent, st->btnLogRefresh, st->btnLogFolder,
@@ -2889,16 +3009,14 @@ void CreateSettingsControls(DialogState* st) {
                                         L"Enable LLM handler", L"Activar manejador LLM"));
     st->setEngineLabel = MakeStatic(hwnd, IDC_SET_ENGINE_LABEL,
                                     T(L"エンジン", L"Engine", L"Motor"));
-    st->setEngine = MakeEdit(hwnd, IDC_SET_ENGINE, ES_AUTOHSCROLL);
-    SendMessageW(st->setEngine, EM_SETCUEBANNER, TRUE,
-                 reinterpret_cast<LPARAM>(T(L"空欄なら監督 LLM の設定", L"Empty = supervisor LLM",
-                                            L"Vacío = LLM supervisor")));
+    // Engine: the two engines that can resume a conversation per peer (claude, opencode).
+    st->setEngine = MakeCombo(hwnd, IDC_SET_ENGINE);
+    ComboBox_AddString(st->setEngine, L"claude");
+    ComboBox_AddString(st->setEngine, L"opencode");
+    // Model: editable, offers the models of the LLM list for the chosen engine.
     st->setModelLabel = MakeStatic(hwnd, IDC_SET_MODEL_LABEL,
                                    T(L"モデル", L"Model", L"Modelo"));
-    st->setModel = MakeEdit(hwnd, IDC_SET_MODEL, ES_AUTOHSCROLL);
-    SendMessageW(st->setModel, EM_SETCUEBANNER, TRUE,
-                 reinterpret_cast<LPARAM>(T(L"空欄なら監督 LLM の設定", L"Empty = supervisor LLM",
-                                            L"Vacío = LLM supervisor")));
+    st->setModel = MakeComboEdit(hwnd, IDC_SET_MODEL);
     st->setAgentLabel = MakeStatic(hwnd, IDC_SET_AGENT_LABEL,
                                    T(L"エージェント", L"Agent name", L"Nombre del agente"));
     st->setAgent = MakeEdit(hwnd, IDC_SET_AGENT, ES_AUTOHSCROLL);
@@ -3145,6 +3263,9 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             } else if (wParam == TIMER_RELOAD) {
                 KillTimer(hwnd, TIMER_RELOAD);
                 PollStatus(st);
+            } else if (wParam == TIMER_TOAST) {
+                KillTimer(hwnd, TIMER_TOAST);
+                if (st->toast) ShowWindow(st->toast, SW_HIDE);
             }
             return 0;
         case WM_DRAWITEM: {
@@ -3254,6 +3375,10 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             if (id == IDC_TRUST_LIST) {
                 if (code == LBN_SELCHANGE) TrustListSelectionChanged(st);
+                return 0;
+            }
+            if (id == IDC_SET_ENGINE) {
+                if (code == CBN_SELCHANGE) RefillHandlerModels(st);
                 return 0;
             }
             if (id == IDC_HOST_LIST) {
@@ -3455,6 +3580,11 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
                 return 0;
             }
+            if (hdr->idFrom == IDC_LOG_LIST && hdr->code == NM_DBLCLK) {
+                auto* nm = reinterpret_cast<NMITEMACTIVATE*>(lParam);
+                if (nm) OpenLogAttachment(st, nm->iItem);
+                return 0;
+            }
             if (hdr->idFrom == IDC_MESSAGES && hdr->code == NM_DBLCLK) {
                 auto* nm = reinterpret_cast<NMITEMACTIVATE*>(lParam);
                 if (nm && nm->iItem >= 0) {
@@ -3538,6 +3668,7 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             KillTimer(hwnd, TIMER_POLL);
             KillTimer(hwnd, TIMER_PEERS);
             KillTimer(hwnd, TIMER_RELOAD);
+            KillTimer(hwnd, TIMER_TOAST);
             if (st) {
                 SaveWindowPlacement(st);
                 RemovePropW(hwnd, kPropDataDir);

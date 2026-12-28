@@ -5305,6 +5305,7 @@ static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue
     }
     job.cwd = JsonFieldStr(j, "cwd", "");
     job.host = JsonFieldStr(j, "host", "");
+    job.resumeSession = JsonFieldStr(j, "resume_session", "");
     if (!job.host.empty() && !job.batch.empty()) {
         err = "job '" + job.id + "': batch is not supported on remote hosts";
         return false;

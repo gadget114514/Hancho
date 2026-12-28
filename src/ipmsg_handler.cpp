@@ -344,6 +344,40 @@ void IpmsgHandler::OnMessage(const nlohmann::json& message) {
     cv_.notify_one();
 }
 
+// Engines whose session can be continued (taskqueue resume_session: claude --resume,
+// opencode --session). agy has no resume, so its replies start a new session each time.
+bool EngineCanResume(const std::string& engine) {
+    return engine == "claude" || engine == "opencode";
+}
+
+// Per-peer engine sessions: <data dir>/chat/handler_sessions.json maps a peer key to
+// {"engine": ..., "session_id": ...}. A missing or broken file reads as empty.
+std::wstring PeerSessionsPath(const std::string& dataDir) {
+    return PathJoinWide(PathJoinWide(Utf8ToWide(dataDir), L"chat"), L"handler_sessions.json");
+}
+
+nlohmann::json LoadPeerSessions(const std::string& dataDir) {
+    nlohmann::json doc = nlohmann::json::parse(ReadFileUtf8Wide(PeerSessionsPath(dataDir)), nullptr, false);
+    return doc.is_object() ? doc : nlohmann::json::object();
+}
+
+void SavePeerSessions(const std::string& dataDir, const nlohmann::json& sessions) {
+    CreateDirectoryW(PathJoinWide(Utf8ToWide(dataDir), L"chat").c_str(), nullptr);
+    WriteFileAtomicWide(PeerSessionsPath(dataDir), sessions.dump(2));
+}
+
+// The engine session id of a finished job, taken from its stream events. Empty if none.
+std::string ExtractSessionId(ProcessManager& pm, int processId) {
+    if (processId <= 0) return std::string();
+    std::vector<LlmStreamEvent> events;
+    LlmAgentState state;
+    if (!pm.GetAgentStream(processId, 0, "", 0, events, state)) return std::string();
+    for (auto it = events.rbegin(); it != events.rend(); ++it) {
+        if (!it->sessionId.empty()) return it->sessionId;
+    }
+    return std::string();
+}
+
 void IpmsgHandler::LogEvent(const std::string& event, const nlohmann::json& body) const {
     if (node_) node_->LogEvent(event, body);
 }
@@ -482,11 +516,24 @@ void IpmsgHandler::ProcessMessage(const nlohmann::json& message) {
     }
 
     const std::string jobId = MakeJobId(messageId);
-    const std::string prompt = BuildPrompt(cfg, message);
+    const std::string engineName = cfg.engine.empty() ? engines->DefaultEngine() : cfg.engine;
+
+    // Continue this peer's engine session when one exists for the same engine. The handler
+    // instructions are already in that session, so they are left out of the prompt.
+    std::string resumeSession;
+    if (EngineCanResume(engineName) && !peer.empty()) {
+        const nlohmann::json sessions = LoadPeerSessions(dataDir);
+        if (sessions.contains(peer) && sessions[peer].is_object() &&
+            sessions[peer].value("engine", std::string()) == engineName) {
+            resumeSession = sessions[peer].value("session_id", std::string());
+        }
+    }
+    IpmsgHandlerConfig promptCfg = cfg;
+    if (!resumeSession.empty()) promptCfg.instructions.clear();
+    const std::string prompt = BuildPrompt(promptCfg, message);
 
     const std::string launchPrompt = prompt;
 
-    const std::string engineName = cfg.engine.empty() ? engines->DefaultEngine() : cfg.engine;
     std::string command;
     std::string streamType;
     std::string adapter;
@@ -531,6 +578,7 @@ void IpmsgHandler::ProcessMessage(const nlohmann::json& message) {
     job["max_attempts"] = 1;
     job["instructions_text"] = prompt;
     if (!adapter.empty()) job["env"]["HANCHO_ADAPTER"] = adapter;
+    if (!resumeSession.empty()) job["resume_session"] = resumeSession;
 
     nlohmann::json origin;
     origin["label"] = "chat-handler";
@@ -562,6 +610,8 @@ void IpmsgHandler::ProcessMessage(const nlohmann::json& message) {
         entry.hops = hops;
         entry.addedMs = SteadyNowMs();
         entry.message = message;
+        entry.engine = engineName;
+        entry.resumeSession = resumeSession;
         tracked_[jobId] = std::move(entry);
         recentJobIds_.push_back(jobId);
         while (recentJobIds_.size() > 10) recentJobIds_.pop_front();
@@ -673,9 +723,23 @@ void IpmsgHandler::CheckJobs() {
                 LogEvent("handler_failed",
                          {{"id", entry.messageId}, {"job_id", jobId},
                           {"reason", "no-result"}, {"peer", entry.peer}});
+                if (!entry.resumeSession.empty() && !entry.peer.empty()) {
+                    nlohmann::json sessions = LoadPeerSessions(dataDir_);
+                    sessions.erase(entry.peer);
+                    SavePeerSessions(dataDir_, sessions);
+                }
                 std::lock_guard<std::mutex> lock(mutex_);
                 ++failedCount_;
             } else {
+                // Remember the session so the next reply to this peer continues it.
+                if (EngineCanResume(entry.engine) && !entry.peer.empty()) {
+                    const std::string sessionId = ExtractSessionId(pm_, processId);
+                    if (!sessionId.empty()) {
+                        nlohmann::json sessions = LoadPeerSessions(dataDir_);
+                        sessions[entry.peer] = {{"engine", entry.engine}, {"session_id", sessionId}};
+                        SavePeerSessions(dataDir_, sessions);
+                    }
+                }
                 HandleJobResult(entry, cfg, workerResult);
                 std::lock_guard<std::mutex> lock(mutex_);
                 ++doneCount_;
@@ -688,6 +752,12 @@ void IpmsgHandler::CheckJobs() {
             LogEvent("handler_failed",
                      {{"id", entry.messageId}, {"job_id", jobId}, {"reason", reason},
                       {"peer", entry.peer}});
+            // A failed resume may mean the session is gone: the next reply starts fresh.
+            if (!entry.resumeSession.empty() && !entry.peer.empty()) {
+                nlohmann::json sessions = LoadPeerSessions(dataDir_);
+                sessions.erase(entry.peer);
+                SavePeerSessions(dataDir_, sessions);
+            }
             std::lock_guard<std::mutex> lock(mutex_);
             ++failedCount_;
         }
