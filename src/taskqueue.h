@@ -772,6 +772,7 @@ struct TaskQueueRunJob {
     std::string state; // succeeded, failed, cancelled, blocked, pending, running
     std::string reason; // last attempt reason (failed, timed_out, interrupted, ...)
     int exitCode = -1;
+    int attempt = 0;
     std::string failureClass;
     std::string failureSummary;
     std::string blockedBy;
@@ -949,6 +950,7 @@ inline TaskQueueRunJob TaskQueueRunJobFromJson(const nlohmann::json& job) {
             if (attempt.contains("exit_code") && attempt["exit_code"].is_number()) {
                 out.exitCode = attempt["exit_code"].get<int>();
             }
+            out.attempt = attempt.value("n", 0);
             out.logFile = attempt.value("log_file", std::string());
             out.lastLinesFile = attempt.value("last_lines_file", std::string());
             out.startTime = attempt.value("start", std::string());

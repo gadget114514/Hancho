@@ -316,6 +316,7 @@ enum ControlId : int {
     IDC_HOST_HINT = 2191,
     IDC_TRUST_ALL = 2192,
     IDC_CHAT_TOAST = 2193,
+    IDC_MSG_FILTER = 2194,
 };
 
 struct DialogState {
@@ -330,6 +331,7 @@ struct DialogState {
     HWND btnRefreshPeers = nullptr;
     HWND peerCount = nullptr;
     HWND msgLabel = nullptr;
+    HWND msgFilter = nullptr;
     HWND messages = nullptr;
     HWND detailLabel = nullptr;
     HWND msgText = nullptr;
@@ -389,7 +391,11 @@ struct DialogState {
     int currentPage = 0;
 
     std::vector<nlohmann::json> peersJson;
-    std::vector<nlohmann::json> messagesJson;
+    std::vector<nlohmann::json> allMessagesJson; // every message from the last chat_inbox
+    std::vector<nlohmann::json> messagesJson;    // allMessagesJson filtered by the peer filter
+    std::vector<std::string> filterKeys;         // combo index -> peer key ("" = all)
+    std::string messageFilterKey;                // selected peer filter key ("" = all)
+    bool msgFilterRefreshing = false;            // suppress CBN_SELCHANGE while rebuilding combo
     uint64_t seenIncomingId = 0;      // newest incoming message id already seen
     bool inboxBaselineDone = false;   // the first load only sets the baseline; no toast
     HWND toast = nullptr;             // in-window notice for new incoming messages
@@ -1001,13 +1007,17 @@ void LayoutChat(DialogState* st, const RECT& pr) {
 
     // Left: the message list, plus the selected message body and attachments.
     const int msgTop = pr.top;
-    Place(st->msgLabel, pr.left, msgTop, lw, S(20));
+    const int msgLabelW = S(76);
+    Place(st->msgLabel, pr.left, msgTop + S(2), msgLabelW, S(20));
+    const int filterW = (std::max)(S(80), (std::min)(S(220), lw - msgLabelW - S(4)));
+    Place(st->msgFilter, pr.left + msgLabelW + S(4), msgTop, filterW, S(24));
+    const int msgListTop = msgTop + S(28);
     if (ShowMessageDetail(st)) {
-        int msgH = (pr.bottom - msgTop - S(20) - S(8)) * 45 / 100;
+        int msgH = (pr.bottom - msgListTop - S(8)) * 45 / 100;
         if (msgH < S(60)) msgH = S(60);
-        Place(st->messages, pr.left, msgTop + S(20), lw, msgH);
+        Place(st->messages, pr.left, msgListTop, lw, msgH);
 
-        const int dy = msgTop + S(20) + msgH + S(8);
+        const int dy = msgListTop + msgH + S(8);
         const int dh = pr.bottom - dy;
         Place(st->detailLabel, pr.left, dy, lw, S(18));
         int textH = (dh - S(18)) * 55 / 100;
@@ -1022,9 +1032,9 @@ void LayoutChat(DialogState* st, const RECT& pr) {
         if (filesH < S(30)) filesH = S(30);
         Place(st->files, pr.left, fy + S(24), lw, filesH);
     } else {
-        int msgH = pr.bottom - (msgTop + S(20));
+        int msgH = pr.bottom - msgListTop;
         if (msgH < S(60)) msgH = S(60);
-        Place(st->messages, pr.left, msgTop + S(20), lw, msgH);
+        Place(st->messages, pr.left, msgListTop, lw, msgH);
     }
 
     // Right lower: compose.
@@ -1443,12 +1453,126 @@ void SelectMessage(DialogState* st, int idx) {
         IpcCall({{"action", "chat_read"}, {"ids", nlohmann::json::array({id})}}, resp);
         msg["read"] = true;
         st->selectedMessage = msg;
+        for (auto& am : st->allMessagesJson) {
+            if (am.value("id", 0ULL) == id) am["read"] = true;
+        }
         int row = ListView_GetNextItem(st->messages, -1, LVNI_SELECTED);
         SetMessageTimeCell(st, row, msg);
         InvalidateRect(st->messages, nullptr, FALSE);
     }
     UpdateDetailLabels(st);
     UpdateReplyDetailVisibility(st);
+}
+
+// Peer identity used by the message filter. Incoming and outgoing messages both
+// carry the counterpart peer in "peer"; local agent messages use key "local".
+std::string MessagePeerKey(const nlohmann::json& m) {
+    if (m.contains("peer") && m["peer"].is_object()) {
+        const auto& p = m["peer"];
+        std::string key = p.value("key", std::string());
+        if (key.empty()) key = p.value("addr", std::string());
+        if (key.empty()) key = p.value("host", std::string());
+        if (!key.empty()) return key;
+    }
+    std::string key = m.value("peer_key", std::string());
+    if (!key.empty()) return key;
+    return "?";
+}
+
+// Rebuilds the peer filter combo (keeps the current selection when the peer still
+// exists). Index 0 is "all peers" and maps to an empty filter key.
+void RebuildPeerFilterCombo(DialogState* st) {
+    if (!st) return;
+    std::vector<std::pair<std::string, std::wstring>> options;
+    std::set<std::string> seen;
+    std::map<std::wstring, int> labelCounts;
+    for (const auto& m : st->allMessagesJson) {
+        const std::string key = MessagePeerKey(m);
+        if (!seen.insert(key).second) continue;
+        std::wstring label = PeerText(m);
+        options.push_back({key, label});
+        ++labelCounts[label];
+    }
+    bool filterFound = st->messageFilterKey.empty();
+    for (const auto& opt : options) {
+        if (opt.first == st->messageFilterKey) filterFound = true;
+    }
+    if (!filterFound) st->messageFilterKey.clear();
+
+    st->filterKeys.clear();
+    st->filterKeys.push_back(std::string());
+    st->msgFilterRefreshing = true;
+    int selected = 0;
+    if (st->msgFilter) {
+        ComboBox_ResetContent(st->msgFilter);
+        ComboBox_AddString(st->msgFilter, T(L"すべてのピア", L"All peers", L"Todos los pares"));
+    }
+    for (size_t i = 0; i < options.size(); ++i) {
+        std::wstring label = options[i].second;
+        if (labelCounts[label] > 1) label += L" (" + Utf8ToWide(options[i].first) + L")";
+        if (st->msgFilter) ComboBox_AddString(st->msgFilter, label.c_str());
+        st->filterKeys.push_back(options[i].first);
+        if (options[i].first == st->messageFilterKey) selected = static_cast<int>(i) + 1;
+    }
+    if (st->msgFilter) ComboBox_SetCurSel(st->msgFilter, selected);
+    st->msgFilterRefreshing = false;
+}
+
+// Rebuilds messagesJson and the message list rows from allMessagesJson using the
+// selected peer filter. Selection and the message detail pane are preserved when
+// the selected message is still visible.
+void ApplyMessageFilter(DialogState* st) {
+    if (!st) return;
+    uint64_t selectedId = 0;
+    int oldSel = SelectedMessageIndex(st);
+    if (oldSel >= 0) selectedId = st->messagesJson[static_cast<size_t>(oldSel)].value("id", 0ULL);
+
+    st->messagesJson.clear();
+    for (const auto& m : st->allMessagesJson) {
+        if (!st->messageFilterKey.empty() && MessagePeerKey(m) != st->messageFilterKey) continue;
+        st->messagesJson.push_back(m);
+    }
+    if (st->messages) ListView_DeleteAllItems(st->messages);
+    // Newest first: the core returns oldest first, so rows are inserted from the end. The row
+    // carries the message index in its lParam, so selection does not depend on the row order.
+    for (size_t i = st->messagesJson.size(); i-- > 0;) {
+        const auto& m = st->messagesJson[i];
+        std::wstring time = TimeText(m);
+        const std::string flow = MsgFlow(m);
+        if (!m.value("read", false) && flow != "out") {
+            time = L"● " + time;
+        }
+        std::vector<std::wstring> cells = {
+            time,
+            Utf8ToWide(flow),
+            PeerText(m),
+            AgentsText(m),
+            PreviewOf(m.value("text", std::string())),
+            FilesText(m),
+            Utf8ToWide(m.value("status", std::string()))
+        };
+        InsertRow(st->messages, cells, static_cast<LPARAM>(i));
+    }
+
+    if (selectedId) {
+        // Restoring the selection must not re-enter reply mode: the user may
+        // have pressed New (or picked a host) after selecting a received message.
+        st->messageRefreshActive = true;
+        bool restored = false;
+        for (size_t i = 0; i < st->messagesJson.size(); ++i) {
+            if (st->messagesJson[i].value("id", 0ULL) == selectedId) {
+                SelectRowByData(st->messages, static_cast<LPARAM>(i));
+                SelectMessage(st, static_cast<int>(i));
+                restored = true;
+                break;
+            }
+        }
+        st->messageRefreshActive = false;
+        if (!restored) ClearMessageDetail(st);
+    } else {
+        ClearMessageDetail(st);
+    }
+    if (st->hwnd && st->currentPage == 0) LayoutCurrentPage(st);
 }
 
 bool FocusMessageById(DialogState* st, uint64_t id) {
@@ -1500,79 +1624,57 @@ void LoadMessages(DialogState* st) {
     if (!IpcCall(req, resp)) return;
     if (!resp.contains("messages") || !resp["messages"].is_array()) return;
 
-    uint64_t selectedId = 0;
-    int oldSel = SelectedMessageIndex(st);
-    if (oldSel >= 0) selectedId = st->messagesJson[static_cast<size_t>(oldSel)].value("id", 0ULL);
-
-    st->messagesJson.clear();
+    st->allMessagesJson.clear();
     for (const auto& m : resp["messages"]) {
-        if (m.is_object()) st->messagesJson.push_back(m);
-    }
-    if (st->messages) ListView_DeleteAllItems(st->messages);
-    // Newest first: the core returns oldest first, so rows are inserted from the end. The row
-    // carries the message index in its lParam, so selection does not depend on the row order.
-    for (size_t i = st->messagesJson.size(); i-- > 0;) {
-        const auto& m = st->messagesJson[i];
-        std::wstring time = TimeText(m);
-        const std::string flow = MsgFlow(m);
-        if (!m.value("read", false) && flow != "out") {
-            time = L"● " + time;
-        }
-        std::vector<std::wstring> cells = {
-            time,
-            Utf8ToWide(flow),
-            PeerText(m),
-            AgentsText(m),
-            PreviewOf(m.value("text", std::string())),
-            FilesText(m),
-            Utf8ToWide(m.value("status", std::string()))
-        };
-        InsertRow(st->messages, cells, static_cast<LPARAM>(i));
+        if (m.is_object()) st->allMessagesJson.push_back(m);
     }
 
     // New incoming messages: toast the newest one and scroll the list to its row. The first
     // load only sets the baseline, so existing messages are not announced.
     int newCount = 0;
-    size_t newestRow = 0;
+    size_t newestIndex = 0;
     uint64_t newestId = 0;
-    for (size_t i = 0; i < st->messagesJson.size(); ++i) {
-        const auto& m = st->messagesJson[i];
+    for (size_t i = 0; i < st->allMessagesJson.size(); ++i) {
+        const auto& m = st->allMessagesJson[i];
         if (MsgFlow(m) == "out") continue;
         const uint64_t id = m.value("id", 0ULL);
         if (st->inboxBaselineDone && id > st->seenIncomingId) {
             ++newCount;
             if (id > newestId) {
                 newestId = id;
-                newestRow = i;
+                newestIndex = i;
             }
         }
         st->seenIncomingId = std::max(st->seenIncomingId, id);
     }
     st->inboxBaselineDone = true;
-    if (newCount > 0 && st->messages) {
-        // Rows run newest first, so the row of messagesJson[newestRow] counts from the end.
-        ListView_EnsureVisible(st->messages,
-                               static_cast<int>(st->messagesJson.size() - 1 - newestRow), FALSE);
-        ShowChatToast(st, newCount, st->messagesJson[newestRow]);
-    }
 
-    if (selectedId) {
-        // Restoring the selection must not re-enter reply mode: the user may
-        // have pressed New (or picked a host) after selecting a received message.
-        st->messageRefreshActive = true;
+    RebuildPeerFilterCombo(st);
+    ApplyMessageFilter(st);
+
+    if (newCount > 0 && st->messages && !st->allMessagesJson.empty()) {
+        // Rows run newest first, so the row of messagesJson[i] counts from the end. If the
+        // new message is hidden by the peer filter, only show the toast.
         for (size_t i = 0; i < st->messagesJson.size(); ++i) {
-            if (st->messagesJson[i].value("id", 0ULL) == selectedId) {
-                SelectRowByData(st->messages, static_cast<LPARAM>(i));
-                SelectMessage(st, static_cast<int>(i));
+            if (st->messagesJson[i].value("id", 0ULL) == newestId) {
+                ListView_EnsureVisible(st->messages,
+                                       static_cast<int>(st->messagesJson.size() - 1 - i), FALSE);
                 break;
             }
         }
-        st->messageRefreshActive = false;
-    } else {
-        ClearMessageDetail(st);
+        ShowChatToast(st, newCount, st->allMessagesJson[newestIndex]);
     }
-    if (st->focusMessageId && FocusMessageById(st, st->focusMessageId)) {
-        st->focusMessageId = 0;
+
+    if (st->focusMessageId) {
+        bool focused = FocusMessageById(st, st->focusMessageId);
+        if (!focused && !st->messageFilterKey.empty()) {
+            // The message may be hidden by the peer filter; show all peers and retry.
+            st->messageFilterKey.clear();
+            RebuildPeerFilterCombo(st);
+            ApplyMessageFilter(st);
+            focused = FocusMessageById(st, st->focusMessageId);
+        }
+        if (focused) st->focusMessageId = 0;
     }
 }
 
@@ -2757,7 +2859,7 @@ void ApplyFont(DialogState* st) {
     auto push = [&](HWND h) { if (h) all.push_back(h); };
     push(st->hwndTab);
     push(st->peersLabel); push(st->peers); push(st->btnRefreshPeers); push(st->peerCount);
-    push(st->msgLabel); push(st->messages); push(st->detailLabel); push(st->msgText);
+    push(st->msgLabel); push(st->msgFilter); push(st->messages); push(st->detailLabel); push(st->msgText);
     push(st->filesLabel); push(st->files); push(st->btnDownload); push(st->btnOpenFolder);
     push(st->composeToLabel); push(st->composeTo);
     push(st->btnAttach);
@@ -2833,6 +2935,13 @@ void CreateChatControls(DialogState* st) {
     st->peerCount = MakeStatic(hwnd, IDC_PEER_COUNT, L"");
 
     st->msgLabel = MakeStatic(hwnd, IDC_MSG_LABEL, T(L"メッセージ", L"MESSAGES", L"MENSAJES"));
+    st->msgFilter = MakeCombo(hwnd, IDC_MSG_FILTER);
+    ComboBox_AddString(st->msgFilter, T(L"すべてのピア", L"All peers", L"Todos los pares"));
+    ComboBox_SetCurSel(st->msgFilter, 0);
+    AddControlHelp(hwnd, st->msgFilter,
+        T(L"メッセージ一覧をピアごとに絞り込みます。\n「すべてのピア」で全件表示に戻ります。",
+          L"Filters the message list by peer.\nChoose \"All peers\" to show every message.",
+          L"Filtra la lista de mensajes por par.\nElige \"Todos los pares\" para mostrarlos todos."));
     st->messages = MakeList(hwnd, IDC_MESSAGES);
     ListView_SetExtendedListViewStyle(st->messages,
                                       LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -2919,7 +3028,7 @@ void CreateChatControls(DialogState* st) {
           L"Envía el mensaje a los destinatarios seleccionados.\nCtrl+Intro también lo envía."));
 
     st->pageChat = {st->peersLabel, st->peers, st->btnRefreshPeers, st->peerCount,
-                    st->msgLabel, st->messages, st->detailLabel, st->msgText,
+                    st->msgLabel, st->msgFilter, st->messages, st->detailLabel, st->msgText,
                     st->filesLabel, st->files, st->btnDownload, st->btnOpenFolder,
                     st->composeToLabel, st->composeTo,
                     st->btnAttach, st->btnRemoveAttach, st->attachList, st->composeText,
@@ -3387,6 +3496,20 @@ LRESULT CALLBACK IpmsgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             if (id == IDC_HOST_LIST) {
                 if (code == LBN_SELCHANGE) HostListSelectionChanged(st);
+                return 0;
+            }
+            if (id == IDC_MSG_FILTER) {
+                if (code == CBN_SELCHANGE && !st->msgFilterRefreshing) {
+                    const int sel = ComboBox_GetCurSel(st->msgFilter);
+                    std::string key;
+                    if (sel > 0 && static_cast<size_t>(sel) < st->filterKeys.size()) {
+                        key = st->filterKeys[static_cast<size_t>(sel)];
+                    }
+                    if (key != st->messageFilterKey) {
+                        st->messageFilterKey = std::move(key);
+                        ApplyMessageFilter(st);
+                    }
+                }
                 return 0;
             }
             if (id == IDC_COMPOSE_TO) {

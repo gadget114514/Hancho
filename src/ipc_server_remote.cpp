@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
@@ -392,6 +393,59 @@ bool RemoteCheckFilesNewer(const std::string& host, const std::string& cwd, int 
     return true;
 }
 
+// Reads the log of one task queue attempt from this (remote) host's data directory.
+// The path is derived from the job id and attempt under logs/taskqueue so the caller
+// cannot read arbitrary files. max_bytes == 0 returns the whole log.
+std::string HandleRemoteTaskQueueLogRead(const std::string& requestJson) {
+    nlohmann::json req = nlohmann::json::parse(requestJson, nullptr, false);
+    if (!req.is_object()) {
+        return "{\"ok\":false,\"error\":\"invalid JSON request\"}";
+    }
+    const std::string jobId = req.value("job_id", std::string());
+    if (jobId.empty()) {
+        return "{\"ok\":false,\"error\":\"job_id is required\"}";
+    }
+    const int attempt = req.value("attempt", 0);
+    if (attempt <= 0) {
+        return "{\"ok\":false,\"error\":\"attempt is required\"}";
+    }
+    uint64_t maxBytes = req.value("max_bytes", uint64_t{0});
+    static constexpr uint64_t kMaxLogReadBytes = 64ULL * 1024 * 1024;
+    if (maxBytes > kMaxLogReadBytes) maxBytes = kMaxLogReadBytes;
+
+    const std::wstring tqDir = PathJoinWide(GetLogsDirectoryWide(), L"taskqueue");
+    const std::wstring logPath =
+        PathJoinWide(tqDir, Utf8ToWide(SanitizeFileNameComponent(jobId)) + L"." +
+                                std::to_wstring(attempt) + L".log");
+
+    std::error_code ec;
+    const bool exists = std::filesystem::is_regular_file(logPath, ec) && !ec;
+    nlohmann::json resp;
+    resp["ok"] = true;
+    resp["exists"] = false;
+    if (!exists) return resp.dump();
+
+    std::ifstream in(logPath, std::ios::binary | std::ios::ate);
+    if (!in) return resp.dump();
+    const std::streamoff total = in.tellg();
+    if (total < 0) return resp.dump();
+    const uint64_t totalBytes = static_cast<uint64_t>(total);
+    uint64_t toRead = totalBytes;
+    if (maxBytes > 0 && toRead > maxBytes) toRead = maxBytes;
+    std::string content;
+    if (toRead > 0) {
+        in.seekg(total - static_cast<std::streamoff>(toRead), std::ios::beg);
+        content.resize(static_cast<size_t>(toRead));
+        in.read(&content[0], static_cast<std::streamsize>(toRead));
+        content.resize(static_cast<size_t>(in.gcount()));
+    }
+    resp["exists"] = true;
+    resp["size"] = totalBytes;
+    resp["truncated"] = maxBytes > 0 && totalBytes > maxBytes;
+    resp["content"] = content;
+    return resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 std::string HandleRemoteSubscribe(ProcessManager& pm, const std::string& requestJson) {
     nlohmann::json req = nlohmann::json::parse(requestJson, nullptr, false);
     if (!req.is_object()) {
@@ -586,6 +640,9 @@ void IpcServer::StartRemoteListener() {
         }
         if (action == "subscribe") {
             return HandleRemoteSubscribe(pm_, requestJson);
+        }
+        if (action == "taskqueue_log_read") {
+            return HandleRemoteTaskQueueLogRead(requestJson);
         }
         if (action.rfind("power_", 0) == 0) {
             return std::string("{\"ok\":false,\"error\":\"power actions are only available ")

@@ -6104,7 +6104,7 @@ static void PrintRunHelp() {
 "  --task <id>                Associate run with a task ID\n"
 "  --exit-on-drain            Wait until all jobs drain and exit with status code\n"
 "  --wait-scope <queue|direction>  Scope of wait condition\n"
-"  --cancel-on-exit           Cancel remaining jobs on interrupt/exit\n"
+"  --cancel-on-exit           Cancel remaining jobs on interrupt/exit (local core only)\n"
 "  --follow                   Stream progress while waiting\n"
 "  --logs-dir <dir>           Copy job logs to <dir> on completion\n"
 "  --report <junit.xml>       Write JUnit XML report\n"
@@ -6112,8 +6112,8 @@ static void PrintRunHelp() {
 "  --report-output-bytes <n>  Max bytes of output per job in report\n"
 "  --timeout <sec>            Overall timeout in seconds\n"
 "  --count-superseded         Include superseded jobs in summary counts\n"
-"  --ephemeral                Use an isolated ephemeral data directory\n"
-"  --seed-from <dir>          Seed ephemeral data dir from <dir>\n"
+"  --ephemeral                Use an isolated ephemeral data directory (local core only)\n"
+"  --seed-from <dir>          Seed ephemeral data dir from <dir> (local core only)\n"
 "  --triage                   Enable failure triage during the run\n"
 "  --json, -j                 Output JSON\n\n"
 "Without CI flags, `run` accepts the same options as `hancho-cli start --help`.\n";
@@ -6725,6 +6725,15 @@ static int RunMemoryCompareInject(const std::vector<std::string>& args, bool jso
     return 0;
 }
 
+// remoteHost (from --host) sends a core request to that host instead of the local core.
+// timeoutMs is the remote response timeout; local IPC keeps its blocking behavior.
+static bool SendRunRequest(const std::string& remoteHost, const std::string& reqJson,
+                           std::string& outResp, std::string& outErr, bool autoStartGui,
+                           int timeoutMs = 15000) {
+    if (remoteHost.empty()) return SendIpcRequest(reqJson, outResp, outErr, autoStartGui);
+    return remote::CallHost(remoteHost, reqJson, outResp, outErr, timeoutMs);
+}
+
 static std::string ReadLogTailBytes(const std::string& pathUtf8, size_t maxBytes) {
     if (pathUtf8.empty() || maxBytes == 0) return "";
     std::error_code ec;
@@ -6742,9 +6751,8 @@ static std::string ReadLogTailBytes(const std::string& pathUtf8, size_t maxBytes
     return buf;
 }
 
-static std::vector<std::string> ReadLogTailLines(const std::string& pathUtf8, size_t maxLines = 20) {
+static std::vector<std::string> SplitLogTailLines(const std::string& content, size_t maxLines = 20) {
     std::vector<std::string> lines;
-    const std::string content = ReadLogTailBytes(pathUtf8, 65536);
     if (content.empty()) return lines;
     std::istringstream iss(content);
     std::string line;
@@ -6756,6 +6764,31 @@ static std::vector<std::string> ReadLogTailLines(const std::string& pathUtf8, si
         lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(lines.size() - maxLines));
     }
     return lines;
+}
+
+static std::vector<std::string> ReadLogTailLines(const std::string& pathUtf8, size_t maxLines = 20) {
+    return SplitLogTailLines(ReadLogTailBytes(pathUtf8, 65536), maxLines);
+}
+
+// Reads a task queue attempt log from the remote core. maxBytes == 0 fetches the whole log.
+static bool ReadRemoteTaskQueueLog(const std::string& remoteHost, const TaskQueueRunJob& job,
+                                   size_t maxBytes, std::string& outContent) {
+    if (remoteHost.empty() || job.id.empty() || job.attempt <= 0) return false;
+    nlohmann::json req;
+    req["action"] = "taskqueue_log_read";
+    req["job_id"] = job.id;
+    req["attempt"] = job.attempt;
+    req["max_bytes"] = static_cast<uint64_t>(maxBytes);
+    std::string resp, err;
+    if (!SendRunRequest(remoteHost, req.dump(), resp, err, false, 30000)) return false;
+    nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object() || !doc.value("ok", false) ||
+        !doc.value("exists", false)) {
+        return false;
+    }
+    if (!doc.contains("content") || !doc["content"].is_string()) return false;
+    outContent = doc["content"].get<std::string>();
+    return true;
 }
 
 static int64_t ParseRunTimestampSec(const std::string& ts) {
@@ -6772,7 +6805,8 @@ static int64_t ParseRunTimestampSec(const std::string& ts) {
 }
 
 static void CopyRunLogsToDir(const std::string& logsDir, const std::string& btId,
-                             const std::vector<TaskQueueRunJob>& results) {
+                             const std::vector<TaskQueueRunJob>& results,
+                             const std::string& remoteHost = "") {
     if (logsDir.empty()) return;
     std::filesystem::path targetDir(Utf8ToWide(ResolveAbsolutePathUtf8(logsDir)));
     if (!btId.empty()) targetDir /= Utf8ToWide(btId);
@@ -6780,17 +6814,32 @@ static void CopyRunLogsToDir(const std::string& logsDir, const std::string& btId
     std::filesystem::create_directories(targetDir, ec);
     if (ec) return;
     for (const auto& job : results) {
-        if (job.logFile.empty() || job.id.empty()) continue;
+        if (job.id.empty()) continue;
+        std::filesystem::path dst = targetDir / Utf8ToWide(job.id + ".log");
+        if (!remoteHost.empty()) {
+            std::string content;
+            if (!ReadRemoteTaskQueueLog(remoteHost, job, 0, content)) continue;
+            WriteFileAtomicWide(dst.wstring(), content);
+            continue;
+        }
+        if (job.logFile.empty()) continue;
         std::filesystem::path src(Utf8ToWide(job.logFile));
         if (!std::filesystem::is_regular_file(src, ec)) continue;
-        std::filesystem::path dst = targetDir / Utf8ToWide(job.id + ".log");
         std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
     }
 }
 
-static void PopulateRunOutputTails(std::vector<TaskQueueRunJob>& results, size_t maxBytes) {
+static void PopulateRunOutputTails(std::vector<TaskQueueRunJob>& results, size_t maxBytes,
+                                   const std::string& remoteHost = "") {
     for (auto& job : results) {
-        if (!job.logFile.empty()) {
+        if (!remoteHost.empty()) {
+            if (!job.logFile.empty() || job.attempt > 0) {
+                std::string content;
+                if (ReadRemoteTaskQueueLog(remoteHost, job, maxBytes, content)) {
+                    job.outputTail = content;
+                }
+            }
+        } else if (!job.logFile.empty()) {
             job.outputTail = ReadLogTailBytes(job.logFile, maxBytes);
         }
     }
@@ -6798,6 +6847,8 @@ static void PopulateRunOutputTails(std::vector<TaskQueueRunJob>& results, size_t
 
 class RunFollowTracker {
 public:
+    explicit RunFollowTracker(std::string remoteHost = "") : remoteHost_(std::move(remoteHost)) {}
+
     void Update(const std::vector<TaskQueueRunJob>& jobs, bool jsonOutput) {
         for (const auto& job : jobs) {
             if (job.id.empty()) continue;
@@ -6832,8 +6883,15 @@ public:
                 }
                 std::vector<std::string> tail;
                 if (job.Failed() || job.state == "failed") {
-                    const std::string& p = !job.logFile.empty() ? job.logFile : job.lastLinesFile;
-                    tail = ReadLogTailLines(p, 20);
+                    if (!remoteHost_.empty()) {
+                        std::string content;
+                        if (ReadRemoteTaskQueueLog(remoteHost_, job, 65536, content)) {
+                            tail = SplitLogTailLines(content, 20);
+                        }
+                    } else {
+                        const std::string& p = !job.logFile.empty() ? job.logFile : job.lastLinesFile;
+                        tail = ReadLogTailLines(p, 20);
+                    }
                 }
                 if (jsonOutput) {
                     nlohmann::json ev = {{"event", "finish"}, {"job", job.id}, {"state", job.state}};
@@ -6859,6 +6917,7 @@ public:
     }
 
 private:
+    std::string remoteHost_;
     std::map<std::string, std::string> lastState_;
     std::map<std::string, std::chrono::steady_clock::time_point> startTicks_;
 };
@@ -6884,12 +6943,6 @@ static bool WriteTaskQueueRunReport(const std::string& reportPath, const std::st
 // 1 (failure) or 2 (cancelled/interrupted/timed out).
 // remoteHost (from --host) sends every core request to that host instead of the local core.
 // The file is still read and expanded here, so the host receives the expanded request.
-static bool SendRunRequest(const std::string& remoteHost, const std::string& reqJson,
-                           std::string& outResp, std::string& outErr, bool autoStartGui) {
-    if (remoteHost.empty()) return SendIpcRequest(reqJson, outResp, outErr, autoStartGui);
-    return remote::CallHost(remoteHost, reqJson, outResp, outErr);
-}
-
 static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool jsonOutput,
                                    const std::string& remoteHost) {
     using json = nlohmann::json;
@@ -6986,6 +7039,14 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
     if (file.empty() && btFile.empty()) {
         return fail("run requires --file <queue.json> or --bt <plan.json>.");
     }
+    if (!remoteHost.empty() && cancelOnExit) {
+        return fail("--cancel-on-exit cannot be used with --host: the client process is not "
+                    "visible on the remote host, so cancellation on exit cannot work.");
+    }
+    if (!remoteHost.empty() && (ephemeral || !seedFrom.empty())) {
+        return fail("--ephemeral and --seed-from cannot be used with --host: the ephemeral "
+                    "core and seed data are local-only.");
+    }
 
     if (!btFile.empty()) {
         const std::string content = ReadFileUtf8Wide(ResolveAbsolutePathWide(Utf8ToWide(btFile)));
@@ -7051,7 +7112,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
             }
         };
 
-        RunFollowTracker followTracker;
+        RunFollowTracker followTracker(remoteHost);
         uint64_t sinceVersion = 0;
         std::string btState = started.value("state", std::string("running"));
         std::string btDetail = started.value("detail", std::string());
@@ -7085,7 +7146,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
             wreq["timeoutMs"] = waitMs;
             wreq["compact"] = true;
             std::string wresp, werr;
-            if (!SendRunRequest(remoteHost, wreq.dump(), wresp, werr, true)) {
+            if (!SendRunRequest(remoteHost, wreq.dump(), wresp, werr, true, waitMs + 15000)) {
                 if (jsonOutput) {
                     json out = {{"ok", false}, {"error", werr}, {"exitCode", 2}};
                     std::cout << out.dump() << "\n";
@@ -7112,8 +7173,8 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
         std::vector<TaskQueueRunJob> results;
         fetchBtJobs(results);
         if (follow) followTracker.Update(results, jsonOutput);
-        if (!logsDir.empty()) CopyRunLogsToDir(logsDir, btId, results);
-        if (reportOutput && !reportPath.empty()) PopulateRunOutputTails(results, reportOutputBytes);
+        if (!logsDir.empty()) CopyRunLogsToDir(logsDir, btId, results, remoteHost);
+        if (reportOutput && !reportPath.empty()) PopulateRunOutputTails(results, reportOutputBytes, remoteHost);
 
         const int exitCode = (timedOut || btState == "cancelled") ? 2 : (btState == "succeeded" ? 0 : 1);
         TaskQueueRunJob btOutcome;
@@ -7285,7 +7346,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
         }
     }
 
-    RunFollowTracker followTracker;
+    RunFollowTracker followTracker(remoteHost);
     int sinceVersion = 0;
     bool firstWait = true;
     bool timedOut = false;
@@ -7323,7 +7384,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
         req["timeout_ms"] = waitMs;
         std::string resp;
         std::string err;
-        if (!SendRunRequest(remoteHost, req.dump(), resp, err, true)) {
+        if (!SendRunRequest(remoteHost, req.dump(), resp, err, true, waitMs + 15000)) {
             // Losing the server mid-run means the run was interrupted.
             if (jsonOutput) {
                 json out;
@@ -7357,8 +7418,8 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
         firstWait = false;
     }
 
-    if (!logsDir.empty()) CopyRunLogsToDir(logsDir, "", results);
-    if (reportOutput && !reportPath.empty()) PopulateRunOutputTails(results, reportOutputBytes);
+    if (!logsDir.empty()) CopyRunLogsToDir(logsDir, "", results, remoteHost);
+    if (reportOutput && !reportPath.empty()) PopulateRunOutputTails(results, reportOutputBytes, remoteHost);
 
     const std::vector<TaskQueueRunJob> counted = TaskQueueRunCountedJobs(results, countSuperseded);
     const int exitCode = timedOut ? 2 : TaskQueueRunExitCode(results, countSuperseded);
