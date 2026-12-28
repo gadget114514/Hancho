@@ -764,6 +764,25 @@ std::string BtManager::List() {
     return out.dump();
 }
 
+void BtManager::CollectTriageSnapshot(json& outBtStates, json& outBtFailures) const {
+    outBtStates = json::object();
+    outBtFailures = json::array();
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [key, entry] : trees_) {
+        (void)key;
+        if (!entry || !entry->tree) continue;
+        const BehaviorTree& tree = *entry->tree;
+        const std::string btId = tree.Id();
+        if (btId.empty()) continue;
+        const std::string state = tree.State();
+        outBtStates[btId] = state;
+        // A succeeded tree has no escalation left to report, so its nodes are not walked.
+        if (state == "succeeded") continue;
+        // Walks the in-memory nodes; no state document is built or parsed.
+        tree.CollectFailedEscalations(outBtFailures);
+    }
+}
+
 std::string BtManager::StatusDigest(bool brief, int maxItems) {
     if (maxItems < 1) maxItems = 1;
     if (maxItems > 100) maxItems = 100;

@@ -754,4 +754,84 @@ std::vector<BtPlannedTask> BehaviorTree::PlannedTasks() const {
     return out;
 }
 
+namespace {
+
+// Tree-level fields carried by each escalation entry. Values match what ToStateJsonObject() puts
+// in the state document (name/queue come from the raw root document, intent prefers intent_).
+struct EscalationTreeInfo {
+    std::string btId;
+    std::string name;
+    std::string intent;
+    std::string state;
+    std::string queue;
+};
+
+std::string EscStr(const json& value, const char* key, const std::string& fallback = "") {
+    auto it = value.find(key);
+    return it != value.end() && it->is_string() ? it->get<std::string>() : fallback;
+}
+
+long long EscNum(const json& value, const char* key, long long fallback = 0) {
+    auto it = value.find(key);
+    if (it == value.end() || !it->is_number()) return fallback;
+    try { return it->get<long long>(); } catch (...) { return fallback; }
+}
+
+// A related job is either a bare id string or an object carrying "id".
+void AppendEscalationJobRef(const json& value, json& jobs) {
+    if (value.is_string()) jobs.push_back(value);
+    else if (value.is_object() && value.contains("id")) jobs.push_back(value["id"]);
+}
+
+void CollectEscalationNode(const BtNode& node, const EscalationTreeInfo& tree, json& failures) {
+    // Identity and authored fields come from the raw definition, as the state document did.
+    const json& raw = node.rawDef;
+    if (!raw.is_object()) return;
+    if (EscStr(raw, "type") == "escalate" && node.state == "failed") {
+        const std::string nodeId = EscStr(raw, "id");
+        if (!nodeId.empty()) {
+            // Order: definition "jobs", then the runtime jobs, then definition "jobIds".
+            json relatedJobs = json::array();
+            if (auto values = raw.find("jobs"); values != raw.end() && values->is_array())
+                for (const auto& value : *values) AppendEscalationJobRef(value, relatedJobs);
+            for (const auto& value : node.jobs) relatedJobs.push_back(value);
+            if (auto values = raw.find("jobIds"); values != raw.end() && values->is_array())
+                for (const auto& value : *values) AppendEscalationJobRef(value, relatedJobs);
+
+            json options = raw.value("options", raw.value("choices", json::array()));
+            json item = {{"btId", tree.btId}, {"nodeId", nodeId},
+                         {"detail", node.detail.empty() ? std::string("escalation failed") : node.detail},
+                         {"treeName", tree.name},
+                         {"treeIntent", tree.intent},
+                         {"treeState", tree.state},
+                         {"queue", tree.queue},
+                         {"question", EscStr(raw, "question")}, {"options", options},
+                         {"guidance", EscStr(raw, "guidance")}, {"jobs", relatedJobs}};
+            const long long timeout = EscNum(raw, "timeout_sec", EscNum(raw, "timeoutSec", 0));
+            if (timeout > 0) item["timeoutSec"] = timeout;
+            if (!node.lastStartTimestamp.empty()) item["startedAt"] = node.lastStartTimestamp;
+            failures.push_back(std::move(item));
+        }
+    }
+    for (const auto& child : node.children)
+        if (child) CollectEscalationNode(*child, tree, failures);
+    for (const std::unique_ptr<BtNode>* slot : {&node.singleChild, &node.condChild, &node.thenChild,
+                                                &node.elseChild, &node.untilChild}) {
+        if (*slot) CollectEscalationNode(**slot, tree, failures);
+    }
+}
+
+} // namespace
+
+void BehaviorTree::CollectFailedEscalations(json& outFailures) const {
+    if (!impl_ || !impl_->root) return;
+    EscalationTreeInfo tree;
+    tree.btId = id_;
+    tree.name = EscStr(impl_->rawRootDoc, "name");
+    tree.intent = intent_.empty() ? EscStr(impl_->rawRootDoc, "intent") : intent_;
+    tree.state = state_;
+    tree.queue = EscStr(impl_->rawRootDoc, "queue");
+    CollectEscalationNode(*impl_->root, tree, outFailures);
+}
+
 } // namespace pc

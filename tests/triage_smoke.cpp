@@ -84,6 +84,56 @@ static void RemoveDirectoryTreeForTest(const std::wstring& dir) {
     RemoveDirectoryW(dir.c_str());
 }
 
+// Reference for CollectTriageSnapshot's btFailures: the state-document walk the snapshot replaced.
+// Reads only the state document (no BtNode access), so a difference shows up as a test failure.
+static void OldPathEscalations(const json& treeDoc, json& failures) {
+    json meta = treeDoc;
+    meta.erase("root");
+    const std::string btId = meta.value("id", std::string());
+    std::function<void(const json&)> walk = [&](const json& node) {
+        if (!node.is_object()) return;
+        const json status = node.value("status", json::object());
+        if (node.value("type", std::string()) == "escalate" && status.value("state", std::string()) == "failed") {
+            const std::string nodeId = node.value("id", std::string());
+            if (!nodeId.empty()) {
+                json jobs = json::array();
+                for (const char* source : {"jobs", "jobIds"}) {
+                    for (const json* holder : {&node, &status}) {
+                        auto it = holder->find(source);
+                        if (it == holder->end() || !it->is_array()) continue;
+                        for (const auto& v : *it) {
+                            if (v.is_string()) jobs.push_back(v);
+                            else if (v.is_object() && v.contains("id")) jobs.push_back(v["id"]);
+                        }
+                    }
+                }
+                json item = {{"btId", btId}, {"nodeId", nodeId},
+                             {"detail", status.value("detail", std::string("escalation failed"))},
+                             {"treeName", meta.value("name", std::string())},
+                             {"treeIntent", meta.value("intent", std::string())},
+                             {"treeState", meta.value("state", std::string())},
+                             {"queue", meta.value("queue", std::string())},
+                             {"question", node.value("question", std::string())},
+                             {"options", node.value("options", node.value("choices", json::array()))},
+                             {"guidance", node.value("guidance", std::string())}, {"jobs", jobs}};
+                const int timeout = node.value("timeout_sec", node.value("timeoutSec", 0));
+                if (timeout > 0) item["timeoutSec"] = timeout;
+                const std::string startedAt = status.value("startedAt", std::string());
+                if (!startedAt.empty()) item["startedAt"] = startedAt;
+                failures.push_back(std::move(item));
+            }
+        }
+        auto children = node.find("children");
+        if (children != node.end() && children->is_array())
+            for (const auto& child : *children) walk(child);
+        for (const char* slot : {"child", "cond", "then", "else", "until"}) {
+            auto it = node.find(slot);
+            if (it != node.end() && it->is_object()) walk(*it);
+        }
+    };
+    walk(treeDoc.value("root", json::object()));
+}
+
 static bool StructuredInfo(const json& card) {
     const json info = card.value("info", json::object());
     for (const char* section : {"cause", "background", "environment", "conditions", "reason"}) {
@@ -1705,6 +1755,310 @@ int main() {
         Check(excerpt.find("FIRST OUTPUT") != std::string::npos && excerpt.find("SECOND OUTPUT") == std::string::npos,
               "PF-06a: an unchanged failure stamp reuses the stored log excerpt instead of reading the log again");
         DeleteFileW(logPath);
+    }
+
+    // PF-06b: the early exit in Refresh() (no revision or stamp moved) must not hide a config edit, and
+    // BtManager::CollectTriageSnapshot must report the same tree states as List().
+    {
+        wchar_t tempBase[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempBase);
+        const std::wstring tempDir =
+            std::wstring(tempBase) + L"pc_triage_pf06b_" + std::to_wstring(GetCurrentProcessId());
+        RemoveDirectoryTreeForTest(tempDir);
+        CreateDirectoryW(tempDir.c_str(), nullptr);
+        SetDataDirectoryOverride(tempDir);
+        {
+            // triage_llm_mode manual: the seed card must not start an advice process. A running advice keeps every
+            // refresh on the full path, which would hide whether the config stamp check works.
+            {
+                std::ofstream cfg(tempDir + L"\\config.json", std::ios::binary | std::ios::trunc);
+                cfg << "{\"triage_llm_mode\":\"manual\"}";
+            }
+            ProcessManager pm;
+            TaskQueueManager tqm;
+            tqm.SetProcessManager(&pm);
+            BtManager btm(pm, tqm);
+            TriageManager tm(pm, tqm, &btm);
+
+            const std::string cardId = tm.AddCard({
+                {"key", "test:pf06b-config"},
+                {"id", "card-pf06b-config"},
+                {"kind", "pf06b_manual_note"},
+                {"persistent", true},
+                {"state", "pending"},
+                {"target", {{"jobId", ""}}},
+                {"candidates", json::array()}
+            });
+            Check(!cardId.empty(), "PF-06b: AddCard seeds a pending card for the config test");
+
+            // The first List() runs a full refresh; the second one, with nothing changed, takes the early exit.
+            (void)tm.List("all", -1, true);
+            Sleep(1100);
+            (void)tm.List("all", -1, true);
+
+            // A config edit changes the file stamp, so the early exit must not apply: triage_mode off
+            // closes the still-pending card.
+            {
+                std::ofstream cfg(tempDir + L"\\config.json", std::ios::binary | std::ios::trunc);
+                cfg << "{\"triage_mode\":\"off\",\"triage_llm_mode\":\"manual\"}";
+            }
+            Sleep(1100);
+            const json afterEdit = json::parse(tm.Get(cardId), nullptr, false);
+            const json afterEditCard = afterEdit.value("card", json::object());
+            Check(afterEditCard.value("state", std::string()) == "resolved" &&
+                  afterEditCard.value("resolvedReason", std::string()) == "triage_off",
+                  "PF-06b: a config edit (triage_mode off) is applied by the refresh that the early exit would skip");
+
+            // CollectTriageSnapshot: the same state per tree as List(), and no failed escalation on a waiting tree.
+            json escBt = {
+                {"id", "pf06b-snap"},
+                {"intent", "Snapshot escalation"},
+                {"cwd", WideToUtf8(tempDir)},
+                {"root", {
+                    {"type", "sequence"},
+                    {"children", json::array({
+                        {
+                            {"type", "escalate"},
+                            {"id", "ask_snap"},
+                            {"question", "Continue?"},
+                            {"expect", json::array({"continue", "stop"})},
+                            {"timeoutSec", 300}
+                        }
+                    })}
+                }}
+            };
+            (void)btm.Start(escBt.dump());
+            json listed = json::parse(btm.List(), nullptr, false);
+            json states;
+            json failures;
+            btm.CollectTriageSnapshot(states, failures);
+            std::string listedState;
+            for (const auto& tree : listed.value("trees", json::array())) {
+                if (tree.value("id", std::string()) == "pf06b-snap") listedState = tree.value("state", std::string());
+            }
+            Check(!listedState.empty() && states.value("pf06b-snap", std::string()) == listedState,
+                  "PF-06b: CollectTriageSnapshot reports the same tree state as List()");
+            Check(states.is_object() && failures.is_array() && failures.empty(),
+                  "PF-06b: CollectTriageSnapshot reports no failed escalation for a waiting tree");
+
+            btm.Shutdown();
+            tqm.ShutdownTaskQueueManager();
+        }
+        SetDataDirectoryOverride(L"");
+        RemoveDirectoryTreeForTest(tempDir);
+    }
+
+    // PF-06b (round 2): the early exit must not hide a change. Each case settles the triage state, then makes
+    // one change. The full-refresh counter must move for that change and stay still while nothing changes.
+    {
+        wchar_t tempBase[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempBase);
+        const std::wstring tempDir =
+            std::wstring(tempBase) + L"pc_triage_pf06b_gate_" + std::to_wstring(GetCurrentProcessId());
+        RemoveDirectoryTreeForTest(tempDir);
+        CreateDirectoryW(tempDir.c_str(), nullptr);
+        SetDataDirectoryOverride(tempDir);
+        {
+            // No automatic LLM advice in this block: with triage_llm_mode manual, a pending card does not start
+            // an advice process (a running process would keep the refresh time-sensitive and is not under test).
+            {
+                std::ofstream cfg(tempDir + L"\\config.json", std::ios::binary | std::ios::trunc);
+                cfg << "{\"triage_llm_mode\":\"manual\"}";
+            }
+            ProcessManager pm;
+            TaskQueueManager tqm;
+            tqm.SetProcessManager(&pm);
+            pm.SetProcessFinishedCallback([&tqm](int pid, int exitCode, const std::string& endKind) {
+                tqm.OnProcessFinished(pid, exitCode, endKind);
+            });
+            BtManager btm(pm, tqm);
+            TriageManager tm(pm, tqm, &btm);
+
+            // Lets the 1 s RefreshIfStale() throttle pass, then runs one List() (which refreshes when stale).
+            auto settle = [&tm]() {
+                Sleep(1100);
+                return json::parse(tm.List("all", -1, true), nullptr, false);
+            };
+            auto waitJobTerminal = [&tqm](const std::string& jobId) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    std::string err;
+                    const json parsed = json::parse(tqm.TaskQueueGet(jobId, false, 0, err), nullptr, false);
+                    if (parsed.is_object() && parsed.contains("job") && parsed["job"].is_object()) {
+                        const std::string st = parsed["job"].value("state", std::string());
+                        if (st == "succeeded" || st == "failed" || st == "cancelled") return st;
+                    }
+                    Sleep(50);
+                }
+                return std::string();
+            };
+
+            tm.AddCard({
+                {"key", "test:pf06b-gate-seed"}, {"id", "card-pf06b-gate-seed"},
+                {"kind", "pf06b_manual_note"}, {"persistent", true}, {"state", "pending"},
+                {"target", {{"jobId", ""}}}, {"candidates", json::array()}
+            });
+            // Settles until the process manager's revision stops moving (its startup can bump it after
+            // the first refresh), so the baseline below is a quiet state.
+            auto settleQuiet = [&]() {
+                for (int i = 0; i < 5; ++i) {
+                    const uint64_t before = pm.StateRevision();
+                    (void)settle();
+                    if (pm.StateRevision() == before) break;
+                }
+            };
+            settleQuiet();
+            // Nothing has changed since the settled refresh: the next List() must take the early exit.
+            uint64_t base = tm.FullRefreshCountForTest();
+            (void)settle();
+            Check(tm.FullRefreshCountForTest() == base,
+                  "PF-06b gate: an idle List() after a settled refresh takes the early exit");
+
+            // A new failed job: the refresh that follows must run in full and build its card.
+            base = tm.FullRefreshCountForTest();
+            std::string jobErr;
+            tqm.TaskQueueAdd("pf06b-gate", R"([{"id":"pf06b-gate-fail","summary":"Fails on purpose",
+                "timeoutSec":30,"maxAttempts":1,"command":"cmd /c exit 2"}])", 1, "", jobErr);
+            const std::string jobState = waitJobTerminal("pf06b-gate-fail");
+            const json afterJob = settle();
+            // The job sits in its own direction, so its card may be keyed by the direction: look for the job id in the card.
+            bool jobCard = false;
+            for (const auto& card : afterJob.value("cards", json::array())) {
+                if (card.is_object() && card.dump().find("pf06b-gate-fail") != std::string::npos) jobCard = true;
+            }
+            Check(jobErr.empty() && jobState == "failed" && tm.FullRefreshCountForTest() > base,
+                  "PF-06b gate: a new failed job makes the next refresh run in full");
+            Check(jobCard, "PF-06b gate: the refresh after a new failed job builds its triage card");
+
+            // A finished process: the refresh after it ends must run in full.
+            settleQuiet();
+            base = tm.FullRefreshCountForTest();
+            (void)settle();
+            Check(tm.FullRefreshCountForTest() == base,
+                  "PF-06b gate: idle after the failed job settles takes the early exit again");
+            base = tm.FullRefreshCountForTest();
+            StartProcessRequest exitReq;
+            exitReq.name = "pf06b-gate-exit";
+            exitReq.commandLine = "cmd /c exit 0";
+            exitReq.workingDir = WideToUtf8(tempDir);
+            std::string procErr;
+            const int exitId = pm.StartProcess(exitReq, procErr);
+            const bool exited = exitId > 0 && pm.WaitForExit(exitId, 20000);
+            (void)settle();
+            Check(exited && tm.FullRefreshCountForTest() > base,
+                  "PF-06b gate: a finished process makes the next refresh run in full");
+
+            // A running process is time-sensitive: every refresh while it runs must stay on the full path.
+            base = tm.FullRefreshCountForTest();
+            StartProcessRequest pingReq;
+            pingReq.name = "pf06b-gate-ping";
+            pingReq.commandLine = "cmd /c ping -n 6 127.0.0.1 >nul";
+            pingReq.workingDir = WideToUtf8(tempDir);
+            const int pingId = pm.StartProcess(pingReq, procErr);
+            (void)settle();
+            (void)settle();
+            ProcessSnapshot pingSnap;
+            const bool stillRunning = pingId > 0 && pm.GetSnapshot(pingId, pingSnap) &&
+                                      pingSnap.state == ProcState::Running;
+            Check(stillRunning && tm.FullRefreshCountForTest() >= base + 2,
+                  "PF-06b gate: a running process keeps the refresh running on every pass");
+            if (pingId > 0) pm.WaitForExit(pingId, 20000);
+            (void)settle();
+
+            // A direction change: the refresh after it must run in full.
+            (void)settle();
+            base = tm.FullRefreshCountForTest();
+            std::string dirErr;
+            tqm.DirectionCreate("", "pf06b gate direction", "jobs", "", "", {}, "", "", false, true, "", dirErr);
+            (void)settle();
+            Check(dirErr.empty() && tm.FullRefreshCountForTest() > base,
+                  "PF-06b gate: a direction change makes the next refresh run in full");
+
+            // A running advice: it keeps the refresh on the full path, and that refresh finishes it
+            // (a run with no process and no result is marked failed).
+            (void)settle();
+            base = tm.FullRefreshCountForTest();
+            tm.AddCard({
+                {"key", "test:pf06b-gate-advice"}, {"id", "card-pf06b-gate-advice"},
+                {"kind", "pf06b_manual_note"}, {"persistent", true}, {"state", "pending"},
+                {"adviceState", "running"},
+                {"advice", {{"adviceId", "pf06b-gate-none"}, {"processId", 0}}},
+                {"target", {{"jobId", ""}}}, {"candidates", json::array()}
+            });
+            const json afterAdvice = settle();
+            std::string adviceState;
+            for (const auto& card : afterAdvice.value("cards", json::array())) {
+                if (card.is_object() && card.value("id", std::string()) == "card-pf06b-gate-advice")
+                    adviceState = card.value("adviceState", std::string());
+            }
+            Check(tm.FullRefreshCountForTest() > base,
+                  "PF-06b gate: an active advice keeps the next refresh on the full path");
+            Check(adviceState == "failed",
+                  "PF-06b gate: the refresh that runs for an active advice finishes it");
+
+            // A queued supervisor handoff keeps the refresh on the full path too.
+            (void)settle();
+            base = tm.FullRefreshCountForTest();
+            tm.AddCard({
+                {"key", "test:pf06b-gate-handoff"}, {"id", "card-pf06b-gate-handoff"},
+                {"kind", "pf06b_manual_note"}, {"persistent", true}, {"state", "pending"},
+                {"handoff", {{"state", "queued"}, {"jobId", "pf06b-gate-supervisor"}}},
+                {"target", {{"jobId", ""}}}, {"candidates", json::array()}
+            });
+            (void)settle();
+            Check(tm.FullRefreshCountForTest() > base,
+                  "PF-06b gate: a queued supervisor handoff keeps the next refresh on the full path");
+
+            // A BT that starts to wait: the refresh after the start must run in full.
+            (void)settle();
+            base = tm.FullRefreshCountForTest();
+            json escBt = {
+                {"id", "pf06b-gate-esc"},
+                {"intent", "Gate escalation"},
+                {"cwd", WideToUtf8(tempDir)},
+                {"root", {
+                    {"type", "sequence"},
+                    {"children", json::array({
+                        {
+                            {"type", "escalate"},
+                            {"id", "ask_gate"},
+                            {"question", "Continue?"},
+                            {"expect", json::array({"continue", "stop"})},
+                            {"timeoutSec", 300}
+                        }
+                    })}
+                }}
+            };
+            const json started = json::parse(btm.Start(escBt.dump()), nullptr, false);
+            (void)settle();
+            Check(started.value("ok", false) && tm.FullRefreshCountForTest() > base,
+                  "PF-06b gate: a BT that starts to wait makes the next refresh run in full");
+
+            // The BT's escalation fails (answer stop): the refresh that follows must run in full, and the
+            // snapshot must report the failed escalation exactly as the state-document walk does.
+            base = tm.FullRefreshCountForTest();
+            (void)btm.Resume("pf06b-gate-esc", "ask_gate", "stop", "pf06b test");
+            (void)settle();
+            Check(tm.FullRefreshCountForTest() > base,
+                  "PF-06b gate: a BT whose escalation fails makes the next refresh run in full");
+
+            json snapStates;
+            json snapFailures;
+            btm.CollectTriageSnapshot(snapStates, snapFailures);
+            const json treeDoc = json::parse(btm.Get("pf06b-gate-esc"), nullptr, false).value("tree", json::object());
+            json oldFailures = json::array();
+            OldPathEscalations(treeDoc, oldFailures);
+            Check(!oldFailures.empty() && snapFailures == oldFailures,
+                  "PF-06b gate: CollectTriageSnapshot btFailures equal the state-document walk for a failed escalation");
+            Check(snapStates.value("pf06b-gate-esc", std::string()) == treeDoc.value("state", std::string()) &&
+                  snapStates.value("pf06b-gate-esc", std::string()) == "failed",
+                  "PF-06b gate: CollectTriageSnapshot btStates match the state document for the failed tree");
+
+            btm.Shutdown();
+            tqm.ShutdownTaskQueueManager();
+        }
+        SetDataDirectoryOverride(L"");
+        RemoveDirectoryTreeForTest(tempDir);
     }
 
     return g_failures == 0 ? 0 : 1;

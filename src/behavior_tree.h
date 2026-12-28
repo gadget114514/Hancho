@@ -498,6 +498,11 @@ public:
     std::string ToStateJson() const;
     // Same document built directly in memory (no serialize/parse round-trip).
     nlohmann::json ToStateJsonObject() const;
+    // Triage's failed-escalation entries for this tree, appended to outFailures. Walks the in-memory
+    // nodes directly (no state document is built or parsed). Entries and field order match the
+    // state-document walk. Read-only, touches no lock of its own: the caller must hold the lock that
+    // guards this tree (BtManager::mutex_). Does not call back into BtManager or TriageManager.
+    void CollectFailedEscalations(nlohmann::json& outFailures) const;
     // Compact one-line-per-node text view used by bt_wait / bt_get summaries.
     std::string FormatCompactText() const;
     // Running node ids (current deepest node + all running ids), derived from the live nodes.

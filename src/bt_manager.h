@@ -112,6 +112,11 @@ public:
     std::string Register(const std::string& json, const std::string& taskId, bool triage = true);
     std::string Get(const std::string& id, bool compact = false);
     std::string List();
+    // Triage's snapshot of every tree, taken under one lock: outBtStates maps tree id to state, and
+    // outBtFailures lists the failed escalations (same entries as triage's per-tree walk). Terminal
+    // succeeded trees are not walked. Does not call TriageManager, so it is safe to call without
+    // TriageManager's mutex_ held.
+    void CollectTriageSnapshot(nlohmann::json& outBtStates, nlohmann::json& outBtFailures) const;
     // Compact supervisor digest of non-terminal trees: state, current node and counts.
     std::string StatusDigest(bool brief, int maxItems);
     std::string Wait(const std::string& id, uint64_t sinceVersion, int timeoutMs, bool compact = false,

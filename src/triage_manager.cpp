@@ -211,55 +211,21 @@ std::wstring AdviceResultPath(const std::string& jobId) {
                         Utf8ToWide(SanitizeFileNameComponent(jobId)) + L".json");
 }
 
-std::string ReadConfig() {
-    return ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json"));
-}
-
-void CollectEscalations(const json& node, const std::string& btId, const json& treeMeta, json& failures) {
-    if (!node.is_object()) return;
-    const json status = GetObject(node, "status");
-    if (GetString(node, "type") == "escalate" && GetString(status, "state") == "failed") {
-        const std::string nodeId = GetString(node, "id");
-        if (!nodeId.empty()) {
-            json relatedJobs = json::array();
-            for (const char* source : {"jobs", "jobIds"}) {
-                const auto values = node.find(source);
-                if (values != node.end() && values->is_array())
-                    for (const auto& value : *values) {
-                        if (value.is_string()) relatedJobs.push_back(value);
-                        else if (value.is_object() && value.contains("id")) relatedJobs.push_back(value["id"]);
-                    }
-                const auto statusValues = status.find(source);
-                if (statusValues != status.end() && statusValues->is_array())
-                    for (const auto& value : *statusValues) {
-                        if (value.is_string()) relatedJobs.push_back(value);
-                        else if (value.is_object() && value.contains("id")) relatedJobs.push_back(value["id"]);
-                    }
-            }
-            json options = node.value("options", node.value("choices", json::array()));
-            json item = {{"btId", btId}, {"nodeId", nodeId},
-                         {"detail", GetString(status, "detail", "escalation failed")},
-                         {"treeName", GetString(treeMeta, "name")},
-                         {"treeIntent", GetString(treeMeta, "intent")},
-                         {"treeState", GetString(treeMeta, "state")},
-                         {"queue", GetString(treeMeta, "queue")},
-                         {"question", GetString(node, "question")}, {"options", options},
-                         {"guidance", GetString(node, "guidance")}, {"jobs", relatedJobs}};
-            const long long timeout = GetNumber(node, "timeout_sec", GetNumber(node, "timeoutSec", 0));
-            if (timeout > 0) item["timeoutSec"] = timeout;
-            const std::string startedAt = GetString(status, "startedAt");
-            if (!startedAt.empty()) item["startedAt"] = startedAt;
-            failures.push_back(std::move(item));
-        }
-    }
-    auto children = node.find("children");
-    if (children != node.end() && children->is_array()) {
-        for (const auto& child : *children) CollectEscalations(child, btId, treeMeta, failures);
-    }
-    for (const char* slot : {"child", "cond", "then", "else", "until"}) {
-        auto child = node.find(slot);
-        if (child != node.end() && child->is_object()) CollectEscalations(*child, btId, treeMeta, failures);
-    }
+// The config file parsed once and reused until its stamp changes (mtime or size). Refresh runs every
+// few seconds, so it must not re-read and re-parse config.json each time.
+json LoadTriageConfigCached() {
+    static CachedJsonFile<json> cache;
+    const std::wstring path = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    const auto parser = [](const std::string& content, json& out, std::string& outErr) -> bool {
+        (void)outErr;
+        json parsed = json::parse(content, nullptr, false);
+        out = parsed.is_object() ? std::move(parsed) : json::object();
+        return true;
+    };
+    json doc;
+    std::string parseErr;
+    if (!cache.GetOrLoad(path, parser, doc, parseErr) || !doc.is_object()) return json::object();
+    return doc;
 }
 
 json ProcessToJson(const ProcessSnapshot& snapshot) {
@@ -414,11 +380,25 @@ std::string TriageManager::AddCard(const json& card) {
     return id;
 }
 
+bool TriageManager::AdviceOrHandoffActiveLocked() const {
+    for (const auto& card : store_["cards"]) {
+        const std::string adviceState = GetString(card, "adviceState");
+        if (adviceState == "requested" || adviceState == "running") return true;
+        const std::string handoffState = GetString(GetObject(card, "handoff"), "state");
+        if (handoffState == "queued" || handoffState == "running") return true;
+    }
+    return false;
+}
+
 void TriageManager::Refresh() {
     std::lock_guard<std::mutex> refreshLock(refreshMutex_);
-    std::string configText = ReadConfig();
-    json config = json::parse(configText, nullptr, false);
-    if (!config.is_object()) config = json::object();
+    // Revisions and the config stamp are read before the data they guard, so a change that lands
+    // during this refresh is seen by the next one.
+    const uint64_t btRev = btm_ ? btm_->StateRevision() : 0;
+    const uint64_t processRev = pm_.StateRevision();
+    const std::wstring configPath = PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json");
+    const FileStamp configStamp = GetFileStampWide(configPath);
+    json config = LoadTriageConfigCached();
     const std::string mode = GetString(config, "triage_mode", "semi");
     const std::string llmMode = GetString(config, "triage_llm_mode", "uncertain");
     const std::string engine = GetString(config, "triage_llm_engine");
@@ -437,6 +417,29 @@ void TriageManager::Refresh() {
         return;
     }
     const uint64_t rev = changes["rev"].get<uint64_t>();
+    // Early exit (PF-06b): nothing in the task queue moved, no BT, process or config changed, and nothing
+    // running or time-sensitive is left to watch. Then the cards are already current: no log reads, no BT
+    // documents, no card store writes.
+    // The revision stays 0 on an empty task queue, so "no changes" is judged by the lists alone; the
+    // first refresh is excluded by initialized_.
+    const bool taskDeltaEmpty = !changes.value("reset", false) &&
+        changes.value("jobs", json::array()).empty() && changes.value("removed", json::array()).empty() &&
+        changes.value("directions", json::array()).empty();
+    const bool configUnchanged = lastConfigExists_ == configStamp.exists &&
+        lastConfigMtime_ == configStamp.mtime100ns && lastConfigSize_ == configStamp.sizeBytes;
+    if (initialized_ && taskDeltaEmpty && configUnchanged && btRev == lastBtRev_ &&
+        processRev == lastProcessRev_ && !timeSensitive_) {
+        bool activeWork = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            activeWork = AdviceOrHandoffActiveLocked();
+        }
+        if (!activeWork) {
+            lastTaskRev_ = rev;
+            return;
+        }
+    }
+    ++fullRefreshes_;
     if (changes.value("reset", false) || lastTaskRev_ == 0) {
         jobsById_.clear();
         directionsById_.clear();
@@ -552,30 +555,31 @@ void TriageManager::Refresh() {
         legacyMigrationDone_ = true;
     }
 
-    if (btm_) {
-        json treesDoc = json::parse(btm_->List(), nullptr, false);
-        if (treesDoc.is_object() && treesDoc.contains("trees") && treesDoc["trees"].is_array()) {
-            inputs.btStates = json::object();
-            inputs.btFailures = json::array();
-            for (const auto& summary : treesDoc["trees"]) {
-                const std::string btId = GetString(summary, "id");
-                if (btId.empty()) continue;
-                inputs.btStates[btId] = GetString(summary, "state");
-                json treeDoc = json::parse(btm_->Get(btId, false), nullptr, false);
-                if (!treeDoc.is_object()) continue;
-                const json tree = GetObject(treeDoc, "tree");
-                auto root = tree.find("root");
-                if (root != tree.end()) {
-                    json treeMeta = tree;
-                    treeMeta["state"] = GetString(summary, "state");
-                    CollectEscalations(*root, btId, treeMeta, inputs.btFailures);
-                }
-            }
+    // One locked pass over the trees (BtManager::CollectTriageSnapshot), instead of a List plus a
+    // full Get (serialize and parse) for every tree. BtManager's lock is taken here, not under mutex_.
+    if (btm_) btm_->CollectTriageSnapshot(inputs.btStates, inputs.btFailures);
+
+    // Which inputs move with the clock: running processes (elapsed time), unfinished trees and jobs
+    // (waits, escalation expiry). While any is present the cards are rebuilt on every refresh.
+    bool timeSensitive = false;
+    if (inputs.btStates.is_object()) {
+        for (auto it = inputs.btStates.begin(); it != inputs.btStates.end(); ++it) {
+            const std::string value = it->is_string() ? it->get<std::string>() : std::string();
+            if (value != "succeeded" && value != "failed" && value != "cancelled") timeSensitive = true;
         }
+    }
+    // A job still waiting on a resource is not terminal, so the state check covers it. A terminal job can
+    // carry a resource_wait key (even when null) and must not keep the refresh time-sensitive.
+    for (const auto& job : jobs) {
+        const std::string jobState = GetString(job, "state");
+        if (jobState != "succeeded" && jobState != "failed" && jobState != "cancelled") timeSensitive = true;
     }
 
     json processes = json::array();
-    for (const auto& snapshot : pm_.GetAllSnapshots()) processes.push_back(ProcessToJson(snapshot));
+    for (const auto& snapshot : pm_.GetAllSnapshots()) {
+        if (snapshot.state == ProcState::Running) timeSensitive = true;
+        processes.push_back(ProcessToJson(snapshot));
+    }
     json fresh = BuildTriageCandidates(inputs);
     json processCards = BuildProcessTriageCandidates(processes);
     for (auto& card : processCards) {
@@ -711,6 +715,14 @@ void TriageManager::Refresh() {
     // Record the revision we consumed even when nothing needed a card, otherwise the next
     // refresh would ask the task queue for the same changes again.
     lastTaskRev_ = rev;
+    // What this full refresh was built from (PF-06b early exit). Captured before the reads, see the top.
+    lastBtRev_ = btRev;
+    lastProcessRev_ = processRev;
+    lastConfigExists_ = configStamp.exists;
+    lastConfigMtime_ = configStamp.mtime100ns;
+    lastConfigSize_ = configStamp.sizeBytes;
+    timeSensitive_ = timeSensitive;
+    initialized_ = true;
 }
 
 void TriageManager::PumpAdvice() {
@@ -931,7 +943,7 @@ void TriageManager::StartAdviceProcess(const json& cardToStart, const std::strin
         Utf8ToWide(SanitizeFileNameComponent(adviceId)) + L".md");
     EnsureDirectoryWide(PathJoinWide(TriageDirectory(), L"instructions"));
     // Answer in the dashboard's UI language so the advice reads naturally next to the card.
-    json uiConfig = json::parse(ReadConfig(), nullptr, false);
+    const json uiConfig = LoadTriageConfigCached();
     std::string language = uiConfig.is_object() ? GetString(uiConfig, "language", "en") : "en";
     if (language.empty()) language = "en";
     std::string permissionText = "Permissions: ";

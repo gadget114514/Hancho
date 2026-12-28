@@ -70,6 +70,8 @@ public:
     // A person takes the card over by hand (e.g. in the Claude desktop app): marks it "manual, working",
     // notes it on the job, and returns a prompt for that conversation.
     std::string MarkManual(const std::string& id);
+    // Test hook (PF-06b): how many refreshes took the full path, i.e. were not stopped by the early exit.
+    uint64_t FullRefreshCountForTest() const { return fullRefreshes_.load(); }
 
 private:
     void Refresh();
@@ -90,6 +92,9 @@ private:
     std::string DecideInternal(const std::string& id, const std::string& candidateId,
                                const std::string& reason, const nlohmann::json& params,
                                const std::string& by);
+    // True while a card has an advice run or a supervisor handoff in flight (both need the
+    // periodic refresh to finish them). Caller holds mutex_.
+    bool AdviceOrHandoffActiveLocked() const;
 
     ProcessManager& pm_;
     TaskQueueManager& tqm_;
@@ -130,6 +135,19 @@ private:
     std::unordered_map<std::string, nlohmann::json> jobsById_;
     std::unordered_map<std::string, nlohmann::json> directionsById_;
     uint64_t lastTaskRev_ = 0;
+    // Refreshes that ran the full path (see FullRefreshCountForTest). Atomic: read without refreshMutex_.
+    std::atomic<uint64_t> fullRefreshes_{0};
+    // PF-06b: the revisions and config file stamp that the last full refresh read, and whether it
+    // saw anything that moves with the clock (a running process, an unfinished tree or job). Refresh
+    // returns early when no revision or stamp moved and nothing is time-sensitive. Owned by Refresh
+    // (refreshMutex_). The stamp is kept as its parts (mtime, size, exists) to keep this header light.
+    bool initialized_ = false;
+    bool timeSensitive_ = true;
+    uint64_t lastBtRev_ = 0;
+    uint64_t lastProcessRev_ = 0;
+    uint64_t lastConfigMtime_ = 0;
+    uint64_t lastConfigSize_ = 0;
+    bool lastConfigExists_ = false;
     // triage_list output per request key. Guarded by mutex_. Cleared whenever storeRev_ changes, so it is
     // only reused while the card store (and mode) are unchanged.
     uint64_t storeRev_ = 1;
