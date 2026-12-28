@@ -1509,7 +1509,9 @@ void LoadMessages(DialogState* st) {
         if (m.is_object()) st->messagesJson.push_back(m);
     }
     if (st->messages) ListView_DeleteAllItems(st->messages);
-    for (size_t i = 0; i < st->messagesJson.size(); ++i) {
+    // Newest first: the core returns oldest first, so rows are inserted from the end. The row
+    // carries the message index in its lParam, so selection does not depend on the row order.
+    for (size_t i = st->messagesJson.size(); i-- > 0;) {
         const auto& m = st->messagesJson[i];
         std::wstring time = TimeText(m);
         const std::string flow = MsgFlow(m);
@@ -1548,7 +1550,9 @@ void LoadMessages(DialogState* st) {
     }
     st->inboxBaselineDone = true;
     if (newCount > 0 && st->messages) {
-        ListView_EnsureVisible(st->messages, static_cast<int>(newestRow), FALSE);
+        // Rows run newest first, so the row of messagesJson[newestRow] counts from the end.
+        ListView_EnsureVisible(st->messages,
+                               static_cast<int>(st->messagesJson.size() - 1 - newestRow), FALSE);
         ShowChatToast(st, newCount, st->messagesJson[newestRow]);
     }
 
