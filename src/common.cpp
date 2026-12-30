@@ -61,6 +61,27 @@ std::wstring ResolveAbsolutePathWide(const std::wstring& path) {
     return out;
 }
 
+std::wstring ResolveFinalPathWide(const std::wstring& path) {
+    const std::wstring abs = ResolveAbsolutePathWide(path);
+    // FILE_FLAG_BACKUP_SEMANTICS is required to open a directory; no access right is needed.
+    HANDLE h = CreateFileW(abs.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return abs;
+    std::wstring out;
+    const DWORD len = GetFinalPathNameByHandleW(h, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (len > 0) {
+        out.assign(len, L'\0');
+        const DWORD n = GetFinalPathNameByHandleW(h, out.data(), len,
+                                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        out.resize(n < len ? n : 0);
+    }
+    CloseHandle(h);
+    // Only "\\?\X:\..." is shortened. A network target ("\\?\UNC\...") keeps the name it was given,
+    // because cmd.exe cannot use a UNC path as its working directory.
+    if (out.size() < 7 || out.compare(0, 4, L"\\\\?\\") != 0 || out[5] != L':') return abs;
+    return out.substr(4);
+}
+
 std::string ResolveAbsolutePathUtf8(const std::string& path) {
     return WideToUtf8(ResolveAbsolutePathWide(Utf8ToWide(path)));
 }

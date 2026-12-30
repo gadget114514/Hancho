@@ -8,6 +8,8 @@
 #include "event_schema.h"
 #include "ipc_server.h"
 #include "ipmsg.h"
+#include "ipmsg_handler.h"
+#include "worker_engines.h"
 #include "llm_stream.h"
 #include "nlohmann/json.hpp"
 #include "process_manager.h"
@@ -140,6 +142,53 @@ int main() {
             json r = json::parse(noBtIpc.HandleRequestJson(R"({"action":"bt_list"})"), nullptr, false);
             Check(!r.value("ok", true) && r.value("error", "") == "behavior trees are not available",
                   "IpcServer with null BtManager returns 'behavior trees are not available'");
+        }
+
+        // Chat handler jobs: listed by default, never triaged, and run in the real folder.
+        {
+            WorkerEngineRegistry engines;
+            std::string engineErr;
+            Check(engines.LoadFromJson(
+                      R"({"engines":{"echo-test":{"command":"cmd /c exit 0"}}})", engineErr),
+                  "chat handler: test engine loads: " + engineErr);
+            const std::wstring realDir = tempDirW + L"\\ChatReal";
+            const std::wstring linkDir = tempDirW + L"\\chat-link";
+            CreateDirectoryW(realDir.c_str(), nullptr);
+            const std::wstring mk = L"mklink /J \"" + linkDir + L"\" \"" + realDir + L"\" >nul";
+            Check(_wsystem(mk.c_str()) == 0, "chat handler: junction created");
+
+            Check(!IpmsgHandlerConfig::FromJson(json::object()).hiddenJobs,
+                  "chat handler: hidden_jobs is off by default");
+            IpmsgHandlerConfig cfg = IpmsgHandlerConfig::FromJson(
+                {{"enabled", true}, {"engine", "echo-test"}, {"cwd", WideToUtf8(linkDir)}});
+            IpmsgHandler handler(h.tqm, h.pm, nullptr);
+            auto runMessage = [&](uint64_t id, TaskQueueJob& out) {
+                handler.Configure(cfg, tempDirUtf8, &engines);
+                handler.OnMessage({{"id", id}, {"flow", "in"}, {"audience", "agent"}, {"text", "hi"}});
+                const std::string jobId = "chat-" + std::to_string(id);
+                for (int i = 0; i < 200; ++i) {
+                    if (h.tqm.GetJobSnapshot(jobId, out)) return true;
+                    Sleep(25);
+                }
+                return false;
+            };
+            TaskQueueJob job;
+            Check(runMessage(910001, job), "chat handler: a message becomes a job");
+            Check(!job.hidden && !job.directionId.empty(), "chat handler: the job is visible by default");
+            Check(job.cwd == WideToUtf8(ResolveFinalPathWide(realDir)),
+                  "chat handler: a junction cwd resolves to the real folder: " + job.cwd);
+            json dir;
+            Check(h.tqm.DirectionGet(job.directionId, dir) && !dir.value("triage", true),
+                  "chat handler: the direction is not triaged");
+
+            cfg.hiddenJobs = true;
+            TaskQueueJob hiddenJob;
+            Check(runMessage(910002, hiddenJob) && hiddenJob.hidden && hiddenJob.directionId.empty(),
+                  "chat handler: hidden_jobs hides the job");
+            WaitForJobState(h, "chat-910001", "succeeded", 10000);
+            WaitForJobState(h, "chat-910002", "succeeded", 10000);
+            handler.Stop();
+            RemoveDirectoryW(linkDir.c_str());
         }
 
         // 1. bt_validate (good + bad)

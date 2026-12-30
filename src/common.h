@@ -82,6 +82,9 @@ std::string ToValidUtf8(const std::string& text);
 std::wstring GetCurrentDirectoryWide();
 std::wstring ResolveAbsolutePathWide(const std::wstring& path);
 std::string ResolveAbsolutePathUtf8(const std::string& path);
+// The real path of an existing file or directory: junctions and symlinks are followed, so two
+// names of the same folder compare equal. A path that cannot be opened is only made absolute.
+std::wstring ResolveFinalPathWide(const std::wstring& path);
 
 // Portable filesystem helpers. Windows keeps its Win32 semantics; POSIX maps
 // backslashes to the native separator before touching the filesystem.

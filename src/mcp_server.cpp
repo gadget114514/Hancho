@@ -1790,6 +1790,7 @@ int RunMcpServer() {
                 << "\"instructions\":{\"type\":\"string\",\"description\":\"Extra instructions prepended to the handler prompt\"},"
                 << "\"taskqueue\":{\"type\":\"string\",\"description\":\"Task queue for handler jobs (default chat)\"},"
                 << "\"autoReply\":{\"type\":\"boolean\",\"description\":\"Send the worker's answer back automatically\"},"
+                << "\"hiddenJobs\":{\"type\":\"boolean\",\"description\":\"Keep handler jobs out of the task and job lists (default false)\"},"
                 << "\"timeoutSec\":{\"type\":\"integer\",\"description\":\"Per-message worker timeout\"},"
                 << "\"maxHops\":{\"type\":\"integer\",\"description\":\"Stop replying after this many LLM reply hops\"},"
                 << "\"concurrency\":{\"type\":\"integer\",\"description\":\"Handler queue concurrency\"}"
@@ -2776,6 +2777,7 @@ int RunMcpServer() {
                     putStr("instructions", nullptr, "instructions");
                     putStr("taskqueue", "taskQueue", "taskqueue");
                     putBool("autoReply", "auto_reply", "auto_reply");
+                    putBool("hiddenJobs", "hidden_jobs", "hidden_jobs");
                     putInt("timeoutSec", "timeout_sec", "timeout_sec");
                     putInt("maxHops", "max_hops", "max_hops");
                     putInt("concurrency", nullptr, "concurrency");

@@ -197,6 +197,9 @@ std::wstring ResolveAbsolutePathWide(const std::wstring& path) {
     return FromPath(ec ? p : canonical);
 }
 
+// ResolveAbsolutePathWide already follows symlinks on POSIX.
+std::wstring ResolveFinalPathWide(const std::wstring& path) { return ResolveAbsolutePathWide(path); }
+
 std::string ResolveAbsolutePathUtf8(const std::string& path) {
     return WideToUtf8(ResolveAbsolutePathWide(Utf8ToWide(path)));
 }

@@ -44,7 +44,7 @@ hancho-cli.exe chat wait --peer builder --since 41 --timeout 120
 hancho-cli.exe chat handler
 ```
 
-`audience`: `human` = 人に見せる（LLM ハンドラに渡さない）、`peer` = 別の LLM/Hancho が処理してよい（別名: `agent`）、省略時は human。peer 間なら `--from-peer` / `--to-peer` / `--reply-to`（別名: `--from-agent` / `--to-agent`）を付け、`chat wait` の `last_id` を次の `--since` にしてループする。受信メッセージは `handler.taskqueue`（既定 `chat`）の隠しジョブとして answering LLM が処理する。チャットウィンドウのメッセージ一覧の上には相手フィルタがあり、返信の見出しにはニックネームと違うとき相手のホストも出る。
+`audience`: `human` = 人に見せる（LLM ハンドラに渡さない）、`peer` = 別の LLM/Hancho が処理してよい（別名: `agent`）、省略時は human。peer 間なら `--from-peer` / `--to-peer` / `--reply-to`（別名: `--from-agent` / `--to-agent`）を付け、`chat wait` の `last_id` を次の `--since` にしてループする。受信メッセージは `handler.taskqueue`（既定 `chat`）のジョブとして answering LLM が処理する。ジョブはタスクやジョブの一覧に出る。隠すには `chat handler --hidden-jobs on`（チャットの設定では「ジョブを一覧に出さない」）を使う。失敗したチャットのジョブはトリアージしない。`cwd` がジャンクションなら、実体のフォルダで実行する。チャットウィンドウのメッセージ一覧の上には相手フィルタがあり、返信の見出しにはニックネームと違うとき相手のホストも出る。
 
 ### 調査・メモリ・使用量・エクスポート
 

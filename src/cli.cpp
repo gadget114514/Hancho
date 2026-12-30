@@ -2757,7 +2757,7 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
       Search the conversation log.
   chat handler [on|off] [--engine e] [--model m] [--agent a] [--cwd d]
                [--instructions s] [--taskqueue q] [--auto-reply on|off]
-               [--timeout sec] [--max-hops n] [--concurrency n]
+               [--hidden-jobs on|off] [--timeout sec] [--max-hops n] [--concurrency n]
       Show or change chat.handler, the worker LLM that answers incoming
       messages. config.json is patched and the node restarts.
 
@@ -3677,7 +3677,7 @@ void PrintCliUsageJson() {
         {"name": "read", "usage": "hancho-cli chat read <id...> | --all", "description": "Mark messages as read (sends read receipts)."},
         {"name": "download", "usage": "hancho-cli chat download <message-id> [--file-id n] [--dir d] [--wait] [--timeout sec]", "description": "Download files of an incoming message; --wait blocks until the download finishes."},
         {"name": "log", "usage": "hancho-cli chat log [--since 7d|YYYY-MM-DD] [--until d] [--query text] [--peer p] [--agent a] [--event recv|send|local|status|file_sent|file_received|handler_*] [--limit n]", "description": "Search the conversation log."},
-        {"name": "handler", "usage": "hancho-cli chat handler [on|off] [--engine e] [--model m] [--agent a] [--cwd d] [--instructions s] [--taskqueue q] [--auto-reply on|off] [--skip-permissions on|off] [--timeout sec] [--max-hops n] [--concurrency n]", "description": "Show or change chat.handler (the worker LLM that answers messages) via the chat_handler IPC action. Without arguments prints the current handler; only supplied fields change and the node re-reads the config."},
+        {"name": "handler", "usage": "hancho-cli chat handler [on|off] [--engine e] [--model m] [--agent a] [--cwd d] [--instructions s] [--taskqueue q] [--auto-reply on|off] [--skip-permissions on|off] [--hidden-jobs on|off] [--timeout sec] [--max-hops n] [--concurrency n]", "description": "Show or change chat.handler (the worker LLM that answers messages) via the chat_handler IPC action. Without arguments prints the current handler; only supplied fields change and the node re-reads the config."},
         {"name": "clear", "usage": "hancho-cli chat clear", "description": "Remove the message history (log files stay)."}
       ],
       "notes": [
@@ -8319,6 +8319,9 @@ static int RunIpmsgCommand(const std::vector<std::string>& args, bool jsonOutput
             } else if (a == "--skip-permissions" && i + 1 < args.size()) {
                 patch["skip_permissions"] = boolValue(args[++i], false);
                 change = true;
+            } else if (a == "--hidden-jobs" && i + 1 < args.size()) {
+                patch["hidden_jobs"] = boolValue(args[++i], false);
+                change = true;
             } else if (a == "--timeout" && i + 1 < args.size()) {
                 patch["timeout_sec"] = intValue(args[++i], 600);
                 change = true;
@@ -8341,6 +8344,7 @@ static int RunIpmsgCommand(const std::vector<std::string>& args, bool jsonOutput
                       << "  model: " << h.value("model", std::string())
                       << "  agent: " << h.value("agent", std::string()) << "\n";
             std::cout << "  auto_reply: " << (h.value("auto_reply", true) ? "on" : "off")
+                      << "  hidden_jobs: " << (h.value("hidden_jobs", false) ? "on" : "off")
                       << "  taskqueue: " << h.value("taskqueue", std::string())
                       << "  timeout_sec: " << h.value("timeout_sec", 600)
                       << "  max_hops: " << h.value("max_hops", 4)

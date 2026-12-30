@@ -259,6 +259,7 @@ IpmsgHandlerConfig IpmsgHandlerConfig::FromJson(const nlohmann::json& j) {
     c.taskqueue = j.value("taskqueue", c.taskqueue);
     c.autoReply = j.value("auto_reply", c.autoReply);
     c.skipPermissions = j.value("skip_permissions", c.skipPermissions);
+    c.hiddenJobs = j.value("hidden_jobs", c.hiddenJobs);
     c.timeoutSec = j.value("timeout_sec", c.timeoutSec);
     c.maxHops = j.value("max_hops", c.maxHops);
     c.concurrency = j.value("concurrency", c.concurrency);
@@ -285,7 +286,8 @@ nlohmann::json IpmsgHandlerConfig::ToJson() const {
             {"model", model},               {"agent", agent},
             {"cwd", cwd},                   {"instructions", instructions},
             {"taskqueue", taskqueue},       {"auto_reply", autoReply},
-            {"skip_permissions", skipPermissions}, {"timeout_sec", timeoutSec},
+            {"skip_permissions", skipPermissions}, {"hidden_jobs", hiddenJobs},
+            {"timeout_sec", timeoutSec},
             {"max_hops", maxHops},          {"concurrency", concurrency}};
 }
 
@@ -567,13 +569,18 @@ void IpmsgHandler::ProcessMessage(const nlohmann::json& message) {
     const std::string summary =
         "Chat from " + (peerName.empty() ? std::string("?") : peerName) + ": " + preview;
 
+    // Run in the real folder when cwd is a junction or symlink, so the job, its git root and its
+    // resource locks use the same name as jobs started there directly.
+    const std::string jobCwd =
+        WideToUtf8(ResolveFinalPathWide(Utf8ToWide(cfg.cwd.empty() ? dataDir : cfg.cwd)));
+
     nlohmann::json job;
     job["id"] = jobId;
     job["name"] = jobId;
     job["summary"] = TruncateText(summary, 200);
     job["command"] = command;
-    job["cwd"] = cfg.cwd.empty() ? dataDir : cfg.cwd;
-    job["hidden"] = true;
+    job["cwd"] = jobCwd;
+    job["hidden"] = cfg.hiddenJobs;
     job["timeout_sec"] = cfg.timeoutSec;
     job["max_attempts"] = 1;
     job["instructions_text"] = prompt;
@@ -582,12 +589,14 @@ void IpmsgHandler::ProcessMessage(const nlohmann::json& message) {
 
     nlohmann::json origin;
     origin["label"] = "chat-handler";
-    origin["cwd"] = cfg.cwd.empty() ? dataDir : cfg.cwd;
+    origin["cwd"] = jobCwd;
 
     std::string addError;
+    // No triage for the direction of a visible job: text from the LAN must not reach the
+    // supervisor LLM, and a rerun would answer a message this handler no longer tracks.
     const std::string addResponse = tqm_.TaskQueueAdd(
         cfg.taskqueue, nlohmann::json::array({job}).dump(), cfg.concurrency, std::string(),
-        addError, origin.dump());
+        addError, origin.dump(), std::string(), false);
     if (!addError.empty()) {
         LogEvent("handler_failed",
                  {{"id", messageId}, {"job_id", jobId}, {"reason", "queue: " + addError},

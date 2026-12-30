@@ -289,6 +289,7 @@ enum ControlId : int {
     IDC_SET_SKIP_PERMISSIONS = 2162,
     IDC_SET_DOWNLOAD_LABEL = 2163,
     IDC_SET_DOWNLOAD = 2164,
+    IDC_SET_HIDDEN_JOBS = 2195,
     IDC_BTN_BROWSE_DOWNLOAD = 2165,
     IDC_TRUST_LABEL = 2166,
     IDC_TRUST_LIST = 2167,
@@ -381,6 +382,7 @@ struct DialogState {
     HWND setSkipPermissions = nullptr;
     std::string autoAgentAtLoad;
     HWND setAutoReply = nullptr;
+    HWND setHiddenJobs = nullptr;
     HWND btnApply = nullptr;
     HWND setStatus = nullptr;
     HWND setWarning = nullptr;
@@ -484,7 +486,7 @@ int S(int value) {
 bool IsCheckboxControl(const DialogState* st, HWND h) {
     if (!st || !h) return false;
     return h == st->setEnabled || h == st->setHandlerEnabled || h == st->setAutoReply ||
-           h == st->setSkipPermissions || h == st->trustEnabled || h == st->trustAll;
+           h == st->setSkipPermissions || h == st->setHiddenJobs || h == st->trustEnabled || h == st->trustAll;
 }
 
 COLORREF BlendColor(COLORREF from, COLORREF to, float t) {
@@ -1172,7 +1174,8 @@ void LayoutSettings(DialogState* st, const RECT& pr) {
     Place(st->setAgentLabel, x, y + S(3), S(70), S(20));
     Place(st->setAgent, x + S(76), y, leftW - S(76), S(24));
     y += S(30);
-    Place(st->setAutoReply, x, y, leftW, S(24));
+    Place(st->setAutoReply, x, y, leftW / 2 - S(4), S(24));
+    Place(st->setHiddenJobs, x + leftW / 2, y, leftW - leftW / 2, S(24));
     y += S(30);
     Place(st->setSkipPermissions, x, y, leftW, S(24));
     y += S(40);
@@ -2691,6 +2694,7 @@ void LoadSettings(DialogState* st) {
     }
     SetCheck(st->setAutoReply, handler.value("auto_reply", true));
     SetCheck(st->setSkipPermissions, handler.value("skip_permissions", false));
+    SetCheck(st->setHiddenJobs, handler.value("hidden_jobs", false));
     st->trustPeers = TrustedPeersFromJson(chat);
     RefreshTrustList(st);
     SetCheck(st->trustAll, chat.value("trust_all", false));
@@ -2828,6 +2832,7 @@ void DoApplySettings(DialogState* st) {
     }
     handler["auto_reply"] = GetCheck(st->setAutoReply);
     handler["skip_permissions"] = GetCheck(st->setSkipPermissions);
+    handler["hidden_jobs"] = GetCheck(st->setHiddenJobs);
     chat["handler"] = handler;
     chat["trusted_peers"] = TrustedPeersToJson(st->trustPeers);
 
@@ -2882,7 +2887,7 @@ void ApplyFont(DialogState* st) {
     push(st->setHostsLabel); push(st->setHosts); push(st->setHandlerEnabled);
     push(st->setEngineLabel); push(st->setEngine); push(st->setModelLabel); push(st->setModel);
     push(st->setAgentLabel); push(st->setAgent); push(st->setAutoReply);
-    push(st->setSkipPermissions);
+    push(st->setSkipPermissions); push(st->setHiddenJobs);
     push(st->trustLabel); push(st->trustList); push(st->trustNameLabel); push(st->trustName);
     push(st->trustAddrLabel); push(st->trustAddr); push(st->trustPassLabel); push(st->trustPass);
     push(st->trustEnabled); push(st->btnTrustSave); push(st->btnTrustRemove); push(st->trustHint);
@@ -3144,6 +3149,9 @@ void CreateSettingsControls(DialogState* st) {
     st->setAgent = MakeEdit(hwnd, IDC_SET_AGENT, ES_AUTOHSCROLL);
     st->setAutoReply = MakeCheck(hwnd, IDC_SET_AUTO_REPLY,
                                  T(L"自動返信", L"Auto reply", L"Respuesta automática"));
+    st->setHiddenJobs = MakeCheck(hwnd, IDC_SET_HIDDEN_JOBS,
+                                  T(L"ジョブを一覧に出さない", L"Hide jobs in lists",
+                                    L"Ocultar trabajos"));
     st->setSkipPermissions = MakeCheck(
         hwnd, IDC_SET_SKIP_PERMISSIONS,
         T(L"ツールの許可をスキップ（危険）", L"Skip tool permissions (dangerous)",
@@ -3161,6 +3169,10 @@ void CreateSettingsControls(DialogState* st) {
         T(L"受信メッセージへ自動で返信するかどうかを切り替えます。\nLLM ハンドラが有効なときだけ意味があります。",
           L"Toggles automatic replies to incoming messages.\nOnly meaningful while the LLM handler is enabled.",
           L"Activa las respuestas automáticas a los mensajes entrantes.\nSolo tiene efecto con el manejador LLM activo."));
+    AddControlHelp(hwnd, st->setHiddenJobs,
+        T(L"受信メッセージから作られたジョブを、タスクやジョブの一覧に出しません。\nオフ（既定）なら、ほかのジョブと同じように表示します。",
+          L"Keeps the jobs created from incoming messages out of the task and job lists.\nOff (default) shows them like any other job.",
+          L"No muestra en las listas los trabajos creados a partir de mensajes entrantes.\nDesactivado (predeterminado): se muestran como los demás."));
     AddControlHelp(hwnd, st->setSkipPermissions,
         T(L"LLM ハンドラがツールの許可確認をせずに実行できるようにします。\n信頼できるメッセージだけを扱う場合に限って有効にしてください（危険）。",
           L"Lets the LLM handler run tools without asking for permission.\nEnable only when handling trusted messages (dangerous).",
@@ -3232,7 +3244,7 @@ void CreateSettingsControls(DialogState* st) {
                         st->setHandlerEnabled,
                         st->setEngineLabel, st->setEngine, st->setModelLabel, st->setModel,
                         st->setAgentLabel, st->setAgent, st->setAutoReply,
-                        st->setSkipPermissions,
+                        st->setSkipPermissions, st->setHiddenJobs,
                         st->trustLabel, st->trustList, st->trustNameLabel, st->trustName,
                         st->trustAddrLabel, st->trustAddr, st->trustPassLabel, st->trustPass,
                         st->trustEnabled, st->trustAll, st->btnTrustSave, st->btnTrustRemove,

@@ -1392,6 +1392,7 @@ static void PatchChatHandlerConfig(nlohmann::json& handler, const nlohmann::json
     str("taskqueue", "taskQueue");
     boolean("auto_reply", "autoReply");
     boolean("skip_permissions", "skipPermissions");
+    boolean("hidden_jobs", "hiddenJobs");
     integer("timeout_sec", "timeoutSec");
     integer("max_hops", "maxHops");
     integer("concurrency", nullptr);

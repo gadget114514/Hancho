@@ -34,6 +34,7 @@ struct IpmsgHandlerConfig {
     std::string taskqueue = "chat"; // task queue the jobs go to
     bool autoReply = true;           // core sends the worker's final text back as a reply
     bool skipPermissions = false;    // pass the engine's permissionArgs (dangerous with LAN input)
+    bool hiddenJobs = false;         // true: keep the jobs out of the task and job lists
     int timeoutSec = 600;
     int maxHops = 4;                 // stop replying once a chain reaches this many hops
     int concurrency = 1;             // task queue concurrency for handled messages

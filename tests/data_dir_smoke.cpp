@@ -215,6 +215,25 @@ int main() {
               "job env: ClearJobEnvironment removes PC_JOB_ID");
     }
 
+    // 10. ResolveFinalPathWide follows junctions, so two names of one folder give the same path.
+    {
+        const std::wstring real = testRoot + L"\\RealFolder";
+        const std::wstring link = testRoot + L"\\other-name";
+        EnsureDirectoryWide(real + L"\\sub");
+        const std::wstring cmd = L"mklink /J \"" + link + L"\" \"" + real + L"\" >nul";
+        Check(_wsystem(cmd.c_str()) == 0, "final path: junction created");
+        const std::wstring want = ResolveFinalPathWide(real);
+        Check(want.size() > 11 && want.substr(want.size() - 11) == L"\\RealFolder" && want[1] == L':',
+              "final path: a real folder keeps its drive path");
+        Check(ResolveFinalPathWide(link) == want, "final path: a junction resolves to its target");
+        Check(ResolveFinalPathWide(link + L"\\sub") == want + L"\\sub",
+              "final path: a folder below a junction resolves too");
+        const std::wstring missing = testRoot + L"\\missing";
+        Check(ResolveFinalPathWide(missing) == ResolveAbsolutePathWide(missing),
+              "final path: a missing path is only made absolute");
+        RemoveDirectoryW(link.c_str());
+    }
+
     RemoveDirBestEffort(testRoot);
 
     std::printf("%d failure(s)\n", g_failures);

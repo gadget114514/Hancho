@@ -698,7 +698,7 @@ struct TaskQueueJob {
     std::vector<std::string> killExclude;
     TaskQueueResources resources;
     int priority = 0;
-    // Internal jobs (for example the Chat handler) stay in the queue but are hidden from lists.
+    // Internal jobs (for example triage advice, or Chat jobs with hidden_jobs) stay in the queue but are hidden from lists.
     bool hidden = false;
     // User pause. A paused pending job is not scheduled; a paused running job has
     // its process tree suspended and its timeout/idle clocks frozen.
