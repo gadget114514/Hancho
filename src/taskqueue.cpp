@@ -12671,10 +12671,8 @@ std::string TaskQueueManager::DirectionCloseUnlocked(const std::string& id, cons
                   " task=" + (recTaskId.empty() ? "-" : recTaskId) +
                   " result=" + result + " reason=\"" + JsonEscape(reason) + "\"");
     nlohmann::json resp = {{"ok", true}, {"id", targetId}, {"state", "closed"}, {"result", result}};
-    if (takenOver) {
-        resp["takenOver"] = true;
-        if (!recTaskId.empty()) resp["taskId"] = recTaskId;
-    }
+    if (!recTaskId.empty()) resp["taskId"] = recTaskId;
+    if (takenOver) resp["takenOver"] = true;
     return resp.dump();
 }
 

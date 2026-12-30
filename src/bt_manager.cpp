@@ -1015,7 +1015,7 @@ std::string BtManager::CloseDirection(const std::string& id, const std::string& 
                                       const std::string& taskId) {
     const std::string resp = tqm_.DirectionClose(id, result, reason, outError, nullptr, taskId);
     const nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
-    if (doc.is_object() && doc.value("ok", false) && doc.value("takenOver", false) && result == "succeeded") {
+    if (doc.is_object() && doc.value("ok", false) && result == "succeeded") {
         TriggerAutoRun(doc.value("taskId", std::string()));
     }
     return resp;

@@ -885,11 +885,11 @@ public:
         if (Ok(r)) { cards_[card].paused = false; cards_[card].effectSince = 0; }
     }
 
-    // `direction close`: the IPC server only calls DirectionClose, so this does the same.
+    // `direction close`: the IPC server calls BtManager::CloseDirection, so this does the same.
     void Close(int card) {
         std::string err;
-        const std::string r = h_->tqm.DirectionClose(cards_[card].dirId, "succeeded", "checked by hand", err,
-                                                     nullptr, taskId_);
+        const std::string r = h_->btm->CloseDirection(cards_[card].dirId, "succeeded", "checked by hand", err,
+                                                      taskId_);
         Log("close " + cards_[card].number + Result(r));
         if (Ok(r)) { cards_[card].closedByHand = true; firstDone_ = firstDone_ || card == 0; }
     }
@@ -1420,8 +1420,15 @@ const std::vector<Scenario>& Scenarios() {
         }},
         {"5 failed card closed by hand", [](World& w) {
             w.Plan(0, "build", "fail");
-            w.Run(0); w.WaitStep(0, "fail build", 10000);
-            w.Watch(1000); w.Close(0); w.Watch(8000);
+            w.Run(0);
+            // Closing is refused while the tree still runs (it repeats the work once): wait for the gate.
+            w.Need(w.WaitFor(0, [](const std::string& s) { return s.rfind("waitFor", 0) == 0; }, 25000),
+                   "card a waits at its gate");
+            w.Close(0);
+            w.Need(w.StateOf(0) == "closed", "card a is closed");
+            w.WaitFor(1, kEnded, 20000);
+            w.Need(w.StateOf(1) == "succeeded", "card b runs to its end");
+            w.Watch(1000);
         }},
         {"6 restart while paused", [](World& w) {
             w.Plan(0, "impl", "slow");

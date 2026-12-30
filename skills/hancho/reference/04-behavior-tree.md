@@ -40,7 +40,7 @@ Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."},
 
 #### Failures, retries and pauses in a tree
 
-- `bt retry --id <btid> --from <node>` repeats that node and what follows it. It is refused while the tree runs or waits for an answer.
+- `bt retry --id <btid> --from <node>` repeats that node and what follows it. An earlier step that a cancel stopped runs again first. It is refused while the tree runs or waits for an answer.
 - Each `catch` handler can have its own `maxRetries`, and `onExhausted: "fail"` to end there instead of going to `otherwise`. A handler that matches but only sets a variable ends as **succeeded**: end it with a `fail` node when the work was not recovered. The `card`, `card-sequence` and `resilient-agent` templates do this for hangs and permission failures, so check your own copies of older templates.
 - Class `stalled`: Hancho sends it when a running tree could not move for 60 s. Handlers do not retry it, not even `"class": "*"`; it goes to the gate, straight to the supervisor. With `bt.unattended` set to `"1"`, or without a gate, the tree fails with the reason.
 - `bt pause` stops the tree and its queue, and records who paused it. See "Pausing does not fix the cause" in `02-supervisor-rules.md` for the resume rule.

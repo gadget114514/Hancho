@@ -994,6 +994,35 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
         }
     }
 
+    // A step stopped by a cancel has no result: a retry from a later step runs it again first, so the
+    // tree cannot end as succeeded without it (rule R1 in doc/core-invariants.md).
+    for (const std::string type : {"sequence", "parallel"}) {
+        const bool seq = type == "sequence";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(R"({"id":"bt-cancel-retry","root":{"type":")" + type + R"(","children":[)"
+                                R"({"type":"job","id":"a","summary":"a","command":"a","timeoutSec":60},)"
+                                R"({"type":"job","id":"b","summary":"b","command":"b","timeoutSec":60},)"
+                                R"({"type":"job","id":"c","summary":"c","command":"c","timeoutSec":60}]}})",
+                                &catalog, err),
+              "cancel-retry " + type + ": load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished("bt-cancel-retry-a-1", true, 0, "", "a ok", 1100);
+        bt.Cancel(1200);
+        Check(bt.State() == "cancelled" && bt.NodeState("b") == "skipped",
+              "cancel-retry " + type + ": the cancel stops b");
+        Check(bt.Retry("c", false, 2000, err), "cancel-retry " + type + ": retry from c: " + err);
+        Check(bt.NodeState("a") == "succeeded" && bt.NodeState("b") == "running" &&
+                  bt.NodeState("c") == (seq ? "idle" : "running"),
+              "cancel-retry " + type + ": a is kept and b runs again");
+        bt.OnJobFinished("bt-cancel-retry-b-2", true, 0, "", "b ok", 2100);
+        Check(bt.State() == "running", "cancel-retry " + type + ": c still has to run");
+        bt.OnJobFinished(seq ? "bt-cancel-retry-c-1" : "bt-cancel-retry-c-2", true, 0, "", "c ok", 2200);
+        Check(bt.State() == "succeeded", "cancel-retry " + type + ": the tree succeeds after b and c");
+    }
+
     // 093-2: foreach node and ${foreach:...} expansion.
     {
         auto makeSuiteDir = [&](const std::string& name, const std::vector<std::string>& smokes) -> std::wstring {

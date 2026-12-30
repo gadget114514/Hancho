@@ -175,6 +175,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 - `bt wait --id <id>` は完了、または `waitForLLM(SV)` / `waitForLLM(Auto)` / `waitingForUser`（escalate）で返る。
 - `bt get` は `pendingEstimateSec` と `plannedTasks` を返す。未開始ノードは provisional `planned` 行としてダッシュボード / CLI / Web UI に出る。
 - `bt retry --from <node>`、`bt resume`、`bt cancel`、`bt pause` で制御する。
+  - `bt retry --from <node>` は、そのノードと後続をやり直す。`bt cancel` で途中で止まった前の手順（`skipped`）があれば、結果がないので、先にそれを実行し直す。
 - `bt pause` は木の実行キュー（taskqueue）も止める。止めたのが `bt pause` で、かつ止める前は動いていた場合だけ、キューに `pausedBy`（`bt:<btId>`）と `pausedAtMs` を記録する。この記録はキューと一緒に保存・読込するので、Core 再起動後も残る。再開すると消える。`pausedBy` の無い古いキューファイルは従来どおり読める。
   - `bt retry` は、`bt pause` が止めたキューなら、再開してから retry し、応答に `resumedQueue` と `note` を入れる。
   - `taskqueue pause` などで止められたキュー、または記録が無いキューは、retry を拒否する。エラーにはキュー名と `hancho-cli taskqueue resume <name>` を入れる（黙って再開しない）。

@@ -378,6 +378,14 @@ bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
     }
     if (targetIdx < 0) return false;
 
+    // An earlier step that a cancel stopped ("skipped") has no result. These nodes look only for
+    // failed children, so they would end as succeeded without it: run it again before going on.
+    if (cur->type == "sequence" || cur->type == "parallel" || cur->type == "foreach") {
+        for (size_t i = 0; i < static_cast<size_t>(targetIdx); ++i) {
+            if (ordered[i]->state == "skipped") ResetSubtreeForRun(bt, *ordered[i], resetCounters);
+        }
+    }
+
     // Everything after the target's child must be re-evaluated: later sequence/fallback/
     // parallel siblings, an if's other branch, a catch handler/otherwise, a repeat's until,
     // and — crucially — an escalate gate that ran only because an earlier branch failed.

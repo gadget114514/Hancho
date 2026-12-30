@@ -165,8 +165,8 @@ public:
                         const std::string& originJson = "",
                         bool autoRun = false);
     void TriggerAutoRun(const std::string& taskId);
-    // Closes a direction. When it was a taken-over card that succeeded, the cards waiting for it
-    // start, as they do when a card's own tree succeeds.
+    // Closes a direction. When it is closed as succeeded, the cards waiting for it start, as they do
+    // when a card's own tree succeeds (rule R7 in doc/core-invariants.md).
     std::string CloseDirection(const std::string& id, const std::string& result, const std::string& reason,
                                std::string& outError, const std::string& taskId);
 
