@@ -17,6 +17,7 @@
 #include "power.h"
 #include "remote_hosts.h"
 #include "routine.h"
+#include "routine_schedule.h"
 #include "task_lineage_view.h"
 #include "triage.h"
 #include "triage_manager.h"
@@ -53,7 +54,13 @@ static std::string HandleRoutineRun(RoutineManager& routines, BtManager* btm,
                                     TaskQueueManager& tqm, TriageManager* triage,
                                     const std::string& name, const std::string& cwd,
                                     const std::string& taskId, const std::string& originRaw,
-                                    const std::string& originJson, bool wait, int timeoutMs);
+                                    const std::string& originJson, bool wait, int timeoutMs,
+                                    const std::string& trigger = std::string());
+
+// Returns the newest run record with its live BT state and finalizes it when the BT has ended.
+static nlohmann::json RefreshRoutineLastRun(RoutineManager& routines, TriageManager* triage, BtManager* btm,
+                                            TaskQueueManager& tqm, const std::string& name,
+                                            const std::string& cwd);
 
 std::string SnapshotToJson(const ProcessSnapshot& s, bool full) {
     std::vector<std::string> fields;
@@ -660,6 +667,24 @@ void IpcServer::InstallRoutineValidator() {
     });
 }
 
+void IpcServer::InstallRoutineScheduler() {
+    routineScheduler_ = std::make_unique<RoutineScheduler>(
+        [this](const std::string& name, const std::string& cwd, const std::string& taskId) {
+            // Runs of one schedule share a task; a closed or removed task is replaced by a new one.
+            std::string err;
+            const std::string task = !taskId.empty() && tqm_.ValidateTaskActive(taskId, err) ? taskId : "";
+            nlohmann::json resp = nlohmann::json::parse(
+                HandleRoutineRun(*routineManager_, btm_, tqm_, triageManager_.get(), name, cwd, task,
+                                 "", "", false, 60000, "schedule"), nullptr, false);
+            HWND hwnd = notifyHwnd_.load();
+            if (hwnd) PostMessageW(hwnd, WM_PC_IPC_EVENT, 0, 0);
+            return resp;
+        },
+        [this](const std::string& name, const std::string& cwd) {
+            return RefreshRoutineLastRun(*routineManager_, triageManager_.get(), btm_, tqm_, name, cwd);
+        });
+}
+
 IpcServer::IpcServer(ProcessManager& pm, TaskQueueManager& tqm, HWND notifyHwnd)
     : pm_(pm), tqm_(tqm), btm_(nullptr), notifyHwnd_(notifyHwnd),
       webuiRestart_([this]() { RestartWebUi(); }),
@@ -679,6 +704,7 @@ IpcServer::IpcServer(ProcessManager& pm, TaskQueueManager& tqm, HWND notifyHwnd)
                                 cwd.empty() ? WideToUtf8(GetCurrentDirectoryWide()) : cwd,
                                 "", "", "", false, 60000);
     });
+    InstallRoutineScheduler();
     ipmsg_ = std::make_unique<IpmsgNode>();
     ipmsgHandler_ = std::make_unique<IpmsgHandler>(tqm_, pm_, ipmsg_.get());
     InstallRemoteCallbacks();
@@ -703,6 +729,7 @@ IpcServer::IpcServer(ProcessManager& pm, TaskQueueManager& tqm, BtManager* btm, 
                                 cwd.empty() ? WideToUtf8(GetCurrentDirectoryWide()) : cwd,
                                 "", "", "", false, 60000);
     });
+    InstallRoutineScheduler();
     ipmsg_ = std::make_unique<IpmsgNode>();
     ipmsgHandler_ = std::make_unique<IpmsgHandler>(tqm_, pm_, ipmsg_.get());
     InstallRemoteCallbacks();
@@ -748,6 +775,7 @@ bool IpcServer::Start() {
     ResetEvent(ioStopEvent_);
     stop_ = false;
     if (triageManager_) triageManager_->Start();
+    if (routineScheduler_) routineScheduler_->Start();
     {
         std::lock_guard<std::mutex> lock(pipeQueueMutex_);
         for (int i = 0; i < 8; ++i) {
@@ -764,6 +792,7 @@ bool IpcServer::Start() {
 
 void IpcServer::Stop() {
     if (stop_.exchange(true)) return;
+    if (routineScheduler_) routineScheduler_->Stop();
     if (triageManager_) triageManager_->Stop();
     // Stop the restart workers first: they must not touch the servers while
     // they are being closed.
@@ -1682,7 +1711,10 @@ static void FinalizeRoutineRun(RoutineManager& routines, TriageManager* triage, 
                                bool wasStale, const nlohmann::json& diff) {
     if (state != "succeeded" && state != "failed") return;
     std::string err;
-    routines.UpdateLatestRun(name, {{"state", state}, {"finishedAt", GetCurrentTimestampStr()}}, err);
+    bool alreadyFinal = false;
+    routines.UpdateRun(name, runId, {{"state", state}, {"finishedAt", GetCurrentTimestampStr()}},
+                       alreadyFinal, err);
+    if (alreadyFinal) return;  // another caller finalized this run
     if (!wasStale) return;
     if (state == "succeeded") {
         routines.RefreshInputsSnapshot(name, cwd, "routine-run", err);
@@ -1692,11 +1724,109 @@ static void FinalizeRoutineRun(RoutineManager& routines, TriageManager* triage, 
     }
 }
 
+static bool IsFinalRoutineRunState(const std::string& state) {
+    return state == "succeeded" || state == "failed" || state == "cancelled";
+}
+
+// Replaces the recorded state of an unfinished run with the live one. A run whose BT no longer
+// exists is reported as "lost"; that state is never written, because the BT may only be unloaded.
+static void RefreshRoutineRun(RoutineManager& routines, TriageManager* triage, BtManager* btm,
+                              TaskQueueManager& tqm, const std::string& name, const std::string& cwd,
+                              nlohmann::json& run) {
+    using json = nlohmann::json;
+    if (!run.is_object() || !btm) return;
+    const std::string runId = run.value("runId", std::string());
+    const std::string state = run.value("state", std::string());
+    if (runId.empty() || IsFinalRoutineRunState(state)) return;
+    const json tree = json::parse(btm->Get(runId, true), nullptr, false);
+    if (!tree.is_object() || !tree.value("ok", false)) {
+        run["state"] = "lost";
+        return;
+    }
+    const std::string liveState = tree.value("state", state);
+    if (liveState == state) return;
+    std::string err;
+    if (liveState == "succeeded" || liveState == "failed") {
+        FinalizeRoutineRun(routines, triage, btm, tqm, name, cwd, runId, liveState,
+                           run.value("staleAtStart", false), run.value("inputDiff", json::object()));
+    } else {
+        json patch = {{"state", liveState}};
+        if (liveState == "cancelled") patch["finishedAt"] = GetCurrentTimestampStr();
+        bool alreadyFinal = false;
+        routines.UpdateRun(name, runId, patch, alreadyFinal, err);
+    }
+    run["state"] = liveState;
+    if (IsFinalRoutineRunState(liveState)) run["finishedAt"] = GetCurrentTimestampStr();
+}
+
+static nlohmann::json RefreshRoutineLastRun(RoutineManager& routines, TriageManager* triage, BtManager* btm,
+                                            TaskQueueManager& tqm, const std::string& name,
+                                            const std::string& cwd) {
+    const nlohmann::json runs = RoutineManager::ReadRuns(name);
+    if (runs.empty() || !runs.back().is_object()) return nlohmann::json();
+    nlohmann::json last = runs.back();
+    RefreshRoutineRun(routines, triage, btm, tqm, name, cwd, last);
+    return last;
+}
+
+// Run history, newest first, with live states and what started each run.
+static nlohmann::json RoutineHistory(RoutineManager& routines, TriageManager* triage, BtManager* btm,
+                                     TaskQueueManager& tqm, const std::string& name,
+                                     const std::string& cwd) {
+    using json = nlohmann::json;
+    json runs = RoutineManager::ReadRuns(name);
+    json rows = json::array();
+    for (auto it = runs.rbegin(); it != runs.rend(); ++it) {
+        if (!it->is_object()) continue;
+        RefreshRoutineRun(routines, triage, btm, tqm, name, cwd, *it);
+        if (!it->contains("trigger")) (*it)["trigger"] = "manual";
+        rows.push_back(std::move(*it));
+    }
+    return json{{"ok", true}, {"name", name}, {"runs", std::move(rows)}};
+}
+
+// The steps of one run with the end of each job's log.
+static nlohmann::json RoutineRunLog(BtManager* btm, TaskQueueManager& tqm, const std::string& name,
+                                    std::string runId, size_t maxLines) {
+    using json = nlohmann::json;
+    const json runs = RoutineManager::ReadRuns(name);
+    if (runId.empty() && !runs.empty() && runs.back().is_object()) {
+        runId = runs.back().value("runId", std::string());
+    }
+    if (runId.empty()) return json{{"ok", false}, {"error", "routine '" + name + "' has not run yet"}};
+    const bool known = std::any_of(runs.begin(), runs.end(), [&](const json& run) {
+        return run.is_object() && run.value("runId", std::string()) == runId;
+    });
+    if (!known) return json{{"ok", false}, {"error", "run not found in the history of this routine: " + runId}};
+    json nodes = RoutineNodeResults(btm, tqm, runId);
+    for (auto& node : nodes) {
+        if (!node.contains("jobs")) continue;
+        for (auto& row : node["jobs"]) {
+            TaskQueueJob job;
+            if (!tqm.GetJobSnapshot(row.value("id", std::string()), job) || job.attempts.empty()) continue;
+            const TaskQueueAttempt& attempt = job.attempts.back();
+            // Most attempts do not record the path; it follows from the job id and attempt number.
+            const std::wstring path =
+                !attempt.logFile.empty()
+                    ? Utf8ToWide(attempt.logFile)
+                    : PathJoinWide(PathJoinWide(GetLogsDirectoryWide(), L"taskqueue"),
+                                   Utf8ToWide(SanitizeFileNameComponent(job.id)) + L"." +
+                                       std::to_wstring(attempt.n) + L".log");
+            row["command"] = job.command;
+            row["log_file"] = WideToUtf8(path);
+            row["log_exists"] = PathExistsWide(path);
+            row["log_tail"] = ToValidUtf8(StripAnsiCodes(ReadFileTailLinesWide(path, maxLines)));
+        }
+    }
+    return json{{"ok", true}, {"name", name}, {"runId", runId}, {"nodes", std::move(nodes)}};
+}
+
 static std::string HandleRoutineRun(RoutineManager& routines, BtManager* btm,
                                     TaskQueueManager& tqm, TriageManager* triage,
                                     const std::string& name, const std::string& cwd,
                                     const std::string& taskIdIn, const std::string& originRaw,
-                                    const std::string& originJson, bool wait, int timeoutMs) {
+                                    const std::string& originJson, bool wait, int timeoutMs,
+                                    const std::string& trigger) {
     using json = nlohmann::json;
     if (name.empty()) return "{\"ok\":false,\"error\":\"name is required\"}";
     if (!btm) return "{\"ok\":false,\"error\":\"behavior trees are not available\"}";
@@ -1754,6 +1884,7 @@ static std::string HandleRoutineRun(RoutineManager& routines, BtManager* btm,
     runRecord["taskqueue"] = taskqueue;
     runRecord["staleAtStart"] = wasStale;
     runRecord["inputDiff"] = inputDiff;
+    if (!trigger.empty()) runRecord["trigger"] = trigger;
     routines.AppendRun(name, runRecord, err);
 
     json out;
@@ -2313,7 +2444,8 @@ bool IsHighFreqPollingAction(const std::string& action) {
            action == "triage_list" || action == "triage_get" ||
            action == "memory_storage_stats" || action == "memory_stats" ||
            action == "chat_status" || action == "chat_inbox" || action == "chat_peers" ||
-           action == "routine_list" || action == "usage_stats" ||
+           action == "routine_list" || action == "routine_schedule_list" ||
+           action == "routine_history" || action == "usage_stats" ||
            action == "translate_status" || action == "translate_get" ||
            action == "get_usage_history" || action == "get_usage_daily" ||
            action == "config_get" || action == "output" || action == "logs" ||
@@ -3480,7 +3612,61 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
         if (!req.is_object()) req = nlohmann::json::object();
         std::string err;
         std::string resp;
+        // Prerequisite tasks: "after" is an array of task ids or a comma-separated string. Returns
+        // false (with `err`) for any other shape, so a dependency is never dropped silently.
+        std::vector<std::string> taskAfter;
+        bool hasTaskAfter = false;
+        bool hasTaskAutoRun = false;
+        bool taskAutoRun = true;
+        auto parseTaskAfter = [&]() -> bool {
+            for (const char* key : {"after", "afterAutoRun", "afterPlanned", "clearAfter"}) {
+                if (req.contains(key) && req[key].is_null()) req.erase(key);
+            }
+            for (const char* key : {"afterAutoRun", "afterPlanned", "clearAfter"}) {
+                if (req.contains(key) && !req[key].is_boolean()) {
+                    err = std::string(key) + " must be a boolean";
+                    return false;
+                }
+            }
+            if (req.contains("after")) {
+                hasTaskAfter = true;
+                const nlohmann::json& a = req["after"];
+                if (a.is_array()) {
+                    for (const auto& item : a) {
+                        if (!item.is_string()) { err = "after must be an array of task ids"; return false; }
+                        taskAfter.push_back(Trim(item.get<std::string>()));
+                    }
+                } else if (a.is_string()) {
+                    std::istringstream iss(a.get<std::string>());
+                    std::string tok;
+                    while (std::getline(iss, tok, ',')) {
+                        tok = Trim(tok);
+                        if (!tok.empty()) taskAfter.push_back(tok);
+                    }
+                } else {
+                    err = "after must be an array of task ids";
+                    return false;
+                }
+            }
+            if (req.value("clearAfter", false)) {
+                if (!taskAfter.empty()) { err = "clearAfter cannot be combined with after"; return false; }
+                hasTaskAfter = true;
+            }
+            if (req.contains("afterAutoRun")) {
+                hasTaskAutoRun = true;
+                taskAutoRun = req["afterAutoRun"].get<bool>();
+            } else if (req.contains("afterPlanned")) {
+                hasTaskAutoRun = true;
+                taskAutoRun = !req["afterPlanned"].get<bool>();
+            }
+            return true;
+        };
+        auto respOk = [&resp]() {
+            const nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
+            return d.is_object() && d.value("ok", false);
+        };
         if (action == "task_create") {
+            if (!parseTaskAfter()) return "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
             std::string cardDefaultsJson;
             if (req.contains("cardDefaults") && !req["cardDefaults"].is_null()) {
                 cardDefaultsJson = req["cardDefaults"].is_string()
@@ -3491,8 +3677,9 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                    JsonGetString(reqJson, "intent", ""),
                                    JsonGetString(reqJson, "id", ""),
                                    ExtractRawJsonValue(reqJson, "origin"), err,
-                                   cardDefaultsJson);
+                                   cardDefaultsJson, taskAfter, taskAutoRun);
         } else if (action == "task_update") {
+            if (!parseTaskAfter()) return "{\"ok\":false,\"error\":\"" + JsonEscape(err) + "\"}";
             std::string session = JsonGetString(reqJson, "session", "");
             if (session.empty() && req.contains("origin") && req["origin"].is_object()) {
                 session = req["origin"].value("session", std::string());
@@ -3509,7 +3696,12 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                    req.value("title", std::string()),
                                    req.contains("intent") && req["intent"].is_string(),
                                    req.value("intent", std::string()),
-                                   hasCardDefaults, cardDefaultsJson, session, err);
+                                   hasCardDefaults, cardDefaultsJson, session, err,
+                                   hasTaskAfter, taskAfter, hasTaskAutoRun, taskAutoRun);
+            // The new prerequisites may already have succeeded: start the task now in that case.
+            if (btm_ && (hasTaskAfter || hasTaskAutoRun) && respOk()) {
+                btm_->TriggerAutoRun(JsonGetString(reqJson, "id", ""));
+            }
         } else if (action == "task_show") {
             const int64_t logLimit = req.contains("logLimit") ? req.value("logLimit", int64_t(200))
                                                               : req.value("log_limit", int64_t(200));
@@ -3542,6 +3734,8 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             resp = tqm_.TaskClose(JsonGetString(reqJson, "id", ""),
                                   JsonGetString(reqJson, "result", ""),
                                   JsonGetString(reqJson, "reason", ""), err);
+            // Closing a task by hand starts the tasks that wait for it, as its own success does.
+            if (btm_ && respOk()) btm_->OnTaskMayHaveFinished(JsonGetString(reqJson, "id", ""));
         } else if (action == "task_reopen") {
             resp = tqm_.TaskReopen(JsonGetString(reqJson, "id", ""),
                                    JsonGetString(reqJson, "reason", ""), err);
@@ -3719,6 +3913,12 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                 const std::string closeReason = JsonGetString(reqJson, "reason", "");
                 resp = btm_ ? btm_->CloseDirection(id, closeResult, closeReason, err, closeTaskId)
                             : tqm_.DirectionClose(id, closeResult, closeReason, err, nullptr, closeTaskId);
+                if (btm_) {
+                    const nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
+                    if (d.is_object() && d.value("ok", false)) {
+                        btm_->OnTaskMayHaveFinished(tqm_.DirectionTaskId(d.value("id", std::string())));
+                    }
+                }
             }
         } else if (dirAction == "direction_takeover") {
             std::string takeTaskId = JsonGetString(reqJson, "taskId", "");
@@ -3736,6 +3936,12 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                             JsonGetString(reqJson, "reason", ""),
                                             clear, err, forceTaskId,
                                             JsonGetString(reqJson, "by", ""));
+            if (btm_) {
+                const nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
+                if (d.is_object() && d.value("ok", false)) {
+                    btm_->OnTaskMayHaveFinished(tqm_.DirectionTaskId(d.value("id", std::string())));
+                }
+            }
         } else if (dirAction == "direction_reopen") {
             resp = tqm_.DirectionReopen(JsonGetString(reqJson, "id", ""),
                                         JsonGetString(reqJson, "reason", ""), err);
@@ -5179,6 +5385,9 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             if (!cfg.contains("resource_locks")) {
                 cfg["resource_locks"] = tqm_.GetResourceLocksEnabled();
             }
+            if (!cfg.contains("resource_resolve_links")) {
+                cfg["resource_resolve_links"] = tqm_.GetResourceResolveLinks();
+            }
             if (!cfg.contains("llm_max_events")) {
                 cfg["llm_max_events"] = GetLlmMaxEvents();
             }
@@ -5386,6 +5595,9 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             if (cfg.contains("resource_locks") && cfg["resource_locks"].is_boolean()) {
                 tqm_.SetResourceLocksEnabled(cfg["resource_locks"].get<bool>());
             }
+            if (cfg.contains("resource_resolve_links") && cfg["resource_resolve_links"].is_boolean()) {
+                tqm_.SetResourceResolveLinks(cfg["resource_resolve_links"].get<bool>());
+            }
             if (cfg.contains("llm_max_events") && cfg["llm_max_events"].is_number()) {
                 SetLlmMaxEvents(cfg["llm_max_events"].get<int64_t>());
             }
@@ -5466,31 +5678,12 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             resp = json::parse(routineManager_->Show(name, cwd), nullptr, false);
             if (!resp.is_discarded() && resp.value("ok", false) && resp.contains("lastRun") &&
                 resp["lastRun"].is_object()) {
-                const std::string runId = resp["lastRun"].value("runId", std::string());
-                const std::string state = resp["lastRun"].value("state", std::string());
-                if (!runId.empty() && state != "succeeded" && state != "failed" && state != "cancelled" && btm_) {
-                    json tree = json::parse(btm_->Get(runId, true), nullptr, false);
-                    if (!tree.is_discarded() && tree.value("ok", false)) {
-                        const std::string liveState = tree.value("state", state);
-                        if (liveState != state) {
-                            const bool wasStale = resp["lastRun"].value("staleAtStart", false);
-                            json diff = resp["lastRun"].value("inputDiff", json::object());
-                            if (liveState == "succeeded" || liveState == "failed") {
-                                FinalizeRoutineRun(*routineManager_, triageManager_.get(), btm_, tqm_,
-                                                   name, cwd, runId, liveState, wasStale, diff);
-                            } else {
-                                json patch = {{"state", liveState}};
-                                if (liveState == "cancelled") patch["finishedAt"] = GetCurrentTimestampStr();
-                                routineManager_->UpdateLatestRun(name, patch, err);
-                            }
-                            resp["lastRun"]["state"] = liveState;
-                            if (liveState == "succeeded" || liveState == "failed" || liveState == "cancelled") {
-                                resp["lastRun"]["finishedAt"] = GetCurrentTimestampStr();
-                                if (resp.contains("runs") && resp["runs"].is_array() && !resp["runs"].empty()) {
-                                    resp["runs"].back() = resp["lastRun"];
-                                }
-                            }
-                        }
+                json last = resp["lastRun"];
+                RefreshRoutineRun(*routineManager_, triageManager_.get(), btm_, tqm_, name, cwd, last);
+                if (last.value("state", std::string()) != "lost" && last != resp["lastRun"]) {
+                    resp["lastRun"] = last;
+                    if (resp.contains("runs") && resp["runs"].is_array() && !resp["runs"].empty()) {
+                        resp["runs"].back() = last;
                     }
                 }
             }
@@ -5589,13 +5782,37 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             resp = json::parse(HandleRoutineRun(*routineManager_, btm_, tqm_, triageManager_.get(),
                                                 name, cwd, taskId, originRaw, originJson,
                                                 wait, timeoutMs), nullptr, false);
+        } else if (action == "routine_schedule_list") {
+            resp = routineScheduler_->List();
+        } else if (action == "routine_schedule_set") {
+            resp = routineScheduler_->Set(req, cwd);
+        } else if (action == "routine_schedule_remove") {
+            if (name.empty()) return "{\"ok\":false,\"error\":\"name is required\"}";
+            resp = routineScheduler_->Remove(name, cwd);
+        } else if (action == "routine_delete") {
+            if (name.empty()) return "{\"ok\":false,\"error\":\"name is required\"}";
+            resp = json::parse(routineManager_->Remove(name, cwd), nullptr, false);
+            if (resp.is_object() && resp.value("ok", false)) {
+                resp["scheduleRemoved"] = routineScheduler_->Remove(name, cwd).value("ok", false);
+                WriteAuditLog("ROUTINE_DELETE", "name=" + name + " movedTo=" + resp["movedTo"].dump());
+            }
+        } else if (action == "routine_history") {
+            if (!RoutineManager::ValidName(name)) return "{\"ok\":false,\"error\":\"invalid routine name\"}";
+            resp = RoutineHistory(*routineManager_, triageManager_.get(), btm_, tqm_, name, cwd);
+        } else if (action == "routine_run_log") {
+            if (!RoutineManager::ValidName(name)) return "{\"ok\":false,\"error\":\"invalid routine name\"}";
+            const int64_t lines = JsonGetInt(reqJson, "lines", 200);
+            resp = RoutineRunLog(btm_, tqm_, name, req.value("runId", std::string()),
+                                 static_cast<size_t>((std::max)(int64_t{1}, (std::min)(lines, int64_t{2000}))));
         } else {
             return "{\"ok\":false,\"error\":\"Unknown routine IPC action: " + JsonEscape(action) + "\"}";
         }
 
         HWND hwnd = notifyHwnd_.load();
         if (hwnd) PostMessageW(hwnd, WM_PC_IPC_EVENT, 0, 0);
-        return resp.is_discarded() ? "{\"ok\":false,\"error\":\"invalid routine response\"}" : resp.dump();
+        // Job logs can hold bytes that are not valid UTF-8; replace them instead of throwing.
+        return resp.is_discarded() ? "{\"ok\":false,\"error\":\"invalid routine response\"}"
+                                   : resp.dump(-1, ' ', false, json::error_handler_t::replace);
     }
     return "{\"ok\":false,\"error\":\"Unknown IPC action: " + JsonEscape(action) + "\"}";
 }

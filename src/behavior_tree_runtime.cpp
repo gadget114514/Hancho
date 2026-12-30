@@ -1325,4 +1325,66 @@ bool BehaviorTree::FailStalled(const std::string& jobId, const std::string& deta
     return true;
 }
 
+namespace {
+
+void CollectTaskWaits(BtNode& node, std::vector<BtTaskWait>& out) {
+    if (node.state != "running") return;  // a running leaf has only running ancestors
+    if (node.type == "task" && !node.waitingTaskId.empty()) {
+        out.push_back(BtTaskWait{node.nodeKey, node.runs, node.waitingTaskId, node.taskStartCards,
+                                 node.taskForce, node.timeoutSec, node.taskDeadlineMs});
+        return;
+    }
+    std::vector<BtNode*> kids;
+    CollectExecOrderChildren(node, kids);
+    for (BtNode* k : kids) if (k) CollectTaskWaits(*k, out);
+}
+
+BtNode* RunningTaskNode(BtNode* node, int run) {
+    return node && node->type == "task" && node->state == "running" && node->runs == run &&
+                   !node->waitingTaskId.empty()
+               ? node : nullptr;
+}
+
+} // namespace
+
+std::vector<BtTaskWait> BehaviorTree::TaskWaits() const {
+    std::vector<BtTaskWait> out;
+    if (impl_ && impl_->root) CollectTaskWaits(*impl_->root, out);
+    return out;
+}
+
+bool BehaviorTree::NoteTaskWait(const std::string& nodeKey, int run, const std::string& detail,
+                                int64_t nowMs) {
+    BtNode* node = impl_ ? RunningTaskNode(impl_->FindNode(nodeKey, id_), run) : nullptr;
+    if (!node || node->detail == detail) return false;
+    node->detail = detail;
+    BumpVersion(nowMs);
+    return true;
+}
+
+bool BehaviorTree::FinishTaskWait(const std::string& nodeKey, int run, bool succeeded,
+                                  const std::string& taskState, const std::string& failureClass,
+                                  const std::string& detail, int64_t nowMs) {
+    if (state_ != "running" && !IsWaitDecisionState(state_)) return false;
+    BtNode* node = impl_ ? RunningTaskNode(impl_->FindNode(nodeKey, id_), run) : nullptr;
+    if (!node) return false;
+    const std::string prefix = node->id.empty() ? node->nodeKey : node->id;
+    vars_[prefix + ".state"] = taskState;
+    node->waitingTaskId.clear();
+    node->taskDeadlineMs = 0;
+    std::string diagText;
+    if (!succeeded) {
+        diagText = json{{"class", failureClass}, {"summary", detail},
+                        {"suggestedAction", "read the task with task show --why, fix it, then bt retry"}}.dump();
+    }
+    // Through a placeholder job entry, so a task ends a node the same way a job does.
+    const std::string placeholder = "task:" + prefix + ":" + std::to_string(run);
+    RunningJobInfo info;
+    info.node = node;
+    impl_->runningJobs[placeholder] = info;
+    OnJobFinished(placeholder, succeeded, succeeded ? 0 : -1, "", succeeded ? "" : detail, nowMs,
+                  "", "", detail, diagText);
+    return true;
+}
+
 } // namespace pc

@@ -97,6 +97,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 | `timeout` | 子に制限時間 | `child`, `timeoutSec` |
 | `exec`（旧 `job`） | 1コマンド | `command`, `timeoutSec`, `success`, `blame`, `engines` |
 | `agent`（旧 `worker`） | LLM ワーカー | `prompt`, `model`, `timeoutSec`, `engines`, `outputSchema` |
+| `task` | Hancho のタスクを丸ごと実行、または完了待ち（4.5） | `taskId`（別名 `task`）, `mode`, `force`, `timeoutSec` |
 | `probe` | エンジン健全性チェック | `engine`, `model` |
 | `wait` | 待機 | `sec` |
 | `set` | 変数設定 | `var`, `value` |
@@ -169,6 +170,24 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 
 `{engine}` / `{model}` は LLM exec コマンド用のプレースホルダで、起動時に置換される。
 
+### 4.5 task（タスクを 1 ステップにする）
+
+| フィールド | 意味 |
+| --- | --- |
+| `taskId`（別名 `task`） | 対象のタスク。必須。`${var}` を展開する |
+| `mode` | `"run"`（既定）: 未開始カードを番号順に 1 枚ずつ始める。`"wait"`: 何も始めず待つ |
+| `force` | true なら、対象タスクの `after`（先行タスク）が未完了でも始める。カードどうしの `after` は常に守る |
+| `timeoutSec` | 制限時間。省略すると、木の `maxWallSec` だけが上限 |
+
+- BT コア（`BehaviorTree`）は待ちを記録するだけで、プロセスは起動しない（`TaskWaits`）。`BtManager::RunTaskNodePass` が `TimerLoop` から `mutex_` の外でタスクを見て、カードを始め（`CardRun`）、終わったら `FinishTaskWait` でノードを終える。木やタスクが変わったときはすぐ、それ以外は 1 秒ごとに見る。
+- 成功: タスクの状態が `succeeded`、または `succeeded` で閉じられた（`after` と同じ判定）。
+- 失敗クラス: `task_failed`（タスクの失敗、`succeeded` 以外で閉じた、または、動いているものがなく失敗したカードがある）、`cancelled`、`timed_out`、`task_error`（タスクがない、木自身のタスクを直接または間接に待つ循環、カードを開始できない）。
+- 変数: `${<node>.taskId}`、`${<node>.state}`（終わったときのタスクの状態）。
+- 停滞の判断（5.1）: 対象タスクが動ける間は「待ち」。`mode: "run"` で始められるものが何もない（カードもジョブもない、依存が満たせない、先行タスクが失敗した）ときは「止まった」とし、60 秒後に `stalled` の失敗を渡す。
+- 木が一時停止中なら、カードを始めず、結果も渡さない。再開後に見直す。木の取り消しや時間切れは、すでに動いているカードを止めない。
+- 始めたカードは `--after` の自動開始と同じ無人扱い（`bt.unattended`）になる。
+- 待っているタスクと期限は木の状態ファイル（`waitingTaskId`、`taskDeadlineMs`）に残り、Core の再起動後も続く。期限は延びない。
+
 ## 5. 実行と状態
 
 - `bt start --file <json> | --bt <json> [--paused true] [--task <id>]` で登録・開始。
@@ -200,13 +219,13 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 - 計時の例外: 前回見てから 10 秒以上空いた（計算機がスリープした、など）場合は、60 秒を数え直す。
 - スケジューラが動いていない、またはプロセス管理がない場合は、何も止まったとは判断しない。
 - 保存と読込: 判断は保存された状態と「最初に止まったと見た時刻」だけで行う。Core の再起動後は 60 秒を数え直す。
-- 作業中に job も時刻もエンジン待ちも持たないノードの確認（コードを読んで確認）: `exec` / `agent` は job を持つ。`wait` は `waitDeadlineMs` を持つ（時刻として進行中）。`retry` は `retryDeadlineMs` を持つ。`probe` は同じ tick で終わるか、エンジン待ちになる（`waitingForEngine`）。`escalate` は `waitForLLM` / `waitingUser` の状態で、`running` ではない。ワークスペースの取得も同じ tick で終わる。複合ノード（sequence、parallel など）は、動いている子の状態に従う。これらのどれも、作業中に止まったと判断されない。
+- 作業中に job も時刻もエンジン待ちも持たないノードの確認（コードを読んで確認）: `exec` / `agent` は job を持つ。`wait` は `waitDeadlineMs` を持つ（時刻として進行中）。`task` は対象タスクが動ける間は「待ち」（4.5）。`retry` は `retryDeadlineMs` を持つ。`probe` は同じ tick で終わるか、エンジン待ちになる（`waitingForEngine`）。`escalate` は `waitForLLM` / `waitingUser` の状態で、`running` ではない。ワークスペースの取得も同じ tick で終わる。複合ノード（sequence、parallel など）は、動いている子の状態に従う。これらのどれも、作業中に止まったと判断されない。
 - 成果物: `<data-dir>/behaviortrees/<btId>/results/`。
 
 ## 6. routine とテンプレート
 
 - routine は名前付き BT で `<cwd>/.hancho/routines/<name>.json`（project）または `<data-dir>/routines/<name>.json`。`routine run <name>` は実行ごとに `<name>-<yyyymmdd-hhmmss>` の id を作る。
-- 組込テンプレート: `resilient-agent`, `card-sequence`, `test-suite`, `card`。`bt template <name>` で取得できる。
+- 組込テンプレート: `resilient-agent`, `card-sequence`, `test-suite`, `card`, `task-orchestrator`。`bt template <name>` で取得できる。
 - `<...>` は利用者が置換するプレースホルダ。`{engine}` / `{model}` / `${t.*}` / `${foreach:...}` / `${bt.failed*}` は実行時プレースホルダ。
 - テンプレートの `catch` は `fast_exit`（30 秒以内の終了コード 1）を 1 回だけ自動再試行し、その後 `otherwise` の escalate へ入る。`maxRetries: 1`。
 - `card` テンプレートの失敗処理（card-task_38-GC-04）:

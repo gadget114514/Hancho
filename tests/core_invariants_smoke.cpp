@@ -885,11 +885,11 @@ public:
         if (Ok(r)) { cards_[card].paused = false; cards_[card].effectSince = 0; }
     }
 
-    // `direction close`: the IPC server only calls DirectionClose, so this does the same.
+    // `direction close`: the IPC server calls BtManager::CloseDirection, so this does the same.
     void Close(int card) {
         std::string err;
-        const std::string r = h_->tqm.DirectionClose(cards_[card].dirId, "succeeded", "checked by hand", err,
-                                                     nullptr, taskId_);
+        const std::string r = h_->btm->CloseDirection(cards_[card].dirId, "succeeded", "checked by hand", err,
+                                                       taskId_);
         Log("close " + cards_[card].number + Result(r));
         if (Ok(r)) { cards_[card].closedByHand = true; firstDone_ = firstDone_ || card == 0; }
     }

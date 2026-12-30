@@ -1078,6 +1078,10 @@ bool ExportDepIsSuccess(const ExportQueueDep& dep) {
     return dep.on.empty() || dep.on == "success";
 }
 
+bool ExportDepIsFailure(const ExportQueueDep& dep) {
+    return dep.on == "checkFailed";
+}
+
 std::string ExportQueuePowerShell(const nlohmann::json& queue, const std::vector<ExportQueueJob>& jobs,
                                   const std::vector<size_t>& order, std::vector<std::string>& warnings) {
     std::ostringstream os;
@@ -1085,8 +1089,10 @@ std::string ExportQueuePowerShell(const nlohmann::json& queue, const std::vector
     os << "# Generated " << GetCurrentTimestampStr()
        << ". Runs without Hancho: pwsh -NoProfile -File <this file>\r\n";
     os << "# Jobs run in dependency order. A failed job marks itself; dependents that need\r\n";
-    os << "# success are skipped, while dependencies declared with on=\"done\" still run.\r\n\r\n";
-    os << "$hanchoFailed = @{}\r\n\r\n";
+    os << "# success are skipped, while dependencies declared with on=\"done\" still run.\r\n";
+    os << "# on=\"checkFailed\" runs only when the dependency itself failed.\r\n\r\n";
+    os << "$hanchoFailed = @{}   # id -> 'failed' or 'blocked'\r\n";
+    os << "$hanchoSkipped = @{}  # id -> skipped because a condition was not met\r\n\r\n";
 
     for (size_t i : order) {
         const auto& job = jobs[i];
@@ -1114,23 +1120,32 @@ std::string ExportQueuePowerShell(const nlohmann::json& queue, const std::vector
         const auto& job = jobs[i];
         os << "# " << job.id << ": " << ExportShort(job.name, 120) << "\r\n";
         os << "$hanchoSkip = $false\r\n";
+        os << "$hanchoMissed = $false\r\n";
         for (const auto& dep : job.deps) {
-            if (!ExportDepIsSuccess(dep)) continue;
             if (index.find(dep.id) == index.end()) continue;
-            os << "if ($hanchoFailed.ContainsKey(" << ExportPsQuote(dep.id) << ")) { $hanchoSkip = $true }\r\n";
+            const std::string depQ = ExportPsQuote(dep.id);
+            if (ExportDepIsSuccess(dep)) {
+                os << "if ($hanchoFailed.ContainsKey(" << depQ << ")) { $hanchoSkip = $true }\r\n";
+                os << "if ($hanchoSkipped.ContainsKey(" << depQ << ")) { $hanchoMissed = $true }\r\n";
+            } else if (ExportDepIsFailure(dep)) {
+                os << "if ($hanchoFailed[" << depQ << "] -ne 'failed') { $hanchoMissed = $true }\r\n";
+            }
         }
-        os << "if ($hanchoSkip) {\r\n";
+        os << "if ($hanchoMissed) {\r\n";
+        os << "    Write-Host " << ExportPsQuote("skip " + job.id + ": condition not met") << "\r\n";
+        os << "    $hanchoSkipped[" << ExportPsQuote(job.id) << "] = $true\r\n";
+        os << "} elseif ($hanchoSkip) {\r\n";
         os << "    Write-Warning " << ExportPsQuote("skip " + job.id + ": dependency failed") << "\r\n";
-        os << "    $hanchoFailed[" << ExportPsQuote(job.id) << "] = $true\r\n";
+        os << "    $hanchoFailed[" << ExportPsQuote(job.id) << "] = 'blocked'\r\n";
         os << "} else {\r\n";
         if (job.command.empty()) {
             os << "    Write-Warning " << ExportPsQuote("skip " + job.id + ": no command") << "\r\n";
-            os << "    $hanchoFailed[" << ExportPsQuote(job.id) << "] = $true\r\n";
+            os << "    $hanchoFailed[" << ExportPsQuote(job.id) << "] = 'failed'\r\n";
         } else {
             os << "    $hanchoCode = Invoke-HanchoJob" << (i + 1) << "\r\n";
             os << "    if ($hanchoCode -ne 0) {\r\n";
             os << "        Write-Error " << ExportPsQuote("job " + job.id + " failed") << "\r\n";
-            os << "        $hanchoFailed[" << ExportPsQuote(job.id) << "] = $true\r\n";
+            os << "        $hanchoFailed[" << ExportPsQuote(job.id) << "] = 'failed'\r\n";
             os << "    }\r\n";
         }
         os << "}\r\n\r\n";
@@ -1151,9 +1166,11 @@ std::string ExportQueueBash(const nlohmann::json& queue, const std::vector<Expor
     os << "# Hancho export: task queue \"" << queue.value("name", std::string()) << "\"\r\n";
     os << "# Generated " << GetCurrentTimestampStr() << ". Runs without Hancho: bash <this file>\r\n";
     os << "# Jobs run in dependency order. A failed job marks itself; dependents that need\r\n";
-    os << "# success are skipped, while dependencies declared with on=\"done\" still run.\r\n\r\n";
+    os << "# success are skipped, while dependencies declared with on=\"done\" still run.\r\n";
+    os << "# on=\"checkFailed\" runs only when the dependency itself failed.\r\n\r\n";
     os << "set -u\r\n";
-    os << "declare -A HANCHO_FAILED=()\r\n\r\n";
+    os << "declare -A HANCHO_FAILED=()   # job -> failed or blocked\r\n";
+    os << "declare -A HANCHO_SKIPPED=()  # job -> skipped because a condition was not met\r\n\r\n";
 
     for (size_t i : order) {
         const auto& job = jobs[i];
@@ -1180,21 +1197,33 @@ std::string ExportQueueBash(const nlohmann::json& queue, const std::vector<Expor
     for (size_t i : order) {
         const auto& job = jobs[i];
         os << "# " << job.id << ": " << ExportShort(job.name, 120) << "\r\n";
-        os << "if false; then :\r\n";
+        std::string missed;
+        std::string blocked;
         for (const auto& dep : job.deps) {
-            if (!ExportDepIsSuccess(dep)) continue;
             auto it = index.find(dep.id);
             if (it == index.end()) continue;
-            os << "elif [ -n \"${HANCHO_FAILED[" << (it->second + 1) << "]:-}\" ]; then :\r\n";
+            const std::string n = std::to_string(it->second + 1);
+            if (ExportDepIsSuccess(dep)) {
+                missed += " || [ -n \"${HANCHO_SKIPPED[" + n + "]:-}\" ]";
+                blocked += " || [ -n \"${HANCHO_FAILED[" + n + "]:-}\" ]";
+            } else if (ExportDepIsFailure(dep)) {
+                missed += " || [ \"${HANCHO_FAILED[" + n + "]:-}\" != failed ]";
+            }
         }
+        os << "if false" << missed << "; then\r\n";
+        os << "    echo " << ExportBashQuote("skip " + job.id + ": condition not met") << "\r\n";
+        os << "    HANCHO_SKIPPED[" << (i + 1) << "]=1\r\n";
+        os << "elif false" << blocked << "; then\r\n";
+        os << "    echo " << ExportBashQuote("skip " + job.id + ": dependency failed") << " >&2\r\n";
+        os << "    HANCHO_FAILED[" << (i + 1) << "]=blocked\r\n";
         os << "else\r\n";
         if (job.command.empty()) {
             os << "    echo " << ExportBashQuote("skip " + job.id + ": no command") << " >&2\r\n";
-            os << "    HANCHO_FAILED[" << (i + 1) << "]=1\r\n";
+            os << "    HANCHO_FAILED[" << (i + 1) << "]=failed\r\n";
         } else {
             os << "    if ! hancho_job_" << (i + 1) << "; then\r\n";
             os << "        echo " << ExportBashQuote("job " + job.id + " failed") << " >&2\r\n";
-            os << "        HANCHO_FAILED[" << (i + 1) << "]=1\r\n";
+            os << "        HANCHO_FAILED[" << (i + 1) << "]=failed\r\n";
             os << "    fi\r\n";
         }
         os << "fi\r\n\r\n";
@@ -1245,13 +1274,15 @@ std::string ExportQueueGithubActions(const nlohmann::json& queue, const std::vec
         os << "    runs-on: ubuntu-latest\r\n";
         std::vector<std::string> needs;
         std::vector<std::string> successNeeds;
+        std::vector<std::string> failureNeeds;
         bool anyDone = false;
         for (const auto& dep : job.deps) {
             auto it = index.find(dep.id);
             if (it == index.end() || it->second == i) continue;
             needs.push_back(ExportCiJobId(dep.id, it->second));
             if (!ExportDepIsSuccess(dep)) anyDone = true;
-            else successNeeds.push_back(ExportCiJobId(dep.id, it->second));
+            if (ExportDepIsFailure(dep)) failureNeeds.push_back(ExportCiJobId(dep.id, it->second));
+            if (ExportDepIsSuccess(dep)) successNeeds.push_back(ExportCiJobId(dep.id, it->second));
         }
         if (!needs.empty()) {
             std::string needsYaml;
@@ -1265,6 +1296,9 @@ std::string ExportQueueGithubActions(const nlohmann::json& queue, const std::vec
             std::string condition = "always()";
             for (const auto& need : successNeeds) {
                 condition += " && needs." + need + ".result == 'success'";
+            }
+            for (const auto& need : failureNeeds) {
+                condition += " && needs." + need + ".result == 'failure'";
             }
             os << "    if: ${{ " << condition << " }}\r\n";
         }
@@ -2808,7 +2842,10 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
       PC_ORIGIN_LABEL). The dashboard shows it in the Origin column.
       Each job needs id, command (or batch: [{"id":"a","command":"..."}, ...]
       with optional maxConcurrency (default 4) and failFast (default false)),
-      summary, timeoutSec; dependsOn replaces '&&'. Batch jobs run all commands
+      summary, timeoutSec; dependsOn replaces '&&' (["id"] or [{"id":"a",
+      "on":"checkPassed|checkFailed|done"}]; default checkPassed, older name success;
+      done = either outcome. This is what the success checks found, not whether
+      the work is right). Batch jobs run all commands
       inside one job/attempt in parallel (each obeys ChainGuard), write separate
       labelled log sections, and record per-command id/exitCode/elapsedMs/tail
       in batch_results.
@@ -2827,7 +2864,9 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
       resources: jobs whose write/read sets overlap (write/write, write/read) never
       run together, across all queues; read/read may. Paths/globs resolve against
       cwd; a bare file name (Foo.cs) means **/Foo.cs; "@name" is a named lock.
-      Disable with Settings / config.json resource_locks.
+      Disable with Settings / config.json resource_locks. Paths are compared as written;
+      with config.json resource_resolve_links=true (Settings, default false) the real path
+      behind a junction or symlink is compared too.
       defer {exitCodes,delaySec,limit} (default [75], 60, 60): an attempt that exits
       with one of exitCodes ("nothing ran, try again later", e.g. ww-run refusing an
       overlapping card) goes back to pending after delaySec without using up
@@ -2879,7 +2918,7 @@ CHAT (LAN messaging between people and LLM agents; aliases: msg, ipmsg):
   taskqueue complete --id <id> --reason "..." [--report <path>] [--result succeeded|failed]
        Finish a taken-over job. succeeded (default) lets dependent jobs advance; failed blocks them.
   taskqueue pause|resume <name>
-  taskqueue link --job <id> --depends-on <id> [--on success|done]
+  taskqueue link --job <id> --depends-on <id> [--on checkPassed|checkFailed|done]
   taskqueue unlink --job <id> --depends-on <id>
   taskqueue graph [<name>] [--root <id>]     (ready, waiting_for, resource_wait, retry_in_sec, blocked)
   taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]
@@ -2914,8 +2953,9 @@ AUDIT (feedback on the supervisor's plan; preview, rule-based, no LLM call yet):
 
 )";
     std::cout << R"(TASKS (group jobs and behavior trees under a shared intent and progress log):
-  task create --title "..." [--intent "..." | --intent-file <path>] [--id <id>] [--card-defaults <json>] [--json]
-  task update <id> [--title "..."] [--intent "..." | --intent-file <path>] [--card-defaults <json>]
+  task create --title "..." [--intent "..." | --intent-file <path>] [--id <id>] [--card-defaults <json>] [--after <t1,t2> | --after-planned <t1,t2>] [--json]
+    --after: start this task's planned cards once every listed task succeeded; --after-planned: wait for direction run.
+  task update <id> [--title "..."] [--intent "..." | --intent-file <path>] [--card-defaults <json>] [--after <t1,t2> | --after-planned <t1,t2> | --clear-after]
   task show <id> [--log-limit N] [--why] [--json]
     --why prints deterministic blockers (kind/id/detail; taskId for task ids, otherwise jobId).
     The same list is returned as the "why" array by --json, MCP task_show and task_wait.
@@ -2998,12 +3038,19 @@ BEHAVIOR TREES (for LLM agents; next step depends on results):
                [--summary <text>] [--project|--data] --reason <text>
    routine list | routine show <name> | routine check <name>
    routine run <name> [--wait] [--timeout-ms <n>] [--task <id>]
+   routine schedule <name> --every <min> | --daily <HH:MM> |
+               --weekly <mon,fri> --at <HH:MM> [--catch-up on|off] [--on|--off]
+   routine schedules | routine unschedule <name>
+   routine history <name> | routine log <name> [--run <runId>] [--lines <n>]
+   routine delete <name>
        Each run gets a fresh <name>-<yyyymmdd-hhmmss> id, so job ids never
        collide. The run is one direction under --task, or under a new task
        created automatically when --task is omitted.
        Definitions: <cwd>/.hancho/routines/<name>.json (project) or
        <data-dir>/routines/<name>.json (data); project wins. History: the
        data-dir .runs.json (last 50). `routine --help` for all options.
+       A schedule starts the routine while the Core is running; the runs of one
+       schedule are directions of one task. Also in Settings > Routines.
 
   start/run ... --allow-chain
       Allow a chained command (&&, ||, &, ';') as a single process. Task-queue
@@ -3083,8 +3130,12 @@ SETUP FOR LLM AGENTS:
 "        `Status: DONE`, `Status: BLOCKED` or `Status: FAILED` (DONE only when every\n"
 "        requirement is met and verified). The last line is `<!-- hancho:report-complete -->`.\n"
 "        Example success.contentRegex: ^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])\n"
-"      - Optional LLM review of a successful job: add a review job with\n"
-"        dependsOn [{id: <job>, on: \"success\"}] that asks a reviewer LLM whether the\n"
+"      - Start conditions: dependsOn [{id, on}] with on: checkPassed (default; older\n"
+"        name success), checkFailed or done (either way). They only say whether the\n"
+"        success checks passed, not whether the work is right. The supervisor\n"
+"        decides whether a result needs a closer look.\n"
+"      - Optional LLM review of a job that passed its checks: add a review job with\n"
+"        dependsOn [{id: <job>, on: \"checkPassed\"}] that asks a reviewer LLM whether the\n"
 "        report's claims are backed by the card's Done-when items. Its result file\n"
 "        uses the same format: first line `Status: CORRECT` or `Status: INCORRECT`,\n"
 "        last line `<!-- hancho:review-complete: CORRECT -->`. Give the review job\n"
@@ -3401,7 +3452,7 @@ void PrintCliUsageJson() {
         {"name": "resume", "usage": "hancho-cli taskqueue resume <name>", "description": "Resume starting jobs in the queue."},
         {"name": "pause-job", "usage": "hancho-cli taskqueue pause-job <id>", "description": "Pause one job. A queued job is not scheduled; a running local job is suspended and its timeout/idle clocks freeze."},
         {"name": "resume-job", "usage": "hancho-cli taskqueue resume-job <id>", "description": "Resume a paused job."},
-        {"name": "link", "usage": "hancho-cli taskqueue link --job <id> --depends-on <id> [--on success|done]", "description": "Add a dependency edge: job waits for depends-on. --on controls which outcomes unblock it (default: succeeded)."},
+        {"name": "link", "usage": "hancho-cli taskqueue link --job <id> --depends-on <id> [--on checkPassed|checkFailed|done]", "description": "Add a dependency edge: job waits for depends-on. --on says which outcome starts it: checkPassed (default; success is its older name) when the success checks of depends-on passed, checkFailed when they did not, done either way. When the checks pass, a checkFailed dependent is skipped (state closed with skipped_by), not failed."},
         {"name": "unlink", "usage": "hancho-cli taskqueue unlink --job <id> --depends-on <id>", "description": "Remove a dependency edge between two jobs."},
         {"name": "graph", "usage": "hancho-cli taskqueue graph [<name>] [--root <id>]", "description": "Dependency graph with ready, waiting_for, resource_wait, retry_in_sec, blocked and dependents."},
         {"name": "wait", "usage": "hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]", "description": "Long-poll until the queue version changes. The reply also carries timedOut, rev and changes: the jobs that changed or were removed since the wait started."},
@@ -3447,8 +3498,8 @@ void PrintCliUsageJson() {
       "description": "Manage task records: group jobs and behavior trees with a shared title, intent, computed state and progress log. External edits/adds/deletes in <data-dir>/tasks/*.json are reloaded by the running core on the next read/list; do not restart the core to reload tasks.",
       "usage": "hancho-cli task <create|update|show|list|note|close|reopen|purge|wait> ...",
       "subcommands": [
-        {"name": "create", "usage": "hancho-cli task create --title \"...\" [--intent \"...\" | --intent-file <path>] [--id <id>] [--card-defaults <json>] [--json]", "description": "Create a task record and return its id."},
-        {"name": "update", "usage": "hancho-cli task update <id> [--title \"...\"] [--intent \"...\" | --intent-file <path>] [--card-defaults <json>]", "description": "Update a task's title, intent, or cardDefaults."},
+        {"name": "create", "usage": "hancho-cli task create --title \"...\" [--intent \"...\" | --intent-file <path>] [--id <id>] [--card-defaults <json>] [--after <t1,t2> | --after-planned <t1,t2>] [--json]", "description": "Create a task record and return its id. --after chains it behind other tasks: its planned cards start once all of them succeeded (--after-planned: wait for direction run)."},
+        {"name": "update", "usage": "hancho-cli task update <id> [--title \"...\"] [--intent \"...\" | --intent-file <path>] [--card-defaults <json>] [--after <t1,t2> | --after-planned <t1,t2> | --clear-after]", "description": "Update a task's title, intent, cardDefaults, or prerequisite tasks."},
         {"name": "show", "usage": "hancho-cli task show <id> [--log-limit N] [--why] [--json]", "description": "Show task record, computed state, jobs and progress log (picks up external edits from <data-dir>/tasks/*.json without a core restart). --why prints the deterministic open reasons (kind/id/detail; taskId for task ids, otherwise jobId). The same list is in the 'why' array of --json, MCP task_show and task_wait; no LLM call is made."},
         {"name": "list", "usage": "hancho-cli task list [--state open|running|failed|cancelled|succeeded|closed] [--limit N] [--all] [--before <cursor>] [--query <text>] [--json]", "description": "List tasks, optionally filtered by state or query; reloads external edits from <data-dir>/tasks/*.json without a core restart. --limit N caps finished tasks (default from config.json task_list_recent_count, 30); --all shows all."},
         {"name": "note", "usage": "hancho-cli task note <id> --text \"...\"", "description": "Append a note to the task's progress log."},
@@ -3529,13 +3580,22 @@ void PrintCliUsageJson() {
     {
       "name": "routine",
       "description": "Named, reusable behavior-tree workflows: save once, run by name. Each run gets a unique <name>-<yyyymmdd-hhmmss> id so repeated runs never collide on job ids. Definitions live in <cwd>/.hancho/routines/<name>.json (project, shared) or <data-dir>/routines/<name>.json (data); project wins on name clashes. Run history is kept in <data-dir>/routines/<name>.runs.json (last 50).",
-      "usage": "hancho-cli routine <list|show|run|save|check> ...",
+      "usage": "hancho-cli routine <list|show|run|save|check|ask|approve|reject|schedule|unschedule|schedules|history|log|delete> ...",
       "subcommands": [
         {"name": "list", "usage": "hancho-cli routine list [--json]", "description": "List saved routines with name, summary, location and last run (run id, state, time)."},
         {"name": "show", "usage": "hancho-cli routine show <name> [--json]", "description": "Show the definition and the last run's per-node results (state, duration, test report totals)."},
         {"name": "run", "usage": "hancho-cli routine run <name> [--wait] [--timeout-ms <n>] [--task <id>] [--json]", "description": "Start the routine with a fresh run id. The run is one direction attached to --task, or to a new task created automatically when --task is omitted; --wait blocks until it finishes and exits 1 on failure."},
         {"name": "save", "usage": "hancho-cli routine save --name <n> --file <bt.json> [--inputs <glob> ...] [--summary <text>] [--project|--data] --reason <text>", "description": "Register or update a routine. The BT is validated exactly as bt validate does; history records {at, by, reason}."},
-        {"name": "check", "usage": "hancho-cli routine check <name>", "description": "Input freshness check. Placeholder for 093-3: always returns state ok with empty added/removed/changed."}
+        {"name": "check", "usage": "hancho-cli routine check <name>", "description": "Compare the inputs with the saved snapshot: state ok or stale, with the added/removed/changed files."},
+        {"name": "ask", "usage": "hancho-cli routine ask \"<what you want>\" [--name <n>] [--cwd <dir>] [--scope <project|data>]", "description": "Let a worker LLM create or fix a routine. The result is a proposal that cannot run until approved."},
+        {"name": "approve", "usage": "hancho-cli routine approve <name> --user-said \"<words>\"", "description": "Approve a proposed routine."},
+        {"name": "reject", "usage": "hancho-cli routine reject <name> --reason \"<why>\"", "description": "Reject a proposed routine."},
+        {"name": "schedule", "usage": "hancho-cli routine schedule <name> [--every <minutes> | --daily <HH:MM> | --weekly <mon,fri,...> --at <HH:MM>] [--catch-up on|off] [--on|--off]", "description": "Start an approved routine periodically (local time) while the Core is running. Options that are left out keep their value. A start is skipped while the previous run is still active; a start missed by more than 2 minutes is skipped unless catch-up is on, which runs it once later."},
+        {"name": "unschedule", "usage": "hancho-cli routine unschedule <name>", "description": "Remove the schedule. The routine stays."},
+        {"name": "schedules", "usage": "hancho-cli routine schedules [--json]", "description": "List all schedules, also of other project folders, with the next start and the last result."},
+        {"name": "history", "usage": "hancho-cli routine history <name> [--json]", "description": "List the last 50 runs, newest first, with state and trigger (manual or schedule)."},
+        {"name": "log", "usage": "hancho-cli routine log <name> [--run <runId>] [--lines <n>] [--json]", "description": "Show the steps of a run (default: the newest) with the last lines of each job log (default 200, max 2000)."},
+        {"name": "delete", "usage": "hancho-cli routine delete <name>", "description": "Move the definition to the .removed folder next to it and remove its schedule. The run history stays."}
       ],
       "options": []
     },
@@ -3949,6 +4009,7 @@ void PrintCliUsageJson() {
       "waiting": "Queued and ready; waiting for a free slot or the retry delay.",
       "pending": "Not in the run queue yet; dependencies are not satisfied.",
       "blocked": "A success-dependency failed/cancelled; fix and retry the dependency.",
+      "closed": "Closed by a person, or, when skipped_by is set, skipped because that dependency ended the other way (on: checkFailed and it did not fail). A skipped job is not a failure.",
       "planned": "Provisional row for an idle exec/agent leaf of a running behavior tree. It is not a stored queue job and disappears when the tree changes branch or finishes. taskqueue_list includes it by default; set include_planned: false (CLI --no-planned) to omit it and the direction row.",
       "taskGroup": "The BT direction is a virtual row with id 'direction:<id>' (legacy 'group:<btId>' accepted as an alias) and state running, waitForLLM(SV), waitForLLM(Auto), waitingForUser, paused or failed. It is re-derived on every query and stays until the tree succeeds or is closed; a failed tree waits for bt_retry, bt_cancel or bt_remove. It is not a queue job; read it with direction_show/bt_get and answer a waiting tree with bt_resume. include_planned: false (CLI --no-planned) hides it too.",
       "running": "An attempt is executing.",
@@ -4191,7 +4252,7 @@ void BriefJobJson(nlohmann::json& job) {
     if (!job.is_object()) return;
     nlohmann::json out = nlohmann::json::object();
     for (const char* key : {"id", "name", "state", "taskqueue", "task_id", "summary",
-                            "blocked_by", "bt", "task", "rev", "updated_at", "direction_id"}) {
+                            "blocked_by", "skipped_by", "bt", "task", "rev", "updated_at", "direction_id"}) {
         auto it = job.find(key);
         if (it != job.end()) out[key] = *it;
     }
@@ -4957,6 +5018,61 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
         } else if (action == "routine_save_from_bt") {
             std::cout << "Routine " << r.value("name", std::string())
                       << " saved from BT [" << r.value("scope", std::string()) << "]\n";
+        } else if (action == "routine_schedule_set" || action == "routine_schedule_list") {
+            json rows = r.value("schedules", json::array());
+            if (r.contains("schedule")) rows.push_back(r["schedule"]);
+            if (rows.empty()) std::cout << "No routine schedules.\n";
+            for (const auto& s : rows) {
+                const std::string mode = s.value("mode", std::string());
+                std::cout << s.value("name", std::string()) << "  ";
+                if (mode == "interval") std::cout << "every " << s.value("everyMinutes", 0) << " min";
+                else std::cout << mode << " " << s.value("time", std::string());
+                if (mode == "weekly") std::cout << " " << s.value("days", json::array()).dump();
+                std::cout << (s.value("enabled", false) ? "  next: " + s.value("nextRun", std::string()) : "  [off]")
+                          << (s.value("catchUp", false) ? "  catch-up" : "") << "\n    folder: "
+                          << s.value("cwd", std::string()) << "\n";
+                if (!s.value("lastResult", std::string()).empty()) {
+                    std::cout << "    last: " << s.value("lastFiredAt", std::string()) << " "
+                              << s.value("lastResult", std::string()) << " " << s.value("lastRunId", std::string())
+                              << " " << s.value("lastRunState", std::string());
+                    if (!s.value("lastError", std::string()).empty()) std::cout << " (" << s.value("lastError", std::string()) << ")";
+                    std::cout << "\n";
+                }
+            }
+        } else if (action == "routine_history") {
+            const json rows = r.value("runs", json::array());
+            if (rows.empty()) std::cout << "No runs yet.\n";
+            for (const auto& run : rows) {
+                std::cout << run.value("startedAt", std::string()) << "  " << std::left << std::setw(11)
+                          << run.value("state", std::string()) << std::setw(10) << run.value("trigger", std::string())
+                          << std::right << run.value("runId", std::string()) << "  "
+                          << run.value("taskId", std::string()) << "\n";
+            }
+        } else if (action == "routine_run_log") {
+            std::cout << "Run " << r.value("runId", std::string()) << "\n";
+            int jobs = 0;
+            for (const auto& node : r.value("nodes", json::array())) {
+                for (const auto& job : node.value("jobs", json::array())) {
+                    ++jobs;
+                    std::cout << "\n===== " << node.value("node", std::string()) << "  ["
+                              << job.value("state", std::string()) << "]  "
+                              << job.value("duration_ms", static_cast<int64_t>(0)) << " ms  job "
+                              << job.value("id", std::string()) << "\n";
+                    if (job.value("log_exists", false)) {
+                        std::cout << "log: " << job.value("log_file", std::string()) << "\n"
+                                  << job.value("log_tail", std::string()) << "\n";
+                    } else {
+                        std::cout << "(no log file)\n";
+                    }
+                }
+            }
+            if (jobs == 0) std::cout << "No job records for this run.\n";
+        } else if (action == "routine_schedule_remove") {
+            std::cout << "Schedule removed: " << r.value("name", std::string()) << "\n";
+        } else if (action == "routine_delete") {
+            std::cout << "Routine " << r.value("name", std::string()) << " deleted"
+                      << (r.value("scheduleRemoved", false) ? " with its schedule" : "") << "\n";
+            for (const auto& path : r.value("movedTo", json::array())) std::cout << "  moved to: " << path.get<std::string>() << "\n";
         } else {
             std::cout << r.dump(2) << "\n";
         }
@@ -5244,6 +5360,19 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
                 std::cout << CliTr(DisplayLangSetting(), "意図: ", "Intent: ", "Intención: ")
                           << CachedDisplayText(intent, DisplayLangSetting()) << "\n";
             }
+            auto printIds = [&r](const char* key, const std::string& label) {
+                const auto ids = r.value(key, nlohmann::json::array());
+                if (!ids.is_array() || ids.empty()) return;
+                std::cout << label;
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    std::cout << (i ? ", " : "") << (ids[i].is_string() ? ids[i].get<std::string>() : ids[i].dump());
+                }
+                std::cout << "\n";
+            };
+            printIds("after", task.value("afterAutoRun", true)
+                ? CliTr(DisplayLangSetting(), "先行タスク（成功後に自動で開始）: ", "After (starts automatically): ", "Después de (inicio automático): ")
+                : CliTr(DisplayLangSetting(), "先行タスク（手動で開始）: ", "After (started by hand): ", "Después de (inicio manual): "));
+            printIds("waitingFor", CliTr(DisplayLangSetting(), "待っているタスク: ", "Waiting for: ", "Esperando a: "));
             if (showTaskWhy) {
                 const auto why = r.value("why", nlohmann::json::array());
                 std::cout << "Why open (" << why.size() << "):\n";
@@ -5578,6 +5707,8 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
                     if (!notes.empty()) std::cout << "  notes=" << notes;
                     std::string blockedBy = JsonGetString(j, "blocked_by", "");
                     if (!blockedBy.empty()) std::cout << " (blocked by " << blockedBy << ")";
+                    const std::string skippedBy = JsonGetString(j, "skipped_by", "");
+                    if (!skippedBy.empty()) std::cout << " (skipped: condition not met by " << skippedBy << ")";
                     std::cout << "\n";
                 }
             }
@@ -6222,7 +6353,7 @@ static void PrintTaskQueueHelp() {
 "  close        Close a job (<id>)\n"
 "  pause|resume Pause or resume a queue (<name>)\n"
 "  pause-job|resume-job  Pause or resume a single job (<id>)\n"
-"  link|unlink  Add or remove a dependency (--job <id> --depends-on <id> [--on success|done])\n"
+"  link|unlink  Add or remove a dependency (--job <id> --depends-on <id> [--on checkPassed|checkFailed|done])\n"
 "  graph        Show dependency graph ([<name>] [--root <id>])\n"
 "  wait         Long-poll for queue changes; returns timedOut, rev and changes\n"
 "               (<name> [--since <version>] [--timeout-ms <ms>])\n"
@@ -10016,7 +10147,7 @@ if (subcmd == "start" || subcmd == "run") {
             static const char* const valueFlags[] = {
                 "--title", "--intent", "--intent-file", "--id", "--origin-label",
                 "--log-limit", "--state", "--limit", "--text", "--result", "--reason",
-                "--older-than", "--timeout-ms", "--card-defaults"
+                "--older-than", "--timeout-ms", "--card-defaults", "--after", "--after-planned"
             };
             for (size_t i = startIdx; i < args.size(); ++i) {
                 bool isValueFlag = false;
@@ -10037,8 +10168,10 @@ if (subcmd == "start" || subcmd == "run") {
             std::cout
                 << "Usage: hancho-cli task <subcommand> [options] [--json]\n\n"
                 << "Subcommands:\n"
-                << "  create  --title \"...\" [--intent \"...\" | --intent-file <path>] [--id <id>] [--card-defaults <json>]\n"
-                << "  update  <id> [--title \"...\"] [--intent \"...\" | --intent-file <path>] [--card-defaults <json>]\n"
+                << "  create  --title \"...\" [--intent \"...\" | --intent-file <path>] [--id <id>] [--card-defaults <json>] [--after <t1,t2> | --after-planned <t1,t2>]\n"
+                << "  update  <id> [--title \"...\"] [--intent \"...\" | --intent-file <path>] [--card-defaults <json>] [--after <t1,t2> | --after-planned <t1,t2> | --clear-after]\n"
+                << "    --after          start the planned cards once every listed task succeeded\n"
+                << "    --after-planned  same condition, but wait for direction run\n"
                 << "  show    <id> [--log-limit N] [--why]\n"
                 << "    --why  deterministic open reasons (taskId/jobId); also in --json 'why' array\n"
                 << "  list    [--state open|running|failed|cancelled|succeeded|closed] [--limit N]\n"
@@ -10050,6 +10183,39 @@ if (subcmd == "start" || subcmd == "run") {
             return 0;
         }
         nlohmann::json req;
+        // --after / --after-planned / --clear-after of create and update. Returns "" or the error.
+        auto applyAfterFlags = [&](bool allowClear) -> std::string {
+            auto has = [&args](const char* flag) {
+                return std::find(args.begin() + 3, args.end(), flag) != args.end();
+            };
+            const bool autoRun = has("--after");
+            const bool planned = has("--after-planned");
+            const bool clear = has("--clear-after");
+            if (clear && !allowClear) return "--clear-after is only for task update.";
+            if (autoRun + planned + clear > 1) {
+                return "use only one of --after, --after-planned and --clear-after.";
+            }
+            if (clear) {
+                req["clearAfter"] = true;
+                return "";
+            }
+            if (!autoRun && !planned) return "";
+            const std::string flag = autoRun ? "--after" : "--after-planned";
+            nlohmann::json ids = nlohmann::json::array();
+            std::istringstream iss(argVal(flag, ""));
+            std::string tok;
+            while (std::getline(iss, tok, ',')) {
+                const size_t st = tok.find_first_not_of(" \t\r\n");
+                if (st == std::string::npos) continue;
+                ids.push_back(tok.substr(st, tok.find_last_not_of(" \t\r\n") - st + 1));
+            }
+            if (ids.empty() || ids[0].get<std::string>().rfind("--", 0) == 0) {
+                return flag + " requires one or more task ids.";
+            }
+            req["after"] = std::move(ids);
+            req["afterAutoRun"] = autoRun;
+            return "";
+        };
         if (op == "create") {
             const std::string title = argVal("--title", "");
             if (title.empty()) return failWith("task create requires --title \"...\".");
@@ -10074,6 +10240,8 @@ if (subcmd == "start" || subcmd == "run") {
             }
             req["origin"] = nlohmann::json::parse(
                 BuildCallerOriginJson("hancho-cli-cli", argVal("--origin-label", "")), nullptr, false);
+            const std::string afterErr = applyAfterFlags(false);
+            if (!afterErr.empty()) return failWith(afterErr);
             subcmd = "task_create";
         } else if (op == "update") {
             std::string id = argVal("--id", "");
@@ -10100,6 +10268,8 @@ if (subcmd == "start" || subcmd == "run") {
             }
             req["origin"] = nlohmann::json::parse(
                 BuildCallerOriginJson("hancho-cli-cli", argVal("--origin-label", "")), nullptr, false);
+            const std::string afterErr = applyAfterFlags(true);
+            if (!afterErr.empty()) return failWith(afterErr);
             subcmd = "task_update";
         } else if (op == "show") {
             std::string id = argVal("--id", "");
@@ -11335,7 +11505,20 @@ if (subcmd == "start" || subcmd == "run") {
                 << "                                [--wait] [--scope <project|data>]\n"
                 << "  approve <name> --user-said \"<your words>\"          Approve a proposed routine\n"
                 << "  reject <name> --reason \"<why>\"                     Reject a proposed routine\n"
-                << "  save --name <n> --from-bt <btId> [--project|--data] Register a past BT as a routine\n\n"
+                << "  save --name <n> --from-bt <btId> [--project|--data] Register a past BT as a routine\n"
+                << "  schedule <name> --every <minutes>                  Start it at an interval\n"
+                << "  schedule <name> --daily <HH:MM>                    Start it every day (local time)\n"
+                << "  schedule <name> --weekly <mon,wed,fri> --at <HH:MM>\n"
+                << "                                                     Start it on chosen days\n"
+                << "                                [--catch-up on|off]  Run once later when the time was missed\n"
+                << "                                [--on|--off]         Turn an existing schedule on or off\n"
+                << "  unschedule <name>                                  Remove the schedule; the routine stays\n"
+                << "  schedules                                          List all schedules with the next start\n"
+                << "  history <name>                                     Last 50 runs, newest first\n"
+                << "  log <name> [--run <runId>] [--lines <n>]           Steps and job logs of a run (default: newest)\n"
+                << "  delete <name>                                      Move the definition to .removed/ and unschedule it\n\n"
+                << "Schedules work only while the Core is running. A start is skipped while the previous\n"
+                << "run is still active. One missed by over 2 minutes is skipped unless --catch-up is on.\n\n"
                 << "Definitions: <cwd>/.hancho/routines/<name>.json (project) or\n"
                 << "             <data-dir>/routines/<name>.json (data). Project wins on name clashes.\n"
                 << "Proposals are kept in <dir>/.proposals/ and never run until approved.\n";
@@ -11367,11 +11550,48 @@ if (subcmd == "start" || subcmd == "run") {
         std::string fromBt;
         std::string taskId;
         std::vector<std::string> inputs;
+        std::string runId;
+        int logLines = 200;
+        nlohmann::json schedule = nlohmann::json::object();
+        std::string scheduleError;
         bool wait = false;
         int timeoutMs = 60000;
+        const auto setMode = [&](const char* mode) {
+            if (schedule.contains("mode")) scheduleError = "use only one of --every, --daily and --weekly";
+            schedule["mode"] = mode;
+        };
         for (size_t i = 3; i < args.size(); ++i) {
             const std::string& a = args[i];
-            if (a == "--name" && i + 1 < args.size()) name = args[++i];
+            if (op == "schedule" && a == "--every" && i + 1 < args.size()) {
+                setMode("interval");
+                const std::string& value = args[++i];
+                if (value.empty() || value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos) {
+                    scheduleError = "--every needs a number of minutes";
+                } else {
+                    schedule["everyMinutes"] = std::atoi(value.c_str());
+                }
+            } else if (op == "schedule" && a == "--daily" && i + 1 < args.size()) {
+                setMode("daily");
+                schedule["time"] = args[++i];
+            } else if (op == "schedule" && a == "--weekly" && i + 1 < args.size()) {
+                setMode("weekly");
+                schedule["days"] = nlohmann::json::array();
+                std::istringstream days(args[++i]);
+                for (std::string day; std::getline(days, day, ',');) schedule["days"].push_back(day);
+            } else if (op == "schedule" && a == "--at" && i + 1 < args.size()) {
+                schedule["time"] = args[++i];
+            } else if (op == "schedule" && a == "--catch-up") {
+                const std::string value = i + 1 < args.size() ? args[++i] : std::string();
+                if (value != "on" && value != "off") scheduleError = "--catch-up needs on or off";
+                schedule["catchUp"] = value == "on";
+            } else if (op == "schedule" && (a == "--on" || a == "--off")) {
+                schedule["enabled"] = a == "--on";
+            } else if (op == "schedule" && !a.empty() && a[0] == '-' && a != "--name" && a != "--cwd" && a != "--json") {
+                scheduleError = "unknown or incomplete option: " + a;
+            }
+            else if (op == "log" && a == "--run" && i + 1 < args.size()) runId = args[++i];
+            else if (op == "log" && a == "--lines" && i + 1 < args.size()) logLines = std::atoi(args[++i].c_str());
+            else if (a == "--name" && i + 1 < args.size()) name = args[++i];
             else if (a == "--file" && i + 1 < args.size()) file = args[++i];
             else if (a == "--summary" && i + 1 < args.size()) summary = args[++i];
             else if (a == "--notes" && i + 1 < args.size()) notes = args[++i];
@@ -11472,6 +11692,38 @@ if (subcmd == "start" || subcmd == "run") {
             jReq["reason"] = reason;
             jReq["by"] = "chat";
             subcmd = "routine_reject";
+        } else if (op == "schedules") {
+            jReq["action"] = "routine_schedule_list";
+            subcmd = "routine_schedule_list";
+        } else if (op == "schedule") {
+            if (name.empty()) return routineFail("routine name is required");
+            if (!scheduleError.empty()) return routineFail(scheduleError);
+            if (schedule.empty()) return routineFail("say when to start: --every, --daily or --weekly (or --on / --off)");
+            if (schedule.value("mode", std::string()) == "weekly" && !schedule.contains("time")) {
+                return routineFail("--weekly needs --at <HH:MM>");
+            }
+            // A new time on a schedule that was switched off means "start it again".
+            if (schedule.contains("mode") && !schedule.contains("enabled")) schedule["enabled"] = true;
+            jReq = schedule;
+            jReq["action"] = "routine_schedule_set";
+            jReq["name"] = name;
+            jReq["cwd"] = cwd;
+            subcmd = "routine_schedule_set";
+        } else if (op == "unschedule" || op == "delete" || op == "history") {
+            if (name.empty()) return routineFail("routine name is required");
+            const std::string action = op == "unschedule" ? "routine_schedule_remove" : "routine_" + op;
+            jReq["action"] = action;
+            jReq["name"] = name;
+            jReq["cwd"] = cwd;
+            subcmd = action;
+        } else if (op == "log") {
+            if (name.empty()) return routineFail("routine name is required");
+            jReq["action"] = "routine_run_log";
+            jReq["name"] = name;
+            jReq["cwd"] = cwd;
+            jReq["runId"] = runId;
+            jReq["lines"] = logLines;
+            subcmd = "routine_run_log";
         } else {
             return routineFail("unknown routine command: " + op);
         }

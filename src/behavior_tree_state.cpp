@@ -92,6 +92,10 @@ json NodeToJson(const BtNode& node, bool forceQueue = false) {
             st["takenOver"] = true;
             st["takeover"] = node.takeover.is_object() ? node.takeover : json::object();
         }
+        if (node.type == "task" && !node.waitingTaskId.empty()) {
+            st["waitingTaskId"] = node.waitingTaskId;
+            if (node.taskDeadlineMs > 0) st["taskDeadlineMs"] = node.taskDeadlineMs;
+        }
         if (node.type == "catch") {
             st["catchPhase"] = node.catchPhase;
             st["catchRetries"] = node.catchRetries;
@@ -289,6 +293,10 @@ void BehaviorTree::Impl::RestoreNodeStatus(BehaviorTree& bt,
         node.switchStoppedReason = st.value("switchStoppedReason", std::string());
         node.takenOver = st.value("takenOver", false);
         if (st.contains("takeover") && st["takeover"].is_object()) node.takeover = st["takeover"];
+        if (node.type == "task") {
+            node.waitingTaskId = st.value("waitingTaskId", std::string());
+            node.taskDeadlineMs = st.value("taskDeadlineMs", static_cast<int64_t>(0));
+        }
         if (node.type == "catch") {
             node.catchPhase = st.value("catchPhase", 0);
             node.catchRetries = st.value("catchRetries", 0);
@@ -561,6 +569,10 @@ std::string FormatCompactNodeLineState(const BtNode& node, const std::string& ro
         if (node.takenOver) ss << " [takenOver]";
     } else if (type == "wait" || type == "timeout") {
         ss << ' ' << (raw.is_object() ? raw.value("sec", 0) : 0) << 's';
+    } else if (type == "task") {
+        std::string target = !node.waitingTaskId.empty() ? node.waitingTaskId : node.targetTask;
+        ss << ' ' << target;
+        if (!node.taskStartCards) ss << " (wait)";
     } else if (type == "parallel") {
         if (raw.is_object() && raw.contains("success")) {
             const auto& it = raw["success"];

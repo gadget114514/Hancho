@@ -366,6 +366,8 @@ void BehaviorTree::Impl::ResetSubtreeForRun(BehaviorTree& bt, BtNode& node, bool
     node.activeJobId.clear();
     node.fallbackJobId.clear();
     node.waitDeadlineMs = 0;
+    node.waitingTaskId.clear();
+    node.taskDeadlineMs = 0;
     node.timeoutDeadlineMs = 0;
     node.retryDeadlineMs = 0;
     node.escalateDeadlineMs = 0;
@@ -461,6 +463,8 @@ void BehaviorTree::Impl::CancelSubtreeJobs(BehaviorTree& bt, BtNode& node, bool 
         if (bt.runner_) bt.runner_->CancelJob(jid);
     }
     node.waitDeadlineMs = 0;
+    node.waitingTaskId.clear();
+    node.taskDeadlineMs = 0;
     node.timeoutDeadlineMs = 0;
     node.retryDeadlineMs = 0;
     node.escalateDeadlineMs = 0;

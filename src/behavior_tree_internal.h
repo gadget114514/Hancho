@@ -169,6 +169,13 @@ struct BtNode {
     std::vector<BtEngineChoice> fallbackCandidates;  // consult-list proxy answer candidates
     size_t fallbackCandidateIndex = 0;
 
+    // Task leaf: runs or waits for another Hancho task.
+    std::string targetTask;      // "taskId" as written, may hold ${var}
+    bool taskStartCards = true;  // mode "run" (default) or "wait"
+    bool taskForce = false;
+    std::string waitingTaskId;   // expanded id while running (persisted)
+    int64_t taskDeadlineMs = 0;  // epoch ms, persisted so a restart does not extend the limit
+
     // Set leaf
     std::string setVar;
     std::string setValue;

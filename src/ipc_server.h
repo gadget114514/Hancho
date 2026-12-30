@@ -19,6 +19,7 @@ namespace pc {
 
 class BtManager;
 class RoutineManager;
+class RoutineScheduler;
 class TriageManager;
 class PermitDraftManager;
 class WebUiServer;
@@ -120,9 +121,13 @@ public:
     // and return a JSON response.
     std::string HandleRequestJson(const std::string& reqJson);
 
+    // Periodic routine starts. Its thread runs only between Start() and Stop().
+    RoutineScheduler* GetRoutineScheduler() { return routineScheduler_.get(); }
+
 private:
     void AcceptLoop();
     void InstallRoutineValidator();
+    void InstallRoutineScheduler();
     std::string HandleChatAction(const std::string& action, const std::string& reqJson);
     void StartRemoteListener();
     void StopRemoteListener();
@@ -159,6 +164,7 @@ private:
     std::unique_ptr<RoutineManager> routineManager_;
     std::unique_ptr<TriageManager> triageManager_;
     std::unique_ptr<PermitDraftManager> permitDraft_;
+    std::unique_ptr<RoutineScheduler> routineScheduler_;
     std::atomic<HWND> notifyHwnd_{nullptr};
     std::function<void()> guiShowCb_;
     std::function<void(bool)> shutdownCb_;

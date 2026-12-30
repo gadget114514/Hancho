@@ -1704,9 +1704,9 @@ int main() {
         };
         nlohmann::json list = BtTemplateListJson();
         Check(list.value("ok", false) && list["templates"].is_array() &&
-              list["templates"].size() == 4 &&
+              list["templates"].size() == 5 &&
               list.value("note", std::string()).find("<...>") != std::string::npos,
-              "091-4/093-2/104-2: template list has four entries and a placeholder note");
+              "091-4/093-2/104-2: template list has five entries and a placeholder note");
         Check(BtTemplateDefinition("does-not-exist").is_null() &&
               !BtTemplateResult("does-not-exist").value("ok", true),
               "091-4: unknown template is rejected");
@@ -2487,6 +2487,76 @@ int main() {
         Check(bt.State() == "running" && runner.startedJobs.size() == 3 &&
                   runner.startedJobs.back().command.find("agy") != std::string::npos,
               "20261207: 2nd fix_failed switches to agy instead of consecutive-failure stop");
+    }
+
+    // `task` leaf (TD-04): the core records the wait; the end comes from FinishTaskWait.
+    {
+        std::string err;
+        for (const char* bad : {
+                 R"({"id":"t","root":{"type":"task","id":"a"}})",
+                 R"({"id":"t","root":{"type":"task","id":"a","taskId":"task_1","task":"task_2"}})",
+                 R"({"id":"t","root":{"type":"task","id":"a","taskId":"task_1","mode":"later"}})",
+                 R"({"id":"t","root":{"type":"task","id":"a","taskId":"task_1","force":"yes"}})",
+                 R"({"id":"t","root":{"type":"task","id":"a","taskId":"task_1","timeoutSec":0}})"}) {
+            Check(!BehaviorTree::ValidateJson(bad, &catalog, err), "TD-04: rejects " + std::string(bad));
+        }
+
+        const std::string seq = R"({"id":"tsk","vars":{"n":"7"},"root":{"type":"sequence","children":[
+            {"type":"task","id":"a","taskId":"task_${n}","timeoutSec":5},
+            {"type":"task","id":"b","task":"task_8","mode":"wait","force":true}]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        Check(bt.LoadDefinition(seq, &catalog, err), "TD-04: load sequence of tasks: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        auto w = bt.TaskWaits();
+        Check(bt.State() == "running" && w.size() == 1 && w[0].taskId == "task_7" && w[0].startCards &&
+                  !w[0].force && w[0].deadlineMs == 6000 && bt.GetVar("a.taskId") == "task_7",
+              "TD-04: the first task node waits for the expanded task id");
+        Check(bt.NoteTaskWait("a", 1, "running card 1", 1100) && !bt.NoteTaskWait("a", 1, "running card 1", 1200),
+              "TD-04: a note changes the tree only once");
+        Check(!bt.FinishTaskWait("a", 2, true, "succeeded", "", "", 1300), "TD-04: another run is not ended");
+
+        // Saved while waiting: the wait and its original deadline survive a restart.
+        BehaviorTree again;
+        Check(again.LoadFromStateJson(bt.ToStateJson(), &catalog, 4000, err), "TD-04: reload: " + err);
+        again.SetJobRunner(&runner);
+        w = again.TaskWaits();
+        Check(w.size() == 1 && w[0].taskId == "task_7" && w[0].deadlineMs == 6000,
+              "TD-04: the wait and its deadline survive a reload");
+        Check(again.FinishTaskWait("a", 1, true, "succeeded", "", "", 4100), "TD-04: first task ends");
+        w = again.TaskWaits();
+        Check(again.NodeState("a") == "succeeded" && again.GetVar("a.state") == "succeeded" && w.size() == 1 &&
+                  w[0].taskId == "task_8" && !w[0].startCards && w[0].force,
+              "TD-04: the next task node starts, in wait mode");
+        Check(again.FinishTaskWait("b", 1, true, "closed", "", "", 4200) && again.State() == "succeeded",
+              "TD-04: the tree succeeds after the last task");
+        Check(runner.startedJobs.empty() && runner.startedWorkers.empty(), "TD-04: task nodes start no process");
+
+        // A failure reaches catch by class, and the failed step's variables are set.
+        BehaviorTree c;
+        Check(c.LoadDefinition(R"({"id":"tc","root":{"type":"catch","child":{"type":"task","id":"a","taskId":"task_1"},
+            "handlers":[{"class":"task_failed","do":{"type":"set","var":"seen","value":"${bt.failedStep}"}}]}})",
+                               &catalog, err), "TD-04: load catch: " + err);
+        c.Start(1000);
+        Check(c.FinishTaskWait("a", 1, false, "failed", "task_failed", "task task_1 failed", 1100) &&
+                  c.GetVar("seen") == "a" && c.GetVar("a.state") == "failed" &&
+                  c.NodeDetail("a") == "task task_1 failed",
+              "TD-04: a failed task is caught by its class");
+
+        // Parallel: both wait at once. Cancel ends the waits.
+        BehaviorTree p;
+        Check(p.LoadDefinition(R"({"id":"tp","root":{"type":"parallel","children":[
+            {"type":"task","id":"a","taskId":"task_1"},{"type":"task","id":"b","taskId":"task_2"}]}})",
+                               &catalog, err), "TD-04: load parallel: " + err);
+        p.Start(1000);
+        Check(p.TaskWaits().size() == 2, "TD-04: parallel task nodes wait together");
+        p.Cancel(1100);
+        Check(p.TaskWaits().empty() && !p.FinishTaskWait("a", 1, true, "succeeded", "", "", 1200) &&
+                  p.State() == "cancelled", "TD-04: a cancelled tree no longer waits");
+
+        std::string tmpl = BtTemplateDefinition("task-orchestrator").dump();
+        Check(BehaviorTree::ValidateJson(tmpl, &catalog, err), "TD-05: task-orchestrator template is valid: " + err);
     }
 
     RemoveTempDirRecursive(tempDirW);

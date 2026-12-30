@@ -3418,6 +3418,62 @@ int main() {
     }
 
     {
+        // resource_resolve_links: two names of one folder conflict only when the setting is on.
+        wchar_t tmpW[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmpW);
+        const std::wstring base = std::wstring(tmpW) + L"hancho-links-" + std::to_wstring(GetCurrentProcessId());
+        const std::wstring realW = base + L"\\real";
+        const std::wstring linkW = base + L"\\old-name";
+        const std::wstring innerW = realW + L"\\inner";
+        const std::wstring otherW = base + L"\\other";
+        for (const auto& d : {base, realW, realW + L"\\src", realW + L"\\.git", otherW}) {
+            CreateDirectoryW(d.c_str(), nullptr);
+        }
+        auto junction = [](const std::wstring& link, const std::wstring& target) {
+            return _wsystem((L"mklink /J \"" + link + L"\" \"" + target + L"\" >nul").c_str()) == 0;
+        };
+        Check(junction(linkW, realW) && junction(innerW, otherW), "resolve links: junctions created");
+        const std::string realDir = WideToUtf8(realW);
+        const std::string linkDir = WideToUtf8(linkW);
+        auto writes = [](const std::string& r) {
+            TaskQueueResources x;
+            x.write = {r};
+            return x;
+        };
+        std::string res;
+        const bool before = ResourceLinkResolutionEnabled();
+
+        SetResourceLinkResolution(false);
+        Check(!FindResourceConflict(writes("src/new.cpp"), linkDir, writes("src/new.cpp"), realDir, res),
+              "resolve links off: two names of one folder are different places");
+        Check(FindResourceConflict(writes("src/new.cpp"), linkDir, writes("src/**"), linkDir, res),
+              "resolve links off: one name matches itself");
+
+        SetResourceLinkResolution(true);
+        Check(FindResourceConflict(writes("src/new.cpp"), linkDir, writes("src/new.cpp"), realDir, res) &&
+                  res == "src/new.cpp",
+              "resolve links on: a file that does not exist yet conflicts under both names");
+        Check(FindResourceConflict(writes("src/**"), linkDir, writes(realDir + "\\src\\a.cpp"), "", res),
+              "resolve links on: a glob under the link matches the real path");
+        Check(!FindResourceConflict(writes("src/a.cpp"), linkDir, writes("src/b.cpp"), realDir, res),
+              "resolve links on: different files still do not conflict");
+        Check(FindResourceConflict(writes("@editor:{root}"), linkDir + "\\src", writes("@editor:{root}"), realDir, res),
+              "resolve links on: {root} is one checkout under both names");
+        Check(FindResourceConflict(writes("**"), realDir, writes("inner/a.cpp"), realDir, res),
+              "resolve links on: a conflict of the written names is kept for a link inside the scope");
+        Check(!FindResourceConflict(writes("src/a.cpp"), linkDir, "box", writes("src/a.cpp"), realDir, "box", res),
+              "resolve links on: remote paths are not resolved");
+        Check(NormalizeResource("src/a.cpp", linkDir) == NormalizeResource(linkDir + "/src/a.cpp", ""),
+              "resolve links on: the written form is unchanged");
+
+        SetResourceLinkResolution(before);
+        RemoveDirectoryW(innerW.c_str());
+        RemoveDirectoryW(linkW.c_str());
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(base), ec);
+    }
+
+    {
         // Scoped named locks: @name:{root} is one lock per git checkout / worktree.
         wchar_t tmpW[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, tmpW);
@@ -9823,6 +9879,134 @@ int main() {
         }
         SetDataDirectoryOverride(dir);
         std::filesystem::remove_all(pbDir, pbEc);
+    }
+
+    // ---- 8. dependsOn start conditions: checkPassed / checkFailed / done ----
+    {
+        std::wstring cfDir = std::wstring(tmp) + L"pc_tq_depon_" + std::to_wstring(GetCurrentProcessId());
+        std::error_code cfEc;
+        std::filesystem::remove_all(cfDir, cfEc);
+        CreateDirectoryW(cfDir.c_str(), nullptr);
+        SetDataDirectoryOverride(cfDir);
+        std::string e;
+        auto skippedBy = [](TaskQueueManager& m, const std::string& id) {
+            TaskQueueJob j;
+            return m.GetJobSnapshot(id, j) && j.state == "closed" ? j.skippedBy : std::string("<not skipped>");
+        };
+        {
+            ProcessManager cfPm;
+            TaskQueueManager cfTqm;
+            cfTqm.SetProcessManager(&cfPm);
+            cfPm.SetProcessFinishedCallback([&cfTqm](int pid, int ec, const std::string& kind) {
+                cfTqm.OnProcessFinished(pid, ec, kind);
+            });
+            auto job = [&](const std::string& id, const std::string& cmd, const std::string& dep, const std::string& on) {
+                nlohmann::json j = {{"id", id}, {"command", cmd}, {"summary", id}, {"timeoutSec", 30},
+                                    {"maxAttempts", 1}, {"cwd", WideToUtf8(cfDir)}};
+                if (!dep.empty()) j["dependsOn"] = nlohmann::json::array({{{"id", dep}, {"on", on}}});
+                return j;
+            };
+            const std::string ok = "cmd /c exit 0";
+            const std::string bad = "cmd /c exit 1";
+            cfTqm.TaskQueueAdd("cfbad", nlohmann::json::array({job("CF_A0", ok, "", ""),
+                               job("CF_A1", ok, "CF_A0", "failure")}).dump(), 1, "", e);
+            Check(e.find("checkFailed") != std::string::npos, "dep on: an unknown condition is refused: " + e);
+
+            // The checks pass: the checkFailed branch is skipped, and so is what needs it.
+            Check(JsonGetBool(cfTqm.TaskQueueAdd("cf1", nlohmann::json::array({
+                      job("CF_OK", ok, "", ""), job("CF_OK_NEXT", ok, "CF_OK", "checkPassed"),
+                      job("CF_OK_FIX", ok, "CF_OK", "checkFailed"), job("CF_OK_FIX2", ok, "CF_OK_FIX", "success"),
+                      job("CF_OK_CLEAN", ok, "CF_OK_FIX", "done")}).dump(), 1, "", e), "ok", false),
+                  "dep on: passing chain added: " + e);
+            Check(WaitForState(cfTqm, "CF_OK_NEXT", "succeeded", 20000), "dep on: checkPassed starts after a pass");
+            Check(WaitForState(cfTqm, "CF_OK_CLEAN", "succeeded", 20000), "dep on: done starts after a skipped job");
+            Check(skippedBy(cfTqm, "CF_OK_FIX") == "CF_OK", "dep on: checkFailed is skipped after a pass");
+            Check(skippedBy(cfTqm, "CF_OK_FIX2") == "CF_OK_FIX", "dep on: a skip is passed on");
+            TaskQueueJob fix;
+            Check(cfTqm.GetJobSnapshot("CF_OK_FIX", fix) && fix.attempts.empty(), "dep on: a skipped job never ran");
+            const std::string dirState = cfTqm.DirectionState(fix.directionId).value("state", std::string());
+            Check(dirState == "succeeded", "dep on: a skipped job does not fail its direction: " + dirState);
+
+            // The checks fail: only the checkFailed branch runs. CF_BAD passes once the marker exists.
+            const std::string marker = "cmd /c dir cf_marker.txt";
+            Check(JsonGetBool(cfTqm.TaskQueueAdd("cf2", nlohmann::json::array({
+                      job("CF_BAD", marker, "", ""), job("CF_BAD_NEXT", bad, "CF_BAD", "checkPassed"),
+                      job("CF_BAD_FIX", ok, "CF_BAD", "checkFailed"),
+                      job("CF_NEXT_FIX", ok, "CF_BAD_NEXT", "checkFailed")}).dump(), 1, "", e), "ok", false),
+                  "dep on: failing chain added: " + e);
+            Check(WaitForState(cfTqm, "CF_BAD_FIX", "succeeded", 20000), "dep on: checkFailed starts after a failure");
+            Check(WaitForState(cfTqm, "CF_BAD_NEXT", "blocked", 5000), "dep on: checkPassed is blocked by a failure");
+            Check(skippedBy(cfTqm, "CF_NEXT_FIX") == "CF_BAD_NEXT", "dep on: a blocked job did not fail its checks");
+
+            // A retry changes the outcome, so the skip is undone: CF_BAD_NEXT now runs and fails.
+            std::ofstream(std::filesystem::path(PathJoinWide(cfDir, L"cf_marker.txt"))) << "x";
+            Check(JsonGetBool(cfTqm.TaskQueueRetry("CF_BAD", true, false, e), "ok", false), "dep on: retry: " + e);
+            Check(WaitForState(cfTqm, "CF_BAD_NEXT", "failed", 20000), "dep on: the unblocked job runs");
+            Check(WaitForState(cfTqm, "CF_NEXT_FIX", "succeeded", 20000), "dep on: a skipped job comes back");
+
+            // link takes the same names; removing the dependency job keeps the skip.
+            Check(JsonGetBool(cfTqm.TaskQueueAdd("cf3", nlohmann::json::array({
+                      job("CF_L0", "ping -n 3 127.0.0.1", "", ""), job("CF_L1", ok, "CF_L0", "done")}).dump(), 1, "", e),
+                              "ok", false), "dep on: link jobs added: " + e);
+            cfTqm.TaskQueueUnlink("CF_L1", "CF_L0", e);
+            Check(JsonGetBool(cfTqm.TaskQueueLink("CF_L1", "CF_L0", "checkFailed", e), "ok", false),
+                  "dep on: link accepts checkFailed: " + e);
+            Check(WaitForState(cfTqm, "CF_L1", "closed", 20000), "dep on: the linked job is skipped");
+            // An LLM worker judged by its exit code only is worth a warning when a job depends on the
+            // outcome. CW_HOLD keeps the workers from starting.
+            auto checked = job("CW_CHECKED", "claude -p x", "CW_HOLD", "checkPassed");
+            checked["success"] = {{"contentFile", "r.md"}, {"contentRegex", "^Status: DONE"}};
+            const nlohmann::json cw = nlohmann::json::parse(cfTqm.TaskQueueAdd("cf4", nlohmann::json::array({
+                job("CW_HOLD", "ping -n 60 127.0.0.1", "", ""), job("CW_WORKER", "claude -p x", "CW_HOLD", "checkPassed"),
+                checked, job("CW_N1", ok, "CW_WORKER", "checkPassed"), job("CW_N2", ok, "CW_WORKER", "checkFailed"),
+                job("CW_N3", ok, "CW_CHECKED", "checkPassed")}).dump(), 1, "", e), nullptr, false);
+            int unchecked = 0;
+            std::string uncheckedJob;
+            for (const auto& w : cw.value("warnings", nlohmann::json::array())) {
+                if (w.value("warning", std::string()) != "worker_result_unchecked") continue;
+                ++unchecked;
+                uncheckedJob = w.value("job", std::string());
+            }
+            Check(unchecked == 1 && uncheckedJob == "CW_WORKER",
+                  "dep on: only the unchecked LLM worker is warned about: " + cw.dump());
+            // A findstr job that only looks for the Status line: contentRegex does this better. The same
+            // advice comes from a dry run, and an ordinary findstr job gets none.
+            const std::string statusJobs = nlohmann::json::array({
+                job("CS_WORKER", "claude -p x", "CW_HOLD", "checkPassed"),
+                job("CS_CHECK", "findstr /B /C:\"Status: DONE\" report.md", "CS_WORKER", "checkPassed"),
+                job("CS_CHECK2", "cmd /c findstr /C:\"Status: DONE\" report.md", "CS_WORKER", "done"),
+                job("CS_OTHER", "findstr /C:\"error\" build.log", "CW_HOLD", "checkPassed")}).dump();
+            auto countStatus = [](const nlohmann::json& r) {
+                int n = 0;
+                for (const auto& w : r.value("warnings", nlohmann::json::array())) {
+                    if (w.value("code", std::string()) == "status_check_job" &&
+                        w.value("dependency", std::string()) == "CS_WORKER") ++n;
+                    if (w.value("code", std::string()) == "worker_result_unchecked") n += 100;
+                }
+                return n;
+            };
+            const nlohmann::json cs = nlohmann::json::parse(
+                cfTqm.TaskQueueAdd("cf5", statusJobs, 1, "", e), nullptr, false);
+            Check(countStatus(cs) == 2, "dep on: findstr Status jobs get advice: " + cs.dump());
+            cfTqm.TaskQueueCancel("CW_HOLD", e);
+
+            cfTqm.TaskQueueRemove("CF_L0", false, e);
+            cfTqm.TaskQueueLink("CF_BAD_NEXT", "CF_OK", "success", e);
+            Check(skippedBy(cfTqm, "CF_L1") == "CF_L0", "dep on: still skipped after its dependency is removed");
+        }
+        {
+            TaskQueueManager reloaded;
+            Check(skippedBy(reloaded, "CF_OK_FIX") == "CF_OK", "dep on: the skip survives a restart");
+        }
+        SetDataDirectoryOverride(dir);
+        std::filesystem::remove_all(cfDir, cfEc);
+
+        TaskQueueRunJob rj = TaskQueueRunJobFromJson(
+            nlohmann::json{{"id", "s"}, {"state", "closed"}, {"skipped_by", "d"}});
+        Check(TaskQueueRunExitCode({rj}) == 0, "dep on: a skipped job does not fail `run`");
+        const std::string xml = TaskQueueRunJUnitXml("s", {rj});
+        Check(xml.find("<skipped") != std::string::npos && xml.find("<failure") == std::string::npos,
+              "dep on: JUnit reports it as skipped");
     }
 
     std::printf("%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILURES", g_failures);

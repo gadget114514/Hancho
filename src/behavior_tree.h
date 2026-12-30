@@ -196,6 +196,18 @@ struct BtPlannedTask {
     int estimateSec = 0;    // estimateSec when set, otherwise timeoutSec
 };
 
+// A running `task` node: it waits for another Hancho task. The BT core only records the wait.
+// BtManager starts the task's cards and reports the end with FinishTaskWait.
+struct BtTaskWait {
+    std::string nodeKey;
+    int run = 0;             // the node's run this wait belongs to
+    std::string taskId;      // with variables expanded
+    bool startCards = true;  // mode "run"; false for mode "wait"
+    bool force = false;      // start although the task's own prerequisites have not succeeded
+    int timeoutSec = 0;      // 0 = no limit
+    int64_t deadlineMs = 0;  // epoch ms, 0 = no limit
+};
+
 struct BtLimits {
     int maxNodeRuns = 200;
     int maxWallSec = 86400;
@@ -442,6 +454,16 @@ public:
     // tree's catch and gate take over; a catch handler never retries a stalled failure, and the
     // gate goes straight to the supervisor. Returns false when there is nothing to fail.
     bool FailStalled(const std::string& jobId, const std::string& detail, int64_t nowMs);
+
+    // `task` nodes that are running now, in tree order.
+    std::vector<BtTaskWait> TaskWaits() const;
+    // Shows what a running `task` node waits for. Returns true when the text changed.
+    bool NoteTaskWait(const std::string& nodeKey, int run, const std::string& detail, int64_t nowMs);
+    // Ends a running `task` node. taskState becomes ${<node>.state}; a failure carries failureClass,
+    // so catch handlers and gates see it like a failed job. Returns false when that run of the node
+    // no longer waits (cancelled, retried or already ended).
+    bool FinishTaskWait(const std::string& nodeKey, int run, bool succeeded, const std::string& taskState,
+                        const std::string& failureClass, const std::string& detail, int64_t nowMs);
 
     // State and getters
     const std::string& Id() const { return id_; }

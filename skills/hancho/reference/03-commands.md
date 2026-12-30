@@ -31,6 +31,7 @@ If `--find` is not found, or if the result does not match `--check` (a regex), t
 ```powershell
 hancho-cli.exe task create --title "Fix auth bug" --intent "..." --card-defaults '{"build":"cmake --build build","test":"ctest --test-dir build","buildTimeoutSec":1800,"testTimeoutSec":1200}' --json
 hancho-cli.exe task update <taskId> --card-defaults '{"build":"...","test":"..."}'
+hancho-cli.exe task create --title "Release" --after <taskId1>,<taskId2>   # chain a task behind other tasks
 hancho-cli.exe taskqueue add --file jobs.json --taskqueue main --task <taskId>
 hancho-cli.exe bt start --file plan.json --task <taskId>
 hancho-cli.exe task note <taskId> --text "Record decisions and reasons here"
@@ -41,6 +42,7 @@ hancho-cli.exe task close <taskId> --result succeeded --reason "..."
 ```
 
 - Before starting work, create a task with `task create`, and add `--task <taskId>` to later `taskqueue add` / `bt start` calls (MCP: `task_create` / `task_note` / `task_close`, and the `task` argument of `taskqueue_add` / `bt_start`).
+- **A task after a task**: `task create` / `task update` take `--after <t1,t2>` (MCP: `after`, an array of task ids). Once every listed task has succeeded, or was closed with `--result succeeded`, this task's planned cards start by themselves. With `--after-planned` (MCP: `afterAutoRun: false`) the condition is the same, but the cards wait for `direction run`. `task update --clear-after` removes the prerequisites. A failed or cancelled prerequisite keeps the task waiting; `task show <taskId>` shows what it waits for, and loops are refused. Only cards start this way: jobs and trees you submit with `--task` are not held back. To branch on a task's result, use the BT `task` node (`04-behavior-tree.md`).
 - Write decisions and reasons, such as a change of direction or research findings, in `task note` (they stay in the task's progress log even if the session ends).
 - To see **why a task is still open**, run `task show <taskId> --why`. It prints a deterministic list of blockers (`kind` / `id` / `detail`); a `task_` blocker is reported as `taskId`, otherwise `jobId`. No LLM is called. The same list is in the `why` array of `--json`, MCP `task_show` and `task_wait`. Use it before asking a supervisor LLM to interpret the situation.
 - A `pending_job` entry in that list also says why the job does not start (`holdReason`: a paused queue, a full queue, an engine limit, a held resource, a dependency, or a scheduled retry).
@@ -121,7 +123,19 @@ hancho-cli.exe taskqueue resume-job build
 hancho-cli.exe taskqueue cancel build
 ```
 
-Useful job fields: `dependsOn`, `batch` (`[{"id":"a","command":"..."}, ...]` with optional `maxConcurrency` default 4 and `failFast` default `false` — runs several small independent commands in parallel inside one job/attempt with separate labelled log sections and per-command `batch_results`), `maxAttempts`, `retryDelaySec`, `idle`, `resources` (write/read locks), `defer` (exit 75 = "nothing could run; retry later"), `priority`, `instructionsFile`, `memory`.
+Useful job fields: `dependsOn`, `batch` (`[{"id":"a","command":"..."}, ...]` with optional `maxConcurrency` default 4 and `failFast` default `false` — runs several small independent commands in parallel inside one job/attempt with separate labelled log sections and per-command `batch_results`), `maxAttempts`, `retryDelaySec`, `idle`, `resources` (write/read locks; paths are compared as written, and with the setting `resource_resolve_links` — off by default — the real path behind a junction or symlink is compared too), `defer` (exit 75 = "nothing could run; retry later"), `priority`, `instructionsFile`, `memory`.
+
+**When a dependent job starts** (`dependsOn: [{"id": "build", "on": "checkFailed"}]`, or `taskqueue link --on ...`):
+
+| `on` | Starts when the dependency... | Otherwise |
+|---|---|---|
+| `checkPassed` (default; older name `success`) | ended and its `success` checks passed | `blocked` until the dependency is retried |
+| `checkFailed` | ended and its `success` checks did not pass | skipped: `closed` with `skipped_by`, not counted as a failure |
+| `done` | ended, either way | - |
+
+Hancho only knows that a job ended and what its checks found; with no `success` setting that is just exit code 0. It cannot tell whether the work is right. A worker that writes `Status: FAILED` and exits 0 passes unless `contentFile` + `contentRegex` check the report. Whether to look closer is up to the supervisor LLM. If it is worth another LLM session, add a review job (a reviewer LLM whose report starts with `Status: CORRECT` or `Status: INCORRECT`, checked with `contentRegex`) and make the next jobs depend on that job: `checkPassed` for the next step, `checkFailed` for the fix. `checkFailed` waits until all automatic attempts are used up. It also starts when the job failed for another reason, such as a timeout.
+
+`dependsOn` links queue jobs. Cards and tasks use `after` instead: it always needs the earlier card or task to succeed, and `afterAutoRun` only says whether the work then starts by itself (`--after`) or waits for `direction run` (`--after-planned`).
 
 States: `waiting` (can run, waiting for a free slot), `pending` (cannot start yet; `hold_reason` says why), `blocked` (a dependency failed), `running`, `planned` (a placeholder row for a BT that has not started yet), `succeeded`, `failed`, `cancelled`. A job's `paused: true` means: if waiting, it does not start; if running, its process tree is suspended and the timeout / idle clocks are frozen (`taskqueue pause-job` / `resume-job`). A task group is paused with `bt pause --id <id> [--paused true|false]` (running leaves do not stop), and stopped with `bt cancel --id <id>`.
 

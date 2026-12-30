@@ -107,6 +107,26 @@ $eventsFile = Join-Path $base "violations.events.jsonl"
 $viol = @(Get-EditViolations -EventsFile $eventsFile -WorkDir 'C:\repo' -Edits @('src/b.cpp'))
 Check ($viol.Count -eq 2 -and $viol -contains 'src/other.cpp' -and $viol -contains 'readme.md') "edits outside Authorised edits are reported (reads and ww-data are not)"
 
+# resource_resolve_links: an edit reported with the real name of a linked checkout.
+$linkReal = Join-Path $base "link-real"
+$linkName = Join-Path $base "link-name"
+New-Item -ItemType Directory -Force (Join-Path $linkReal "src") | Out-Null
+New-Item -ItemType Junction -Path $linkName -Target $linkReal | Out-Null
+$linkEvents = Join-Path $base "links.events.jsonl"
+@('src\new.cpp', 'src\other.cpp') | ForEach-Object {
+    @{ type = 'item.completed'; item = @{ type = 'file_change'; changes = @(@{ path = (Join-Path $linkReal $_) }) } } | ConvertTo-Json -Depth 6 -Compress
+} | Set-Content -LiteralPath $linkEvents -Encoding UTF8
+$off = @(Get-EditViolations -EventsFile $linkEvents -WorkDir $linkName -Edits @('src/new.cpp'))
+Check ($off.Count -eq 2) "links off: the real name is outside a checkout opened by its link name"
+$on = @(Get-EditViolations -EventsFile $linkEvents -WorkDir $linkName -Edits @('src/new.cpp') -ResolveLinks)
+Check ($on.Count -eq 1 -and $on[0] -like '*src/other.cpp') "links on: the allowed file matches by its real path, others are still reported"
+$linkCfg = Join-Path $base "link-cfg"
+New-Item -ItemType Directory -Force $linkCfg | Out-Null
+Check (-not (Test-HanchoResolveLinks -HanchoDataDir $linkCfg -Root $base)) "resource_resolve_links is off without a config"
+'{"resource_resolve_links": true}' | Set-Content -LiteralPath (Join-Path $linkCfg "config.json") -Encoding UTF8
+Check (Test-HanchoResolveLinks -HanchoDataDir $linkCfg -Root $base) "resource_resolve_links is read from config.json"
+[System.IO.Directory]::Delete($linkName)
+
 Write-Host "`n== 3. authorisation parsing and untracked-path pre-flight ==" -ForegroundColor Cyan
 $gitRepo = Join-Path $base "gitrepo"
 New-Item -ItemType Directory -Force (Join-Path $gitRepo "Assets\Tracked"), (Join-Path $gitRepo "Assets\Untracked") | Out-Null
@@ -673,6 +693,142 @@ try {
     Check ($LASTEXITCODE -eq 0) "run with HANCHO_ACTIVE=1 is accepted without -Standalone"
 } finally {
     Remove-Item env:HANCHO_ACTIVE -ErrorAction SilentlyContinue
+}
+
+Write-Host "`n== 12. report check, EPIPE at exit, test commands ==" -ForegroundColor Cyan
+$okJob = New-HanchoCliJob -Task "930" -Root "C:\my proj" -RunCmd "C:\my proj\tools\ww\ww-run.cmd" -Engine claude
+Check ($okJob.success.exitCode -eq 0 -and $okJob.success.engineResult -eq $true -and $okJob.success.contentFile -eq 'C:/my proj/ww-data/reports/930.md') "a card job checks the engine result and its report"
+Check ($okJob.maxAttempts -eq 1) "a card that is not DONE is not run again by itself"
+$mark = '<!-- hancho:report-complete -->'
+foreach ($r in @(
+        @("Status: DONE`r`n`r`nbody`r`n$mark`r`n", $true, "DONE with the marker (CRLF)"),
+        @("Status: DONE`nbody`n$mark", $true, "DONE with the marker (LF, no last newline)"),
+        @("Status: DONE (partly)`n$mark`n", $false, "DONE (partly)"),
+        @("Status: BLOCKED`nStatus: DONE`n$mark`n", $false, "BLOCKED on line 1"),
+        @("Status: DONE`nbody`n", $false, "DONE without the marker"),
+        @("Status: DONE`n$mark`nmore`n", $false, "text after the marker"))) {
+    Check (([regex]::IsMatch($r[0], $okJob.success.contentRegex)) -eq $r[1]) "report check: $($r[2]) -> $($r[1])"
+}
+$nameCard = Join-Path $base "931-x.md"
+Set-Content -LiteralPath $nameCard -Encoding UTF8 -Value "# 931`n- Mode: Unity`n`n## Reads`n`reports/zzz.md`n`n## Done when`n- reports/012.md is updated`n- ``ww-data/reports/931-weapons.md`` exists`n"
+Check ((Get-CardReportName -CardPath $nameCard -Task "931") -eq '931-weapons.md') "Done when names the report; the card's own id wins"
+Check ((Get-CardReportName -CardPath $nameCard -Task "93") -eq '012.md') "card 93 does not take the report of card 931"
+Check ((Get-CardReportName -CardPath $depCard -Task "912") -eq '912.md') "the default report is <id>.md"
+Check ((Get-CardMode -CardPath $nameCard) -eq 'unity' -and (Get-CardMode -CardPath $depCard) -eq '') "Mode: is read in lower case"
+
+$stopEvent = '{"type":"step_finish","part":{"reason":"stop"}}'
+$epipe = "error: EPIPE: broken pipe, write`n    at emitErrorNT (node:internal/streams/destroy:113:10)"
+$r = Resolve-WorkerExitCode -RawExit 1 -LastEventLine $stopEvent -StderrText $epipe
+Check ($r.ExitCode -eq 0 -and $r.Reason -eq 'epipe-at-shutdown') "exit 1 + normal stop + EPIPE only -> 0"
+foreach ($c in @(
+        @(1, $stopEvent, "$epipe`nerror: Something else", 1, "EPIPE plus another error"),
+        @(1, $stopEvent, "$epipe`nTypeError: x is undefined", 1, "EPIPE plus a TypeError"),
+        @(1, '{"type":"step_finish","part":{"reason":"tool-calls"}}', $epipe, 1, "last step was a tool call"),
+        @(1, $stopEvent, "", 1, "empty stderr"),
+        @(1, 'not json', $epipe, 1, "last line is not JSON"),
+        @(1, '', $epipe, 1, "no event at all"),
+        @(2, $stopEvent, $epipe, 2, "exit code 2"))) {
+    $r = Resolve-WorkerExitCode -RawExit $c[0] -LastEventLine $c[1] -StderrText $c[2]
+    Check ($r.ExitCode -eq $c[3] -and $r.Reason -eq '') "exit code kept: $($c[4])"
+}
+Check ((Get-VerificationRule) -match '^Skip compile/tests') "without testCommands a shared run skips the tests"
+Check ((Get-VerificationRule -TestCommands @('t.cmd <name>', 'b.cmd')) -match 'only with these commands: `t\.cmd <name>`, `b\.cmd`\.') "testCommands go into the prompt"
+
+# A real ww-run with a fake engine that finishes its report and then dies with EPIPE.
+$epipeRepo = Join-Path $base "epipe-repo"
+New-Item -ItemType Directory -Force (Join-Path $epipeRepo "ww-data\tasks"), (Join-Path $epipeRepo "ww-data\reports") | Out-Null
+& git -C $epipeRepo init -q -b main
+Set-Content -Encoding UTF8 (Join-Path $epipeRepo "ww-data\config.json") '{ "testCommands": ["t.cmd"] }'
+Set-Content -Encoding UTF8 (Join-Path $epipeRepo "ww-data\tasks\941-e.md") "# 941`n`n## Authorised edits`n- ``src/a.txt``"
+Set-Content -Encoding UTF8 (Join-Path $epipeRepo "ww-data\tasks\942-w.md") "# 942`n`n## Authorised edits`n- ``src/a.txt``"
+Set-Content -Encoding UTF8 (Join-Path $epipeRepo "ww-data\reports\942.md") "Status: DONE`nold`n$mark"
+& git -C $epipeRepo add -A 2>$null
+& git -C $epipeRepo -c user.email=selftest@example.invalid -c user.name=selftest commit -q -m init
+Remove-Item (Join-Path $epipeRepo "ww-data\reports\942.md")
+$epipeEngine = Join-Path $base "epipe-engine.ps1"
+Set-Content -Encoding UTF8 $epipeEngine @'
+[Console]::Out.WriteLine('{"type":"step_finish","part":{"reason":"stop"}}')
+[Console]::Error.WriteLine('error: EPIPE: broken pipe, write')
+exit 1
+'@
+$oldEngineCmd = $env:WW_TEST_ENGINE_COMMAND
+$oldEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"      # the engine writes to stderr
+try {
+    $env:WW_TEST_ENGINE_COMMAND = "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$epipeEngine'"
+    $epipeOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runScript 941 -Root $epipeRepo -Engine opencode -Standalone 2>&1 | Out-String
+    $epipeExit = $LASTEXITCODE
+    $null = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runScript 942 -Worktree -Root $epipeRepo -Engine opencode -Standalone 2>&1 | Out-String
+} finally {
+    $ErrorActionPreference = $oldEap
+    $env:WW_TEST_ENGINE_COMMAND = $oldEngineCmd
+}
+$epipeLogs = Join-Path $epipeRepo "ww-data\logs"
+Check ($epipeExit -eq 0 -and $epipeOut -match 'EPIPE at shutdown') "ww-run turns the EPIPE exit into 0 and says so"
+Check ((Get-Content (Join-Path $epipeLogs "941-*.stderr.log") -Raw) -match 'EPIPE') "the engine's stderr is kept in .stderr.log"
+Check ((Get-Content (Join-Path $epipeLogs "941-*.prompt.txt") -Raw) -match 'only with these commands: `t\.cmd`.*Write the report to \S+/ww-data/reports/941\.md') "the prompt names the test commands and the report"
+Check ((Test-Path (Join-Path $epipeRepo ".claude\worktrees\ww-942\ww-data\reports\942.md")) -and -not (Test-Path (Join-Path $epipeRepo "ww-data\reports\942.md"))) "an old report from git is not copied back from a new worktree"
+
+Write-Host "`n== 13. ww-enqueue with a fake hancho-cli ==" -ForegroundColor Cyan
+$enqRoot = Join-Path $base "enqueue-proj"
+$enqTasks = Join-Path $enqRoot "ww-data\tasks"
+New-Item -ItemType Directory -Force $enqTasks | Out-Null
+Set-Content -Encoding UTF8 (Join-Path $enqRoot "ww-data\config.json") '{ "editorLock": { "name": "@unity-editor", "modes": ["unity"], "paths": ["Assets"], "main": true } }'
+Set-Content -Encoding UTF8 (Join-Path $enqTasks "951-a.md") "# 951`nEstimate 30 min`n`n## Authorised edits`n- ``src/a.txt```n`n## Read-only`n- ``src/common.h``"
+Set-Content -Encoding UTF8 (Join-Path $enqTasks "952-b.md") "# 952`nEstimate 60 min`nDepends on: 951`n`n## Authorised edits`n- ``Assets/x.cs``"
+Set-Content -Encoding UTF8 (Join-Path $enqTasks "953-c.md") "# 953`nEstimate 5 min`n- Mode: tools`n`n## Authorised edits`n- ``Assets/y.cs``"
+Set-Content -Encoding UTF8 (Join-Path $enqTasks "954-d.md") "# 954`nno time given"
+$enqCli = Join-Path $base "fake-enqueue-cli.ps1"
+$enqLog = Join-Path $base "fake-enqueue.log"
+Set-Content -LiteralPath $enqCli -Encoding UTF8 -Value @'
+[System.IO.File]::AppendAllText($env:WW_FAKE_CLI_LOG, ($args -join ' ') + "`n")
+if ($args -contains 'llm') { '{"agent":[{"engine":"claude","model":"haiku","rank":2,"usable":true},{"engine":"codex","model":"off","rank":0,"usable":false},{"engine":"agy","model":"Gemini 4 (Medium)","rank":1,"usable":true}]}'; exit 0 }
+if ($args -contains 'list') { '{"jobs":[{"state":"running","timeout_sec":600},{"state":"succeeded","timeout_sec":9000},{"state":"pending","timeout_sec":0,"estimate_sec":60}]}'; exit 0 }
+if ($args -contains 'validate' -and $env:WW_FAKE_CLI_REJECT -eq '1') { '{"ok":false,"warnings":[{"code":"some_warning"}]}'; exit 1 }
+if ($args -contains 'create') { '{"ok":true,"id":"task_88"}'; exit 0 }
+'{"ok":true}'; exit 0
+'@
+function Invoke-Enqueue([string[]]$more) {
+    $ErrorActionPreference = 'Continue'
+    Remove-Item -LiteralPath $enqLog -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $enqRoot "ww-data\bt") -Recurse -Force -ErrorAction SilentlyContinue
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "ww-enqueue.ps1") -Root $enqRoot @more 2>&1 | Out-String
+    $file = Get-ChildItem (Join-Path $enqRoot "ww-data\bt") -Filter *.json -ErrorAction SilentlyContinue | Select-Object -First 1
+    return [pscustomobject]@{
+        Exit = $LASTEXITCODE; Out = $out; Calls = @(Get-Content -LiteralPath $enqLog -ErrorAction SilentlyContinue)
+        Tree = $(if ($file) { Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json })
+    }
+}
+$oldCli = $env:HANCHO_CLI; $env:HANCHO_CLI = $enqCli; $env:WW_FAKE_CLI_LOG = $enqLog
+try {
+    $e = Invoke-Enqueue @('951', '952')
+    $gates = @($e.Tree.root.children)
+    $run1 = $gates[0].children[0]; $run2 = $gates[1].children[0]; $ask = $gates[0].children[1].children
+    Check ($e.Exit -eq 0 -and $gates.Count -eq 2 -and $gates[0].type -eq 'fallback' -and $run1.type -eq 'exec') "each card is a fallback with an exec node"
+    Check ($ask[0].type -eq 'escalate' -and (@($ask[0].expect) -join ',') -eq 'continue,stop,takeover' -and $ask[1].name -eq 'esc951.answer' -and $ask[1].eq -eq 'continue') "only the answer 'continue' goes on"
+    Check ((@($run1.engines | ForEach-Object { $_.model }) -join '|') -eq 'Gemini 4 (Medium)|haiku' -and @($run1.switchEngineOn) -contains 'startup_hang') "usable engines in rank order, with switching"
+    Check ($run1.command -match ' 951 -Shared -Engine \{engine\} -Model "\{model\}" -NoEngineSwitch ' -and $run1.timeoutSec -eq 1800) "the command keeps the placeholders; the estimate sets the time limit"
+    Check ($run1.success.contentFile -match '/ww-data/reports/951\.md$' -and $run1.success.contentRegex -eq $WwReportDoneRegex) "each card checks its report"
+    Check ((@($run1.resources.write) -join ',') -eq 'src/a.txt' -and (@($run1.resources.read) -join ',') -eq 'src/common.h') "a card that does not use the editor takes no editor lock"
+    Check ((@($run2.resources.write) -join ',') -eq '@unity-editor,**' -and $run2.command -match ' 952 -Main ') "an edit under editorLock.paths takes the lock and -Main"
+    Check ($e.Tree.limits.maxWallSec -eq (90 * 60 * 2 + 660 + 2 * 3600)) "maxWallSec adds the queue backlog and the answer time"
+    $order = ($e.Calls | ForEach-Object { if ($_ -match '(validate|create|start)') { $Matches[1] } }) -join ','
+    Check ($order -eq 'validate,create,start' -and ($e.Calls -match 'validate .*--strict') -and $e.Calls[-1] -match '--task task_88') "validated strictly, then registered under a new task"
+    $e = Invoke-Enqueue @('952', '-NoMain', '-HanchoTask', 'task_5', '-Engine', 'claude')
+    $run = $e.Tree.root.children[0].children[0]
+    Check ((@($run.resources.write) -join ',') -eq 'assets/x.cs' -and $run.command -match ' -Shared ') "-NoMain also drops the editor lock"
+    Check ($run.engines[0].engine -eq 'claude' -and @($run.engines).Count -eq 2) "-Engine goes first, the others follow"
+    Check ($e.Calls[-1] -match '--task task_5' -and -not ($e.Calls -match 'create') -and $e.Out -match 'not in this list') "-HanchoTask is used; a dependency outside the list is reported"
+    $e = Invoke-Enqueue @('953', '-DryRun')
+    Check ($e.Exit -eq 0 -and (@($e.Tree.root.children[0].children[0].resources.write) -join ',') -eq 'assets/y.cs' -and -not ($e.Calls -match 'start|create')) "Mode: tools takes no lock; -DryRun registers nothing"
+    $env:WW_FAKE_CLI_REJECT = '1'
+    $e = Invoke-Enqueue @('951')
+    Check ($e.Exit -eq 1 -and $e.Out -match 'some_warning' -and -not ($e.Calls -match 'start|create')) "a tree with warnings is not registered"
+    $env:WW_FAKE_CLI_REJECT = $null
+    Check ((Invoke-Enqueue @('952', '951')).Out -match 'put 951 first') "a dependency later in the list is refused"
+    Check ((Invoke-Enqueue @('954')).Out -match "no 'Estimate N min'") "a card without an estimate is refused"
+} finally {
+    $env:HANCHO_CLI = $oldCli; $env:WW_FAKE_CLI_LOG = $null; $env:WW_FAKE_CLI_REJECT = $null
 }
 
 Write-Host "`n== summary ==" -ForegroundColor Cyan

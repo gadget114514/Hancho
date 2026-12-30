@@ -2553,6 +2553,117 @@ int main() {
         }
     }
 
+    // `task` nodes (TD-05): whole tasks as steps of one tree.
+    {
+        TestHarness h;
+        std::string err;
+        auto makeTask = [&](const std::string& title, const std::string& build, int cards) {
+            const json defaults = {
+                {"build", build}, {"test", "cmd.exe /c echo TEST_OK"}, {"cwd", tempDirUtf8},
+                {"engines", json::array({{{"engine", "test-worker"}, {"model", "test-m1"}}})},
+                {"escalateFallback", {{"afterSec", 300}}}};
+            const std::string id = json::parse(h.tqm.TaskCreate(title, "", "", "", err, defaults.dump()),
+                                               nullptr, false).value("id", std::string());
+            for (int i = 1; i <= cards; ++i) {
+                h.tqm.CardAdd(id, "c" + std::to_string(i), "Card", "Body", {}, "card", "", "", err);
+            }
+            return id;
+        };
+        auto taskNode = [](const std::string& id, const std::string& task) {
+            return json{{"type", "task"}, {"id", id}, {"taskId", task}};
+        };
+        auto start = [&](const std::string& id, const json& root, const std::string& own = "") {
+            json def = {{"id", id}, {"cwd", tempDirUtf8}, {"root", root}};
+            if (!own.empty()) def["taskId"] = own;
+            const json r = json::parse(h.btm->Start(def.dump()), nullptr, false);
+            Check(r.value("ok", false), "TD-05: start " + id + ": " + r.dump());
+        };
+        auto waitEnd = [&](const std::string& id, int ms) {
+            return json::parse(h.btm->Wait(id, 0, ms), nullptr, false);
+        };
+        auto cardState = [&](const std::string& task, const std::string& number) {
+            for (const auto& c : json::parse(h.tqm.CardList(task, err), nullptr, false).value("cards", json::array())) {
+                if (c.value("number", std::string()) == number) return c.value("state", std::string());
+            }
+            return std::string();
+        };
+        const std::string ok = "cmd.exe /c echo BUILD_OK";
+
+        // Two cards without `after` in the first task: both run, one at a time, before the second task.
+        const std::string a = makeTask("Node A", ok, 2), b = makeTask("Node B", ok, 1);
+        start("tn-seq", {{"type", "sequence"}, {"children", json::array({taskNode("a", a), taskNode("b", b)})}});
+        json r = waitEnd("tn-seq", 60000);
+        Check(r.value("state", std::string()) == "succeeded", "TD-05: sequence of two tasks succeeds: " + r.dump());
+        Check(cardState(a, "c1") == "succeeded" && cardState(a, "c2") == "succeeded" &&
+                  cardState(b, "c1") == "succeeded", "TD-05: every card of both tasks ran");
+
+        // A failed card fails the node although another card is still planned; the next task never starts.
+        const std::string f = makeTask("Node F", "cmd.exe /c exit 1", 2), n = makeTask("Node N", ok, 1);
+        start("tn-fail", {{"type", "sequence"}, {"children", json::array({taskNode("f", f), taskNode("n", n)})}});
+        r = waitEnd("tn-fail", 60000);
+        const json got = json::parse(h.btm->Get("tn-fail"), nullptr, false);
+        Check(r.value("state", std::string()) == "failed" && got.dump().find("task_failed") != std::string::npos,
+              "TD-05: a failed card fails the tree with class task_failed: " + r.dump());
+        Check(cardState(f, "c2") == "planned" && cardState(n, "c1") == "planned",
+              "TD-05: nothing after the failed card started");
+
+        // mode wait starts nothing; closing the task by hand ends the node.
+        const std::string m = makeTask("Node M", ok, 1);
+        json waitNode = taskNode("m", m);
+        waitNode["mode"] = "wait";
+        start("tn-wait", waitNode);
+        Sleep(1500);
+        Check(cardState(m, "c1") == "planned" &&
+                  json::parse(h.btm->Get("tn-wait"), nullptr, false).dump().find("waiting for task " + m) != std::string::npos,
+              "TD-05: mode wait leaves the card planned and says what it waits for");
+        h.tqm.TaskClose(m, "succeeded", "by hand", err);
+        h.btm->OnTaskMayHaveFinished(m);
+        r = waitEnd("tn-wait", 10000);
+        Check(r.value("state", std::string()) == "succeeded", "TD-05: closing the task ends the node: " + r.dump());
+
+        // Errors that waiting cannot fix end the node at once.
+        start("tn-missing", taskNode("x", "task_no_such"));
+        r = waitEnd("tn-missing", 10000);
+        Check(r.value("state", std::string()) == "failed", "TD-05: an unknown task fails the node");
+        const std::string own = makeTask("Own", ok, 0);
+        start("tn-self", taskNode("x", own), own);
+        r = waitEnd("tn-self", 10000);
+        Check(r.value("state", std::string()) == "failed", "TD-05: a tree cannot wait for its own task");
+        const std::string later = json::parse(h.tqm.TaskCreate("Later", "", "", "", err, "", {own}, true),
+                                              nullptr, false).value("id", std::string());
+        start("tn-cycle", taskNode("x", later), own);
+        r = waitEnd("tn-cycle", 10000);
+        Check(r.value("state", std::string()) == "failed", "TD-05: a wait that would close a loop fails: " + r.dump());
+
+        // The time limit ends a wait, and a paused tree starts no card.
+        const std::string t = makeTask("Node T", ok, 1);
+        json limited = taskNode("t", t);
+        limited["mode"] = "wait";
+        limited["timeoutSec"] = 1;
+        start("tn-limit", limited);
+        r = waitEnd("tn-limit", 10000);
+        Check(r.value("state", std::string()) == "failed" &&
+                  json::parse(h.btm->Get("tn-limit"), nullptr, false).dump().find("timed_out") != std::string::npos,
+              "TD-05: timeoutSec fails the node with class timed_out: " + r.dump());
+
+        // A task with nothing to run is a stop, not an endless wait: the stall check fails the node.
+        h.btm->SetStallForTest(1000, true);
+        const std::string e = makeTask("Empty", ok, 0);
+        start("tn-empty", taskNode("e", e));
+        r = waitEnd("tn-empty", 20000);
+        Check(r.value("state", std::string()) == "failed" &&
+                  json::parse(h.btm->Get("tn-empty"), nullptr, false).dump().find("nothing to run") != std::string::npos,
+              "TD-05: an empty task fails as stalled with the reason: " + r.dump());
+        const std::string slow = makeTask("Slow", ok, 1);
+        json slowWait = taskNode("s", slow);
+        slowWait["mode"] = "wait";
+        start("tn-slow", slowWait);
+        Sleep(3000);
+        Check(json::parse(h.btm->Get("tn-slow"), nullptr, false).value("state", std::string()) == "running",
+              "TD-05: waiting for a task somebody else runs is not a stall");
+        h.btm->Cancel("tn-slow");
+    }
+
     stall_checks::RunAll();
 
     RemoveDirRecursive(tempDirW);

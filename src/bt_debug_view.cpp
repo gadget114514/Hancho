@@ -95,6 +95,12 @@ std::string BuildNodeLabel(const json& n, const std::string& type, const std::st
         if (!q.empty()) ss << " \"" << OneLine(q, 60) << '"';
         std::string answer = status.is_object() ? Str(status, "answer") : "";
         if (!answer.empty()) ss << " -> " << OneLine(answer, 30);
+    } else if (type == "task") {
+        std::string target = status.is_object() ? Str(status, "waitingTaskId") : "";
+        if (target.empty()) target = Str(n, "taskId");
+        if (target.empty()) target = Str(n, "task");
+        ss << ' ' << target;
+        if (Str(n, "mode") == "wait") ss << " (wait)";
     } else if (type == "wait") {
         ss << ' ' << n.value("sec", 0) << 's';
     } else if (type == "timeout") {

@@ -153,6 +153,8 @@ do not overlap (design: [doc/obsoleted/resource-locks.md](../../doc/obsoleted/re
   it with `-Main` (exclusive) or `-Worktree` instead of sharing the checkout.
 - After the run, edits outside the Authorised edits (from the event log, `ww-data` excluded) are
   written to the log and to `EditViolations` in `<id>.last.json`, with a warning.
+  Paths are compared as written. With Hancho's setting `resource_resolve_links` (config.json, off by
+  default) the real path behind a junction or symlink is accepted too.
 - **Shared is the default** when the card has `## Authorised edits`; `-Main` forces an exclusive
   run (the agent may then build/test). A card without Authorised edits runs as main.
 - A bare file name (`Foo.cs`, read as `**/Foo.cs`) overlaps directories above it and the same name,
@@ -182,6 +184,13 @@ tools\ww\ww-run.cmd -Jobs 012,013 -Engine claude
 tools\ww\ww-run.cmd -Jobs 012,013,014 -Engine claude -Verify "C:\path\to\project\build.cmd" -Queue ww -Concurrency 3
 hancho-cli.exe taskqueue wait ww
 ```
+
+A card job succeeds only when the engine ended well **and** the report starts with `Status: DONE` and
+ends with `<!-- hancho:report-complete -->` (`success.contentFile` + `contentRegex`). A card that
+reports `BLOCKED`, `FAILED` or `DONE (partly)`, or writes no report, fails, and the cards that depend
+on it do not start. It is not run again by itself (`maxAttempts: 1`). The report is
+`ww-data\reports\<id>.md`, or the `reports/<name>.md` named under the card's `## Done when`;
+`ww-run` tells the agent that path. Worktree runs are judged after the report was copied back.
 
 `-Out <file>` writes the file without adding it (default with `-Queue`: `ww-data\jobs\`),
 `-TimeoutSec` sets every job's timeout (7200), `-Worktree` makes worktree jobs without resources.
@@ -213,6 +222,41 @@ designed the cards to look at (`taskqueue why <jobId>`, the card's report and st
 `hancho-cli task show <id> --why` lists what is left. If you fix a card by hand, close the task
 yourself: `hancho-cli task close <id> --result succeeded|failed --reason "..."`.
 
+#### Cards one after another with a decision point (`ww-enqueue`)
+
+`ww-run -Jobs` is for cards that may run side by side. `ww-enqueue` runs cards in the order given, as
+one behavior tree in queue `cards`:
+
+```powershell
+tools\ww\ww-enqueue.cmd 012 013 -DryRun     # write ww-data\bt\<id>.json and validate it only
+tools\ww\ww-enqueue.cmd 012 013             # register it (creates a Hancho task; or -HanchoTask task_7)
+```
+
+- Each card tries the approved agent engines in rank order (`-Engine` / `-Model` first) and switches on
+  a hang, a usage limit or a login error.
+- When a card does not end as `Status: DONE`, the tree waits for the supervisor. `continue` runs the
+  next card, `stop` ends the tree. `takeover` ends the tree too: finish the card yourself, then enqueue
+  the later cards again.
+- The time limit of an attempt is the card's `Estimate N min`, which is required.
+- The tree must pass `bt validate --strict` with no warnings, or nothing is registered.
+- `limits.maxWallSec` counts from the registration, so waiting in the queue uses it up. `ww-enqueue`
+  adds the time limits of the jobs already in the queue and `-AnswerWaitMin` (60) per card. Jobs added
+  to the queue later are not known; start long cards first or use another queue.
+- A `dependsOn` on a job in another queue can be refused as `unknown-dependency`. Put a small job that
+  must run "after the cards" in the same queue.
+
+`ww-enqueue.cmd -Help` lists everything it reads from a card.
+
+**A tool that exists once** (a Unity Editor) goes into `ww-data\config.json`:
+
+```json
+{ "editorLock": { "name": "@unity-editor", "modes": ["unity"], "paths": ["Assets"], "main": true } }
+```
+
+A card takes the lock when its `Mode:` line is in `modes` or one of its Authorised edits is under
+`paths`; `Mode: static`, `tools` and `none` never do. `main: true` also runs it with `-Main`. `-NoMain`
+drops both for cards that do not use the editor. Without `editorLock` there is no such lock.
+
 #### When a ww job waits, fails or runs out of time
 
 | What you see | What it means | What to do |
@@ -232,7 +276,9 @@ Settings checkbox):
 ```json
 [
   {"id": "ww-012", "summary": "card 012", "timeoutSec": 7200, "cwd": "C:\\path\\to\\project",
-   "role": "agent", "resources": {"write": ["src/a.cpp"], "read": ["src/common.h"]},
+   "role": "agent", "maxAttempts": 1, "resources": {"write": ["src/a.cpp"], "read": ["src/common.h"]},
+   "success": {"exitCode": 0, "engineResult": true, "contentFile": "C:/path/to/project/ww-data/reports/012.md",
+     "contentRegex": "^Status:\\s*DONE[ \\t]*(\\r?\\n|(?![\\s\\S]))[\\s\\S]*<!--\\s*hancho:report-complete\\s*-->\\s*(?![\\s\\S])"},
    "command": "C:\\path\\to\\project\\tools\\ww\\ww-run.cmd 012 -Shared -Engine claude -Root C:\\path\\to\\project"},
   {"id": "ww-013", "summary": "card 013", "timeoutSec": 7200, "cwd": "C:\\path\\to\\project",
    "role": "agent", "resources": {"write": ["src/b.cpp"], "read": ["src/common.h"]},
@@ -438,6 +484,10 @@ hardcoded to one project:
   ```
 
   Without it, every change outside the data folder counts as progress.
+  `testCommands` lists the commands a `-Shared` or `-Worktree` run may use to compile and test, for
+  example `{ "testCommands": ["Tools\\test\\headless-test.cmd -Assemblies <the card's test assemblies>"] }`.
+  Only list commands that can run in parallel. Without it, those runs skip compile and tests.
+  `editorLock` is used by `ww-enqueue` (see above).
 
 The self tests use `WW_ROOT`/`WW_DATA_DIR` to point a `-DryRun` (or a status view) at a fixture.
 
@@ -464,6 +514,11 @@ each run it writes:
 | `ww-data/logs/<Task>-<stamp>.progress.log` | one readable line per tool call / step |
 | `ww-data/logs/<Task>-<stamp>.prompt.txt` | the exact prompt passed to opencode |
 | `ww-data/logs/<Task>-<stamp>.log` | start/end summary (unchanged) |
+| `ww-data/logs/<Task>-<stamp>.stderr.log` | the engine's stderr, when it wrote any |
+
+opencode sometimes finishes its work and then exits 1 because an MCP pipe is already closed
+(`EPIPE: broken pipe, write`). `ww-run` returns 0 for that, but only when the exit code is 1, the last
+event is a normal stop, and stderr has EPIPE and no other `error:` line. Anything else keeps its code.
 
 Pass `-JsonStdout` (or set `WW_JSON_STDOUT=1`) to stream raw JSON lines to stdout for Hancho (`hancho-cli agent status|stream`; `worker` is still an alias), suppressing formatted progress lines on the console.
 
@@ -527,9 +582,10 @@ Tools\ww\ww-run.cmd <card-id> -Worktree [-Base main] [-DryRun]
   does not have one (an existing one is never overwritten). Logs and run records stay in the
   main `ww-data/`.
 - The agent writes `ww-data/reports/<Task>.md` inside the worktree and commits it there.
-  After the run `ww-run` copies that report back to the main `ww-data/reports/<Task>.md`.
-- The report must end with the exact line `<!-- hancho:report-complete -->`. `ww-enqueue`
-  turns that marker into the task-queue success check (`contentFile` + `contentRegex`; the
+  After the run `ww-run` copies that report back to the main `ww-data/reports/<Task>.md`, if this
+  run wrote it (an old report that git checked out is not copied).
+- The report must end with the exact line `<!-- hancho:report-complete -->`. `ww-run -Jobs` and
+  `ww-enqueue` turn that marker into the task-queue success check (`contentFile` + `contentRegex`; the
   regex is required with `contentFile`, so the marker is what decides success) and
   also requires a successful engine result, so a run that wrote only the headings and
   stopped is a failure even though the report file exists and its mtime moved.
@@ -547,7 +603,7 @@ Tools\ww\ww-run.cmd <card-id> -Worktree [-Base main] [-DryRun]
 ### What is not verified
 
 Worktree runs are told to skip compile/tests and list them under "Verification pending" in
-the report. Some build/test tools are bound to one checkout (an open editor, a running dev
+the report (unless `testCommands` in `config.json` allows some). Some build/test tools are bound to one checkout (an open editor, a running dev
 server), and running them from a worktree would verify the main checkout instead (a false PASS).
 
 ### Merging a worktree run

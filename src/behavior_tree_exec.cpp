@@ -965,6 +965,31 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
         return;
     }
 
+    if (t == "task") {
+        if (node.state == "idle") {
+            if (!checkNodeRunLimit()) return;
+            node.hasStatus = true;
+            node.runs++;
+            node.detail.clear();
+            std::string taskId, undefVar;
+            if (!ExpandString(bt, node.targetTask, false, taskId, undefVar)) {
+                failNodeUndef(undefVar);
+                return;
+            }
+            // Only the wait is recorded here. BtManager looks at the task (outside its lock, since it
+            // may start cards) and ends the node with FinishTaskWait.
+            node.state = "running";
+            node.waitingTaskId = taskId;
+            node.startEpochMs = nowMs;
+            node.taskDeadlineMs = node.timeoutSec > 0
+                ? nowMs + static_cast<int64_t>(node.timeoutSec) * 1000 : 0;
+            node.detail = "waiting for task " + taskId;
+            bt.vars_[(node.id.empty() ? node.nodeKey : node.id) + ".taskId"] = taskId;
+            bt.EmitEvent(nowMs, "nodeStarted", node.nodeKey, node.state, node.detail, node.runs);
+        }
+        return;
+    }
+
     if (t == "probe") {
         if (node.state == "idle") {
             if (!checkNodeRunLimit()) return;

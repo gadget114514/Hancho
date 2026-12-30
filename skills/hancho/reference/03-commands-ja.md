@@ -31,6 +31,7 @@ hancho-cli.exe quickfix --file src/Foo.cs --find "old" --replace "new" --all --c
 ```powershell
 hancho-cli.exe task create --title "Fix auth bug" --intent "..." --card-defaults '{"build":"cmake --build build","test":"ctest --test-dir build","buildTimeoutSec":1800,"testTimeoutSec":1200}' --json
 hancho-cli.exe task update <taskId> --card-defaults '{"build":"...","test":"..."}'
+hancho-cli.exe task create --title "Release" --after <taskId1>,<taskId2>   # ほかのタスクの後ろにつなぐ
 hancho-cli.exe taskqueue add --file jobs.json --taskqueue main --task <taskId>
 hancho-cli.exe bt start --file plan.json --task <taskId>
 hancho-cli.exe task note <taskId> --text "判断と理由をここに残す"
@@ -41,6 +42,7 @@ hancho-cli.exe task close <taskId> --result succeeded --reason "..."
 ```
 
 - 作業を始める前に `task create` でタスクを作り、以降の `taskqueue add` / `bt start` には `--task <taskId>` を付ける（MCP は `task_create` / `task_note` / `task_close`、`taskqueue_add` / `bt_start` の `task`）。
+- **タスクの後ろにタスクをつなぐ**: `task create` / `task update` に `--after <t1,t2>` を付ける（MCP は `after`、タスク id の配列）。指定したタスクがすべて成功するか、`--result succeeded` で閉じられると、このタスクの未開始カードが自動で始まる。`--after-planned`（MCP は `afterAutoRun: false`）なら条件は同じだが、`direction run` を待つ。`task update --clear-after` で先行タスクを外す。先行タスクが失敗・取り消しなら待ち続ける。何を待っているかは `task show <taskId>` に出る。循環は拒否される。この方法で始まるのはカードだけで、`--task` を付けて投入したジョブやツリーは待たされない。タスクの結果で分岐するときは、BT の `task` ノードを使う（`04-behavior-tree-ja.md`）。
 - 方針の切り替えや調査結果など、判断と理由は `task note` に書く（セッションが消えてもタスクの経過ログに残る）。
 - タスクがなぜ `open` のままかは `task show <taskId> --why` で調べる。ブロッカーを `kind` / `id` / `detail` の機械的な一覧で表示し、`task_` の id は `taskId`、それ以外は `jobId` として出す（LLM は呼ばない）。同じ一覧は `--json`、MCP `task_show`、`task_wait` の `why` 配列にも入る。状況の解釈を LLM に頼む前にまずこれを見る。
 - この一覧の `pending_job` には、ジョブが始まらない理由も出る（`holdReason`: キューの一時停止・満杯、エンジンの上限、リソースの使用中、依存先、再試行の予定）。
@@ -121,7 +123,19 @@ hancho-cli.exe taskqueue resume-job build
 hancho-cli.exe taskqueue cancel build
 ```
 
-便利なジョブ項目: `dependsOn`、`batch`（`[{"id":"a","command":"..."}, ...]`、任意で `maxConcurrency` 既定 4・`failFast` 既定 `false` — 細かい独立コマンドを 1 ジョブ・1 試行の中で並列実行し、ログをコマンド別セクションに分け、各結果を `batch_results` に記録）、`maxAttempts`、`retryDelaySec`、`idle`、`resources`（write/read ロック）、`defer`（exit 75 =「何も実行できず後で再試行」）、`priority`、`instructionsFile`、`memory`。
+便利なジョブ項目: `dependsOn`、`batch`（`[{"id":"a","command":"..."}, ...]`、任意で `maxConcurrency` 既定 4・`failFast` 既定 `false` — 細かい独立コマンドを 1 ジョブ・1 試行の中で並列実行し、ログをコマンド別セクションに分け、各結果を `batch_results` に記録）、`maxAttempts`、`retryDelaySec`、`idle`、`resources`（write/read ロック。パスは書かれた名前で比べる。設定 `resource_resolve_links`（既定オフ）をオンにすると、ジャンクションやシンボリックリンクの実体のパスも比べる）、`defer`（exit 75 =「何も実行できず後で再試行」）、`priority`、`instructionsFile`、`memory`。
+
+**後続ジョブが始まる条件**（`dependsOn: [{"id": "build", "on": "checkFailed"}]`、または `taskqueue link --on ...`）:
+
+| `on` | 始まるとき | それ以外のとき |
+|---|---|---|
+| `checkPassed`（既定。旧名 `success`） | 依存先が終わり、`success` の確認に通った | `blocked`。依存先をやり直すまで待つ |
+| `checkFailed` | 依存先が終わり、`success` の確認に落ちた | スキップ。`closed` になり `skipped_by` が付く。失敗には数えない |
+| `done` | 依存先が終わった（結果は問わない） | - |
+
+Hancho に分かるのは、ジョブが終わったことと確認の結果だけ。`success` を設定しなければ、確認するのは終了コード 0 だけになる。仕事の中身が正しいかは判定できない。ワーカーが `Status: FAILED` と書いて exit 0 で終わると、`contentFile` + `contentRegex` で報告を確認しない限り通ってしまう。念入りに確認するかどうかは supervisor の LLM が決める。LLM のセッションを 1 つ増やす価値があるなら、レビュー用のジョブ（報告の 1 行目が `Status: CORRECT` か `Status: INCORRECT` のレビュー LLM。`contentRegex` で確認する）を足し、後続はそのジョブに依存させる。次の手順は `checkPassed`、修正は `checkFailed` にする。`checkFailed` は自動の再試行を使い切ってから始まる。時間切れなど、ほかの理由で失敗したときにも始まる。
+
+`dependsOn` はキューのジョブどうしをつなぐ。カードとタスクでは代わりに `after` を使う。`after` は常に前のカードやタスクの成功が条件で、`afterAutoRun` は、そのあと自動で始めるか（`--after`）、`direction run` を待つか（`--after-planned`）だけを決める。
 
 状態: `waiting`（実行可能・空き待ち）、`pending`（まだ始められない。理由は `hold_reason`）、`blocked`（依存失敗）、`running`、`planned`（BT の暫定行）、`succeeded`、`failed`、`cancelled`。ジョブの `paused: true` は待機中なら起動しない、実行中ならプロセスツリーを suspend して timeout / idle の時計を凍結する（`taskqueue pause-job` / `resume-job`）。タスクグループは `bt pause --id <id> [--paused true|false]`（実行中の葉は止まらない）、停止は `bt cancel --id <id>`。
 
