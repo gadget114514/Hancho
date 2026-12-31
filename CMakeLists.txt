@@ -1757,6 +1757,35 @@ target_link_libraries(headless_smoke PRIVATE
     crypt32
 )
 
+# Queue, task, tree and routine features on a real headless core, driven by hancho-cli.
+add_executable(headless_features_smoke
+    tests/headless_features_smoke.cpp
+    src/ipc_client.cpp
+    src/ephemeral_core.cpp
+    src/common.cpp
+    src/platform/platform_windows.cpp
+)
+
+add_dependencies(headless_features_smoke Hancho hancho-cli)
+
+target_include_directories(headless_features_smoke PRIVATE
+    src
+    include
+)
+
+if(MSVC)
+    target_compile_options(headless_features_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(headless_features_smoke PRIVATE
+    user32
+    shell32
+    advapi32
+    crypt32
+    ws2_32
+    powrprof
+)
+
 # Smoke test for the disposable CI core (`run --ephemeral`, Card 105-2).
 add_executable(ephemeral_smoke
     tests/ephemeral_smoke.cpp
