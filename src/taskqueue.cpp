@@ -11490,6 +11490,9 @@ bool TaskQueueManager::EnsureBtDirection(const std::string& btId,
                 if (needsPromote || needsRebind) {
                     existing["kind"] = "bt";
                     existing["btId"] = btId;
+                    // The tree saves its first state only after it has started. Until then the state must
+                    // not come from the task: a card would look succeeded when the others are.
+                    if (existing.value("btState", std::string()).empty()) existing["btState"] = "planned";
                     if (!taskId.empty() && existing.value("taskId", std::string()).empty()) {
                         existing["taskId"] = taskId;
                     }

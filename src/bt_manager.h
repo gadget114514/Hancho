@@ -170,6 +170,10 @@ public:
     std::string CloseDirection(const std::string& id, const std::string& result, const std::string& reason,
                                std::string& outError, const std::string& taskId);
 
+    // Ends the tree of a closed card when it still waits (at a gate): an answer that came later, from
+    // a proxy LLM for example, would start work on the closed card. Does nothing for an open card.
+    void EndTreeOfClosedCard(const std::string& directionId);
+
     static int64_t NowEpochMs();
     static std::wstring GetBtDirectoryWide();
     static std::wstring GetBtStateFileWide(const std::string& btId);
@@ -194,6 +198,10 @@ private:
     // (the answer is then an ordinary one); otherwise `out` is the reply.
     bool TakeOverCardLocked(TreeEntry& entry, const std::string& node, const std::string& rationale,
                             const std::map<std::string, std::string>& extraVars, nlohmann::json& out);
+    bool IsClosedCard(const std::string& directionId) const;
+    void CancelTreeLocked(TreeEntry& entry);
+    // Records what Hancho did to the tree of a closed card in the audit log and in the task's log.
+    void LogClosedCardLocked(const TreeEntry& entry, const std::string& kind, const std::string& what) const;
     // Error JSON when no work may start again in the tree, "" otherwise: its card is closed (a closed
     // card must not have a live job, rule R4), or taken over and not closed yet.
     std::string RestartRefusalLocked(const TreeEntry& entry) const;

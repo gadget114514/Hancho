@@ -1355,6 +1355,8 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
         }
         if (!closeErr.empty())
             result = "Recorded " + candidateId + "; direction close failed: " + closeErr;
+        else if (btm_)
+            btm_->EndTreeOfClosedCard(directionId);
     } else if (candidateId == "retry" || candidateId == "retry_raise_timeout") {
         const std::string routineName = GetString(target, "routine");
         if (candidateId == "retry" && !routineName.empty()) {

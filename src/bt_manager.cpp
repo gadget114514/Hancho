@@ -947,10 +947,13 @@ void BtManager::LoadPersistedTrees() {
         }
         // A stop between the two saves of a takeover leaves the card taken over and its tree still
         // waiting. The tree must not go on then: a proxy LLM could answer it and start a worker.
-        const bool endTakenOver = !IsTerminalTreeState(entryPtr->tree->State()) &&
-                                  entryPtr->tree->State() != "planned" &&
-                                  !tqm_.DirectionTakenOverBy(entryPtr->tree->DirectionId()).empty();
-        if (endTakenOver) entryPtr->tree->Cancel(nowMs);
+        // The same holds for a closed card (EndTreeOfClosedCard).
+        const bool endTree = !IsTerminalTreeState(entryPtr->tree->State()) &&
+                             entryPtr->tree->State() != "planned" &&
+                             (!tqm_.DirectionTakenOverBy(entryPtr->tree->DirectionId()).empty() ||
+                              IsClosedCard(entryPtr->tree->DirectionId()));
+        const std::string stateBeforeEnd = entryPtr->tree->State();
+        if (endTree) entryPtr->tree->Cancel(nowMs);
         const std::string st = entryPtr->tree->State();
         // The direction caches the tree's state. Refresh (and rebind) it on load so a direction
         // that was left on an earlier attempt's state does not stay stuck after a core restart.
@@ -960,7 +963,13 @@ void BtManager::LoadPersistedTrees() {
         }
         entryPtr->lastFlushedState = st;
         entryPtr->lastFlushedDetail = entryPtr->tree->Detail();
-        if (endTakenOver) PersistEntryLocked(*entryPtr);
+        if (endTree) {
+            PersistEntryLocked(*entryPtr);
+            if (IsClosedCard(entryPtr->tree->DirectionId())) {
+                LogClosedCardLocked(*entryPtr, "closed_card_tree_ended",
+                                    "ended the tree when the core loaded it; it was " + stateBeforeEnd);
+            }
+        }
         if (st == "running" || IsWaitDecisionState(st)) {
             auto runningIds = entryPtr->tree->RunningJobIds();
             for (const auto& jobId : runningIds) {
@@ -1016,8 +1025,9 @@ std::string BtManager::CloseDirection(const std::string& id, const std::string& 
                                       const std::string& taskId) {
     const std::string resp = tqm_.DirectionClose(id, result, reason, outError, nullptr, taskId);
     const nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
-    if (doc.is_object() && doc.value("ok", false) && result == "succeeded") {
-        TriggerAutoRun(doc.value("taskId", std::string()));
+    if (doc.is_object() && doc.value("ok", false)) {
+        EndTreeOfClosedCard(doc.value("id", std::string()));
+        if (result == "succeeded") TriggerAutoRun(doc.value("taskId", std::string()));
     }
     return resp;
 }

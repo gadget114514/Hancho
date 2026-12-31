@@ -1192,6 +1192,15 @@ void WorldCr18(World& w) {
             "CR-18: C ran each step exactly once (build=" + std::to_string(w.Lines(c1, "start build")) +
                 ", test=" + std::to_string(w.Lines(c1, "start test")) + ")");
 
+    // A card bound to its tree has no tree state until the start is saved. It must not borrow the
+    // task's state then: every other card has succeeded, so it would look succeeded before it ran.
+    const int s1 = w.NewCard("s1", {});
+    std::string boundDir;
+    CrCheck(tqm.EnsureBtDirection(w.BtIdOf("s1"), w.DirIdOf("s1"), taskId, "Card s1", "{}", boundDir, err),
+            "CR-18: s1 is bound to its tree: " + err);
+    CrCheck(w.StateOf(s1) == "planned", "CR-18: a card that is being started is not shown as succeeded (state=" +
+                                            w.StateOf(s1) + ")");
+
     // 2. One predecessor failing keeps C from starting, and its waiting reason is shown.
     const int d1 = w.NewCard("d1", {});
     const int d2 = w.NewCard("d2", {});
@@ -1433,9 +1442,12 @@ const std::vector<Scenario>& Scenarios() {
                 const json j = json::parse(r, nullptr, false);
                 return !j.value("ok", true) && j.value("error", std::string()).find("card is closed") != std::string::npos;
             };
+            const auto treeState = [&w, &btId]() {
+                return json::parse(w.Harness().btm->Get(btId), nullptr, false).value("state", std::string());
+            };
+            w.Need(treeState() == "cancelled", "closing the card ends the tree that waited at its gate");
             const int starts = w.Lines(0, "start");
             w.Need(refused(btm.Resume(btId, "gate", "continue", "go on", "")), "an answer at a closed card is refused");
-            w.Cancel(0);
             w.Need(refused(btm.Retry(btId, "build")), "a retry of a closed card is refused");
             w.Need(refused(btm.Restart(btId)), "a restart of a closed card is refused");
             w.WaitFor(1, kEnded, 20000);
@@ -1446,6 +1458,23 @@ const std::vector<Scenario>& Scenarios() {
             w.Need(err.empty() && json::parse(btm.Retry(btId, "build"), nullptr, false).value("ok", false),
                    "a reopened card can be retried");
             w.Need(w.WaitStep(0, "start", 10000, starts + 1), "the retried step starts");
+            // A core that stops between the close and the end of the tree ends the tree on its next start.
+            w.Need(w.WaitFor(0, [](const std::string& s) { return s.rfind("waitFor", 0) == 0; }, 25000),
+                   "card a waits at its gate again");
+            w.Harness().tqm.DirectionClose(w.DirIdOf("a"), "failed", "stop", err);
+            w.Need(err.empty() && treeState().rfind("waitFor", 0) == 0, "only the direction is closed");
+            w.Restart();
+            w.Need(treeState() == "cancelled", "the tree of a closed card ends when the core loads it");
+            // What Hancho did by itself can be audited later, in the task's log and in the audit log.
+            const std::string taskLog = w.Harness().tqm.TaskShow(w.TaskId(), 500, err);
+            const std::string auditLog = ReadFileUtf8Wide(GetLogsDirectoryWide() + L"\\hancho_" +
+                                                          Utf8ToWide(GetCurrentTimestampStr().substr(0, 10)) + L".log");
+            for (const char* what : {"ended the tree on card close; it was waitFor",
+                                     "ended the tree when the core loaded it; it was waitFor",
+                                     "refused to start work again"}) {
+                w.Need(CountSub(taskLog, what) > 0, std::string("the task log records: ") + what);
+                w.Need(CountSub(auditLog, what) > 0, std::string("the audit log records: ") + what);
+            }
         }},
         {"6 restart while paused", [](World& w) {
             w.Plan(0, "impl", "slow");

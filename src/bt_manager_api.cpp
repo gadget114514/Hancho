@@ -6,6 +6,7 @@
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <sstream>
 
 namespace pc {
@@ -1130,12 +1131,52 @@ bool BtManager::TakeOverCardLocked(TreeEntry& entry, const std::string& node, co
     return true;
 }
 
-std::string BtManager::RestartRefusalLocked(const TreeEntry& entry) const {
+bool BtManager::IsClosedCard(const std::string& directionId) const {
+    json record;
+    return !directionId.empty() && tqm_.DirectionGet(directionId, record) && record.is_object() &&
+           record.contains("card") && record["card"].is_object() &&
+           record.contains("closed") && record["closed"].is_object();
+}
+
+void BtManager::EndTreeOfClosedCard(const std::string& directionId) {
+    if (!IsClosedCard(directionId)) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& [id, entry] : trees_) {
+        (void)id;
+        if (!entry || !entry->tree || entry->tree->DirectionId() != directionId) continue;
+        const std::string& state = entry->tree->State();
+        if (IsTerminalTreeState(state) || state == "planned") continue;
+        const std::string before = state;  // a copy: the cancel changes the state
+        CancelTreeLocked(*entry);
+        LogClosedCardLocked(*entry, "closed_card_tree_ended", "ended the tree on card close; it was " + before);
+    }
+}
+
+void BtManager::LogClosedCardLocked(const TreeEntry& entry, const std::string& kind,
+                                    const std::string& what) const {
     const std::string dirId = entry.tree->DirectionId();
     json record;
-    if (!dirId.empty() && tqm_.DirectionGet(dirId, record) && record.is_object() &&
-        record.contains("card") && record["card"].is_object() &&
-        record.contains("closed") && record["closed"].is_object()) {
+    tqm_.DirectionGet(dirId, record);
+    const json closed = record.is_object() && record.contains("closed") && record["closed"].is_object()
+                            ? record["closed"] : json::object();
+    const std::string result = closed.value("result", std::string());
+    const std::string at = closed.value("at", std::string());
+    std::string category = kind;
+    std::transform(category.begin(), category.end(), category.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    WriteAuditLog(category, "bt=" + entry.tree->Id() + " direction=" + dirId +
+                                " task=" + (entry.tree->TaskId().empty() ? "-" : entry.tree->TaskId()) +
+                                " closed_result=" + result + " closed_at=\"" + at + "\" detail=\"" +
+                                JsonEscape(what) + "\"");
+    const json extra = {{"directionId", dirId}, {"closedResult", result}, {"closedAt", at}};
+    tqm_.TaskLog(entry.tree->TaskId(), kind, "", entry.tree->Id(), what, "", &extra);
+}
+
+std::string BtManager::RestartRefusalLocked(const TreeEntry& entry) const {
+    const std::string dirId = entry.tree->DirectionId();
+    if (IsClosedCard(dirId)) {
+        LogClosedCardLocked(entry, "closed_card_restart_refused",
+                            "refused to start work again; the tree is " + entry.tree->State());
         return MakeErrorJson("restart refused: the card is closed. Reopen it first: hancho-cli direction reopen " +
                              dirId + " --reason \"...\"");
     }
@@ -1316,14 +1357,17 @@ std::string BtManager::Cancel(const std::string& id) {
     }
 
     TreeEntry& entry = *it->second;
-    const std::string btId = entry.tree->Id();
+    CancelTreeLocked(entry);
+    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
+}
+
+void BtManager::CancelTreeLocked(TreeEntry& entry) {
     entry.tree->Cancel(NowEpochMs());
     PersistEntryLocked(entry);
     BumpStateRev();
     // The tree drops its active jobs itself; any other queued/provisional jobs that still
     // point at this tree have to be cancelled here or they would stay pending forever.
-    CancelQueuedJobsForTree(btId);
-    return BuildTreeResponseJson(*entry.tree, TreeView::Summary, tqm_).dump();
+    CancelQueuedJobsForTree(entry.tree->Id());
 }
 
 std::string BtManager::Remove(const std::string& id) {
