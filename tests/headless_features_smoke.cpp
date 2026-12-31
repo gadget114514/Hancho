@@ -13,11 +13,14 @@
 #include "platform/platform.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <functional>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace pc;
@@ -252,7 +255,7 @@ std::string CardState(const std::string& task) {
     return cards.size() == 1 ? cards[0].value("state", std::string()) : "cards=" + std::to_string(cards.size());
 }
 
-void CheckTaskChainAndTree() {
+void CheckTaskChain() {
     const std::string pass = "cmd.exe /c echo BUILD_OK";
     const std::string first = CreateTask("First", pass);
     const std::string next = CreateTask("Next", pass, {"--after", first});
@@ -262,30 +265,10 @@ void CheckTaskChainAndTree() {
     Refused({"task", "update", first, "--after", next}, "task: a loop of prerequisites is refused");
     Check(CardState(next) == "planned", "task: a chained card waits for the task before it");
 
-    // Whole tasks as steps of one tree, run next to the chain.
-    const std::string stepA = CreateTask("Step A", pass), stepB = CreateTask("Step B", pass);
-    const auto node = [](const char* id, const std::string& task) {
-        return json{{"type", "task"}, {"id", id}, {"taskId", task}};
-    };
-    const auto startTree = [&](const char* id, const json& children) {
-        const std::string file = WriteJson(L"tree.json", {{"id", id}, {"summary", "Headless task tree"},
-            {"cwd", WideToUtf8(g_proj)}, {"triage", false},
-            {"root", {{"type", "sequence"}, {"id", "root"}, {"children", children}}}});
-        Ok({"bt", "start", "--file", file}, std::string("tree: start ") + id);
-    };
-    const auto treeState = [](const char* id) {
-        return Cli({"bt", "get", "--id", id}).body.value("state", std::string());
-    };
-    startTree("task-steps", json::array({node("a", stepA), node("b", stepB)}));
-    startTree("task-missing", json::array({node("x", "task_no_such")}));
-    const std::string bad = CreateTask("Bad step", "cmd.exe /c exit 1"), never = CreateTask("Never", pass);
-    startTree("task-fails", json::array({node("bad", bad), node("never", never)}));
-
     Ok({"direction", "run", "c1", "--task", first}, "task: run the first card");
     Ok({"direction", "run", "c1", "--task", broken}, "task: run the card that fails");
     WaitUntil(90, [&]() {
-        return TaskState(next) == "succeeded" && CardState(broken) == "waitForLLM(SV)" &&
-               treeState("task-fails") == "failed" && treeState("task-steps") == "succeeded" && treeState("task-missing") == "failed";
+        return TaskState(next) == "succeeded" && CardState(broken) == "waitForLLM(SV)";
     });
     Check(TaskState(first) == "succeeded", "task: the first task succeeds: " + TaskState(first));
     Check(TaskState(next) == "succeeded", "task: --after starts the next task by itself: " + TaskState(next));
@@ -296,13 +279,470 @@ void CheckTaskChainAndTree() {
     Ok({"task", "close", broken, "--result", "failed", "--reason", "test"}, "task: close the task as failed");
     Sleep(3000);  // long enough for a wrong start to show
     Check(CardState(held) == "planned", "task: a failed prerequisite holds the next task: " + CardState(held));
-    Check(treeState("task-steps") == "succeeded" && TaskState(stepA) == "succeeded" &&
-              TaskState(stepB) == "succeeded", "tree: task nodes run whole tasks: " + treeState("task-steps"));
-    Check(treeState("task-missing") == "failed", "tree: an unknown task fails the node");
-    const std::string failure = Cli({"bt", "get", "--id", "task-fails"}).output;
-    Check(treeState("task-fails") == "failed" && failure.find("task_failed") != std::string::npos,
-          "tree: a failed task fails the tree with class task_failed: " + failure.substr(0, 400));
-    Check(CardState(never) == "planned", "tree: the step after a failed task never starts: " + CardState(never));
+}
+
+// Every element of a behavior tree, alone and combined. The same trees run twice: once with plain
+// commands (`exec`) as steps and once with whole tasks (`task`). Every step writes down when it
+// starts and ends, so the checks see what really ran, not only how the tree ended.
+//
+// The name of a step decides what it does: "bad*" fails, "slow*" takes 25 s, "flaky*" fails the
+// first time only, "meet1"/"meet2" succeed only while both run at the same time.
+struct TreeCase {
+    std::string id;
+    std::string expected;             // end state of the tree
+    std::vector<std::string> ran;     // steps that ran, in order
+    std::vector<std::string> unused;  // steps that must never start
+    bool ordered = true;              // false: steps may overlap, only the set is compared
+    std::vector<std::pair<std::string, std::string>> tasks;  // step -> task id
+};
+
+bool StartsWith(const std::string& text, const char* prefix) { return text.rfind(prefix, 0) == 0; }
+
+std::string TreeState(const std::string& id) {
+    return Cli({"bt", "get", "--id", id}).body.value("state", std::string());
+}
+
+std::string TreeLog(const std::string& id) {
+    return ReadFileUtf8Wide(g_proj + L"\\" + Utf8ToWide(id) + L".txt");
+}
+
+size_t CountOf(const std::string& text, const std::string& word) {
+    size_t count = 0;
+    for (size_t at = text.find(word); at != std::string::npos; at = text.find(word, at + word.size())) ++count;
+    return count;
+}
+
+void WriteStepScript() {
+    // Steps of one tree may write at the same time, so a refused write is tried again.
+    WriteFileAtomicWide(g_proj + L"\\step.bat",
+        "@echo off\r\nset L=%1\r\nset F=%2\r\nset R=0\r\n"
+        "if \"%L:~0,3%\"==\"bad\" set R=1\r\n"
+        "if \"%L:~0,5%\"==\"flaky\" (findstr /c:\"%L% end\" %F% >nul 2>nul || set R=1)\r\n"
+        ":start\r\n(>>%F% echo %L% start) 2>nul || goto start\r\n"
+        "if \"%L:~0,4%\"==\"meet\" goto meet\r\n"
+        "if \"%L:~0,4%\"==\"slow\" ping -n 26 127.0.0.1 >nul\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        ":end\r\n(>>%F% echo %L% end) 2>nul || goto end\r\nexit /b %R%\r\n"
+        ":meet\r\nset N=0\r\n"
+        ":again\r\nfindstr /c:\"meet1 start\" %F% >nul 2>nul && findstr /c:\"meet2 start\" %F% >nul 2>nul && goto end\r\n"
+        "set /a N+=1\r\nif %N% geq 60 (set R=1& goto end)\r\nping -n 2 127.0.0.1 >nul\r\ngoto again\r\n");
+}
+
+void CheckTrees(const bool whole) {
+    const std::string kind = whole ? "task-" : "exec-";
+    const std::string failClass = whole ? "task_failed" : "exit_nonzero";
+    std::vector<TreeCase> trees;
+    TreeCase* current = nullptr;
+
+    const auto step = [&](const std::string& label) {
+        const std::string command = "cmd.exe /c step.bat " + label + " " + current->id + ".txt";
+        if (!whole) {
+            return json{{"type", "exec"}, {"id", label}, {"summary", label}, {"command", command}, {"timeoutSec", 120}};
+        }
+        const std::string task = CreateTask(current->id + " " + label, command);
+        current->tasks.emplace_back(label, task);
+        return json{{"type", "task"}, {"id", label}, {"taskId", task}};
+    };
+    // What a step is made of: the command or the task id. For trees that fill it in later.
+    const auto target = [&](const std::string& label) {
+        return step(label).value(whole ? "taskId" : "command", std::string());
+    };
+    const auto stepFrom = [&](const std::string& id, const std::string& value) {
+        json node = {{"type", whole ? "task" : "exec"}, {"id", id}, {whole ? "taskId" : "command", value}};
+        if (!whole) node.update({{"summary", id}, {"timeoutSec", 120}});
+        return node;
+    };
+    const auto start = [&](const std::string& name, const char* expected, std::vector<std::string> ran,
+                           std::vector<std::string> unused, const std::function<json()>& build, bool ordered = true) {
+        TreeCase tree{kind + name, expected, std::move(ran), std::move(unused), ordered, {}};
+        current = &tree;
+        const json root = build();
+        const std::string file = WriteJson(L"tree.json", {{"id", tree.id}, {"summary", "Headless tree"},
+            {"cwd", WideToUtf8(g_proj)}, {"triage", false}, {"root", root}});
+        Ok({"bt", "start", "--file", file}, "tree: start " + tree.id);
+        trees.push_back(std::move(tree));
+    };
+    const auto group = [](const char* type, const char* id, json children, json more = json::object()) {
+        json node = {{"type", type}, {"id", id}, {"children", std::move(children)}};
+        node.update(more);
+        return node;
+    };
+    const auto wrap = [](const char* type, const char* id, json child, json more = json::object()) {
+        json node = {{"type", type}, {"id", id}, {"child", std::move(child)}};
+        node.update(more);
+        return node;
+    };
+    const auto handler = [](const std::string& cls, json then, json more = json::object()) {
+        json h = {{"class", cls}, {"do", std::move(then)}};
+        h.update(more);
+        return h;
+    };
+    const json exists = {{"type", "fileExists"}, {"path", "step.bat"}};
+    const json absent = {{"type", "fileExists"}, {"path", "no_such_file"}};
+
+    // --- sequence and selector (fallback) ---
+    start("seq-pass", "succeeded", {"a", "b", "c"}, {}, [&]() {
+        return group("sequence", "root", json::array({step("a"), step("b"), step("c")}));
+    });
+    start("seq-fail", "failed", {"a", "bad"}, {"never"}, [&]() {
+        return group("sequence", "root", json::array({step("a"), step("bad"), step("never")}));
+    });
+    start("sel-first", "succeeded", {"a"}, {"never"}, [&]() {
+        return group("selector", "root", json::array({step("a"), step("never")}));
+    });
+    start("sel-next", "succeeded", {"bad", "b"}, {"never"}, [&]() {
+        return group("selector", "root", json::array({step("bad"), step("b"), step("never")}));
+    });
+    start("sel-none", "failed", {"bad1", "bad2"}, {}, [&]() {
+        return group("fallback", "root", json::array({step("bad1"), step("bad2")}));
+    });
+    start("sel-in-seq", "succeeded", {"a", "bad", "b", "c"}, {}, [&]() {
+        return group("sequence", "root", json::array({
+            step("a"), group("selector", "choose", json::array({step("bad"), step("b")})), step("c")}));
+    });
+    start("seq-in-sel", "succeeded", {"a", "bad", "rescue"}, {"never"}, [&]() {
+        return group("selector", "root", json::array({
+            group("sequence", "try", json::array({step("a"), step("bad"), step("never")})), step("rescue")}));
+    });
+
+    // --- parallel. "slow" is cut off by the end of the node; see the end of this function. ---
+    start("par-all", "succeeded", {"meet1", "meet2"}, {}, [&]() {
+        return group("parallel", "root", json::array({step("meet1"), step("meet2")}));
+    }, false);
+    start("par-fail", "failed", {"bad", "slow"}, {}, [&]() {
+        return group("parallel", "root", json::array({step("slow"), step("bad")}));
+    }, false);
+    start("par-any", "succeeded", {"a", "slow"}, {}, [&]() {
+        return group("parallel", "root", json::array({step("slow"), step("a")}), {{"success", "any"}});
+    }, false);
+    start("par-count", "succeeded", {"a", "b", "slow"}, {}, [&]() {
+        return group("parallel", "root", json::array({step("slow"), step("a"), step("b")}), {{"success", 2}});
+    }, false);
+
+    // --- if ---
+    start("if-then", "succeeded", {"a"}, {"never"}, [&]() {
+        return json{{"type", "if"}, {"id", "root"}, {"cond", exists}, {"then", step("a")}, {"else", step("never")}};
+    });
+    start("if-else", "succeeded", {"a"}, {"never"}, [&]() {
+        return json{{"type", "if"}, {"id", "root"}, {"cond", absent}, {"then", step("never")}, {"else", step("a")}};
+    });
+    start("if-no-else", "succeeded", {}, {"never"}, [&]() {
+        return json{{"type", "if"}, {"id", "root"}, {"cond", absent}, {"then", step("never")}};
+    });
+    start("if-branch-fails", "failed", {"bad"}, {"never"}, [&]() {
+        return json{{"type", "if"}, {"id", "root"}, {"cond", exists}, {"then", step("bad")}, {"else", step("never")}};
+    });
+    start("if-step-as-cond", "succeeded", {"bad", "b"}, {"never"}, [&]() {
+        return json{{"type", "if"}, {"id", "root"}, {"cond", step("bad")}, {"then", step("never")}, {"else", step("b")}};
+    });
+
+    // --- catch ---
+    start("catch-pass", "succeeded", {"a"}, {"never"}, [&]() {
+        return wrap("catch", "root", step("a"), {{"handlers", json::array({handler("*", step("never"))})}});
+    });
+    start("catch-match", "succeeded", {"bad", "rescue"}, {"never1", "never2"}, [&]() {
+        return wrap("catch", "root", step("bad"), {{"otherwise", step("never1")}, {"handlers", json::array({
+            handler("startup_hang", step("never2")), handler(failClass, step("rescue"))})}});
+    });
+    start("catch-otherwise", "succeeded", {"bad", "rescue"}, {"never"}, [&]() {
+        return wrap("catch", "root", step("bad"), {{"otherwise", step("rescue")}, {"handlers", json::array({
+            handler("startup_hang", step("never"))})}});
+    });
+    start("catch-unhandled", "failed", {"bad"}, {"never"}, [&]() {
+        return wrap("catch", "root", step("bad"), {{"handlers", json::array({
+            handler("startup_hang", step("never"))})}});
+    });
+
+    // --- retry and repeat. A task that has ended is not run again: its result is used. ---
+    const auto again = [&](const std::string& label, size_t times) {
+        return std::vector<std::string>(whole ? 1 : times, label);
+    };
+    start("retry-pass", "succeeded", {"a"}, {}, [&]() { return wrap("retry", "root", step("a"), {{"max", 3}}); });
+    start("retry-fail", "failed", again("bad", 2), {}, [&]() {
+        return wrap("retry", "root", step("bad"), {{"max", 2}, {"delaySec", 1}});
+    });
+    start("repeat-count", "succeeded", again("a", 3), {}, [&]() {
+        return wrap("repeat", "root", step("a"), {{"max", 3}});
+    });
+    start("repeat-fail", "failed", {"bad"}, {}, [&]() { return wrap("repeat", "root", step("bad"), {{"max", 3}}); });
+    start("repeat-until", "succeeded", {"a"}, {}, [&]() {
+        return wrap("repeat", "root", step("a"), {{"max", 3}, {"until", exists}});
+    });
+    start("repeat-until-never", "failed", again("a", 2), {}, [&]() {
+        return wrap("repeat", "root", step("a"), {{"max", 2}, {"until", absent}});
+    });
+
+    // --- invert, forceSuccess, forceFailure, timeout ---
+    start("invert-fail", "succeeded", {"bad"}, {}, [&]() { return wrap("invert", "root", step("bad")); });
+    start("invert-pass", "failed", {"a"}, {}, [&]() { return wrap("invert", "root", step("a")); });
+    start("force-success", "succeeded", {"bad"}, {}, [&]() { return wrap("forceSuccess", "root", step("bad")); });
+    start("force-failure", "failed", {"a"}, {}, [&]() { return wrap("forceFailure", "root", step("a")); });
+    start("timeout-pass", "succeeded", {"a"}, {}, [&]() { return wrap("timeout", "root", step("a"), {{"sec", 120}}); });
+    start("timeout-hit", "failed", {"slow"}, {}, [&]() {
+        return wrap("timeout", "root", step("slow"), {{"sec", 8}});
+    }, false);
+
+    // --- foreach ---
+    const auto each = [&](std::vector<std::string> labels, json more) {
+        json items = json::array();
+        for (const std::string& label : labels) items.push_back({{"to", target(label)}});
+        json node = {{"type", "foreach"}, {"id", "root"}, {"items", items}, {"itemVar", "it"},
+                     {"body", stepFrom("each", "${it.to}")}};
+        node.update(more);
+        return node;
+    };
+    start("each-pass", "succeeded", {"a", "b", "c"}, {}, [&]() { return each({"a", "b", "c"}, json::object()); });
+    start("each-fail-fast", "failed", {"a", "bad"}, {"never"}, [&]() {
+        return each({"a", "bad", "never"}, {{"onItemFailure", "failFast"}});
+    });
+    start("each-continue", "failed", {"a", "bad", "b"}, {}, [&]() {
+        return each({"a", "bad", "b"}, {{"onItemFailure", "continue"}});
+    });
+    start("each-partial", "succeeded", {"a", "bad", "b"}, {}, [&]() {
+        return each({"a", "bad", "b"}, {{"onItemFailure", "allowPartial"}, {"minSuccessRatio", 0.5}});
+    });
+    start("each-together", "succeeded", {"meet1", "meet2"}, {}, [&]() {
+        return each({"meet1", "meet2"}, {{"concurrency", 2}});
+    }, false);
+    start("each-empty", "succeeded", {}, {}, [&]() { return each({}, json::object()); });
+    start("each-file", "succeeded", {"a", "b"}, {}, [&]() {
+        // The file name carries what changes: the label of the command, or the task id.
+        for (const char* label : {"a", "b"}) {
+            const std::string stem = whole ? target(label) : std::string(label);
+            WriteFileAtomicWide(g_proj + L"\\" + Utf8ToWide(stem) + L"." + (whole ? L"taskitem" : L"execitem"), "x");
+        }
+        const std::string value = whole ? "${f.stem}" : "cmd.exe /c step.bat ${f.stem} " + current->id + ".txt";
+        return json{{"type", "foreach"}, {"id", "root"}, {"glob", whole ? "*.taskitem" : "*.execitem"}, {"as", "f"},
+                    {"mode", "sequence"}, {"do", stepFrom("each-${f.stem}", value)}};
+    }, false);
+
+    // --- wait, set, succeed, fail ---
+    start("wait-then-step", "succeeded", {"a"}, {}, [&]() {
+        return group("sequence", "root", json::array({{{"type", "wait"}, {"id", "w"}, {"sec", 2}}, step("a")}));
+    });
+    start("wait-is-real", "succeeded", {"a"}, {}, [&]() {  // a 60 s wait does not end within 3 s
+        return group("selector", "root", json::array({
+            wrap("timeout", "limit", {{"type", "wait"}, {"id", "w"}, {"sec", 60}}, {{"sec", 3}}), step("a")}));
+    });
+    start("set-then-use", "succeeded", {"a"}, {}, [&]() {
+        // A value is quoted when it goes into a command, so it can be one argument but not a whole command.
+        const std::string value = whole ? target("a") : std::string("a");
+        const std::string use = whole ? "${chosen}" : "cmd.exe /c step.bat ${chosen} " + current->id + ".txt";
+        return group("sequence", "root", json::array({
+            {{"type", "set"}, {"id", "s"}, {"var", "chosen"}, {"value", value}}, stepFrom("use", use)}));
+    });
+    start("succeed-then-step", "succeeded", {"a"}, {}, [&]() {
+        return group("sequence", "root", json::array({{{"type", "succeed"}, {"id", "s"}}, step("a")}));
+    });
+    start("step-then-fail", "failed", {"a"}, {"never"}, [&]() {
+        return group("sequence", "root", json::array({step("a"), {{"type", "fail"}, {"id", "f"}}, step("never")}));
+    });
+
+    // --- conditions. All true ones lead to the last step; so do all false ones in a selector. ---
+    WriteFileAtomicWide(g_proj + L"\\value.json", "{\"n\":{\"v\":7}}");
+    const auto conditions = [&](bool truth, const std::string& log) {
+        json list = json::array({
+            {{"type", "fileExists"}, {"path", truth ? log : std::string("no_such_file")}},
+            {{"type", "fileNewer"}, {"path", truth ? log : std::string("step.bat")}, {"than", truth ? std::string("step.bat") : log}},
+            {{"type", "jsonValue"}, {"file", "value.json"}, {"path", "n.v"}, {"eq", truth ? 7 : 8}},
+            {{"type", "exitCode"}, {"node", "say"}, {"eq", truth ? 0 : 5}},
+            {{"type", "outputMatches"}, {"node", "say"}, {"regex", truth ? "HELLO" : "NOT_THERE"}},
+            {{"type", "var"}, {"name", "mark"}, {"eq", truth ? "yes" : "no"}},
+            {{"type", "nodeState"}, {"node", "a"}, {"eq", truth ? "succeeded" : "failed"}},
+            {{"type", "failure"}, {"node", truth ? "bad" : "a"}, {"class", failClass}}});
+        if (whole) list.push_back({{"type", "var"}, {"name", "a.state"}, {"eq", truth ? "succeeded" : "failed"}});
+        return list;
+    };
+    for (const bool truth : {true, false}) {
+        start(truth ? "conditions-true" : "conditions-false", "succeeded", {"a", "bad", "b"}, {}, [&]() {
+            json children = json::array({
+                step("a"), wrap("forceSuccess", "ignore", step("bad")),
+                {{"type", "set"}, {"id", "s"}, {"var", "mark"}, {"value", "yes"}},
+                {{"type", "exec"}, {"id", "say"}, {"summary", "say"}, {"command", "cmd.exe /c echo HELLO"}, {"timeoutSec", 60}}});
+            json list = conditions(truth, current->id + ".txt");
+            list.push_back(step("b"));
+            children.push_back(group(truth ? "sequence" : "selector", "conditions", list));
+            return group("sequence", "root", children);
+        });
+    }
+
+    // --- agent and probe, with the two stand-ins for an LLM command ---
+    const auto agent = [](const char* engine) {
+        return json{{"type", "agent"}, {"id", "llm"}, {"summary", "llm"}, {"prompt", "Do it"}, {"engine", engine},
+                    {"model", "test-m1"}, {"timeoutSec", 60}};
+    };
+    const auto probe = [](const char* engine) {
+        return json{{"type", "probe"}, {"id", "p"}, {"engine", engine}, {"model", "test-m1"}, {"timeoutSec", 30}};
+    };
+    start("agent-pass", "succeeded", {"a"}, {}, [&]() {
+        return group("sequence", "root", json::array({agent("test-worker"), step("a")}));
+    });
+    start("agent-fail", "succeeded", {"a"}, {}, [&]() {
+        return group("selector", "root", json::array({agent("broken-agent"), step("a")}));
+    });
+    start("probe-pass", "succeeded", {"a"}, {}, [&]() {
+        return group("sequence", "root", json::array({probe("test-worker"), step("a")}));
+    });
+    start("probe-fail", "succeeded", {"a"}, {}, [&]() {
+        return group("selector", "root", json::array({probe("broken-probe"), step("a")}));
+    });
+
+    // --- escalate: nothing after it starts before the answer ---
+    const auto ask = [&]() {
+        return json{{"type", "escalate"}, {"id", "ask"}, {"question", "Go on?"}, {"expect", json::array({"go", "stop"})},
+                    {"fallback", {{"afterSec", 600}, {"engine", "test-worker"}, {"model", "test-m1"}}}};
+    };
+    start("ask-go", "succeeded", {"a", "b"}, {}, [&]() {
+        return group("sequence", "root", json::array({step("a"), ask(), step("b")}));
+    });
+    start("ask-stop", "failed", {"a"}, {"never"}, [&]() {
+        return group("sequence", "root", json::array({step("a"), ask(), step("never")}));
+    });
+
+    // --- elements inside each other ---
+    start("mix-retry-seq", "succeeded",
+          whole ? std::vector<std::string>{"a", "flaky", "flaky"} : std::vector<std::string>{"a", "flaky", "a", "flaky"},
+          {}, [&]() {
+        // The task that already succeeded is kept; the command after it is tried again.
+        const json flaky = {{"type", "exec"}, {"id", "flaky"}, {"summary", "flaky"}, {"timeoutSec", 60},
+                            {"command", "cmd.exe /c step.bat flaky " + current->id + ".txt"}};
+        return wrap("retry", "root", group("sequence", "both", json::array({step("a"), flaky})), {{"max", 3}});
+    });
+    start("mix-catch-timeout", "succeeded", {"slow", "rescue"}, {"never"}, [&]() {
+        return wrap("catch", "root", wrap("timeout", "limit", step("slow"), {{"sec", 8}}),
+                    {{"otherwise", step("never")}, {"handlers", json::array({handler("*", step("rescue"))})}});
+    }, false);
+    start("mix-catch-retry", "succeeded",
+          whole ? std::vector<std::string>{"bad", "rescue", "b"} : std::vector<std::string>{"bad", "bad", "rescue", "b"},
+          {}, [&]() {
+        return group("sequence", "root", json::array({
+            wrap("catch", "guard", wrap("retry", "twice", step("bad"), {{"max", 2}}),
+                 {{"handlers", json::array({handler("*", step("rescue"))})}}), step("b")}));
+    });
+    start("mix-parallel-branches", "succeeded", {"bad", "b", "c", "d", "e"}, {"never"}, [&]() {
+        return group("sequence", "root", json::array({
+            group("parallel", "both", json::array({
+                group("selector", "choose", json::array({step("bad"), step("b")})),
+                wrap("timeout", "limit", group("sequence", "line", json::array({step("c"), step("d")})), {{"sec", 120}})})),
+            {{"type", "if"}, {"id", "check"}, {"cond", {{"type", "nodeState"}, {"node", "bad"}, {"eq", "failed"}}},
+             {"then", step("e")}, {"else", step("never")}}}));
+    }, false);
+    start("mix-force-in-selector", "succeeded", {"a", "bad", "b"}, {}, [&]() {
+        return group("sequence", "root", json::array({
+            group("selector", "choose", json::array({wrap("forceFailure", "no", step("a")),
+                                                     wrap("invert", "yes", step("bad"))})),
+            wrap("repeat", "once", step("b"), {{"max", 1}})}));
+    });
+    start("mix-each-guarded", "succeeded", {"a", "bad", "rescue"}, {}, [&]() {
+        json loop = each({"a", "bad"}, {{"onItemFailure", "failFast"}});
+        loop["id"] = "loop";
+        return group("selector", "root", json::array({loop, step("rescue")}));
+    });
+    if (whole) {
+        const json missing = {{"type", "task"}, {"id", "x"}, {"taskId", "task_no_such"}};
+        start("sel-missing", "succeeded", {"a"}, {}, [&]() {
+            return group("selector", "root", json::array({missing, step("a")}));
+        });
+        start("seq-missing", "failed", {}, {"never"}, [&]() {
+            return group("sequence", "root", json::array({missing, step("never")}));
+        });
+        start("catch-missing", "succeeded", {"a"}, {}, [&]() {
+            return wrap("catch", "root", missing, {{"handlers", json::array({handler("task_error", step("a"))})}});
+        });
+    } else {
+        // Refused before anything starts.
+        for (const char* type : {"subtree", "no_such_type"}) {
+            const std::string file = WriteJson(L"tree.json", {{"id", std::string("refused-") + type},
+                {"cwd", WideToUtf8(g_proj)}, {"root", {{"type", type}, {"id", "root"}}}});
+            Refused({"bt", "start", "--file", file}, std::string("tree: element ") + type + " is refused");
+        }
+        start("catch-then-retry", "succeeded", {"flaky", "fix", "flaky"}, {}, [&]() {
+            return wrap("catch", "root", step("flaky"), {{"handlers", json::array({
+                handler("exit_nonzero", step("fix"), {{"thenRetry", true}, {"maxRetries", 1}})})}});
+        });
+        start("retry-flaky", "succeeded", {"flaky", "flaky"}, {}, [&]() {
+            return wrap("retry", "root", step("flaky"), {{"max", 3}});
+        });
+    }
+
+    // Answer the questions once both trees wait.
+    for (const char* name : {"ask-go", "ask-stop"}) {
+        const std::string id = kind + name;
+        WaitUntil(120, [&]() { return StartsWith(TreeState(id), "wait"); });
+        Check(CountOf(TreeLog(id), "start") == 1, "tree " + id + ": nothing starts before the answer: " + TreeLog(id));
+        Ok({"bt", "resume", "--id", id, "--node", "ask", "--answer", name[4] == 'g' ? "go" : "stop",
+            "--rationale", "test"}, "tree " + id + ": answer");
+    }
+
+    const auto ended = [&](const TreeCase& tree) {
+        const std::string now = TreeState(tree.id);
+        return now == "succeeded" || now == "failed";
+    };
+    WaitUntil(240, [&]() { return std::all_of(trees.begin(), trees.end(), ended); });
+    // Tasks go on after their tree is done, so wait for the slow ones too.
+    WaitUntil(whole ? 90 : 0, [&]() {
+        for (const TreeCase& tree : trees) {
+            for (const auto& [label, task] : tree.tasks) {
+                if (label == "slow" && CardState(task) != "succeeded") return false;
+            }
+        }
+        return true;
+    });
+    Sleep(3000);  // long enough for a wrong start to show
+
+    for (const TreeCase& tree : trees) {
+        const CliResult got = Cli({"bt", "get", "--id", tree.id});
+        const std::string now = got.body.value("state", std::string());
+        Check(now == tree.expected, "tree " + tree.id + ": ends as " + tree.expected + ": " + now + " " +
+                                        (now == tree.expected ? std::string() : got.output.substr(0, 3000)));
+
+        // Each start must be followed by its own end. A failing card runs its build again, so
+        // repeated runs of a failing task count once.
+        std::vector<std::string> ran, expected = tree.ran;
+        bool alone = true;
+        std::string open, line;
+        const std::string log = TreeLog(tree.id);
+        std::istringstream lines(log);
+        while (std::getline(lines, line)) {
+            std::istringstream words(line);
+            std::string label, what;
+            words >> label >> what;
+            if (what == "start") {
+                alone = alone && open.empty();
+                open = label;
+                const bool repeated = whole && StartsWith(label, "bad") &&
+                                      std::find(ran.begin(), ran.end(), label) != ran.end();
+                if (!repeated) ran.push_back(label);
+            } else {
+                alone = alone && open == label;
+                open.clear();
+            }
+        }
+        if (!tree.ordered) {
+            std::sort(ran.begin(), ran.end());
+            std::sort(expected.begin(), expected.end());
+        }
+        Check(ran == expected && (!tree.ordered || (alone && open.empty())),
+              "tree " + tree.id + ": the right steps run: " + json(log).dump());
+        // A command is stopped with its node; the cards of a task go on.
+        if (std::find(ran.begin(), ran.end(), "slow") != ran.end()) {
+            Check((CountOf(log, "slow end") == 1) == whole,
+                  "tree " + tree.id + (whole ? ": the task goes on: " : ": the command is stopped: ") + json(log).dump());
+        }
+        for (const auto& [label, task] : tree.tasks) {
+            const bool unused = std::find(tree.unused.begin(), tree.unused.end(), label) != tree.unused.end();
+            const std::string card = CardState(task);
+            const char* want = unused ? "planned" : StartsWith(label, "bad") ? "failed" : "succeeded";
+            Check(card == want, "tree " + tree.id + ": card of " + label + " is " + want + ": " + card);
+        }
+    }
+    const std::string failure = Cli({"bt", "get", "--id", kind + "seq-fail"}).output;
+    Check(failure.find(failClass) != std::string::npos,
+          "tree: a failed step has the class " + failClass + ": " + failure.substr(0, 400));
+    if (whole) {
+        Check(CountOf(TreeLog("task-retry-fail"), "start") == CountOf(TreeLog("task-invert-fail"), "start"),
+              "tree: retry does not run a failed task again: " + json(TreeLog("task-retry-fail")).dump());
+    }
 }
 
 json Schedule(const std::string& name) {
@@ -406,7 +846,14 @@ void WriteConfig(bool resolveLinks) {
 
 }  // namespace
 
-int main() {
+// Without an argument everything runs. "features", "exec" or "task" runs one part, each with its own
+// core and data directory, so the parts can run at the same time.
+int main(int argc, char** argv) {
+    const std::string part = argc > 1 ? argv[1] : "";
+    if (argc > 2 || (!part.empty() && part != "features" && part != "exec" && part != "task")) {
+        std::fprintf(stderr, "Usage: headless_features_smoke [features|exec|task]\n");
+        return 2;
+    }
     SetConsoleOutputCP(CP_UTF8);
     // The CLI must never open a dashboard or start another core, and no job may look like a
     // part of the session that runs this test.
@@ -431,23 +878,35 @@ int main() {
     WriteConfig(false);
     const std::wstring worker = g_data + L"\\mock_worker.bat";
     WriteFileAtomicWide(worker, "@echo off\r\necho Worker finished\r\nexit /b 0\r\n");
-    WriteFileAtomicWide(g_data + L"\\engines.json", json{{"default", "test-worker"}, {"engines", {{"test-worker", {
-        {"command", platform::QuoteCommandArg(WideToUtf8(worker)) + " --model {model} --prompt {prompt}"},
-        {"models", json::array({"test-m1"})}, {"defaultModel", "test-m1"}}}}}}.dump(2));
+    const std::wstring broken = g_data + L"\\broken_worker.bat";
+    WriteFileAtomicWide(broken, "@echo off\r\necho Worker broke\r\nexit /b 1\r\n");
+    const auto engine = [](const std::wstring& script) {
+        return json{{"command", platform::QuoteCommandArg(WideToUtf8(script)) + " --model {model} --prompt {prompt}"},
+                    {"models", json::array({"test-m1"})}, {"defaultModel", "test-m1"}};
+    };
+    WriteFileAtomicWide(g_data + L"\\engines.json", json{{"default", "test-worker"}, {"engines", {
+        {"test-worker", engine(worker)}, {"broken-agent", engine(broken)}, {"broken-probe", engine(broken)}}}}.dump(2));
 
     DWORD pid = StartCore();
     if (pid) {
-        PrepareRoutines();
-        CheckDependencyConditions();
-        CheckResourceLinks(false);
-        CheckTaskChainAndTree();
-        StopCore(pid);
-
-        ShiftSchedules();
-        WriteConfig(true);
-        pid = StartCore();
-        CheckScheduledRuns();
-        CheckResourceLinks(true);
+        const bool features = part.empty() || part == "features";
+        if (features) {
+            PrepareRoutines();
+            CheckDependencyConditions();
+            CheckResourceLinks(false);
+            CheckTaskChain();
+        }
+        WriteStepScript();
+        if (part.empty() || part == "exec") CheckTrees(false);
+        if (part.empty() || part == "task") CheckTrees(true);
+        if (features) {
+            StopCore(pid);
+            ShiftSchedules();
+            WriteConfig(true);
+            pid = StartCore();
+            CheckScheduledRuns();
+            CheckResourceLinks(true);
+        }
 
         HWND window = nullptr;
         bool dashboard = false;
