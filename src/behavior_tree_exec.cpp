@@ -1403,7 +1403,8 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                 if (bt.state_ == "failed" || bt.state_ == "cancelled") return;
             }
             if (child->state == "running") return;
-            if (isSeq && child->state == "failed") {
+            // A skipped step was cancelled before it finished, so the sequence cannot succeed.
+            if (isSeq && (child->state == "failed" || child->state == "skipped")) {
                 node.state = "failed";
                 node.detail = child->detail;
                 bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);

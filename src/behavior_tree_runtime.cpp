@@ -361,6 +361,18 @@ void SetReopenRoleState(BtNode& node, BtNode* matched) {
 
 } // namespace
 
+void BehaviorTree::Impl::ReopenCancelled(BehaviorTree& bt, BtNode& node, bool resetHistory) {
+    if (node.state != "skipped") return;
+    // A cancelled node gave its own workspace back, and a new one has none of the finished work.
+    if (node.type != "sequence" || node.workspace.configured) {
+        ResetSubtreeForRun(bt, node, resetHistory);
+        return;
+    }
+    node.state = "running";
+    node.detail.clear();
+    for (const auto& c : node.children) ReopenCancelled(bt, *c, resetHistory);
+}
+
 bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
                                                  BtNode* target, bool resetCounters) {
     if (!cur) return false;
@@ -383,6 +395,13 @@ bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
     // and — crucially — an escalate gate that ran only because an earlier branch failed.
     for (size_t i = static_cast<size_t>(targetIdx) + 1; i < ordered.size(); ++i) {
         ResetSubtreeForRun(bt, *ordered[i], resetCounters);
+    }
+    // A step before the target that was cancelled while it ran never finished. The target needs
+    // its result, so it runs again first, like a step that never started.
+    if (cur->type == "sequence" || cur->type == "parallel" || cur->type == "foreach") {
+        for (size_t i = 0; i < static_cast<size_t>(targetIdx); ++i) {
+            ReopenCancelled(bt, *ordered[i], resetCounters);
+        }
     }
 
     cur->state = "running";

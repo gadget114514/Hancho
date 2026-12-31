@@ -733,6 +733,54 @@ int main() {
             Check(bt.GetVar("impl.failureSummary").empty(), "091-1: success clears ${impl.failureSummary}");
         }
 
+        // (3b) a step cancelled while it ran never finished: a retry from a later step runs it again
+        // first, keeps the finished steps, and the tree succeeds only after it did.
+        {
+            auto job = [](const std::string& id) {
+                return R"({"type":"job","id":")" + id + R"(","summary":"s","command":"c","timeoutSec":60})";
+            };
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            Check(bt.LoadDefinition(R"({"id":"rc","root":{"type":"sequence","children":[)"
+                                    R"({"type":"sequence","id":"work","children":[)" +
+                                        job("impl") + "," + job("build") + "]}," + job("test") + "]}}",
+                                    &catalog, err),
+                  "retry after cancel: load: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            bt.OnJobFinished("rc-impl-1", true, 0, "", "", 1100);
+            Check(bt.NodeState("build") == "running", "retry after cancel: build runs");
+            bt.Cancel(1200);
+            Check(bt.State() == "cancelled" && bt.NodeState("build") == "skipped", "retry after cancel: cancelled");
+            Check(bt.Retry("test", false, 1300, err), "retry after cancel: retry from test: " + err);
+            Check(bt.NodeState("impl") == "succeeded", "retry after cancel: the finished step is kept");
+            Check(bt.NodeState("build") == "running" && bt.NodeState("test") == "idle",
+                  "retry after cancel: the cancelled build runs before the test");
+            bt.OnJobFinished("rc-build-2", true, 0, "", "", 1400);
+            Check(bt.State() == "running" && bt.NodeState("test") == "running", "retry after cancel: then the test");
+            bt.OnJobFinished("rc-test-1", true, 0, "", "", 1500);
+            Check(bt.State() == "succeeded", "retry after cancel: succeeds after both: " + bt.State());
+        }
+
+        // (3c) the same for a parallel: a cancelled earlier branch does not fail the retry at once.
+        {
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            Check(bt.LoadDefinition(R"({"id":"rp","root":{"type":"parallel","children":[)"
+                                    R"({"type":"job","id":"a","summary":"s","command":"c","timeoutSec":60},)"
+                                    R"({"type":"job","id":"b","summary":"s","command":"c","timeoutSec":60}]}})",
+                                    &catalog, err),
+                  "retry after cancel: load parallel: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            bt.Cancel(1100);
+            Check(bt.Retry("b", false, 1200, err), "retry after cancel: retry from b: " + err);
+            Check(bt.State() == "running" && bt.NodeState("a") == "running" && bt.NodeState("b") == "running",
+                  "retry after cancel: both parallel branches run again");
+        }
+
         // (4) escalate packet carries the diagnosis of failed include.logs nodes.
         {
             std::string def = R"({"id":"fc-esc","root":{"type":"fallback","children":[)"
