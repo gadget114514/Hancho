@@ -1766,7 +1766,7 @@ add_executable(headless_features_smoke
     src/platform/platform_windows.cpp
 )
 
-add_dependencies(headless_features_smoke Hancho hancho-cli)
+add_dependencies(headless_features_smoke Hancho HanchoCore hancho-cli)
 
 target_include_directories(headless_features_smoke PRIVATE
     src

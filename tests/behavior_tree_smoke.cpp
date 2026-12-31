@@ -423,6 +423,47 @@ int main() {
         Check(bt.State() == "failed" && bt.NodeState("lim10") == "failed" && bt.NodeDetail("lim10") == "timeout",
               "timeout node failed at deadline");
         Check(runner.WasCancelled("rep-wait-to-hung-1"), "timeout cancelled running job beneath it");
+        Check(bt.GetVar("lim10.failureClass") == "timed_out", "timeout records its failure class");
+
+        // The class belongs to the expiry: a later failure of the child itself must not keep it.
+        Check(bt.Retry("hung", false, 20000, err), "retry inside the expired timeout: " + err);
+        bt.OnJobFinished("rep-wait-to-hung-2", false, 1, "", "", 20100, "", "", "",
+                         R"({"class":"exit_nonzero","summary":"exit 1"})");
+        Check(bt.State() == "failed" && bt.GetVar("lim10.failureClass").empty(),
+              "timeout drops the class after a retry: " + bt.GetVar("lim10.failureClass"));
+    }
+
+    // 4c. catch sees an expired time limit, not a step that failed under it before
+    {
+        const std::string def = R"JSON({"id":"to-catch","root":{"type":"catch","id":"guard",
+            "child":{"type":"timeout","id":"limit","sec":10,"child":{"type":"fallback","children":[
+                {"type":"job","id":"first","summary":"First","command":"first","timeoutSec":60},
+                {"type":"job","id":"slow","summary":"Slow","command":"slow","timeoutSec":60}]}},
+            "handlers":[
+                {"class":"exit_nonzero","do":{"type":"set","var":"seen","value":"first"}},
+                {"class":"timed_out","do":{"type":"sequence","children":[
+                    {"type":"failure","node":"limit","class":"timed_out"},
+                    {"type":"set","var":"seen","value":"limit"}]}}]}})JSON";
+        for (const bool reload : {false, true}) {
+            FakeJobRunner runner;
+            BehaviorTree first, second;
+            std::string err;
+            Check(first.LoadDefinition(def, &catalog, err), "load to-catch BT: " + err);
+            first.SetJobRunner(&runner);
+            first.Start(1000);
+            first.OnJobFinished("to-catch-first-1", false, 1, "", "", 1100, "", "", "",
+                                R"({"class":"exit_nonzero","summary":"exit 1"})");
+            Check(first.NodeState("slow") == "running", "to-catch: the second step runs under the limit");
+            BehaviorTree* bt = &first;
+            if (reload) {
+                Check(second.LoadFromStateJson(first.ToStateJson(), &catalog, 5000, err), "to-catch: reload: " + err);
+                second.SetJobRunner(&runner);
+                bt = &second;
+            }
+            bt->OnTimer(reload ? 15000 : 11000);  // the limit starts again at the reload
+            Check(bt->State() == "succeeded" && bt->GetVar("seen") == "limit",
+                  "to-catch: the timed_out handler runs: " + bt->State() + " " + bt->GetVar("seen"));
+        }
     }
 
     // 5. Capture (regex + jsonFile), variable quoting in command, engine variables, undefinedVar

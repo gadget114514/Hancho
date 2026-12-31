@@ -610,7 +610,7 @@ void CheckTrees(const bool whole) {
     });
     start("mix-catch-timeout", "succeeded", {"slow", "rescue"}, {"never"}, [&]() {
         return wrap("catch", "root", wrap("timeout", "limit", step("slow"), {{"sec", 8}}),
-                    {{"otherwise", step("never")}, {"handlers", json::array({handler("*", step("rescue"))})}});
+                    {{"otherwise", step("never")}, {"handlers", json::array({handler("timed_out", step("rescue"))})}});
     }, false);
     start("mix-catch-retry", "succeeded",
           whole ? std::vector<std::string>{"bad", "rescue", "b"} : std::vector<std::string>{"bad", "bad", "rescue", "b"},

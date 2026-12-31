@@ -112,7 +112,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 | `retry` / `repeat` | 繰り返し | `max`, `delaySec`, `child`, `until` |
 | `foreach` | glob 展開して繰り返し | `glob`, `as`, `mode`, `do` |
 | `invert` / `forceSuccess` / `forceFailure` | デコレータ | `child` |
-| `timeout` | 子に制限時間 | `child`, `timeoutSec` |
+| `timeout` | 子に制限時間（秒）。過ぎると子を止め、失敗クラス `timed_out` で失敗する。`exec` / `agent` 自身の `timeoutSec` を過ぎたときのクラスは `timeout` で、別のもの | `child`, `sec` |
 | `exec`（旧 `job`） | 1コマンド | `command`, `timeoutSec`, `success`, `blame`, `engines` |
 | `agent`（旧 `worker`） | LLM ワーカー | `prompt`, `model`, `timeoutSec`, `engines`, `outputSchema` |
 | `task` | Hancho のタスクを丸ごと実行、または完了待ち（4.5） | `taskId`（別名 `task`）, `mode`, `force`, `timeoutSec` |
@@ -121,7 +121,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 | `set` | 変数設定 | `var`, `value` |
 | `escalate` | supervisor への判断依頼 | `question`, `guidance`, `expect`, `include`, `timeoutSec`, `fallback` |
 | `fail` / `succeed` | 明示的な terminal | — |
-| `subtree` | 別 BT の埋め込み | — |
+| `subtree` | 別 BT の埋め込み。**未対応**（名前だけ予約。使うと `subtree is not supported yet` のエラーになり、木は開始されない） | — |
 
 #### blame された agent へのエラー・フィードバック
 

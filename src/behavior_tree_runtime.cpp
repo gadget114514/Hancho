@@ -506,6 +506,11 @@ void BehaviorTree::Impl::CheckTimers(BehaviorTree& bt, BtNode& node, int64_t now
         }
         node.state = "failed";
         node.detail = "timeout";
+        // The same class as a `task` node past its limit, so a catch handler can match it.
+        ApplyFailureDiagnostic(bt, node,
+            json{{"class", "timed_out"},
+                 {"summary", "did not finish within " + std::to_string(node.sec) + " s"}}.dump(),
+            false, nowMs);
         bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
         anyFired = true;
         return;
