@@ -1236,11 +1236,50 @@ std::string BtManager::CloseDirection(const std::string& id, const std::string& 
                                       const std::string& taskId) {
     const std::string resp = tqm_.DirectionClose(id, result, reason, outError, nullptr, taskId);
     const nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
-    if (doc.is_object() && doc.value("ok", false) && result == "succeeded") {
+    if (doc.is_object() && doc.value("ok", false)) {
         // Only a taken-over card has taskId in the response; the cards after any closed card start.
-        TriggerAutoRun(tqm_.DirectionTaskId(doc.value("id", std::string())));
+        NotifyDirectionClosed(doc.value("id", std::string()), result);
     }
     return resp;
+}
+
+std::string BtManager::ForceDirectionState(const std::string& id, const std::string& state,
+                                           const std::string& result, const std::string& reason, bool clear,
+                                           std::string& outError, const std::string& taskId,
+                                           const std::string& by) {
+    const std::string resp =
+        tqm_.DirectionForceState(id, state, result, reason, clear, outError, taskId, by);
+    const nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
+    if (!clear && doc.is_object() && doc.value("ok", false)) {
+        const std::string dirId = doc.value("id", std::string());
+        // A forced success starts the next cards; a forced close also ends a tree wait.
+        if (state == "succeeded") {
+            NotifyDirectionClosed(dirId, "succeeded");
+        } else if (state == "closed") {
+            NotifyDirectionClosed(dirId, result);
+        }
+    }
+    return resp;
+}
+
+void BtManager::NotifyDirectionClosed(const std::string& dirId, const std::string& result) {
+    if (dirId.empty()) return;
+    // Find the trees that are waiting for an answer on this card. Cancel takes mutex_, so the
+    // ids are collected first and cancelled after the lock is released.
+    std::vector<std::string> waitingBtIds;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& kv : trees_) {
+            if (!kv.second || !kv.second->tree) continue;
+            const std::string st = kv.second->tree->State();
+            const bool waiting = st.rfind("waitForLLM", 0) == 0 || st == "waitingForUser";
+            if (waiting && LookupDirectionIdForBtLocked(kv.first) == dirId) waitingBtIds.push_back(kv.first);
+        }
+    }
+    // A closed card must not go on or escalate: the wait ends here, and no new step starts.
+    for (const std::string& btId : waitingBtIds) Cancel(btId);
+    // Only a success starts the cards after it (rule R10: a success is required first).
+    if (result == "succeeded") TriggerAutoRun(tqm_.DirectionTaskId(dirId));
 }
 
 BtStallVerdict BtManager::ClassifyTreeProgressLocked(const TreeEntry& entry, int64_t nowMs) const {

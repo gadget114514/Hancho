@@ -52,6 +52,24 @@ task       依頼・意図・経過ログ
 
 BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `btDetail` を direction へ書き込むため、状態ファイルが消えても BT 状態が direction に残る。
 
+### 2.5 手動の終わらせ方と次のカード（R7）
+
+前のカードが成功で終わったら、終わり方（自動・手動）によらず、`--after` で待つ次のカードが始まる（`doc/core-invariants.md` の R7）。
+これを `BtManager` が一括で行う。TaskQueueManager のメソッドを直接呼ぶ経路は、次のカードを始めない。
+
+| 操作 | 入口 | 動き |
+|---|---|---|
+| `direction close --result succeeded` | `BtManager::CloseDirection` | 閉じた後、`NotifyDirectionClosed`。成功なら `TriggerAutoRun` |
+| `direction close`（その他の結果） | `BtManager::CloseDirection` | `NotifyDirectionClosed`。待ちを終えるだけで、次のカードは始まらない |
+| `direction force-state --state succeeded` / `--state closed --result succeeded` | `BtManager::ForceDirectionState` | 強制したあと、成功なら `NotifyDirectionClosed` で次のカードが始まる |
+| `direction force-state --state closed`（成功以外） | `BtManager::ForceDirectionState` | 待ちを終えるだけ。次のカードは始まらない |
+| 監督の triage 判断で閉じる（結果が成功） | `TriageManager::DecideInternal` → `BtManager::NotifyDirectionClosed` | 成功なら次のカードが始まる。判断の記録は今までどおり |
+| `direction force-state --state failed` / `cancelled` | `BtManager::ForceDirectionState` | 何もしない（次のカードは始まらない） |
+
+- `NotifyDirectionClosed` は、そのカードの木が `waitForLLM(...)` または `waitingForUser` で答えを待っていれば、`BtManager::Cancel` で待ちを終える。木の状態は `cancelled` になり、ジョブは作らない。カードは閉じた結果（`closed` と結果）のまま表示される。
+- `NotifyDirectionClosed` は `TaskQueueManager` や `TriageManager` のロックを持ったまま呼ばない。
+- `--after-planned` で追加したカードは、状態変更や閉じ方が成功でも自動では始まらない（`direction run` で始まる）。
+
 ### 2.4 系譜
 
 - direction レコードの `supersedes` / `supersededBy` でやり直しのつながりを表す（`direction redo`）。

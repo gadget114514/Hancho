@@ -5,7 +5,9 @@
 #include "behavior_tree_smoke_common.h"
 #include "bt_stall.h"
 #include "triage_text.h"
+#include "triage_manager.h"
 #include <chrono>
+#include <fstream>
 #include <functional>
 #include <thread>
 
@@ -1118,8 +1120,266 @@ void RunWaitReasonTextChecks() {
           "round5 wait text: an unknown reason is returned unchanged");
 }
 
+// Rule R7 (doc/core-invariants.md): the card after a card that ends as a success starts, however
+// that happened. Covers a forced success, a forced failure, and a card closed while its tree waits.
+int CountLinesWith(const std::wstring& path, const std::string& needle) {
+    std::ifstream f(path);
+    std::string line;
+    int n = 0;
+    while (std::getline(f, line)) {
+        if (line.find(needle) != std::string::npos) ++n;
+    }
+    return n;
+}
+
+void RunAfterCardStartChecks() {
+    // A task must set cardDefaults.escalateFallback, or its cards are sent back.
+    const std::string r7Defaults = json{{"escalateFallback", {{"afterSec", 300}}}}.dump();
+    wchar_t tempBase[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tempBase);
+    const std::wstring base = std::wstring(tempBase) + L"pc_r7_" + std::to_wstring(GetCurrentProcessId());
+    RemoveDirRecursive(base);
+    CreateDirectoryW(base.c_str(), nullptr);
+    auto cardParams = [&](const std::string& sub, const std::string& build) {
+        const std::wstring dir = base + L"\\" + Utf8ToWide(sub);
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return json{{"build", build}, {"test", "cmd /c exit 0"}, {"cwd", WideToUtf8(dir)}}.dump();
+    };
+    auto stateOf = [](TaskQueueManager& tqm, const std::string& dirId) {
+        return tqm.DirectionState(dirId).value("state", std::string());
+    };
+
+    // 1. A forced success starts the card after it exactly once; a forced failure starts nothing.
+    {
+        TestHarness h;
+        std::string err;
+        const json t = json::parse(h.tqm.TaskCreate("R7 force", "check", "", "", err, r7Defaults), nullptr, false);
+        const std::string tid = t.value("id", std::string());
+        const json a = json::parse(h.tqm.CardAdd(tid, "a", "A", "body", {}, "card",
+                                                 cardParams("a", "cmd /c exit 0"), "", err), nullptr, false);
+        const json b = json::parse(h.tqm.CardAdd(tid, "b", "B", "body", {"a"}, "card",
+                                                 cardParams("b", "cmd /c echo b-build>>b.txt"), "", err),
+                                   nullptr, false);
+        const json c = json::parse(h.tqm.CardAdd(tid, "c", "C", "body", {}, "card",
+                                                 cardParams("c", "cmd /c exit 0"), "", err), nullptr, false);
+        const json d = json::parse(h.tqm.CardAdd(tid, "d", "D", "body", {"c"}, "card",
+                                                 cardParams("d", "cmd /c echo d-build>>d.txt"), "", err),
+                                   nullptr, false);
+        const std::string dirA = a.value("directionId", std::string());
+        const std::string dirB = b.value("directionId", std::string());
+        const std::string dirC = c.value("directionId", std::string());
+        const std::string dirD = d.value("directionId", std::string());
+        Check(!tid.empty() && !dirA.empty() && !dirB.empty() && !dirC.empty() && !dirD.empty(),
+              "R7 force: task and cards created: " + err);
+
+        const json fa = json::parse(h.btm->ForceDirectionState(dirA, "succeeded", "", "test", false, err, tid,
+                                                               "test"), nullptr, false);
+        Check(fa.value("ok", false), "R7 force: forcing a to succeeded is accepted: " + err);
+        const int64_t end = GetTickCount64() + 20000;
+        while (GetTickCount64() < end && stateOf(h.tqm, dirB) != "succeeded") Sleep(100);
+        Check(stateOf(h.tqm, dirB) == "succeeded",
+              "R7 force: card b starts and succeeds after a is forced to succeeded (state=" +
+                  stateOf(h.tqm, dirB) + ")");
+        Check(CountLinesWith(base + L"\\b\\b.txt", "b-build") == 1,
+              "R7 force: card b starts exactly once after the forced success");
+
+        const json fc = json::parse(h.btm->ForceDirectionState(dirC, "failed", "", "test", false, err, tid,
+                                                               "test"), nullptr, false);
+        Check(fc.value("ok", false), "R7 force: forcing c to failed is accepted: " + err);
+        Sleep(3000);
+        Check(stateOf(h.tqm, dirD) == "planned",
+              "R7 force: a forced failure starts nothing (card d state=" + stateOf(h.tqm, dirD) + ")");
+        Check(CountLinesWith(base + L"\\d\\d.txt", "d-build") == 0,
+              "R7 force: card d did not run after the forced failure");
+    }
+
+    // 1b. A triage decision that closes a card as a success starts the card after it exactly once.
+    {
+        TestHarness h;
+        std::string err;
+        const json t = json::parse(h.tqm.TaskCreate("R7 triage ack", "check", "", "", err, r7Defaults), nullptr, false);
+        const std::string tid = t.value("id", std::string());
+        const json a = json::parse(h.tqm.CardAdd(tid, "a", "A", "body", {}, "card",
+                                                 cardParams("t1a", "cmd /c exit 0"), "", err), nullptr, false);
+        const json b = json::parse(h.tqm.CardAdd(tid, "b", "B", "body", {"a"}, "card",
+                                                 cardParams("t1b", "cmd /c echo t1b-build>>t1b.txt"), "", err),
+                                   nullptr, false);
+        const std::string dirA = a.value("directionId", std::string());
+        const std::string dirB = b.value("directionId", std::string());
+        Check(!tid.empty() && !dirA.empty() && !dirB.empty(), "R7 triage ack: task and cards created: " + err);
+
+        TriageManager tm(h.pm, h.tqm, h.btm.get());
+        json triageCard = {
+            {"key", "dir:" + dirA},
+            {"id", "card-r7-triage-ack"},
+            {"kind", "direction_failure"},
+            {"state", "pending"},
+            {"target", {{"directionId", dirA}, {"taskId", tid}}},
+            {"candidates", json::array({
+                {{"id", "ack"}, {"name", "Acknowledge"}, {"safe", true}},
+                {{"id", "ignore"}, {"name", "Ignore"}, {"safe", true}}
+            })}
+        };
+        const std::string cardId = tm.AddCard(triageCard);
+        Check(!cardId.empty(), "R7 triage ack: AddCard succeeded: " + cardId);
+        const json decided = json::parse(tm.Decide(cardId, "ack", "closed by triage", json::object(), "human"),
+                                         nullptr, false);
+        Check(decided.value("ok", false), "R7 triage ack: the ack decision is accepted");
+
+        const int64_t end = GetTickCount64() + 20000;
+        while (GetTickCount64() < end && stateOf(h.tqm, dirB) != "succeeded") Sleep(100);
+        Check(stateOf(h.tqm, dirA) == "closed", "R7 triage ack: card a is closed (state=" + stateOf(h.tqm, dirA) + ")");
+        Check(stateOf(h.tqm, dirB) == "succeeded",
+              "R7 triage ack: card b starts and succeeds after the triage success (state=" +
+                  stateOf(h.tqm, dirB) + ")");
+        Check(CountLinesWith(base + L"\\t1b\\t1b.txt", "t1b-build") == 1,
+              "R7 triage ack: card b starts exactly once after the triage success");
+    }
+
+    // 1c. --after-planned cards stay planned after a forced success and after a triage success.
+    {
+        TestHarness h;
+        std::string err;
+        const json t = json::parse(h.tqm.TaskCreate("R7 planned", "check", "", "", err, r7Defaults), nullptr, false);
+        const std::string tid = t.value("id", std::string());
+        const json a = json::parse(h.tqm.CardAdd(tid, "a", "A", "body", {}, "card",
+                                                 cardParams("p1a", "cmd /c exit 0"), "", err), nullptr, false);
+        const json p = json::parse(h.tqm.CardAdd(tid, "p", "P", "body", {"a"}, "card",
+                                                 cardParams("p1p", "cmd /c echo p1p-build>>p1p.txt"), "", err, false),
+                                   nullptr, false);
+        const json c = json::parse(h.tqm.CardAdd(tid, "c", "C", "body", {}, "card",
+                                                 cardParams("p1c", "cmd /c exit 0"), "", err), nullptr, false);
+        const json q = json::parse(h.tqm.CardAdd(tid, "q", "Q", "body", {"c"}, "card",
+                                                 cardParams("p1q", "cmd /c echo p1q-build>>p1q.txt"), "", err, false),
+                                   nullptr, false);
+        const std::string dirA = a.value("directionId", std::string());
+        const std::string dirP = p.value("directionId", std::string());
+        const std::string dirC = c.value("directionId", std::string());
+        const std::string dirQ = q.value("directionId", std::string());
+        Check(!tid.empty() && !dirA.empty() && !dirP.empty() && !dirC.empty() && !dirQ.empty(),
+              "R7 planned: task and cards created: " + err);
+
+        const json fa = json::parse(h.btm->ForceDirectionState(dirA, "succeeded", "", "test", false, err, tid,
+                                                               "test"), nullptr, false);
+        Check(fa.value("ok", false), "R7 planned: forcing a to succeeded is accepted: " + err);
+        Sleep(3000);
+        Check(stateOf(h.tqm, dirP) == "planned",
+              "R7 planned: after a forced success the --after-planned card stays planned (state=" +
+                  stateOf(h.tqm, dirP) + ")");
+        Check(CountLinesWith(base + L"\\p1p\\p1p.txt", "p1p-build") == 0,
+              "R7 planned: the --after-planned card did not run after a forced success");
+
+        TriageManager tm(h.pm, h.tqm, h.btm.get());
+        json triageCard = {
+            {"key", "dir:" + dirC},
+            {"id", "card-r7-planned-ack"},
+            {"kind", "direction_failure"},
+            {"state", "pending"},
+            {"target", {{"directionId", dirC}, {"taskId", tid}}},
+            {"candidates", json::array({
+                {{"id", "ack"}, {"name", "Acknowledge"}, {"safe", true}},
+                {{"id", "ignore"}, {"name", "Ignore"}, {"safe", true}}
+            })}
+        };
+        const std::string cardId = tm.AddCard(triageCard);
+        Check(!cardId.empty(), "R7 planned: AddCard succeeded: " + cardId);
+        const json decided = json::parse(tm.Decide(cardId, "ack", "closed by triage", json::object(), "human"),
+                                         nullptr, false);
+        Check(decided.value("ok", false), "R7 planned: the ack decision is accepted");
+        Sleep(3000);
+        Check(stateOf(h.tqm, dirQ) == "planned",
+              "R7 planned: after a triage success the --after-planned card stays planned (state=" +
+                  stateOf(h.tqm, dirQ) + ")");
+        Check(CountLinesWith(base + L"\\p1q\\p1q.txt", "p1q-build") == 0,
+              "R7 planned: the --after-planned card did not run after a triage success");
+    }
+
+    // 1d. A card forced to closed with result succeeded starts the card after it exactly once.
+    {
+        TestHarness h;
+        std::string err;
+        const json t = json::parse(h.tqm.TaskCreate("R7 forced closed", "check", "", "", err, r7Defaults), nullptr, false);
+        const std::string tid = t.value("id", std::string());
+        const json a = json::parse(h.tqm.CardAdd(tid, "a", "A", "body", {}, "card",
+                                                 cardParams("fc1a", "cmd /c exit 0"), "", err), nullptr, false);
+        const json b = json::parse(h.tqm.CardAdd(tid, "b", "B", "body", {"a"}, "card",
+                                                 cardParams("fc1b", "cmd /c echo fc1b-build>>fc1b.txt"), "", err),
+                                   nullptr, false);
+        const std::string dirA = a.value("directionId", std::string());
+        const std::string dirB = b.value("directionId", std::string());
+        Check(!tid.empty() && !dirA.empty() && !dirB.empty(), "R7 forced closed: task and cards created: " + err);
+
+        const json fa = json::parse(h.btm->ForceDirectionState(dirA, "closed", "succeeded", "test", false, err, tid,
+                                                               "test"), nullptr, false);
+        Check(fa.value("ok", false), "R7 forced closed: forcing a to closed/succeeded is accepted: " + err);
+        const int64_t end = GetTickCount64() + 20000;
+        while (GetTickCount64() < end && stateOf(h.tqm, dirB) != "succeeded") Sleep(100);
+        Check(stateOf(h.tqm, dirB) == "succeeded",
+              "R7 forced closed: card b starts and succeeds after a is closed as succeeded (state=" +
+                  stateOf(h.tqm, dirB) + ")");
+        Check(CountLinesWith(base + L"\\fc1b\\fc1b.txt", "fc1b-build") == 1,
+              "R7 forced closed: card b starts exactly once");
+    }
+
+    // 2. A card closed while its tree waits for an answer does not go on, stays closed with the
+    //    given result, and stays closed after a restart of the core.
+    {
+        std::string tid, dirE, btE;
+        {
+            TestHarness h;
+            std::string err;
+            const json t = json::parse(h.tqm.TaskCreate("R7 waiting close", "check", "", "", err, r7Defaults),
+                                       nullptr, false);
+            tid = t.value("id", std::string());
+            const json e = json::parse(h.tqm.CardAdd(tid, "e", "E", "body", {}, "card",
+                                                     cardParams("e", "cmd /c exit 1"), "", err), nullptr, false);
+            dirE = e.value("directionId", std::string());
+            btE = "card-" + tid + "-e";
+            Check(!tid.empty() && !dirE.empty(), "R7 waiting close: task and card created: " + err);
+            h.btm->CardRun(tid, "e", false, 1, false);
+            bool waiting = false;
+            const int64_t end = GetTickCount64() + 30000;
+            while (GetTickCount64() < end) {
+                const json tree = json::parse(h.btm->Get(btE), nullptr, false);
+                if (tree.is_object() && tree.value("state", std::string()) == "waitForLLM(SV)") {
+                    waiting = true;
+                    break;
+                }
+                Sleep(100);
+            }
+            Check(waiting, "R7 waiting close: the failed card waits for the supervisor");
+            err.clear();
+            const json cl = json::parse(h.btm->CloseDirection(dirE, "failed", "closed by hand", err, tid),
+                                        nullptr, false);
+            Check(cl.value("ok", false), "R7 waiting close: the card is closed while it waits: " + err);
+            Sleep(3000);
+            const json tree = json::parse(h.btm->Get(btE), nullptr, false);
+            Check(tree.value("state", std::string()) == "cancelled",
+                  "R7 waiting close: the tree wait ends with the close (state=" +
+                      tree.value("state", std::string()) + ")");
+            Check(stateOf(h.tqm, dirE) == "closed",
+                  "R7 waiting close: the card stays closed (state=" + stateOf(h.tqm, dirE) + ")");
+            Check(h.tqm.DirectionState(dirE).value("result", std::string()) == "failed",
+                  "R7 waiting close: the card is closed with the given result failed");
+        }
+        {
+            TestHarness h2;
+            Sleep(1000);
+            const json tree = json::parse(h2.btm->Get(btE), nullptr, false);
+            Check(tree.value("state", std::string()) == "cancelled",
+                  "R7 waiting close: after a restart the closed card does not wait or escalate again");
+            Check(stateOf(h2.tqm, dirE) == "closed",
+                  "R7 waiting close: after a restart the card is still closed (state=" + stateOf(h2.tqm, dirE) + ")");
+            Check(h2.tqm.DirectionState(dirE).value("result", std::string()) == "failed",
+                  "R7 waiting close: after a restart the card is still closed with result failed");
+        }
+    }
+    RemoveDirRecursive(base);
+}
+
 void RunAll() {
     bt_test::FakeEngineCatalog catalog;
+    RunAfterCardStartChecks();
     RunDecisionChecks();
     RunTrackerChecks();
     RunSaveLoadCheck(catalog);

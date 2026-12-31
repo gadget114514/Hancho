@@ -172,6 +172,15 @@ public:
     // start, as they do when a card's own tree succeeds.
     std::string CloseDirection(const std::string& id, const std::string& result, const std::string& reason,
                                std::string& outError, const std::string& taskId);
+    // Sets or clears a direction's forced state (`direction force-state`). A forced success starts
+    // the cards after it, the same as a success that ended on its own (rule R7).
+    std::string ForceDirectionState(const std::string& id, const std::string& state, const std::string& result,
+                                    const std::string& reason, bool clear, std::string& outError,
+                                    const std::string& taskId, const std::string& by);
+    // Call after a card was closed by a path other than CloseDirection (e.g. a triage decision).
+    // Ends the card's tree wait and, for a success, starts the cards after it. Must not be called
+    // while the TaskQueueManager or TriageManager mutex is held.
+    void NotifyDirectionClosed(const std::string& dirId, const std::string& result);
 
     static int64_t NowEpochMs();
     static std::wstring GetBtDirectoryWide();

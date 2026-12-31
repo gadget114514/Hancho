@@ -3930,12 +3930,20 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
             std::string forceTaskId = JsonGetString(reqJson, "taskId", "");
             if (forceTaskId.empty()) forceTaskId = JsonGetString(reqJson, "task_id", "");
             const bool clear = req.value("clear", false);
-            resp = tqm_.DirectionForceState(JsonGetString(reqJson, "id", ""),
-                                            JsonGetString(reqJson, "state", ""),
-                                            JsonGetString(reqJson, "result", ""),
-                                            JsonGetString(reqJson, "reason", ""),
-                                            clear, err, forceTaskId,
-                                            JsonGetString(reqJson, "by", ""));
+            // BtManager starts the next cards after a forced success and ends a tree wait on a
+            // forced close (rule R7). The TaskQueueManager call alone starts neither.
+            resp = btm_ ? btm_->ForceDirectionState(JsonGetString(reqJson, "id", ""),
+                                                    JsonGetString(reqJson, "state", ""),
+                                                    JsonGetString(reqJson, "result", ""),
+                                                    JsonGetString(reqJson, "reason", ""),
+                                                    clear, err, forceTaskId,
+                                                    JsonGetString(reqJson, "by", ""))
+                        : tqm_.DirectionForceState(JsonGetString(reqJson, "id", ""),
+                                                   JsonGetString(reqJson, "state", ""),
+                                                   JsonGetString(reqJson, "result", ""),
+                                                   JsonGetString(reqJson, "reason", ""),
+                                                   clear, err, forceTaskId,
+                                                   JsonGetString(reqJson, "by", ""));
             if (btm_) {
                 const nlohmann::json d = nlohmann::json::parse(resp, nullptr, false);
                 if (d.is_object() && d.value("ok", false)) {
