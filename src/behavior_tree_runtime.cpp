@@ -409,17 +409,9 @@ bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
     }
     // A step before the target that was cancelled while it ran never finished. The target needs
     // its result, so it runs again first, like a step that never started.
-    // An earlier failure ends a serial node at once, before the target starts: run that again too.
-    const bool serial = cur->type == "sequence" ||
-                        (cur->type == "foreach" && !cur->foreachIsArrayMode && cur->foreachMode == "sequence");
-    if (serial || cur->type == "parallel" || cur->type == "foreach") {
+    if (cur->type == "sequence" || cur->type == "parallel" || cur->type == "foreach") {
         for (size_t i = 0; i < static_cast<size_t>(targetIdx); ++i) {
-            if (serial && ordered[i]->state == "failed") {
-                ResetSubtreeForRun(bt, *ordered[i], resetCounters);
-                ClearFirstStart(*ordered[i]);
-            } else {
-                ReopenCancelled(bt, *ordered[i], resetCounters);
-            }
+            ReopenCancelled(bt, *ordered[i], resetCounters);
         }
     }
 
@@ -951,7 +943,23 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
 
     // 091-6: share the failure with the rest of Hancho so other jobs on this engine wait
     // instead of failing too, and the core can probe for recovery.
-    if (!succeeded && !node.lastEngine.empty() && health_ && health_->IsDownWorthy(failureClass)) {
+    // Rate limits (doc/bt-spec.md "Rate limits"): a known reset at most kBtShortRateLimitWaitSec
+    // away is waited out on the same engine by a catch handler, at most
+    // kBtShortRateLimitMaxRetries times (counted here). Such an engine is not marked down. Any
+    // other rate limit, or one that no handler waits out, switches engine at once.
+    const bool rateLimited = !succeeded && failureClass == "rate_limited";
+    bool shortRateWait = false;
+    if (rateLimited &&
+        IsShortRateLimitReset(BtRateLimitResetEpochSec(node.failureDiagnostic), BtWallClockEpochMs()) &&
+        impl_->HasShortRateWaitHandler(node)) {
+        int& shortWaits = node.switchFailCounts["rate_limited_short"];
+        if (shortWaits < kBtShortRateLimitMaxRetries) {
+            shortWaits++;
+            shortRateWait = true;
+        }
+    }
+    if (!succeeded && !node.lastEngine.empty() && health_ && health_->IsDownWorthy(failureClass) &&
+        !shortRateWait) {
         if (health_) health_->MarkDown(node.lastEngine, node.lastModel, failureClass,
                                        node.detail, nowMs);
     }
@@ -961,9 +969,14 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
     // the same node with the next candidate.
     bool switched = false;
     if (!succeeded && !node.engineCandidates.empty()) {
-        switched = impl_->TrySwitchEngine(*this, node, failureClass, node.detail, nowMs, workerHandoff) ||
-                   impl_->TrySwitchFromDownEngine(*this, node, failureClass, node.detail, nowMs,
-                                                  workerHandoff);
+        if (rateLimited) {
+            switched = !shortRateWait &&
+                       impl_->TrySwitchRateLimited(*this, node, node.detail, nowMs, workerHandoff);
+        } else {
+            switched = impl_->TrySwitchEngine(*this, node, failureClass, node.detail, nowMs, workerHandoff) ||
+                       impl_->TrySwitchFromDownEngine(*this, node, failureClass, node.detail, nowMs,
+                                                      workerHandoff);
+        }
     }
     if (!switched && info.isWorker) {
         RecordWorkerAttempt(node, succeeded ? "succeeded" : "failed",
@@ -1231,12 +1244,47 @@ bool FindUnderSpentRetry(BtNode& cur, const BtNode* target, bool spentAbove, boo
     return false;
 }
 
+bool SubtreeContains(BtNode& cur, const BtNode* target) {
+    if (&cur == target) return true;
+    std::vector<BtNode*> kids;
+    CollectExecOrderChildren(cur, kids);
+    for (BtNode* k : kids) {
+        if (k && SubtreeContains(*k, target)) return true;
+    }
+    return false;
+}
+
+// The failed step that blocks a retry of `target`: the first failed child, in execution order,
+// of a sequence (or a sequence-mode foreach) that runs before the branch holding `target`. A failed
+// branch is named by its failed step inside it. Returns nullptr when nothing before the target failed.
+BtNode* FindFailedStepBeforeTarget(BtNode& cur, const BtNode* target) {
+    if (&cur == target) return nullptr;
+    std::vector<BtNode*> ordered;
+    CollectExecOrderChildren(cur, ordered);
+    size_t targetIdx = ordered.size();
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (ordered[i] && SubtreeContains(*ordered[i], target)) {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx == ordered.size()) return nullptr;
+
+    const bool sequential = cur.type == "sequence" ||
+                            (cur.type == "foreach" && cur.foreachMode == "sequence");
+    if (sequential) {
+        for (size_t i = 0; i < targetIdx; ++i) {
+            if (ordered[i] && ordered[i]->state == "failed") {
+                return FindDeepestFailedNode(ordered[i]);
+            }
+        }
+    }
+    return FindFailedStepBeforeTarget(*ordered[targetIdx], target);
+}
+
 } // namespace
 
-bool BehaviorTree::Retry(const std::string& fromNodeKey,
-                         bool resetCounters,
-                         int64_t nowMs,
-                         std::string& err) {
+bool BehaviorTree::CheckRetryFrom(const std::string& fromNodeKey, bool resetCounters, std::string& err) const {
     err.clear();
     if (!impl_ || !impl_->root) {
         err = "behavior tree is not loaded";
@@ -1259,6 +1307,16 @@ bool BehaviorTree::Retry(const std::string& fromNodeKey,
         }
     }
 
+    // A step before the target that failed would stop the sequence again at once, so the retry
+    // would do nothing. The user must retry that step first.
+    if (BtNode* failed = FindFailedStepBeforeTarget(*impl_->root, target)) {
+        const std::string failedName = failed->id.empty() ? failed->nodeKey : failed->id;
+        const std::string targetName = target->id.empty() ? target->nodeKey : target->id;
+        err = "step '" + failedName + "' before '" + targetName + "' failed; use: bt retry --id " +
+              id_ + " --from " + failedName;
+        return false;
+    }
+
     // Without a counter reset, a retry whose attempts are all spent must not start another
     // attempt of its child: that would run past max.
     if (!resetCounters) {
@@ -1267,6 +1325,23 @@ bool BehaviorTree::Retry(const std::string& fromNodeKey,
             err = "retry budget is spent; retry with resetCounters=true to start new attempts";
             return false;
         }
+    }
+    return true;
+}
+
+bool BehaviorTree::Retry(const std::string& fromNodeKey,
+                         bool resetCounters,
+                         int64_t nowMs,
+                         std::string& err) {
+    // Every rejection happens here, before any state changes.
+    if (!CheckRetryFrom(fromNodeKey, resetCounters, err)) return false;
+
+    BtNode* target = nullptr;
+    if (fromNodeKey.empty()) {
+        target = FindDeepestFailedNode(impl_->root.get());
+        if (!target) target = impl_->root.get();
+    } else {
+        target = impl_->FindNode(fromNodeKey, id_);
     }
 
     impl_->ResetSubtreeForRun(*this, *target, resetCounters);
@@ -1278,6 +1353,8 @@ bool BehaviorTree::Retry(const std::string& fromNodeKey,
     startMs_ = nowMs > 0 ? nowMs : 1000;
     state_ = "running";
     detail_.clear();
+    // Tick sees no change when a step is still running: without this the new state is not saved.
+    BumpVersion(nowMs);
     Tick(nowMs);
     return true;
 }
@@ -1300,6 +1377,9 @@ bool BehaviorTree::SetPaused(bool paused, int64_t nowMs, std::string& err) {
     } else {
         if (state_ == "paused") {
             state_ = impl_->WaitingTreeState();
+            // Tick sees no change when a step is still running: without this the tree would be
+            // saved and shown as paused until its next step.
+            BumpVersion(nowMs);
             Tick(nowMs);
         }
     }

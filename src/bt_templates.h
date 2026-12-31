@@ -83,8 +83,9 @@ inline const char* const kResilientAgentTemplate = R"JSON({
       },
        {
          "class": "rate_limited",
-         "do": { "type": "wait", "sec": 600 },
-         "thenRetry": true
+         "do": { "type": "wait", "sec": 60 },
+         "thenRetry": true,
+         "maxRetries": 3
        },
        {
          "class": "permission_denied",
@@ -96,7 +97,8 @@ inline const char* const kResilientAgentTemplate = R"JSON({
        {
          "cause": "fast_exit",
          "do": { "type": "set", "var": "fast_exit_retried", "value": "1" },
-         "thenRetry": true
+         "thenRetry": true,
+         "maxRetries": 1
        }
     ],
     "otherwise": {
@@ -109,7 +111,7 @@ inline const char* const kResilientAgentTemplate = R"JSON({
       "expect": ["continue", "stop", "takeover"],
       "include": { "logs": ["impl"], "logLines": 100 }
     },
-    "maxRetries": 1
+    "maxRetries": 4
   }
 })JSON";
 
@@ -167,13 +169,15 @@ inline const char* const kCardSequenceTemplate = R"JSON({
           },
           {
             "class": "rate_limited",
-            "do": { "type": "wait", "sec": 600 },
-            "thenRetry": true
+            "do": { "type": "wait", "sec": 60 },
+            "thenRetry": true,
+            "maxRetries": 3
           },
           {
             "cause": "fast_exit",
             "do": { "type": "set", "var": "fast_exit_retried", "value": "1" },
-            "thenRetry": true
+            "thenRetry": true,
+            "maxRetries": 1
           }
         ],
         "otherwise": {
@@ -186,7 +190,7 @@ inline const char* const kCardSequenceTemplate = R"JSON({
           "expect": ["continue", "stop", "takeover"],
           "include": { "logs": ["card_<card-id-1>"], "logLines": 100 }
         },
-        "maxRetries": 1
+        "maxRetries": 4
       },
       {
         "type": "exec",
@@ -235,13 +239,15 @@ inline const char* const kCardSequenceTemplate = R"JSON({
           },
           {
             "class": "rate_limited",
-            "do": { "type": "wait", "sec": 600 },
-            "thenRetry": true
+            "do": { "type": "wait", "sec": 60 },
+            "thenRetry": true,
+            "maxRetries": 3
           },
           {
             "cause": "fast_exit",
             "do": { "type": "set", "var": "fast_exit_retried", "value": "1" },
-            "thenRetry": true
+            "thenRetry": true,
+            "maxRetries": 1
           }
         ],
         "otherwise": {
@@ -254,7 +260,7 @@ inline const char* const kCardSequenceTemplate = R"JSON({
           "expect": ["continue", "stop", "takeover"],
           "include": { "logs": ["card_<card-id-2>"], "logLines": 100 }
         },
-        "maxRetries": 1
+        "maxRetries": 4
       },
       {
         "type": "exec",
@@ -377,16 +383,13 @@ inline const char* const kCardTemplate = R"JSON({
       },
       {
         "class": "rate_limited",
-        "do": { "type": "wait", "sec": 600 },
+        "do": { "type": "wait", "sec": 60 },
         "thenRetry": true,
-        "maxRetries": 1
+        "maxRetries": 3
       },
       {
         "class": "noUsableEngine",
-        "do": { "type": "wait", "sec": 600 },
-        "thenRetry": true,
-        "maxRetries": 6,
-        "onExhausted": "fail"
+        "do": { "type": "fail", "detail": "noUsableEngine: no engine left; stop and report" }
       },
       {
         "class": "permission_denied",

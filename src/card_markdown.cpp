@@ -110,7 +110,8 @@ bool IsCardNumberToken(const std::string& token) {
 
 bool IsKnownState(const std::string& s) {
     return s == "planned" || s == "running" || s == "succeeded" || s == "failed" ||
-           s == "closed" || s == "cancelled";
+           s == "closed" || s == "cancelled" || s == "open" || s == "waiting" || s == "paused" ||
+           s == "waitingForUser" || s == "waitForLLM(SV)" || s == "waitForLLM(Auto)";
 }
 
 // A dependency text that means "no dependency".

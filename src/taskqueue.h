@@ -1012,6 +1012,13 @@ inline TaskQueueRunJob TaskQueueRunJobFromJson(const nlohmann::json& job) {
 TaskQueueRetryDecision DecideTaskQueueRetry(const TaskQueueJob& job, const std::string& failureClass,
                                             int countedAttempts, bool allowRateLimitWait = true);
 
+// retryAtMs on the tick clock (GetNowTickMs) for a job deferred by a rate limit. resetsAtEpochSec
+// is wall-clock seconds (the provider's reset time, 30 s margin added); it is converted with
+// nowEpochMs, never compared with the tick clock directly. A reset time already past gives nowTickMs.
+// Unknown reset (resetsAtEpochSec <= 0) waits delaySec.
+int64_t RateLimitRetryAtTickMs(int64_t nowTickMs, int64_t nowEpochMs, int64_t resetsAtEpochSec,
+                               int delaySec);
+
 // The reason a job is not running, as shown everywhere (rule R3: every job that does not start
 // has a reason). holdReason (engine down, paused queue, permit, ...) wins; otherwise the scheduler's
 // wait cause (queue full, engine limit, resource held, behind an earlier waiter). Empty = none.

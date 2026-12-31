@@ -1805,6 +1805,23 @@ int main() {
                   "without retry, maxAttempts still applies");
         }
         {
+            // RL-02: a rate-limit reset time is wall-clock (epoch) and must be converted to the
+            // tick clock. Fixed epoch values keep this deterministic.
+            const int64_t nowTick = 5000;
+            const int64_t nowEpoch = 1800000000000LL;  // 2027-01-15, ms
+            const int64_t resetIn5s = 1800000005LL;    // epoch seconds, 5 s ahead
+            const int64_t resetPast = 1800000000LL - 60; // epoch seconds, 60 s ago
+            const int64_t known = RateLimitRetryAtTickMs(nowTick, nowEpoch, resetIn5s, 60);
+            const int64_t wait = known - nowTick;
+            Check(wait >= 34000 && wait <= 36000,
+                  "RL-02: known reset 5 s away + 30 s margin waits about 35 s (got " +
+                      std::to_string(wait) + " ms)");
+            Check(RateLimitRetryAtTickMs(nowTick, nowEpoch, resetPast, 60) == nowTick,
+                  "RL-02: a reset time already past makes the job ready at once");
+            Check(RateLimitRetryAtTickMs(nowTick, nowEpoch, 0, 20) == nowTick + 20000,
+                  "RL-02: unknown reset time still waits defer.delaySec");
+        }
+        {
             // 040 + 041: the classifier's rate_limited class drives the wait decision even
             // when the attempt count has already reached maxAttempts.
             TaskQueueFailureInput in;

@@ -9434,6 +9434,14 @@ PermissionHoldPlan PlanPermissionHandling(const TaskQueueFailureDiagnostic& diag
     return out;
 }
 
+int64_t RateLimitRetryAtTickMs(int64_t nowTickMs, int64_t nowEpochMs, int64_t resetsAtEpochSec,
+                               int delaySec) {
+    if (resetsAtEpochSec <= 0) return nowTickMs + static_cast<int64_t>(delaySec) * 1000;
+    // The reset time is wall-clock ms; the job clock is ticks. Only the remaining time is used.
+    const int64_t remainingMs = (resetsAtEpochSec + 30) * 1000 - nowEpochMs;
+    return nowTickMs + (remainingMs > 0 ? remainingMs : 0);
+}
+
 TaskQueueRetryDecision DecideTaskQueueRetry(const TaskQueueJob& job, const std::string& failureClass,
                                              int countedAttempts, bool allowRateLimitWait) {
     auto listed = [&failureClass](const std::vector<std::string>& classes) {
@@ -9653,8 +9661,7 @@ void TaskQueueManager::ApplyAttemptOutcome(TaskQueue& tq, TaskQueueJob& job, boo
             job.state = "pending";
             int64_t nowMs = static_cast<int64_t>(GetNowTickMs());
             int64_t resets = a.failure.detail.value("resetsAtEpochSec", static_cast<int64_t>(0));
-            job.retryAtMs = resets > 0 ? (resets + 30) * 1000
-                                       : nowMs + static_cast<int64_t>(job.defer.delaySec) * 1000;
+            job.retryAtMs = RateLimitRetryAtTickMs(nowMs, engine_health::NowEpochMs(), resets, job.defer.delaySec);
             EmitEventLocked(tq, "jobDeferred", job.id, a.n, &job, &a.failure);
             SaveDirtyQueuesLocked();
             CheckQueueNotices(tq);

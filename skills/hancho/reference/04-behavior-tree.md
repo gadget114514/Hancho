@@ -57,7 +57,7 @@ Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."},
 
 #### Failures, retries and pauses in a tree
 
-- `bt retry --id <btid> --from <node>` repeats that node and what follows it. An earlier step that failed or that a cancel stopped runs again first. A closed card refuses it: reopen the card first with `direction reopen <dir_id> --reason "..."`. It is refused while the tree runs or waits for an answer.
+- `bt retry --id <btid> --from <node>` repeats that node and what follows it. An earlier step that a cancel stopped runs again first; with an earlier step that failed the retry is refused, and the error gives the `--from` to use. A closed card refuses it: reopen the card first with `direction reopen <dir_id> --reason "..."`. It is refused while the tree runs or waits for an answer.
 - Closing a card (`direction close`) while its tree waits for an answer ends that wait: the tree does not go on or ask again.
 - Each `catch` handler can have its own `maxRetries`, and `onExhausted: "fail"` to end there instead of going to `otherwise`. A handler that matches but only sets a variable ends as **succeeded**: end it with a `fail` node when the work was not recovered. The `card`, `card-sequence` and `resilient-agent` templates do this for hangs and permission failures, so check your own copies of older templates.
 - Class `timed_out` is a `timeout` node that expired (or a `task` node past its `timeoutSec`). An `exec` or `agent` past its own `timeoutSec` has the class `timeout`. Name the right one in `catch`.

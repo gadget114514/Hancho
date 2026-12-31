@@ -57,7 +57,7 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 
 #### ツリーの失敗・やり直し・一時停止
 
-- `bt retry --id <btid> --from <node>` は、そのノードと後続をやり直す。前の手順に、取り消しで止まったものや失敗したものがあれば、先にそれを実行し直す。閉じたカードでは拒否されるので、先に `direction reopen <dir_id> --reason "..."` で開き直す。ツリーが実行中か回答待ちの間は拒否される。
+- `bt retry --id <btid> --from <node>` は、そのノードと後続をやり直す。前の手順に、取り消しで止まったものがあれば、先にそれを実行し直す。失敗したものがあれば拒否され、エラーに使うべき `--from` が出る。閉じたカードでは拒否されるので、先に `direction reopen <dir_id> --reason "..."` で開き直す。ツリーが実行中か回答待ちの間は拒否される。
 - ツリーが回答待ちの間にカードを `direction close` で閉じると、その待ちは終わる。ツリーは先へ進まず、もう一度聞くこともない。
 - `catch` の handler ごとに `maxRetries` を指定でき、`onExhausted: "fail"` を付けると `otherwise` に進まずそこで失敗する。一致した handler が変数を設定するだけだと **成功** で終わる。回復していないなら `fail` ノードで終える。`card`・`card-sequence`・`resilient-agent` テンプレートは、ハングと権限の失敗でそうしている。古いテンプレートから作った自分の BT も確認する。
 - クラス `timed_out` は、`timeout` ノードの時間切れ（または `task` ノードの `timeoutSec` 超過）。`exec` や `agent` が自分の `timeoutSec` を過ぎたときは `timeout`。`catch` では正しいほうを指定する。

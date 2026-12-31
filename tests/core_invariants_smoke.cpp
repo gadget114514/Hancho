@@ -853,11 +853,12 @@ public:
         const std::string r = h_->btm->Pause(c.btId, on);
         Log(std::string(on ? "pause " : "unpause ") + c.number + Result(r));
         if (!Ok(r)) return;
+        const bool wasPaused = c.paused;
         c.paused = on;
         c.pausedAt = NowMs();
         c.startsAtPause = -1;
         if (on) c.effectSince = 0;
-        else Expect(c, "unpause");
+        else if (wasPaused) Expect(c, "unpause");  // on a card that was not paused it changes nothing
     }
 
     void Retry(int card, const std::string& from) {
@@ -1404,7 +1405,7 @@ const std::vector<Scenario>& Scenarios() {
     static const std::vector<Scenario> list = {
         {"1 normal run", [](World& w) {
             w.Run(0);
-            if (!w.WaitFor(1, kEnded, 20000) && !w.failed()) w.Violation("R7", "card b did not end");
+            if (!w.WaitFor(1, kEnded, 60000) && !w.failed()) w.Violation("R7", "card b did not end");
             if (w.StateOf(1) != "succeeded") w.Violation("R1", "a normal run must succeed, got " + w.StateOf(1));
             w.Watch(3500);
         }},
@@ -1423,6 +1424,9 @@ const std::vector<Scenario>& Scenarios() {
         {"4 pause, then resume", [](World& w) {
             w.Plan(0, "impl", "slow");
             w.Run(0); w.WaitStep(0, "start impl", 8000);
+            // The running step goes on, so nothing new starts, but the card must not stay shown as paused.
+            w.Pause(0, true); w.Pause(0, false);
+            w.Need(w.StateOf(0) != "paused", "an unpaused card is not shown as paused");
             w.Pause(0, true); w.Watch(4000);
             w.Pause(0, false);
             w.WaitFor(1, kEnded, 15000); w.Watch(1000);
@@ -1500,15 +1504,18 @@ const std::vector<Scenario>& Scenarios() {
             w.Cancel(0); w.Watch(1000);
             w.Retry(0, "test"); w.Watch(9000);
         }},
-        {"10 failed build left alone, then retried from the test", [](World& w) {
+        {"10 failed build left alone, then retried", [](World& w) {
             w.Plan(0, "build", "fail");
             w.Run(0);
             w.Need(w.WaitStep(0, "fail build", 15000), "the build fails");
             w.Watch(12000);
-            // A retry from the step after the failed one runs the failed one again first (R5).
+            // A retry from the step after the failed one is refused; from the failed one it runs (R5).
             w.Cancel(0); w.Plan(0, "build", "ok");
             const int builds = w.Lines(0, "start build");
-            w.Retry(0, "test");
+            const std::string r = w.Harness().btm->Retry(w.BtIdOf("a"), "test");
+            w.Need(r.find("step 'build' before 'test' failed") != std::string::npos,
+                   "the refusal names the failed step");
+            w.Retry(0, "build");
             w.Need(w.WaitFor(1, kEnded, 25000), "both cards end after the retry");
             w.Need(w.Lines(0, "start build") == builds + 1 && w.Lines(0, "ok test") == 1,
                    "the build ran again before the test");

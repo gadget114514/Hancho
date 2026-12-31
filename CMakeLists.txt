@@ -1786,6 +1786,38 @@ target_link_libraries(headless_features_smoke PRIVATE
     powrprof
 )
 
+# Every hancho-cli command on a real headless core; fails when a command in the CLI catalog is not run.
+add_executable(headless_cli_smoke
+    tests/headless_cli_smoke.cpp
+    src/ipc_client.cpp
+    src/ephemeral_core.cpp
+    src/common.cpp
+    src/platform/platform_windows.cpp
+)
+
+# HanchoCore too: `core restart` prefers it when it is next to hancho-cli.exe.
+add_dependencies(headless_cli_smoke Hancho HanchoCore hancho-cli)
+
+target_compile_definitions(headless_cli_smoke PRIVATE PC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+target_include_directories(headless_cli_smoke PRIVATE
+    src
+    include
+)
+
+if(MSVC)
+    target_compile_options(headless_cli_smoke PRIVATE /W4 /utf-8 /EHsc)
+endif()
+
+target_link_libraries(headless_cli_smoke PRIVATE
+    user32
+    shell32
+    advapi32
+    crypt32
+    ws2_32
+    powrprof
+)
+
 # Smoke test for the disposable CI core (`run --ephemeral`, Card 105-2).
 add_executable(ephemeral_smoke
     tests/ephemeral_smoke.cpp
