@@ -42,7 +42,7 @@ hancho-cli.exe task close <taskId> --result succeeded --reason "..."
 ```
 
 - 作業を始める前に `task create` でタスクを作り、以降の `taskqueue add` / `bt start` には `--task <taskId>` を付ける（MCP は `task_create` / `task_note` / `task_close`、`taskqueue_add` / `bt_start` の `task`）。
-- **タスクの後ろにタスクをつなぐ**: `task create` / `task update` に `--after <t1,t2>` を付ける（MCP は `after`、タスク id の配列）。指定したタスクがすべて成功するか、`--result succeeded` で閉じられると、このタスクの未開始カードが自動で始まる。`--after-planned`（MCP は `afterAutoRun: false`）なら条件は同じだが、`direction run` を待つ。`task update --clear-after` で先行タスクを外す。先行タスクが失敗・取り消しなら待ち続ける。何を待っているかは `task show <taskId>` に出る。循環は拒否される。この方法で始まるのはカードだけで、`--task` を付けて投入したジョブやツリーは待たされない。タスクの結果で分岐するときは、BT の `task` ノードを使う（`04-behavior-tree-ja.md`）。
+- **タスクの後ろにタスクをつなぐ**: `task create` / `task update` に `--after <t1,t2>` を付ける（MCP は `after`、タスク id の配列）。指定したタスクがすべて成功するか、`--result succeeded` で閉じられると、このタスクの未開始カードが自動で始まる。`--after-planned`（MCP は `afterAutoRun: false`）なら条件は同じだが、`direction run` を待つ。`task update --clear-after` で先行タスクを外す。先行タスクが失敗・取り消しなら待ち続ける。何を待っているかは `task show <taskId>` に出る。循環は拒否される。この方法で始まるのはカードだけで、`--task` を付けて投入したジョブやツリーは待たされない。手で閉じた場合も同じで、`direction close` や `task close` を `--result succeeded` で行うと、後ろの `--after` のカードやタスクが始まる。自分で作業したいものは先に引き取っておく。タスクの結果で分岐するときは、BT の `task` ノードを使う（`04-behavior-tree-ja.md`）。
 - 方針の切り替えや調査結果など、判断と理由は `task note` に書く（セッションが消えてもタスクの経過ログに残る）。
 - タスクがなぜ `open` のままかは `task show <taskId> --why` で調べる。ブロッカーを `kind` / `id` / `detail` の機械的な一覧で表示し、`task_` の id は `taskId`、それ以外は `jobId` として出す（LLM は呼ばない）。同じ一覧は `--json`、MCP `task_show`、`task_wait` の `why` 配列にも入る。状況の解釈を LLM に頼む前にまずこれを見る。
 - この一覧の `pending_job` には、ジョブが始まらない理由も出る（`holdReason`: キューの一時停止・満杯、エンジンの上限、リソースの使用中、依存先、再試行の予定）。
