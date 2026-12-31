@@ -442,6 +442,14 @@ public:
 
     void Cancel(int64_t nowMs);
 
+    // Checks a retry without changing anything: the tree must be loaded and not running, the
+    // target must exist, no sequence before the target may hold a failed step, and the attempt
+    // budget must allow it (see Retry). Callers that must not touch other state (a paused task
+    // queue) call this first; Retry runs it too.
+    bool CheckRetryFrom(const std::string& fromNodeKey,
+                        bool resetCounters,
+                        std::string& err) const;
+
     bool Retry(const std::string& fromNodeKey,
                bool resetCounters,
                int64_t nowMs,

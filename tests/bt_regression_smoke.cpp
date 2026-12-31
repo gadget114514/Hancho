@@ -1288,6 +1288,123 @@ int main() {
               "R29 the feedback prompt is valid UTF-8 and carries the error");
     }
 
+    // R30. A retry from a step after a failed earlier step of the same sequence is refused, and
+    // changes nothing. The error names the failed step. Retrying the failed step still works.
+    {
+        const std::string def = R"({"id":"rg-seq","root":{"type":"sequence","id":"seq","children":[
+            {"type":"job","id":"build","summary":"b","command":"b","timeoutSec":60},
+            {"type":"job","id":"test","summary":"t","command":"t","timeoutSec":60}]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "R30 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-seq-build-1", false, 1, "", "", 1100);
+        Check(bt.State() == "failed" && runner.startedJobs.size() == 1, "R30 build failed");
+
+        const size_t startedBefore = runner.startedJobs.size();
+        const int testRunsBefore = bt.NodeRunCount("test");
+        Check(!bt.CheckRetryFrom("test", false, err) &&
+                  err.find("step 'build' before 'test' failed") != std::string::npos &&
+                  err.find("bt retry --id rg-seq --from build") != std::string::npos,
+              "R30 error names the failed step and the command to use: " + err);
+        Check(!bt.Retry("test", false, 1200, err) && bt.State() == "failed" &&
+                  runner.startedJobs.size() == startedBefore && bt.NodeRunCount("test") == testRunsBefore,
+              "R30 refused retry changes neither state nor counters");
+        Check(bt.Retry("build", false, 1300, err) && runner.startedJobs.size() == startedBefore + 1,
+              "R30 retry from the failed step itself runs: " + err);
+    }
+
+    // R31. The same rule in a nested sequence: a failed branch is named by its failed step.
+    {
+        const std::string def = R"({"id":"rg-nest","root":{"type":"sequence","id":"outer","children":[
+            {"type":"sequence","id":"inner","children":[
+                {"type":"job","id":"build","summary":"b","command":"b","timeoutSec":60},
+                {"type":"job","id":"lint","summary":"l","command":"l","timeoutSec":60}]},
+            {"type":"job","id":"test","summary":"t","command":"t","timeoutSec":60}]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "R31 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-nest-build-1", false, 1, "", "", 1100);
+        const size_t startedBefore = runner.startedJobs.size();
+        Check(!bt.Retry("test", false, 1200, err) && err.find("step 'build' before 'test' failed") != std::string::npos,
+              "R31 nested failed step is named, not the branch: " + err);
+        Check(!bt.Retry("lint", false, 1210, err) && err.find("step 'build' before 'lint' failed") != std::string::npos,
+              "R31 a sibling of the failed step inside the branch is refused: " + err);
+        Check(runner.startedJobs.size() == startedBefore, "R31 refused retries start no job");
+    }
+
+    // R31b. A failed step without an id is named by its node key, which `--from` accepts.
+    {
+        const std::string def = R"({"id":"rg-noid","root":{"type":"sequence","id":"seq","children":[
+            {"type":"job","summary":"b","command":"b","timeoutSec":60},
+            {"type":"job","id":"test","summary":"t","command":"t","timeoutSec":60}]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "R31b load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished(runner.startedJobs[0].proposedJobId, false, 1, "", "", 1100);
+        Check(!bt.Retry("test", false, 1200, err), "R31b retry after a failed step without an id is refused");
+        const std::string flag = "--from ";
+        const size_t at = err.rfind(flag);
+        const std::string key = at == std::string::npos ? std::string() : err.substr(at + flag.size());
+        Check(!key.empty() && bt.Retry(key, false, 1300, err) && runner.startedJobs.size() == 2,
+              "R31b the command in the error works, key '" + key + "': " + err);
+    }
+
+    // R32. A failed step inside a catch: the catch's handler must not run again because of a
+    // refused retry.
+    {
+        const std::string def = R"({"id":"rg-cat","root":{"type":"catch","id":"guard",
+            "child":{"type":"sequence","id":"seq","children":[
+                {"type":"job","id":"build","summary":"b","command":"b","timeoutSec":60},
+                {"type":"job","id":"test","summary":"t","command":"t","timeoutSec":60}]},
+            "handlers":[{"class":"startup_hang","do":{"type":"set","id":"mark","var":"retried","value":"1"},"thenRetry":false}]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "R32 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-cat-build-1", false, -1, "", "", 1100, "", "", "hang",
+                         R"({"class":"startup_hang"})");
+        const int marksBefore = bt.NodeRunCount("mark");
+        const std::string stateBefore = bt.State();
+        const size_t startedBefore = runner.startedJobs.size();
+        Check(marksBefore >= 1, "R32 handler ran once for the failed build");
+        Check(!bt.Retry("test", false, 1200, err) && err.find("step 'build' before 'test' failed") != std::string::npos,
+              "R32 retry after a failed step inside catch is refused: " + err);
+        Check(bt.NodeRunCount("mark") == marksBefore && bt.State() == stateBefore &&
+                  runner.startedJobs.size() == startedBefore,
+              "R32 refused retry does not run the handler again");
+    }
+
+    // R33. Allowed retries keep working: an earlier failed child of a fallback does not block a
+    // retry of a later child.
+    {
+        const std::string def = R"({"id":"rg-fb","root":{"type":"fallback","id":"fb","children":[
+            {"type":"job","id":"a","summary":"a","command":"a","timeoutSec":60},
+            {"type":"job","id":"b","summary":"b","command":"b","timeoutSec":60}]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(def, &catalog, err), "R33 load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished("rg-fb-a-1", false, 1, "", "", 1100);
+        bt.OnJobFinished("rg-fb-b-1", false, 1, "", "", 1200);
+        Check(bt.State() == "failed", "R33 fallback failed");
+        const size_t startedBefore = runner.startedJobs.size();
+        Check(bt.Retry("b", false, 1300, err) && runner.startedJobs.size() == startedBefore + 1,
+              "R33 retry of a fallback child after a failed sibling runs: " + err);
+    }
+
     // R40. Rate limits (doc/bt-spec.md "Rate limits"). A known reset at most 60 s away keeps the
     // engine and retries at most 3 times; any other rate limit switches engine at once (another
     // provider first); with no candidate left the step stops and reports. An explicit user `wait`

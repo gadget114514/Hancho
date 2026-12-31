@@ -1176,6 +1176,11 @@ std::string BtManager::Retry(const std::string& id,
 
     TreeEntry& entry = *it->second;
     std::string err;
+    // Refuse before the queue is touched: resuming a queue starts work, and a refused retry must
+    // leave a queue that `bt pause` stopped paused.
+    if (!entry.tree->CheckRetryFrom(fromNode, resetCounters, err)) {
+        return MakeErrorJson(err);
+    }
     const std::string queue = entry.tree->TaskQueueName();
     // A paused queue would hold the retried job as "pending" with no visible cause.
     // The shared guard resumes it only when this tree's own `bt pause` paused it.

@@ -857,6 +857,25 @@ void RunRestartQueueRuleChecks() {
               "round4 retry own: the retried job starts and the tree succeeds: " + done.dump());
     }
     {
+        // RT-01: a refused retry must not resume a queue that `bt pause` stopped.
+        TestHarness h;
+        std::string err;
+        const char* def = R"JSON({"id":"rt01-q","taskqueue":"rt01-own-q","root":{"type":"sequence","children":[
+            {"type":"job","id":"build","summary":"fails","command":"cmd.exe /c exit 1","timeoutSec":30},
+            {"type":"job","id":"test","summary":"never starts","command":"cmd.exe /c echo ok","timeoutSec":30}]}})JSON";
+        const json started = json::parse(h.btm->Start(def, false), nullptr, false);
+        Check(started.value("ok", false), "RT-01 queue: start ok: " + started.dump());
+        const json ended = json::parse(h.btm->Wait("rt01-q", 0, 15000), nullptr, false);
+        Check(ended.value("state", std::string()) == "failed", "RT-01 queue: the build fails: " + ended.dump());
+        h.tqm.TaskQueuePauseBy("rt01-own-q", true, "bt:rt01-q", err);
+        const json refused = json::parse(h.btm->Retry("rt01-q", "test", false), nullptr, false);
+        Check(!refused.value("ok", true) &&
+                  refused.dump().find("step 'build' before 'test' failed") != std::string::npos,
+              "RT-01 queue: the retry is refused with the failed step: " + refused.dump());
+        Check(h.tqm.TaskQueueIsPaused("rt01-own-q") && h.tqm.TaskQueuePausedBy("rt01-own-q") == "bt:rt01-q",
+              "RT-01 queue: a refused retry leaves the queue paused by the tree");
+    }
+    {
         TestHarness h;
         std::string err;
         PrepareStallQueue(h, "r4-foreign-q", true);  // paused by a person

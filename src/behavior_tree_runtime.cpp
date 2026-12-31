@@ -1244,12 +1244,47 @@ bool FindUnderSpentRetry(BtNode& cur, const BtNode* target, bool spentAbove, boo
     return false;
 }
 
+bool SubtreeContains(BtNode& cur, const BtNode* target) {
+    if (&cur == target) return true;
+    std::vector<BtNode*> kids;
+    CollectExecOrderChildren(cur, kids);
+    for (BtNode* k : kids) {
+        if (k && SubtreeContains(*k, target)) return true;
+    }
+    return false;
+}
+
+// The failed step that blocks a retry of `target`: the first failed child, in execution order,
+// of a sequence (or a sequence-mode foreach) that runs before the branch holding `target`. A failed
+// branch is named by its failed step inside it. Returns nullptr when nothing before the target failed.
+BtNode* FindFailedStepBeforeTarget(BtNode& cur, const BtNode* target) {
+    if (&cur == target) return nullptr;
+    std::vector<BtNode*> ordered;
+    CollectExecOrderChildren(cur, ordered);
+    size_t targetIdx = ordered.size();
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (ordered[i] && SubtreeContains(*ordered[i], target)) {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx == ordered.size()) return nullptr;
+
+    const bool sequential = cur.type == "sequence" ||
+                            (cur.type == "foreach" && cur.foreachMode == "sequence");
+    if (sequential) {
+        for (size_t i = 0; i < targetIdx; ++i) {
+            if (ordered[i] && ordered[i]->state == "failed") {
+                return FindDeepestFailedNode(ordered[i]);
+            }
+        }
+    }
+    return FindFailedStepBeforeTarget(*ordered[targetIdx], target);
+}
+
 } // namespace
 
-bool BehaviorTree::Retry(const std::string& fromNodeKey,
-                         bool resetCounters,
-                         int64_t nowMs,
-                         std::string& err) {
+bool BehaviorTree::CheckRetryFrom(const std::string& fromNodeKey, bool resetCounters, std::string& err) const {
     err.clear();
     if (!impl_ || !impl_->root) {
         err = "behavior tree is not loaded";
@@ -1272,6 +1307,16 @@ bool BehaviorTree::Retry(const std::string& fromNodeKey,
         }
     }
 
+    // A step before the target that failed would stop the sequence again at once, so the retry
+    // would do nothing. The user must retry that step first.
+    if (BtNode* failed = FindFailedStepBeforeTarget(*impl_->root, target)) {
+        const std::string failedName = failed->id.empty() ? failed->nodeKey : failed->id;
+        const std::string targetName = target->id.empty() ? target->nodeKey : target->id;
+        err = "step '" + failedName + "' before '" + targetName + "' failed; use: bt retry --id " +
+              id_ + " --from " + failedName;
+        return false;
+    }
+
     // Without a counter reset, a retry whose attempts are all spent must not start another
     // attempt of its child: that would run past max.
     if (!resetCounters) {
@@ -1280,6 +1325,23 @@ bool BehaviorTree::Retry(const std::string& fromNodeKey,
             err = "retry budget is spent; retry with resetCounters=true to start new attempts";
             return false;
         }
+    }
+    return true;
+}
+
+bool BehaviorTree::Retry(const std::string& fromNodeKey,
+                         bool resetCounters,
+                         int64_t nowMs,
+                         std::string& err) {
+    // Every rejection happens here, before any state changes.
+    if (!CheckRetryFrom(fromNodeKey, resetCounters, err)) return false;
+
+    BtNode* target = nullptr;
+    if (fromNodeKey.empty()) {
+        target = FindDeepestFailedNode(impl_->root.get());
+        if (!target) target = impl_->root.get();
+    } else {
+        target = impl_->FindNode(fromNodeKey, id_);
     }
 
     impl_->ResetSubtreeForRun(*this, *target, resetCounters);
