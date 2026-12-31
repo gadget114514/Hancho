@@ -2982,7 +2982,10 @@ DIRECTIONS (指示; a task card is a planned direction inside a task):
    direction import --task <id> --file <md> [--dry-run] [--translate-cards <all|title|off>]
    direction export --task <id> [--file <md>] [--lang <en|ja|es>]
    direction translate --task <id> [--translate-cards <all|title|off>]
-   direction close <id> --result succeeded|failed|ignored --reason "..."
+   direction takeover <number|dir_<id>> [--task <id>] --reason "..."   (you do a planned card yourself)
+   direction force-state <number|dir_<id>> [--task <id>] --state <state> [--result succeeded|failed|ignored] [--reason "..."] | --clear
+   direction close <number|dir_<id>> [--task <id>] --result succeeded|failed|ignored --reason "..."
+     A card closed or forced as succeeded starts the --after cards and tasks behind it.
    direction close --state failed --before <timestamp> --reason "..."   (bulk-close legacy failures)
    direction reopen <id> --reason "..." | direction purge --older-than <sec>
    NOTE: external edits to <data-dir>/directions/*.json and <data-dir>/tasks/*.json are
@@ -3025,9 +3028,11 @@ BEHAVIOR TREES (for LLM agents; next step depends on results):
   bt prune --id <id> (--node <node> | <node>)
   bt cancel --id <id>  |  bt remove --id <id> (alias: rm)
   bt pause --id <id> [--paused true|false]
-      Leaves: exec (one command; alias: job), agent (one task for a worker LLM; engine/model; alias: worker);
-      composites: sequence, fallback, parallel, if, retry/repeat (max required),
-      timeout; conditions: fileExists, fileNewer, outputMatches, exitCode,
+      Leaves: exec (one command; alias: job), agent (one task for a worker LLM; engine/model; alias: worker),
+      task (a whole Hancho task: taskId, mode run|wait), probe, wait, set, escalate, fail, succeed;
+      composites: sequence, fallback, parallel, if, catch, foreach;
+      decorators: retry/repeat (max required), timeout, invert, forceSuccess, forceFailure;
+      conditions: fileExists, fileNewer, outputMatches, exitCode, failure,
       jsonValue, var, nodeState; escalate returns a decision packet to you.
       Each leaf runs as an ordinary task-queue job; retry BT jobs with bt retry,
       not taskqueue retry. Full format and examples: doc\obsoleted\behavior-tree.md in the
@@ -3503,7 +3508,7 @@ void PrintCliUsageJson() {
         {"name": "show", "usage": "hancho-cli task show <id> [--log-limit N] [--why] [--json]", "description": "Show task record, computed state, jobs and progress log (picks up external edits from <data-dir>/tasks/*.json without a core restart). --why prints the deterministic open reasons (kind/id/detail; taskId for task ids, otherwise jobId). The same list is in the 'why' array of --json, MCP task_show and task_wait; no LLM call is made."},
         {"name": "list", "usage": "hancho-cli task list [--state open|running|failed|cancelled|succeeded|closed] [--limit N] [--all] [--before <cursor>] [--query <text>] [--json]", "description": "List tasks, optionally filtered by state or query; reloads external edits from <data-dir>/tasks/*.json without a core restart. --limit N caps finished tasks (default from config.json task_list_recent_count, 30); --all shows all."},
         {"name": "note", "usage": "hancho-cli task note <id> --text \"...\"", "description": "Append a note to the task's progress log."},
-        {"name": "close", "usage": "hancho-cli task close <id> --result succeeded|failed --reason \"...\"", "description": "Close a task with result and reason."},
+        {"name": "close", "usage": "hancho-cli task close <id> --result succeeded|failed --reason \"...\"", "description": "Close a task with result and reason. --result succeeded starts the tasks that wait for it with --after."},
         {"name": "reopen", "usage": "hancho-cli task reopen <id> --reason \"...\"", "description": "Reopen a closed task with a reason."},
         {"name": "purge", "usage": "hancho-cli task purge --older-than <sec>", "description": "Remove closed tasks older than <sec> seconds."},
         {"name": "wait", "usage": "hancho-cli task wait <id> [--timeout-ms N]", "description": "Wait until all active jobs of a task finish or timeout elapses."}
@@ -3531,8 +3536,8 @@ void PrintCliUsageJson() {
         {"name": "export", "usage": "hancho-cli direction export --task <id> [--file <md>] [--lang <en|ja|es>]", "description": "Export the task's cards as Markdown."},
         {"name": "translate", "usage": "hancho-cli direction translate --task <id> [--translate-cards <all|title|off>]", "description": "Translate stored non-English card titles and bodies to English."},
         {"name": "takeover", "usage": "hancho-cli direction takeover <number|dir_<id>> [--task <id>] --reason \"...\"", "description": "Take a planned card over so the supervisor does the work itself; the card shows running until direction close finishes it. Only planned cards: for a started card, answer its gate with bt resume --answer takeover, or run bt cancel and then taskqueue takeover on its failed job."},
-        {"name": "force-state", "usage": "hancho-cli direction force-state <number|dir_<id>> [--task <id>] --state <planned|open|running|paused|failed|cancelled|succeeded|closed> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]", "description": "Force the computed state of a direction (for example when a leftover BT row or an old job hides the real result). --clear returns to the computed state."},
-        {"name": "close", "usage": "hancho-cli direction close <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"", "description": "Close a direction with a final result; also supports --state failed --before <timestamp> for bulk migration."},
+        {"name": "force-state", "usage": "hancho-cli direction force-state <number|dir_<id>> [--task <id>] --state <planned|open|running|paused|failed|cancelled|succeeded|closed> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]", "description": "Force the computed state of a direction (for example when a leftover BT row or an old job hides the real result). --clear returns to the computed state. A card forced to succeeded starts the --after cards behind it."},
+        {"name": "close", "usage": "hancho-cli direction close <number|dir_<id>> [--task <id>] --result succeeded|failed|ignored --reason \"...\"", "description": "Close a direction with a final result. succeeded starts the --after cards and tasks behind it, and a tree of the card that waits for an answer ends. Also supports --state failed --before <timestamp> for bulk migration."},
         {"name": "reopen", "usage": "hancho-cli direction reopen <id> --reason \"...\"", "description": "Reopen a closed direction."},
         {"name": "purge", "usage": "hancho-cli direction purge --older-than <sec>", "description": "Remove old closed directions."}
       ],
@@ -3565,7 +3570,7 @@ void PrintCliUsageJson() {
         {"name": "get", "usage": "hancho-cli bt get --id <id> [--compact]", "description": "Node states, runs, variables and jobs; --compact prints one line per node."},
         {"name": "tasks", "usage": "hancho-cli bt tasks --id <id> [--json]", "description": "List every task-queue job of the tree across its parallel branch queues."},
         {"name": "list", "usage": "hancho-cli bt list", "description": "All trees and their states."},
-        {"name": "retry", "usage": "hancho-cli bt retry --id <id> [--from <node>] [--reset-counters]", "description": "Resume a failed tree from the failed leaf or the given node."},
+        {"name": "retry", "usage": "hancho-cli bt retry --id <id> [--from <node>] [--reset-counters]", "description": "Resume a failed tree from the failed leaf or the given node. An earlier step that was cancelled while it ran is run again first."},
         {"name": "update", "usage": "hancho-cli bt update --id <id> [--node <node>] --file <path> | --bt <json> | --patch <json>", "description": "Replace the definition of non-running nodes; the tree shape cannot change."},
         {"name": "append", "usage": "hancho-cli bt append --id <id> [--node <parent>] --file <path> | --bt <json>", "description": "Append a child node to a composite node (default: root)."},
         {"name": "insert", "usage": "hancho-cli bt insert --id <id> --after <node> --file <path> | --bt <json>", "description": "Insert a sibling node immediately after <node> in its parent composite."},
@@ -3982,10 +3987,10 @@ void PrintCliUsageJson() {
         "On failure read bt_get {id, compact: true}; fix the cause (bt_update changes a non-running node's definition) and call bt_retry {id, from}."
       ],
       "nodes": {
-        "leaves": "exec {command, summary, timeoutSec, success, capture, blame; alias: job}, agent {prompt, summary, timeoutSec, engine, model, engines, switchEngineOn, switchLimits, onSwitch, outputSchema; alias: worker}, wait {sec}, set {var, value}, escalate {question, guidance, expect, include, timeoutSec, responder, fallback {afterSec, engine, model, list}}, fail, succeed",
-        "composites": "sequence, fallback (selector), parallel {success: all|any|n}, if {cond, then, else}",
+        "leaves": "exec {command, summary, timeoutSec, success, capture, blame; alias: job}, agent {prompt, summary, timeoutSec, engine, model, engines, switchEngineOn, switchLimits, onSwitch, outputSchema; alias: worker}, task {taskId, mode: run|wait, force, timeoutSec; runs or waits for a whole Hancho task}, probe {engine, model, timeoutSec}, wait {sec}, set {var, value}, escalate {question, guidance, expect, include, timeoutSec, responder, fallback {afterSec, engine, model, list}}, fail, succeed",
+        "composites": "sequence, fallback (selector), parallel {success: all|any|n}, if {cond, then, else}, catch {child, handlers: [{class, do, thenRetry, maxRetries, onExhausted}], otherwise}, foreach {glob, as, do | items, itemVar, body; concurrency, onItemFailure}",
         "decorators": "retry {max}, repeat {max, until}, invert, forceSuccess, forceFailure, timeout {sec}",
-        "conditions": "fileExists, fileNewer, outputMatches, exitCode, jsonValue, var, nodeState"
+        "conditions": "fileExists, fileNewer, outputMatches, exitCode, failure {node, class}, jsonValue, var, nodeState"
       },
       "variables": "${name} expands BT vars; in command it is quoted as one argument. Node variables: ${<id>.state|exitCode|logFile|jobId|runs}, ${<agent>.result} (final response), ${<agent>.output.<path>} (JSON the agent wrote to PC_BT_RESULT_FILE), ${<escalate>.answer}.",
       "remaining": "bt_get/bt_list return pendingEstimateSec (estimated work in exec/agent leaves that have not started on the current branch) and plannedTasks (node, type, summary, taskqueue, estimateSec). The desktop dashboard, CLI, Web UI and MCP list them as provisional planned rows and add their estimates to the task remaining time, under a virtual direction row (id 'direction:<id>') for the BT root. They are re-derived on every query, so retry/fallback/if branch changes and completion drop stale rows.",
@@ -10545,6 +10550,7 @@ if (subcmd == "start" || subcmd == "run") {
                     << "            or bt cancel, then taskqueue takeover on its failed job\n"
                     << "  force-state <number|dir_<id>> --state <state> [--result succeeded|failed|ignored] [--reason \"...\"] [--clear]   (override computed state)\n"
                     << "  close     <number|dir_<id>> --result succeeded|failed|ignored --reason \"...\"\n"
+                    << "            a card closed or forced as succeeded starts the --after cards and tasks behind it\n"
                     << "  reopen    <id> --reason \"...\"\n"
                     << "  purge     --older-than <sec>\n\n"
                     << "External edits to <data-dir>/directions/*.json and <data-dir>/tasks/*.json are\n"

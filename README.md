@@ -85,6 +85,9 @@ Large tasks are split into cards (planned directions) inside a task:
 - **Export & Translate**: Export task cards back to Markdown with `direction export --task <id> [--lang <en|ja|es>]`, and translate stored non-English cards with `direction translate --task <id>`.
 - **UI Technical Terms (`term`) & Authoritative ID Prefixes**: Display labels and optional UI ID prefixes (any JSON-safe UTF-8 including emojis) for `task`, `direction`, `card`, and `job` can be customized on the UI only via Settings → Terms, `hancho-cli term [show|set|reset]`, or MCP `term` (detail views always show both the display ID and canonical ID). Separately, Settings → ID Prefixes (`config.json` `id_prefixes`) lets you configure the authoritative stored ASCII prefixes (`task_` / `dir_` / `card-` / `job_`) for newly created records without affecting existing IDs. All APIs stay strictly canonical, reserved Hancho terms cannot override a different slot, and Supervisor LLM notifications (`llm_ui_terms`) are preserved separately from manual Settings (`ui_terms`) with configurable priority (`hancho` / `manual` / `llm`).
 
+- **Chain whole tasks**: `task create` / `task update --after <task1,task2>` starts a task's planned cards by themselves once every listed task has succeeded (`--after-planned` waits for `direction run`; `--clear-after` removes the prerequisites). `task show <id>` shows what a task still waits for.
+- **Closing by hand moves the work on**: A card or task closed as `succeeded` (`direction close`, `task close`, `direction force-state`, or a triage decision) starts the `--after` cards and tasks behind it. Take those over first if you want to do them yourself.
+
 ### Recovery: What Hancho Decides and What It Asks
 
 Hancho handles what it can decide from its own records. The supervisor LLM decides what needs the goal.
@@ -101,6 +104,7 @@ Hancho handles what it can decide from its own records. The supervisor LLM decid
 Behavior tree leaf types are aligned around modern terminology:
 - **`exec`**: Runs a single OS command (alias: `job`).
 - **`agent`**: Delegates work to an LLM agent with engine, model, and automatic engine switching (alias: `worker`).
+- **`task`**: Runs a whole Hancho task as one step, card by card, or only waits for it (`mode: "wait"`). Start from `bt template task-orchestrator` to run several tasks in order with a gate when one fails.
 - Saved workflows can be registered as named **routines** (`routine list/show/run/save/check/ask/approve/reject`) and executed repeatedly with unique run IDs without LLM intervention. Each run is one direction under a task: pass `--task <id>` (`routine_run` MCP: `task`) to attach it to an existing open task, or omit it to have Hancho create a task automatically. A routine can also start **periodically** (at an interval, every day, or on chosen weekdays): `routine schedule <name> --daily 09:00`. `routine history` and `routine log` show past runs and their job logs. See [Behavior Trees & Routines](skills/hancho/reference/04-behavior-tree.md).
 - A standalone BT definition can be registered without starting it: `hancho-cli bt register --file plan.json --task <id>` (MCP `bt_register`). No jobs are created, and the UI displays it as **Standby** (`待機`, with its own color slot in Settings → Colors) to distinguish it from unstarted task cards (**Planned** / `予定`). A later `bt start` with the same definition reuses the direction.
 - Running or planned trees can be structurally edited node-by-node without rewriting the entire JSON:

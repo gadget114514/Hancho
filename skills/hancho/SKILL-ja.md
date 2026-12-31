@@ -45,6 +45,8 @@ worker                      … 実際に手を動かす子プロセス
 | 1コマンドだけ（ビルド、テスト、インストール、dev サーバー） | `start` / MCP `start_process` |
 | 1文字修正・単純な文字列置換 | `quickfix`（LLM を使わない） |
 | 大きな依頼をカードに分割して順に進める | `task create` → `direction add`（または `direction import`）→ `direction run --ready` |
+| ほかのタスクが成功してからタスクを始めたい | `task create --title "..." --after <task1,task2>`（カードは自動で始まる。`--after-planned` なら `direction run` を待つ） |
+| タスクを丸ごとステップにして、失敗したら分岐したい | `task` ノードを使う BT。`bt template task-orchestrator --json` から始める（[04-behavior-tree](reference/04-behavior-tree-ja.md)） |
 | 外部で編集・レビューしたカード・タスクを Hancho に読み直させる | 修正した Markdown を `direction import` で取り込み直すか、`direction list/show` / `task show/list` で読み直す。稼働中の core が `<data-dir>/directions/*.json` と `<data-dir>/tasks/*.json` の変更を自動で読み込むので、再読み込みのために core を再起動しない。 |
 | カードの BT を流さず自分でやる | `direction takeover <num\|dir_id> --reason "..."` → 作業 → `direction close <num\|dir_id> --result succeeded\|failed --reason "..."`（ダッシュボードで「予定」ではなく実行中になる） |
 | 開始済みのカードの作業を自分でやる（ステップが失敗した） | gate の応答待ちなら `bt resume --id <btid> --node <gate> --answer takeover --rationale "..."` → 作業 → `direction close`。応答待ちでなければ `bt cancel --id <btid>` → `taskqueue takeover --id <失敗したジョブ> --reason "..."` → 作業 → `taskqueue complete` → `direction close`。始める前に記録する。`reference/02-supervisor-rules-ja.md` の「自分で作業するとき」を参照 |
