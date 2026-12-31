@@ -52,6 +52,24 @@ task       依頼・意図・経過ログ
 
 BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `btDetail` を direction へ書き込むため、状態ファイルが消えても BT 状態が direction に残る。
 
+### 2.5 手動の終わらせ方と次のカード（R7）
+
+前のカードが成功で終わったら、終わり方（自動・手動）によらず、`--after` で待つ次のカードが始まる（`doc/core-invariants.md` の R7）。
+これを `BtManager` が一括で行う。TaskQueueManager のメソッドを直接呼ぶ経路は、次のカードを始めない。
+
+| 操作 | 入口 | 動き |
+|---|---|---|
+| `direction close --result succeeded` | `BtManager::CloseDirection` | 閉じた後、`NotifyDirectionClosed`。成功なら `TriggerAutoRun` |
+| `direction close`（その他の結果） | `BtManager::CloseDirection` | `NotifyDirectionClosed`。待ちを終えるだけで、次のカードは始まらない |
+| `direction force-state --state succeeded` / `--state closed --result succeeded` | `BtManager::ForceDirectionState` | 強制したあと、成功なら `NotifyDirectionClosed` で次のカードが始まる |
+| `direction force-state --state closed`（成功以外） | `BtManager::ForceDirectionState` | 待ちを終えるだけ。次のカードは始まらない |
+| 監督の triage 判断で閉じる（結果が成功） | `TriageManager::DecideInternal` → `BtManager::NotifyDirectionClosed` | 成功なら次のカードが始まる。判断の記録は今までどおり |
+| `direction force-state --state failed` / `cancelled` | `BtManager::ForceDirectionState` | 何もしない（次のカードは始まらない） |
+
+- `NotifyDirectionClosed` は、そのカードの木が `waitForLLM(...)` または `waitingForUser` で答えを待っていれば、`BtManager::Cancel` で待ちを終える。木の状態は `cancelled` になり、ジョブは作らない。カードは閉じた結果（`closed` と結果）のまま表示される。
+- `NotifyDirectionClosed` は `TaskQueueManager` や `TriageManager` のロックを持ったまま呼ばない。
+- `--after-planned` で追加したカードは、状態変更や閉じ方が成功でも自動では始まらない（`direction run` で始まる）。
+
 ### 2.4 系譜
 
 - direction レコードの `supersedes` / `supersededBy` でやり直しのつながりを表す（`direction redo`）。
@@ -94,15 +112,16 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 | `retry` / `repeat` | 繰り返し | `max`, `delaySec`, `child`, `until` |
 | `foreach` | glob 展開して繰り返し | `glob`, `as`, `mode`, `do` |
 | `invert` / `forceSuccess` / `forceFailure` | デコレータ | `child` |
-| `timeout` | 子に制限時間 | `child`, `timeoutSec` |
+| `timeout` | 子に制限時間（秒）。過ぎると子を止め、失敗クラス `timed_out` で失敗する。`exec` / `agent` 自身の `timeoutSec` を過ぎたときのクラスは `timeout` で、別のもの | `child`, `sec` |
 | `exec`（旧 `job`） | 1コマンド | `command`, `timeoutSec`, `success`, `blame`, `engines` |
 | `agent`（旧 `worker`） | LLM ワーカー | `prompt`, `model`, `timeoutSec`, `engines`, `outputSchema` |
+| `task` | Hancho のタスクを丸ごと実行、または完了待ち（4.5） | `taskId`（別名 `task`）, `mode`, `force`, `timeoutSec` |
 | `probe` | エンジン健全性チェック | `engine`, `model` |
 | `wait` | 待機 | `sec` |
 | `set` | 変数設定 | `var`, `value` |
 | `escalate` | supervisor への判断依頼 | `question`, `guidance`, `expect`, `include`, `timeoutSec`, `fallback` |
 | `fail` / `succeed` | 明示的な terminal | — |
-| `subtree` | 別 BT の埋め込み | — |
+| `subtree` | 別 BT の埋め込み。**未対応**（名前だけ予約。使うと `subtree is not supported yet` のエラーになり、木は開始されない） | — |
 
 #### blame された agent へのエラー・フィードバック
 
@@ -169,13 +188,31 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 
 `{engine}` / `{model}` は LLM exec コマンド用のプレースホルダで、起動時に置換される。
 
+### 4.5 task（タスクを 1 ステップにする）
+
+| フィールド | 意味 |
+| --- | --- |
+| `taskId`（別名 `task`） | 対象のタスク。必須。`${var}` を展開する |
+| `mode` | `"run"`（既定）: 未開始カードを番号順に 1 枚ずつ始める。`"wait"`: 何も始めず待つ |
+| `force` | true なら、対象タスクの `after`（先行タスク）が未完了でも始める。カードどうしの `after` は常に守る |
+| `timeoutSec` | 制限時間。省略すると、木の `maxWallSec` だけが上限 |
+
+- BT コア（`BehaviorTree`）は待ちを記録するだけで、プロセスは起動しない（`TaskWaits`）。`BtManager::RunTaskNodePass` が `TimerLoop` から `mutex_` の外でタスクを見て、カードを始め（`CardRun`）、終わったら `FinishTaskWait` でノードを終える。木やタスクが変わったときはすぐ、それ以外は 1 秒ごとに見る。
+- 成功: タスクの状態が `succeeded`、または `succeeded` で閉じられた（`after` と同じ判定）。
+- 失敗クラス: `task_failed`（タスクの失敗、`succeeded` 以外で閉じた、または、動いているものがなく失敗したカードがある）、`cancelled`、`timed_out`、`task_error`（タスクがない、木自身のタスクを直接または間接に待つ循環、カードを開始できない）。
+- 変数: `${<node>.taskId}`、`${<node>.state}`（終わったときのタスクの状態）。
+- 停滞の判断（5.1）: 対象タスクが動ける間は「待ち」。`mode: "run"` で始められるものが何もない（カードもジョブもない、依存が満たせない、先行タスクが失敗した）ときは「止まった」とし、60 秒後に `stalled` の失敗を渡す。
+- 木が一時停止中なら、カードを始めず、結果も渡さない。再開後に見直す。木の取り消しや時間切れは、すでに動いているカードを止めない。
+- 始めたカードは `--after` の自動開始と同じ無人扱い（`bt.unattended`）になる。
+- 待っているタスクと期限は木の状態ファイル（`waitingTaskId`、`taskDeadlineMs`）に残り、Core の再起動後も続く。期限は延びない。
+
 ## 5. 実行と状態
 
 - `bt start --file <json> | --bt <json> [--paused true] [--task <id>]` で登録・開始。
 - `bt wait --id <id>` は完了、または `waitForLLM(SV)` / `waitForLLM(Auto)` / `waitingForUser`（escalate）で返る。
 - `bt get` は `pendingEstimateSec` と `plannedTasks` を返す。未開始ノードは provisional `planned` 行としてダッシュボード / CLI / Web UI に出る。
 - `bt retry --from <node>`、`bt resume`、`bt cancel`、`bt pause` で制御する。
-  - `bt retry --from <node>` は、そのノードと後続をやり直す。前の手順に、`bt cancel` で途中で止まったもの（`skipped`）や失敗したものがあれば、先にそれを実行し直す（成功した手順はそのまま残る）。
+  - `bt retry --from <node>` は、そのノードと後続をやり直す。前の手順に、`bt cancel` で途中で止まったもの（`skipped`）や失敗したものがあれば、先にそれを実行し直す（成功した手順はそのまま残る）。parallel / foreach の中でも、止まった手順は実行し直す。`skipped` の手順が残る sequence は成功にならない。
   - 閉じたカード（`direction close` 済み）の木では、`bt retry`、`bt resume` の回答、再開始を断る。続けるときは、先に `hancho-cli direction reopen <dir_id> --reason "..."` で開き直す。
   - カードを閉じると、gate で待っている木は `cancelled` として終わる。あとから届いた回答（代理 LLM など）で、閉じたカードの作業が始まらないようにするため。Core が途中で止まった場合は、次の起動時に終わらせる。
   - 上の 2 つは、あとで監査できるように、監査ログ（`<logs>/hancho_YYYY-MM-DD.log`）とタスクの進行ログの両方に残す。木を終わらせたときは `closed_card_tree_ended`（終わらせる前の状態と、close 時か起動時か）、再開を断ったときは `closed_card_restart_refused`。どちらにも木、direction、閉じた結果と時刻が入る（監査ログでは大文字の名前）。
@@ -204,13 +241,13 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 - 計時の例外: 前回見てから 10 秒以上空いた（計算機がスリープした、など）場合は、60 秒を数え直す。
 - スケジューラが動いていない、またはプロセス管理がない場合は、何も止まったとは判断しない。
 - 保存と読込: 判断は保存された状態と「最初に止まったと見た時刻」だけで行う。Core の再起動後は 60 秒を数え直す。
-- 作業中に job も時刻もエンジン待ちも持たないノードの確認（コードを読んで確認）: `exec` / `agent` は job を持つ。`wait` は `waitDeadlineMs` を持つ（時刻として進行中）。`retry` は `retryDeadlineMs` を持つ。`probe` は同じ tick で終わるか、エンジン待ちになる（`waitingForEngine`）。`escalate` は `waitForLLM` / `waitingUser` の状態で、`running` ではない。ワークスペースの取得も同じ tick で終わる。複合ノード（sequence、parallel など）は、動いている子の状態に従う。これらのどれも、作業中に止まったと判断されない。
+- 作業中に job も時刻もエンジン待ちも持たないノードの確認（コードを読んで確認）: `exec` / `agent` は job を持つ。`wait` は `waitDeadlineMs` を持つ（時刻として進行中）。`task` は対象タスクが動ける間は「待ち」（4.5）。`retry` は `retryDeadlineMs` を持つ。`probe` は同じ tick で終わるか、エンジン待ちになる（`waitingForEngine`）。`escalate` は `waitForLLM` / `waitingUser` の状態で、`running` ではない。ワークスペースの取得も同じ tick で終わる。複合ノード（sequence、parallel など）は、動いている子の状態に従う。これらのどれも、作業中に止まったと判断されない。
 - 成果物: `<data-dir>/behaviortrees/<btId>/results/`。
 
 ## 6. routine とテンプレート
 
 - routine は名前付き BT で `<cwd>/.hancho/routines/<name>.json`（project）または `<data-dir>/routines/<name>.json`。`routine run <name>` は実行ごとに `<name>-<yyyymmdd-hhmmss>` の id を作る。
-- 組込テンプレート: `resilient-agent`, `card-sequence`, `test-suite`, `card`。`bt template <name>` で取得できる。
+- 組込テンプレート: `resilient-agent`, `card-sequence`, `test-suite`, `card`, `task-orchestrator`。`bt template <name>` で取得できる。
 - `<...>` は利用者が置換するプレースホルダ。`{engine}` / `{model}` / `${t.*}` / `${foreach:...}` / `${bt.failed*}` は実行時プレースホルダ。
 - テンプレートの `catch` は `fast_exit`（30 秒以内の終了コード 1）を 1 回だけ自動再試行し、その後 `otherwise` の escalate へ入る。`maxRetries: 1`。
 - `card` テンプレートの失敗処理（card-task_38-GC-04）:

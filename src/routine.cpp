@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 
@@ -24,6 +25,9 @@ std::string LowerAscii(const std::string& s) {
     for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return out;
 }
+
+// Guards the read-modify-write of <name>.runs.json: IPC workers, triage and the scheduler append runs.
+std::mutex gRunsMutex;
 
 std::string BaseNameFromPath(const std::wstring& path) {
     return WideToUtf8(std::filesystem::path(path).stem().wstring());
@@ -784,6 +788,7 @@ bool RoutineManager::AppendRun(const std::string& name, const json& run, std::st
         outError = "invalid routine name";
         return false;
     }
+    std::lock_guard<std::mutex> lock(gRunsMutex);
     json runs = ReadRuns(name);
     runs.push_back(run);
     while (runs.size() > 50) runs.erase(runs.begin());
@@ -799,20 +804,59 @@ bool RoutineManager::AppendRun(const std::string& name, const json& run, std::st
     return true;
 }
 
-bool RoutineManager::UpdateLatestRun(const std::string& name, const json& patch, std::string& outError) const {
+bool RoutineManager::UpdateRun(const std::string& name, const std::string& runId, const json& patch,
+                               bool& outAlreadyFinal, std::string& outError) const {
+    outAlreadyFinal = false;
+    std::lock_guard<std::mutex> lock(gRunsMutex);
     json runs = ReadRuns(name);
-    if (runs.empty() || !runs.back().is_object()) {
-        outError = "no run record to update";
-        return false;
+    for (auto& run : runs) {
+        if (!run.is_object() || run.value("runId", std::string()) != runId) continue;
+        const std::string state = run.value("state", std::string());
+        if (state == "succeeded" || state == "failed" || state == "cancelled") {
+            outAlreadyFinal = true;
+            return true;
+        }
+        for (auto it = patch.begin(); it != patch.end(); ++it) run[it.key()] = it.value();
+        WriteFileAtomicWide(RunsPathWide(name), runs.dump(2));
+        return true;
     }
-    for (auto it = patch.begin(); it != patch.end(); ++it) {
-        runs.back()[it.key()] = it.value();
+    outError = "no run record to update: " + runId;
+    return false;
+}
+
+std::string RoutineManager::Remove(const std::string& name, const std::string& cwd) const {
+    if (!ValidName(name)) return ErrorJson("invalid routine name").dump();
+    bool found = false;
+    bool hasProposal = false;
+    std::string scope;
+    const std::wstring path = DefinitionPathWide(name, "", cwd, &scope, &found);
+    const std::wstring proposal = ProposalPathWide(name, found ? scope : "", cwd,
+                                                   found ? nullptr : &scope, &hasProposal);
+    if (!found && !hasProposal) return ErrorJson("routine not found: " + name).dump();
+
+    const std::wstring dir = PathJoinWide(RoutineDirWide(scope, cwd), L".removed");
+    EnsureDirectoryWide(dir);
+    const std::tm t = ToLocalTm(std::time(nullptr));
+    char stamp[32] = {};
+    std::snprintf(stamp, sizeof(stamp), "-%04d%02d%02d-%02d%02d%02d", t.tm_year + 1900, t.tm_mon + 1,
+                  t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+    const std::wstring base = PathJoinWide(dir, Utf8ToWide(name + stamp));
+    json moved = json::array();
+    const auto moveAway = [&](const std::wstring& from, const std::wstring& to) {
+        std::error_code ec;
+        std::filesystem::rename(std::filesystem::path(from), std::filesystem::path(to), ec);
+        if (!ec) moved.push_back(WideToUtf8(to));
+        return !ec;
+    };
+    if ((found && !moveAway(path, base + L".json")) ||
+        (hasProposal && !moveAway(proposal, base + L".proposal.json"))) {
+        return ErrorJson("could not move the routine to " + WideToUtf8(dir)).dump();
     }
-    const std::wstring path = RunsPathWide(name);
-    std::error_code ec;
-    std::filesystem::create_directories(ParentDir(path), ec);
-    WriteFileAtomicWide(path, runs.dump(2));
-    return true;
+    json out = OkJson();
+    out["name"] = name;
+    out["scope"] = scope;
+    out["movedTo"] = std::move(moved);
+    return out.dump();
 }
 
 bool RoutineManager::RefreshInputsSnapshot(const std::string& name, const std::string& cwd,

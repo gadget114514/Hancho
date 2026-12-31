@@ -36,7 +36,24 @@ Example: test → on failure, fix → rebuild → re-test:
 }
 ```
 
-Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."}, ...]` with optional `maxConcurrency` default 4 and `failFast` default `false`, running all commands in one job/attempt and exposing per-command results in `${<node>.result}`) / `agent` / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`. Composites: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`** (expands `do` for each file matching a glob, with `exclude` support). Decorators: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`. Conditions: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`. Variables: `${name}`, `${<node>.state|exitCode|logFile|jobId|runs}`, `${<agent>.result}`, `${<escalate>.answer}`, and the failure diagnostics `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`. For details see `doc/bt-spec.md`.
+Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."}, ...]` with optional `maxConcurrency` default 4 and `failFast` default `false`, running all commands in one job/attempt and exposing per-command results in `${<node>.result}`) / `agent` / **`task`** (runs a whole Hancho task) / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`. Composites: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`** (expands `do` for each file matching a glob, with `exclude` support). Decorators: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`. Conditions: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`. Variables: `${name}`, `${<node>.state|exitCode|logFile|jobId|runs}`, `${<agent>.result}`, `${<escalate>.answer}`, and the failure diagnostics `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`. For details see `doc/bt-spec.md`.
+
+#### `task`: a whole task as one step
+
+```json
+{ "type": "sequence", "children": [
+  { "type": "task", "id": "impl",    "taskId": "task_12", "timeoutSec": 21600 },
+  { "type": "task", "id": "release", "taskId": "task_13" }
+]}
+```
+
+- `mode: "run"` (default) starts the task's planned cards one at a time, in card order, including cards without `after` and cards added with `--after-planned`. `mode: "wait"` starts nothing and only waits.
+- The node succeeds when the task succeeded or was closed as `succeeded`. It fails when the task failed (`task_failed`, also as soon as one card failed and nothing else runs), was cancelled (`cancelled`), ran past `timeoutSec` (`timed_out`), or cannot be run at all (`task_error`: unknown id, a loop, a card that cannot start). Use these classes in `catch`. `${<node>.state}` and `${<node>.taskId}` are set.
+- The task's own `after` still applies: the node waits for it, unless `force: true`. When nothing in the task can start, the node fails as `stalled` after 60 s.
+- Cards started this way run unattended, like `--after`: give them an `escalateFallback`, or a question to the supervisor fails the card.
+- Cancelling the tree, or a timeout, stops starting new cards. A card that already runs goes on.
+- `bt retry --from <node>` looks at the task again, so fix or `direction redo` the failed card first.
+- Start from `bt template task-orchestrator --json`.
 
 #### Failures, retries and pauses in a tree
 
@@ -78,7 +95,22 @@ hancho-cli.exe routine reject smoke-all --reason "No longer needed"
 
 # Register from a past BT (manual saves are approved)
 hancho-cli.exe routine save --name from-past --from-bt <btId>
+
+# Start it periodically (local time, while the Core is running)
+hancho-cli.exe routine schedule smoke-all --daily 02:00
+hancho-cli.exe routine schedule smoke-all --weekly mon,wed,fri --at 09:30 --catch-up on
+hancho-cli.exe routine schedule smoke-all --every 60      # minutes
+hancho-cli.exe routine schedule smoke-all --off           # keep the settings, stop starting (--on resumes)
+hancho-cli.exe routine schedules                          # next start and last result
+hancho-cli.exe routine unschedule smoke-all
+
+# Past runs and logs
+hancho-cli.exe routine history smoke-all
+hancho-cli.exe routine log smoke-all --lines 100          # newest run; --run <runId> for another
+hancho-cli.exe routine delete smoke-all                   # definition moves to .removed/, schedule goes too
 ```
+
+Schedules: only an approved routine can be scheduled. Add a schedule only when the user asks for one. All runs of one schedule are directions of one task. A start is skipped while the previous run is still active. A start missed by more than 2 minutes (Core stopped, PC asleep) is skipped; with `--catch-up on` it runs once later, however many were missed. Schedules are kept in `<data-dir>/routine-schedules.json` and are also edited in Settings > Routines, which shows the run history and logs too. There is no MCP tool for schedules, history, logs or deletion; use the CLI.
 
 A definition lives at `<cwd>/.hancho/routines/<name>.json` (project) or `<data-dir>/routines/<name>.json` (data). Each run gets an ID `<name>-<yyyymmdd-hhmmss>`, so job IDs do not collide. Each run is one direction attached to the task given by `--task` / `task`, or to a new task created automatically when omitted; the response and run record carry `taskId`. MCP: `routine_list` / `routine_show` / `routine_run` / `routine_save` / `routine_check` / `routine_ask` / `routine_approve` / `routine_reject`. A change to an input file makes a routine `stale`, but execution does not stop; if it fails, a triage card `routine_stale_failure` (recommending `update_routine`) appears. Choosing `update_routine` starts `routine ask` (the fix), and the result is a proposal waiting for approval.
 

@@ -569,10 +569,9 @@ void IpmsgHandler::ProcessMessage(const nlohmann::json& message) {
     const std::string summary =
         "Chat from " + (peerName.empty() ? std::string("?") : peerName) + ": " + preview;
 
-    // Run in the real folder when cwd is a junction or symlink, so the job, its git root and its
-    // resource locks use the same name as jobs started there directly.
-    const std::string jobCwd =
-        WideToUtf8(ResolveFinalPathWide(Utf8ToWide(cfg.cwd.empty() ? dataDir : cfg.cwd)));
+    // The folder keeps the name it was configured with, also when it is a junction: scopes in the
+    // instructions are written with that name.
+    const std::string jobCwd = cfg.cwd.empty() ? dataDir : cfg.cwd;
 
     nlohmann::json job;
     job["id"] = jobId;

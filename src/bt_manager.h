@@ -165,14 +165,22 @@ public:
                         const std::string& originJson = "",
                         bool autoRun = false);
     void TriggerAutoRun(const std::string& taskId);
+    // Call after something may have ended a task (closed by hand, last job done). When the task has
+    // succeeded, the tasks waiting for it (`after`) start; `task` nodes look at it again at once.
+    void OnTaskMayHaveFinished(const std::string& taskId);
     // Closes a direction. When it is closed as succeeded, the cards waiting for it start, as they do
     // when a card's own tree succeeds (rule R7 in doc/core-invariants.md).
     std::string CloseDirection(const std::string& id, const std::string& result, const std::string& reason,
                                std::string& outError, const std::string& taskId);
-
-    // Ends the tree of a closed card when it still waits (at a gate): an answer that came later, from
-    // a proxy LLM for example, would start work on the closed card. Does nothing for an open card.
-    void EndTreeOfClosedCard(const std::string& directionId);
+    // Sets or clears a direction's forced state (`direction force-state`). A forced success starts
+    // the cards after it, the same as a success that ended on its own (rule R7).
+    std::string ForceDirectionState(const std::string& id, const std::string& state, const std::string& result,
+                                    const std::string& reason, bool clear, std::string& outError,
+                                    const std::string& taskId, const std::string& by);
+    // Call after a card was closed by a path other than CloseDirection (e.g. a triage decision).
+    // Ends the card's tree wait and, for a success, starts the cards after it. Must not be called
+    // while the TaskQueueManager or TriageManager mutex is held.
+    void NotifyDirectionClosed(const std::string& dirId, const std::string& result);
 
     static int64_t NowEpochMs();
     static std::wstring GetBtDirectoryWide();
@@ -199,6 +207,9 @@ private:
     bool TakeOverCardLocked(TreeEntry& entry, const std::string& node, const std::string& rationale,
                             const std::map<std::string, std::string>& extraVars, nlohmann::json& out);
     bool IsClosedCard(const std::string& directionId) const;
+    // Ends the tree of a closed card when it still waits (at a gate): an answer that came later, from
+    // a proxy LLM for example, would start work on the closed card. Does nothing for an open card.
+    void EndTreeOfClosedCard(const std::string& directionId);
     void CancelTreeLocked(TreeEntry& entry);
     // Records what Hancho did to the tree of a closed card in the audit log and in the task's log.
     void LogClosedCardLocked(const TreeEntry& entry, const std::string& kind, const std::string& what) const;
@@ -237,6 +248,25 @@ private:
 
     void LoadPersistedTrees();
     void TimerLoop();
+
+    // `task` nodes (doc/bt-spec.md 4.5). One pass looks at every running task node: it starts the
+    // next card of the task (one at a time), and ends the node when the task has ended. TimerLoop
+    // runs it without mutex_, because starting a card takes mutex_ again.
+    struct TaskWaitOutcome {
+        enum class Kind { Wait, Idle, Finish } kind = Kind::Wait;  // Idle: nothing can start the task
+        bool succeeded = false;
+        std::string state;         // the task's state
+        std::string failureClass;  // Finish without success
+        std::string detail;
+    };
+    void RunTaskNodePass();
+    TaskWaitOutcome EvaluateTaskWait(const std::string& btId, const std::string& ownTaskId,
+                                     const BtTaskWait& wait);
+    // True while that run of the node still waits and its tree is not paused.
+    bool TaskWaitActive(const std::string& btId, const BtTaskWait& wait) const;
+    // True when `taskId` waits, through task nodes or `after`, for `targetTaskId`.
+    bool TaskWaitsFor(const std::string& taskId, const std::string& targetTaskId) const;
+    static std::string TaskWaitKey(const std::string& btId, const BtTaskWait& wait);
     void OnTaskQueueJobFinished(const TaskQueueJob& job, const std::string& finalState);
     bool OnTaskQueueBtRetry(const TaskQueueBtRef& ref, bool resetCounters, std::string& outError);
     // Cancels queue jobs that still belong to a BT after the tree itself was cancelled.
@@ -270,6 +300,10 @@ private:
     std::map<std::string, std::unique_ptr<TreeEntry>> trees_;
     std::unordered_set<std::string> activeTreeIds_;
     std::set<std::string> pendingAutoRunTasks_;
+    std::set<std::string> pendingFinishedTasks_;    // OnTaskMayHaveFinished calls to run on the timer
+    bool taskNodesDirty_ = false;                   // look at the task nodes without waiting for the interval
+    uint64_t lastTaskNodePassTick_ = 0;             // GetNowTickMs of the last pass
+    std::map<std::string, std::string> taskNodeIdle_;  // TaskWaitKey -> why nothing can start the task
     std::string activeLaunchingQueueName_;
     BtStallTracker stallTracker_;  // first-seen times of stuck stops (in memory; a restart starts over)
     int64_t stallAfterMs_ = kStalledAfterMs;     // how long work may stay stuck (tests lower it)

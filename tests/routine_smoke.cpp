@@ -8,11 +8,13 @@
 #include "nlohmann/json.hpp"
 #include "process_manager.h"
 #include "routine.h"
+#include "routine_schedule.h"
 #include "taskqueue.h"
 
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -719,6 +721,166 @@ int main() {
             Check(btInfo.value("ok", false) && btInfo.value("state", std::string()) == "failed",
                   "underlying BT is also marked failed: " + btInfo.dump().substr(0, 300));
         }
+    }
+
+    // Periodic start: next start times.
+    {
+        const auto at = [](int y, int mo, int d, int h, int mi, int sec = 0) {
+            std::tm t = {};
+            t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = d;
+            t.tm_hour = h; t.tm_min = mi; t.tm_sec = sec; t.tm_isdst = -1;
+            return static_cast<int64_t>(std::mktime(&t));
+        };
+        RoutineSchedule s;
+        s.mode = "daily";
+        s.minuteOfDay = 9 * 60 + 30;
+        Check(ComputeNextRoutineStart(s, at(2026, 12, 30, 9, 29)) == at(2026, 12, 30, 9, 30), "daily: later today");
+        Check(ComputeNextRoutineStart(s, at(2026, 12, 30, 9, 30)) == at(2026, 12, 31, 9, 30), "daily: strictly after now");
+        Check(ComputeNextRoutineStart(s, at(2026, 12, 31, 10, 0)) == at(2027, 1, 1, 9, 30), "daily: crosses the year");
+        s.mode = "weekly";
+        s.days = (1 << 1) | (1 << 3);  // Monday, Wednesday; 2026-12-30 is a Wednesday
+        Check(ComputeNextRoutineStart(s, at(2026, 12, 30, 8, 0)) == at(2026, 12, 30, 9, 30), "weekly: today");
+        Check(ComputeNextRoutineStart(s, at(2026, 12, 30, 10, 0)) == at(2027, 1, 4, 9, 30), "weekly: next chosen day");
+        s.days = 1 << 3;
+        Check(ComputeNextRoutineStart(s, at(2026, 12, 30, 10, 0)) == at(2027, 1, 6, 9, 30), "weekly: a full week later");
+        s.days = 0;
+        Check(ComputeNextRoutineStart(s, at(2026, 12, 30, 10, 0)) == 0, "weekly without days never starts");
+        s.mode = "interval";
+        s.everyMinutes = 10;
+        s.nextRunAt = 0;
+        Check(ComputeNextRoutineStart(s, 100000) == 100600, "interval: counts from now");
+        s.nextRunAt = 100600;
+        Check(ComputeNextRoutineStart(s, 100607) == 101200, "interval: keeps the rhythm");
+        Check(ComputeNextRoutineStart(s, 105000) == 105400, "interval: missed starts collapse");
+    }
+
+    // Periodic start: due, skipped, missed, catch-up, clock changes, persistence. Uses fake runs.
+    {
+        json lastRun;
+        int starts = 0;
+        json runReply = {{"ok", true}, {"runId", "r1"}, {"taskId", "task_9"}};
+        std::string seenTask;
+        const auto make = [&]() {
+            return std::make_unique<RoutineScheduler>(
+                [&](const std::string&, const std::string&, const std::string& taskId) {
+                    ++starts;
+                    seenTask = taskId;
+                    if (runReply.value("ok", false)) lastRun = {{"runId", runReply["runId"]}, {"state", "running"}};
+                    return runReply;
+                },
+                [&](const std::string&, const std::string&) { return lastRun; });
+        };
+        auto sched = make();
+        const auto row = [&]() {
+            const json list = sched->List();
+            return list["schedules"].empty() ? json() : list["schedules"][0];
+        };
+        const auto set = [&](json req) {
+            req["name"] = "build-smoke";
+            return sched->Set(req, projUtf8);
+        };
+        Check(!sched->Set({{"name", "no-such"}, {"mode", "daily"}}, projUtf8).value("ok", true), "schedule: unknown routine refused");
+        Check(!set({{"enabled", true}}).value("ok", true), "schedule: a new schedule needs a mode");
+        Check(!set({{"mode", "daily"}, {"time", "24:00"}}).value("ok", true), "schedule: bad time refused");
+        Check(!set({{"mode", "weekly"}, {"time", "09:00"}, {"days", json::array()}}).value("ok", true), "schedule: weekly needs a day");
+        Check(!set({{"mode", "interval"}, {"everyMinutes", 0}}).value("ok", true), "schedule: zero interval refused");
+        Check(row().is_null(), "schedule: refused requests store nothing");
+        const json saved = set({{"mode", "interval"}, {"everyMinutes", 10}});
+        Check(saved.value("ok", false), "schedule: saved " + saved.dump());
+        int64_t due = row().value("nextRunAt", int64_t{0});
+
+        sched->Tick(due - 1);
+        Check(starts == 0, "schedule: nothing starts early");
+        sched->Tick(due + 5);
+        Check(starts == 1 && row()["lastResult"] == "started" && row()["nextRunAt"] == due + 600,
+              "schedule: starts when due: " + row().dump());
+        sched->Tick(due + 6);
+        Check(starts == 1, "schedule: one start per occurrence");
+        sched = make();  // Core restart
+        Check(row()["nextRunAt"] == due + 600 && row()["lastRunId"] == "r1", "schedule: survives a restart");
+        sched->Tick(due + 600);
+        Check(starts == 1 && row()["lastResult"] == "skipped", "schedule: skipped while the previous run is active");
+        lastRun["state"] = "succeeded";
+        sched->Tick(due + 610);
+        Check(row()["lastRunState"] == "succeeded", "schedule: records how its run ended");
+        sched->Tick(due + 1200);
+        Check(starts == 2 && seenTask == "task_9", "schedule: later runs reuse the task");
+        lastRun["state"] = "succeeded";
+
+        sched->Tick(due + 1800 + 4000);
+        Check(starts == 2 && row()["lastResult"] == "missed", "schedule: a missed start is not run");
+        set({{"catchUp", true}});
+        due = row().value("nextRunAt", int64_t{0});
+        sched->Tick(due + 4000);
+        sched->Tick(due + 4001);
+        Check(starts == 3, "schedule: catch-up runs several missed starts once");
+        lastRun["state"] = "succeeded";
+
+        const int64_t next = row().value("nextRunAt", int64_t{0});
+        sched->Tick(next - 100000);  // the clock went back
+        Check(row()["nextRunAt"] == next - 100000 + 600, "schedule: clock set back does not stall the schedule");
+        runReply = {{"ok", false}, {"error", "boom"}};
+        sched->Tick(next - 100000 + 600);
+        Check(starts == 4 && row()["lastResult"] == "error" && row()["lastError"] == "boom",
+              "schedule: a start error is recorded");
+        set({{"enabled", false}});
+        sched->Tick(next + 1000000);
+        Check(starts == 4, "schedule: switched off");
+        Check(sched->Remove("build-smoke", projUtf8).value("ok", false) && row().is_null() &&
+                  !sched->Remove("build-smoke", projUtf8).value("ok", true),
+              "schedule: removed once");
+    }
+
+    // Periodic start with a real run through the IPC server; history, logs and deletion.
+    {
+        IpcTestHarness h;
+        const json who = {{"name", "build-smoke"}, {"cwd", projUtf8}};
+        const auto call = [&](const char* action, json extra = json::object()) {
+            json req = who;
+            req["action"] = action;
+            req.update(extra);
+            return h.Call(req);
+        };
+        const json set = call("routine_schedule_set", {{"mode", "interval"}, {"everyMinutes", 5}});
+        Check(set.value("ok", false), "ipc: schedule saved " + set.dump());
+        const auto waitDone = [&]() {
+            json newest;
+            for (int i = 0; i < 100; ++i) {
+                newest = call("routine_history")["runs"][0];
+                if (newest["state"] != "running") break;
+                Sleep(100);
+            }
+            return newest;
+        };
+        const int64_t due = set["schedule"]["nextRunAt"].get<int64_t>();
+        h.ipc->GetRoutineScheduler()->Tick(due);
+        const json first = waitDone();
+        Check(first["trigger"] == "schedule" && first["state"] == "succeeded",
+              "ipc: a due routine runs to the end: " + first.dump());
+        h.ipc->GetRoutineScheduler()->Tick(due + 300);
+        const json second = waitDone();
+        Check(second["runId"] != first["runId"] && second["taskId"] == first["taskId"] && second["state"] == "succeeded",
+              "ipc: runs of one schedule share a task: " + second.dump());
+        const json history = call("routine_history");
+        Check(history["runs"].size() >= 3 && history["runs"].back()["trigger"] == "manual",
+              "ipc: history has manual and scheduled runs");
+        const json log = call("routine_run_log", {{"runId", second["runId"]}});
+        bool hasLog = false;
+        for (const auto& node : log.value("nodes", json::array())) {
+            for (const auto& job : node.value("jobs", json::array())) {
+                if (job.value("log_exists", false) && !job.value("log_tail", std::string()).empty()) hasLog = true;
+            }
+        }
+        Check(hasLog, "ipc: run log has the job log: " + log.dump().substr(0, 600));
+        Check(!call("routine_run_log", {{"runId", "other-1"}}).value("ok", true), "ipc: unknown run refused");
+
+        const json deleted = call("routine_delete");
+        Check(deleted.value("ok", false) && deleted.value("scheduleRemoved", false) &&
+                  PathExistsWide(Utf8ToWide(deleted["movedTo"][0].get<std::string>())) &&
+                  !call("routine_show").value("ok", true),
+              "ipc: delete keeps a copy and removes the schedule: " + deleted.dump());
+        Check(call("routine_schedule_list")["schedules"].empty(), "ipc: no schedule left");
+        Check(!call("routine_history")["runs"].empty(), "ipc: history stays after deletion");
     }
 
     if (g_failures > 0) DumpFilesForDiagnostics(tempDirW);

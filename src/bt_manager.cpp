@@ -665,6 +665,11 @@ void BtManager::PersistEntryLocked(TreeEntry& entry) {
                 !entry.tree->DirectionId().empty()) {
                 tqm_.UnwatchDirectionClient(entry.tree->DirectionId());
             }
+            if (ev.type == "btSucceeded" || ev.type == "btFailed" || ev.type == "btCancelled" ||
+                ev.type == "nodeStarted") {
+                taskNodesDirty_ = true;
+                timerCv_.notify_all();
+            }
             if (ev.type == "btSucceeded" && !entry.tree->TaskId().empty()) {
                 pendingAutoRunTasks_.insert(entry.tree->TaskId());
                 timerCv_.notify_all();
@@ -805,7 +810,17 @@ void BtManager::DeliverJobOutcomeLocked(TreeEntry& entry,
 }
 
 void BtManager::OnTaskQueueJobFinished(const TaskQueueJob& job, const std::string& finalState) {
-    if (t_inBtRunnerCancel || stopped_.load() || job.bt.id.empty()) return;
+    if (t_inBtRunnerCancel || stopped_.load()) return;
+    if (job.bt.id.empty()) {
+        // A job outside any tree can be the last work of its task. Checked on the timer thread, after
+        // the queue has stored the job's result.
+        if (!job.taskId.empty()) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pendingFinishedTasks_.insert(job.taskId);
+            timerCv_.notify_all();
+        }
+        return;
+    }
 
     AgentExtractedResult extracted;
     const AgentExtractedResult* extractedPtr = nullptr;
@@ -1020,16 +1035,262 @@ void BtManager::TriggerAutoRun(const std::string& taskId) {
     }
 }
 
+void BtManager::OnTaskMayHaveFinished(const std::string& taskId) {
+    if (taskId.empty() || stopped_.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        taskNodesDirty_ = true;
+        timerCv_.notify_all();
+    }
+    if (!tqm_.IsTaskSatisfiedForDep(taskId)) return;
+    for (const std::string& depTask : tqm_.GetDependentAutoRunTasks(taskId)) TriggerAutoRun(depTask);
+}
+
+std::string BtManager::TaskWaitKey(const std::string& btId, const BtTaskWait& wait) {
+    return btId + "\n" + wait.nodeKey + "\n" + std::to_string(wait.run);
+}
+
+bool BtManager::TaskWaitActive(const std::string& btId, const BtTaskWait& wait) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = trees_.find(btId);
+    if (it == trees_.end() || !it->second || !it->second->tree) return false;
+    const BehaviorTree& tree = *it->second->tree;
+    if (tree.State() != "running" && !IsWaitDecisionState(tree.State())) return false;
+    for (const BtTaskWait& w : tree.TaskWaits()) {
+        if (w.nodeKey == wait.nodeKey && w.run == wait.run) return true;
+    }
+    return false;
+}
+
+bool BtManager::TaskWaitsFor(const std::string& taskId, const std::string& targetTaskId) const {
+    if (taskId.empty() || targetTaskId.empty()) return false;
+    std::map<std::string, std::vector<std::string>> waitsByTask;  // task -> tasks its trees wait for
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const std::string& id : activeTreeIds_) {
+            auto it = trees_.find(id);
+            if (it == trees_.end() || !it->second || !it->second->tree) continue;
+            const BehaviorTree& tree = *it->second->tree;
+            if (tree.TaskId().empty()) continue;
+            for (const BtTaskWait& w : tree.TaskWaits()) waitsByTask[tree.TaskId()].push_back(w.taskId);
+        }
+    }
+    std::vector<std::string> work = {taskId};
+    std::set<std::string> seen;
+    while (!work.empty()) {
+        const std::string cur = work.back();
+        work.pop_back();
+        if (cur == targetTaskId) return true;
+        if (!seen.insert(cur).second) continue;
+        for (const std::string& next : waitsByTask[cur]) work.push_back(next);
+        for (const std::string& next : tqm_.GetTaskWaitingFor(cur)) work.push_back(next);
+    }
+    return false;
+}
+
+BtManager::TaskWaitOutcome BtManager::EvaluateTaskWait(const std::string& btId,
+                                                       const std::string& ownTaskId,
+                                                       const BtTaskWait& wait) {
+    using Kind = TaskWaitOutcome::Kind;
+    const std::string& task = wait.taskId;
+    TaskWaitOutcome out;
+    auto finish = [&out](bool ok, const std::string& cls, const std::string& detail) {
+        out.kind = Kind::Finish;
+        out.succeeded = ok;
+        out.failureClass = cls;
+        out.detail = detail;
+        return out;
+    };
+    auto hold = [&out](Kind kind, const std::string& detail) {
+        out.kind = kind;
+        out.detail = detail;
+        return out;
+    };
+
+    nlohmann::json rec;
+    if (!tqm_.TaskGet(task, rec)) return finish(false, "task_error", "task not found: " + task);
+    if (!ownTaskId.empty() && TaskWaitsFor(task, ownTaskId)) {
+        return finish(false, "task_error",
+                      "task " + task + " waits for task " + ownTaskId + ", which this tree belongs to");
+    }
+
+    // The end of a task is decided the same way as for `after`: its own state, or the result it
+    // was closed with.
+    const nlohmann::json st = tqm_.TaskState(task);
+    out.state = st.value("state", std::string("open"));
+    if (out.state == "closed") {
+        const std::string result = st.value("result", std::string());
+        if (result == "succeeded") return finish(true, "", "");
+        return finish(false, "task_failed", "task " + task + " was closed as " + result + ": " +
+                                                st.value("reason", std::string()));
+    }
+    if (out.state == "succeeded") return finish(true, "", "");
+    if (out.state == "failed") return finish(false, "task_failed", "task " + task + " failed");
+    if (out.state == "cancelled") return finish(false, "cancelled", "task " + task + " was cancelled");
+    if (wait.deadlineMs > 0 && NowEpochMs() >= wait.deadlineMs) {
+        return finish(false, "timed_out", "timeout: task " + task + " did not finish within " +
+                                              std::to_string(wait.timeoutSec) + " s");
+    }
+
+    const std::string waiting = "waiting for task " + task + " (" + out.state + ")";
+    if (!wait.startCards || out.state != "open") return hold(Kind::Wait, waiting);
+
+    // The task is open and nothing in it is active: start its next card.
+    if (!wait.force) {
+        const std::vector<std::string> prerequisites = tqm_.GetTaskWaitingFor(task);
+        for (const std::string& dep : prerequisites) {
+            const nlohmann::json depState = tqm_.TaskState(dep);
+            const std::string s = depState.value("state", std::string());
+            if (s == "failed" || s == "cancelled" || s == "closed") {
+                return hold(Kind::Idle, "task " + task + " cannot start: its prerequisite task " + dep +
+                                            " did not succeed (" + s + ")");
+            }
+        }
+        if (!prerequisites.empty()) {
+            return hold(Kind::Wait, waiting + ", which waits for task " + prerequisites.front());
+        }
+    }
+    auto readCards = [this, &task]() {
+        std::string err;
+        const nlohmann::json doc = nlohmann::json::parse(tqm_.CardList(task, err), nullptr, false);
+        return doc.is_object() ? doc.value("cards", nlohmann::json::array()) : nlohmann::json::array();
+    };
+    const nlohmann::json cards = readCards();
+    std::string next;
+    size_t planned = 0;
+    for (const auto& c : cards) {
+        const std::string s = c.value("state", std::string());
+        const std::string number = c.value("number", std::string());
+        // A failed card ends the run although other cards are still planned.
+        if (s == "failed" || s == "blocked" || s == "cancelled") {
+            return finish(false, s == "cancelled" ? "cancelled" : "task_failed",
+                          "card " + number + " of task " + task + " ended as " + s);
+        }
+        if (s == "running" || s == "waiting" || s == "paused" || IsWaitDecisionState(s)) {
+            return hold(Kind::Wait, waiting);
+        }
+        if (s != "planned") continue;
+        ++planned;
+        if (next.empty() && c.value("ready", false)) next = number;
+    }
+    if (next.empty()) {
+        return hold(Kind::Idle, planned > 0
+            ? "task " + task + " has planned cards, but none can start (see task show " + task + " --why)"
+            : "task " + task + " has nothing to run (no planned card, no job)");
+    }
+    if (!TaskWaitActive(btId, wait)) return hold(Kind::Wait, waiting);
+    const nlohmann::json run =
+        nlohmann::json::parse(CardRun(task, next, false, 1, wait.force, "", true), nullptr, false);
+    if (run.is_object() && run.value("ok", false)) {
+        return hold(Kind::Wait, "running card " + next + " of task " + task);
+    }
+    // Somebody else may have started the card in the meantime: that is not a failure.
+    for (const auto& c : readCards()) {
+        if (c.value("number", std::string()) == next && c.value("state", std::string()) != "planned") {
+            return hold(Kind::Wait, waiting);
+        }
+    }
+    return finish(false, "task_error", "card " + next + " of task " + task + " could not start: " +
+                                           (run.is_object() ? run.value("error", std::string()) : std::string()));
+}
+
+void BtManager::RunTaskNodePass() {
+    struct Item { std::string btId; std::string ownTaskId; BtTaskWait wait; };
+    std::vector<Item> items;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        taskNodesDirty_ = false;
+        lastTaskNodePassTick_ = GetNowTickMs();
+        for (const std::string& id : activeTreeIds_) {
+            auto it = trees_.find(id);
+            if (it == trees_.end() || !it->second || !it->second->tree) continue;
+            const BehaviorTree& tree = *it->second->tree;
+            if (tree.State() != "running" && !IsWaitDecisionState(tree.State())) continue;
+            for (BtTaskWait& w : tree.TaskWaits()) items.push_back(Item{id, tree.TaskId(), std::move(w)});
+        }
+        std::set<std::string> live;
+        for (const Item& item : items) live.insert(TaskWaitKey(item.btId, item.wait));
+        for (auto it = taskNodeIdle_.begin(); it != taskNodeIdle_.end();) {
+            it = live.count(it->first) ? std::next(it) : taskNodeIdle_.erase(it);
+        }
+    }
+    for (const Item& item : items) {
+        if (stopped_.load()) return;
+        const TaskWaitOutcome o = EvaluateTaskWait(item.btId, item.ownTaskId, item.wait);
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string key = TaskWaitKey(item.btId, item.wait);
+        if (o.kind == TaskWaitOutcome::Kind::Idle) taskNodeIdle_[key] = o.detail;
+        else taskNodeIdle_.erase(key);
+        auto it = trees_.find(item.btId);
+        if (it == trees_.end() || !it->second || !it->second->tree) continue;
+        TreeEntry& entry = *it->second;
+        const int64_t nowMs = NowEpochMs();
+        bool changed = false;
+        if (o.kind == TaskWaitOutcome::Kind::Finish) {
+            activeLaunchingQueueName_ = entry.tree->TaskQueueName();
+            changed = entry.tree->FinishTaskWait(item.wait.nodeKey, item.wait.run, o.succeeded, o.state,
+                                                 o.failureClass, o.detail, nowMs);
+            activeLaunchingQueueName_.clear();
+        } else {
+            changed = entry.tree->NoteTaskWait(item.wait.nodeKey, item.wait.run, o.detail, nowMs);
+        }
+        if (changed) {
+            PersistEntryLocked(entry);
+            BumpStateRev();
+        }
+    }
+}
+
 std::string BtManager::CloseDirection(const std::string& id, const std::string& result,
                                       const std::string& reason, std::string& outError,
                                       const std::string& taskId) {
     const std::string resp = tqm_.DirectionClose(id, result, reason, outError, nullptr, taskId);
     const nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
     if (doc.is_object() && doc.value("ok", false)) {
-        EndTreeOfClosedCard(doc.value("id", std::string()));
-        if (result == "succeeded") TriggerAutoRun(doc.value("taskId", std::string()));
+        NotifyDirectionClosed(doc.value("id", std::string()), result);
     }
     return resp;
+}
+
+std::string BtManager::ForceDirectionState(const std::string& id, const std::string& state,
+                                           const std::string& result, const std::string& reason, bool clear,
+                                           std::string& outError, const std::string& taskId,
+                                           const std::string& by) {
+    const std::string resp =
+        tqm_.DirectionForceState(id, state, result, reason, clear, outError, taskId, by);
+    const nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
+    if (!clear && doc.is_object() && doc.value("ok", false)) {
+        const std::string dirId = doc.value("id", std::string());
+        // A forced success starts the next cards; a forced close also ends a tree wait.
+        if (state == "succeeded") {
+            NotifyDirectionClosed(dirId, "succeeded");
+        } else if (state == "closed") {
+            NotifyDirectionClosed(dirId, result);
+        }
+    }
+    return resp;
+}
+
+void BtManager::NotifyDirectionClosed(const std::string& dirId, const std::string& result) {
+    if (dirId.empty()) return;
+    EndTreeOfClosedCard(dirId);
+    // A forced success and a direction without a card are not closed cards, but their wait ends too.
+    // Find the trees that are waiting for an answer on this card. Cancel takes mutex_, so the
+    // ids are collected first and cancelled after the lock is released.
+    std::vector<std::string> waitingBtIds;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& kv : trees_) {
+            if (!kv.second || !kv.second->tree) continue;
+            const std::string st = kv.second->tree->State();
+            const bool waiting = st.rfind("waitForLLM", 0) == 0 || st == "waitingForUser";
+            if (waiting && LookupDirectionIdForBtLocked(kv.first) == dirId) waitingBtIds.push_back(kv.first);
+        }
+    }
+    // A closed card must not go on or escalate: the wait ends here, and no new step starts.
+    for (const std::string& btId : waitingBtIds) Cancel(btId);
+    // Only a success starts the cards after it (rule R10: a success is required first).
+    if (result == "succeeded") TriggerAutoRun(tqm_.DirectionTaskId(dirId));
 }
 
 BtStallVerdict BtManager::ClassifyTreeProgressLocked(const TreeEntry& entry, int64_t nowMs) const {
@@ -1043,6 +1304,14 @@ BtStallVerdict BtManager::ClassifyTreeProgressLocked(const TreeEntry& entry, int
     view.nextWakeMs = tree.StallWakeMs();  // real scheduled work only; time limits are not progress
     view.waitingForEngine = tree.HasWaitingForEngine();
     view.jobIds = tree.RunningJobIds();
+    for (const BtTaskWait& w : tree.TaskWaits()) {
+        auto idle = taskNodeIdle_.find(TaskWaitKey(tree.Id(), w));
+        if (idle == taskNodeIdle_.end()) {
+            view.taskWaitReason = "node " + w.nodeKey + " waits for task " + w.taskId;
+        } else if (view.taskIdleReason.empty()) {
+            view.taskIdleReason = idle->second;
+        }
+    }
 
     // The tree's jobs, and every job they wait for (unsatisfied dependencies, lock holders and the
     // job a ready job stands behind in the queue).
@@ -1171,14 +1440,25 @@ void BtManager::TimerLoop() {
     while (!stopped_.load()) {
         // 1. Run pending auto-run requests outside mutex_.
         std::set<std::string> autoRunTasks;
+        std::set<std::string> finishedTasks;
+        bool taskNodesDue = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             autoRunTasks.swap(pendingAutoRunTasks_);
+            finishedTasks.swap(pendingFinishedTasks_);
+            taskNodesDue = taskNodesDirty_ ||
+                           GetNowTickMs() - lastTaskNodePassTick_ >= static_cast<uint64_t>(kStallCheckIntervalMs);
+        }
+        for (const std::string& taskId : finishedTasks) {
+            if (stopped_.load()) break;
+            OnTaskMayHaveFinished(taskId);
         }
         for (const std::string& taskId : autoRunTasks) {
             if (stopped_.load()) break;
             TriggerAutoRun(taskId);
         }
+        if (stopped_.load()) break;
+        if (taskNodesDue || !finishedTasks.empty()) RunTaskNodePass();
         if (stopped_.load()) break;
 
         // 2. Probe due down engines OUTSIDE mutex_ (up to probeTimeoutSec), but only when an
@@ -1222,6 +1502,12 @@ void BtManager::TimerLoop() {
             if (IsTerminalTreeState(entry.tree->State())) {
                 activeTreeIds_.erase(id);
                 continue;
+            }
+            // A task can end without an event here (a job cancelled, a card edited), so a waiting task
+            // node is looked at on every interval as well.
+            if ((earliestWake == 0 || nowMs + kStallCheckIntervalMs < earliestWake) &&
+                !entry.tree->TaskWaits().empty()) {
+                earliestWake = nowMs + kStallCheckIntervalMs;
             }
             int64_t w = entry.tree->NextWakeMs();
             const bool waitingEng = entry.tree->HasWaitingForEngine();
@@ -1268,18 +1554,21 @@ void BtManager::TimerLoop() {
                 earliestWake = probeAt;
             }
         }
-        if (!pendingAutoRunTasks_.empty() &&
+        const bool pendingTaskWork = !pendingAutoRunTasks_.empty() || !pendingFinishedTasks_.empty() ||
+                                     (taskNodesDirty_ && !activeTreeIds_.empty());
+        if (pendingTaskWork &&
             (earliestWake == 0 || nowMs < earliestWake)) {
             earliestWake = nowMs;
         }
         if (stopped_.load()) break;
 
-        const bool hasWork = !activeTreeIds_.empty() || !pendingAutoRunTasks_.empty();
+        const bool hasWork = !activeTreeIds_.empty() || pendingTaskWork;
         if (!hasWork) {
             // No active trees, no due health probe and no pending auto-run: sleep until an
             // external event (Start/Resume/Wake/OnJobFinished/PersistEntry/MarkDown/Shutdown).
             timerCv_.wait(lock, [this] {
-                return stopped_.load() || !activeTreeIds_.empty() || !pendingAutoRunTasks_.empty();
+                return stopped_.load() || !activeTreeIds_.empty() || !pendingAutoRunTasks_.empty() ||
+                       !pendingFinishedTasks_.empty();
             });
             continue;
         }

@@ -8,7 +8,7 @@ Built around that one idea: a multi-agent process dashboard, a task queue with d
 
 The full MCP tool list is in [doc/mcp-tools.md](doc/mcp-tools.md).
 
-Check the version with `hancho-cli.exe --version` (current: 0.12.11).
+Check the version with `hancho-cli.exe --version` (current: 0.12.12).
 
 ### Who is this for?
 
@@ -94,13 +94,14 @@ Hancho handles what it can decide from its own records. The supervisor LLM decid
 - **A timeout is not a success.** A build or test that runs out of time is `timeout`, and the card goes to its gate. Set the limits with `buildTimeoutSec` / `testTimeoutSec` in `task create --card-defaults` or in a card's `--params`, and repeat only that step with `bt retry --id <id> --from build|test`.
 - **Bounded automatic retries.** A locked build output repeats only the build, once. A build or test error goes back to the agent once; the same failure twice ends the card.
 - **Pause and resume match.** `bt pause` also pauses the tree's queue. `bt retry`, `bt resume` and `direction run` resume it only when that tree's own pause stopped it; otherwise they are refused with the command to use.
+- **Start conditions say what Hancho really knows.** A dependency (`dependsOn: [{"id": "build", "on": "checkFailed"}]`, `taskqueue link --on ...`) starts the next job on `checkPassed` (default; older name `success`), `checkFailed` or `done` (either way). "Check" means the job's `success` settings: exit code, files, tests, the report's `Status` line. Hancho does not judge whether the work itself is right; the supervisor LLM decides whether a closer look, such as a review job, is worth its cost. A `checkFailed` job that is not needed is shown as skipped, not as failed.
 
 ### Modernized Behavior Tree Nodes (exec & agent)
 
 Behavior tree leaf types are aligned around modern terminology:
 - **`exec`**: Runs a single OS command (alias: `job`).
 - **`agent`**: Delegates work to an LLM agent with engine, model, and automatic engine switching (alias: `worker`).
-- Saved workflows can be registered as named **routines** (`routine list/show/run/save/check/ask/approve/reject`) and executed repeatedly with unique run IDs without LLM intervention. Each run is one direction under a task: pass `--task <id>` (`routine_run` MCP: `task`) to attach it to an existing open task, or omit it to have Hancho create a task automatically. See [Behavior Trees & Routines](skills/hancho/reference/04-behavior-tree.md).
+- Saved workflows can be registered as named **routines** (`routine list/show/run/save/check/ask/approve/reject`) and executed repeatedly with unique run IDs without LLM intervention. Each run is one direction under a task: pass `--task <id>` (`routine_run` MCP: `task`) to attach it to an existing open task, or omit it to have Hancho create a task automatically. A routine can also start **periodically** (at an interval, every day, or on chosen weekdays): `routine schedule <name> --daily 09:00`. `routine history` and `routine log` show past runs and their job logs. See [Behavior Trees & Routines](skills/hancho/reference/04-behavior-tree.md).
 - A standalone BT definition can be registered without starting it: `hancho-cli bt register --file plan.json --task <id>` (MCP `bt_register`). No jobs are created, and the UI displays it as **Standby** (`待機`, with its own color slot in Settings → Colors) to distinguish it from unstarted task cards (**Planned** / `予定`). A later `bt start` with the same definition reuses the direction.
 - Running or planned trees can be structurally edited node-by-node without rewriting the entire JSON:
   - `hancho-cli bt append --id <id> [--node <parent>] --bt '<node_json>'` (MCP `bt_append`): append a child node to a composite (defaults to `root`).
@@ -112,8 +113,10 @@ Behavior tree leaf types are aligned around modern terminology:
 
 - **3-Row KPI Cards & Settings KPI Tab**: The dashboard features dedicated KPI rows for Processes, Tasks, and Jobs. Each row can be shown or hidden independently via the **KPI** tab in the Settings dialog (`Show Process KPI row`, `Show Task KPI row`, `Show Job KPI row`).
 - **Routine Management Dialog**: The `Routines` (`ルーチン`) button on the toolbar opens the Routine Management dialog (`IDC_BTN_ROUTINES`) to inspect definitions, view run history, check stale inputs, and trigger runs.
+- **Settings > Routines tab**: Manage routines and their periodic start in one place. The top half lists the routines with the next start and the last result, and edits the schedule (interval, every day, chosen days, and an option to run once after a missed time). The bottom half shows the run history (manual or scheduled) and the steps and job logs of the selected run. Schedules work while the Core is running.
 - **Task List Collapse All (`全部閉じる`) & Stable Expand State**: The `Collapse All` (`全部閉じる`, `IDC_BTN_COLLAPSE_ALL_TASKS`) button on the toolbar collapses all task and direction groups. Expanding or collapsing groups is preserved stably across background refresh ticks and queue updates (`taskExpandedOverrides`).
-- **Chat peer filter & reply header**: The Chat window has a peer filter above the message list, so messages can be shown for one peer at a time. A reply's header also shows the peer's host when the nickname differs from the host name.
+- **Chat peer filter & reply header**: The Chat window has a peer filter above the message list, so messages can be shown for one peer at a time. A reply's header also shows the peer's host when the nickname differs from the host name. Jobs that answer chat messages are shown in the task and job lists; `chat handler --hidden-jobs on` hides them.
+- **Resource locks through junctions**: Lock paths are compared as written. Turn on `resource_resolve_links` in Settings (off by default) to compare the real path behind a junction or symlink too.
 - **WinConsoleServer connect address**: When the remote listener is enabled, the WinConsoleServer GUI shows the host:port addresses clients can connect to (the machine's LAN IPv4 addresses when listening on a wildcard address), updating as the port or the remote checkbox changes.
 
 For CI pipelines (Jenkins, GitHub Actions self-hosted runners), see [CI Guide](doc/ci.md): opt-in `run --ephemeral`, `run --bt`, `--wait-scope direction`, `--cancel-on-exit`, `--follow`, `--logs-dir`, `--report-output`, `--timeout`, `HANCHO_AUTOSTART`, and `HANCHO_NO_DIALOGS`. Without those flags, interactive defaults remain unchanged. With `--host <name>`, `run --file` and `run --bt` go to that remote core and `--logs-dir` fetches the job logs from it; `--ephemeral`, `--seed-from`, `--triage` and `--cancel-on-exit` are local-core only and are rejected together with `--host`.

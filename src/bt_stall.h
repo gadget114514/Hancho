@@ -45,6 +45,8 @@ struct BtStallTree {
     int64_t nextWakeMs = 0;          // BehaviorTree::StallWakeMs(): real scheduled work only, 0 = none
     bool waitingForEngine = false;   // BehaviorTree::HasWaitingForEngine()
     std::vector<std::string> jobIds; // jobs the tree launched and has not finished
+    std::string taskWaitReason;      // a `task` node waits for a task that can still move ("" = none)
+    std::string taskIdleReason;      // a `task` node waits for a task that nothing can start ("" = none)
 };
 
 struct BtStallVerdict {
@@ -179,6 +181,10 @@ inline BtStallVerdict ClassifyBtProgress(const BtStallTree& tree,
 
     BtStallVerdict firstStuck, firstWaiting, firstStopped, firstUndelivered;
     bool haveStuck = false, haveWaiting = false, haveStopped = false, haveUndelivered = false;
+    if (!tree.taskWaitReason.empty()) {
+        firstWaiting = Make(BtProgressKind::Waiting, tree.taskWaitReason);
+        haveWaiting = true;
+    }
     for (const std::string& jobId : tree.jobIds) {
         // The queue already ended this job, but the tree still lists it: the outcome is what is
         // missing, not progress. It is delivered after kStalledAfterMs (BtManager), never judged stuck.
@@ -225,6 +231,7 @@ inline BtStallVerdict ClassifyBtProgress(const BtStallTree& tree,
     if (haveStuck) return firstStuck;
     if (haveWaiting) return firstWaiting;
     if (haveStopped) return firstStopped;
+    if (!tree.taskIdleReason.empty()) return Make(BtProgressKind::Stuck, tree.taskIdleReason);
 
     return Make(BtProgressKind::Stuck,
                 "tree " + tree.id + " is running, but no job runs and no timer or engine wait is set");

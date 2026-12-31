@@ -946,6 +946,22 @@ enum ControlId {
     IDC_SET_WEBUI_TOKEN = 6083,
     IDC_SET_WEBUI_TOKEN_ROLL = 6084,
     IDC_SET_SHOW_HIDDEN_TASKS = 6063,
+    IDC_SET_RESOURCE_RESOLVE_LINKS = 6170,
+    IDC_SET_ROUTINE_LIST = 6171,       // routines tab: saved routines and their schedules
+    IDC_SET_ROUTINE_RUN = 6172,
+    IDC_SET_ROUTINE_DETAILS = 6173,
+    IDC_SET_ROUTINE_DELETE = 6174,
+    IDC_SET_ROUTINE_REFRESH = 6175,
+    IDC_SET_ROUTINE_ENABLED = 6176,
+    IDC_SET_ROUTINE_MODE = 6177,
+    IDC_SET_ROUTINE_EVERY = 6178,
+    IDC_SET_ROUTINE_TIME = 6179,
+    IDC_SET_ROUTINE_DAY = 6180,        // 6180..6186: Sunday..Saturday
+    IDC_SET_ROUTINE_CATCH_UP = 6187,
+    IDC_SET_ROUTINE_SAVE = 6188,
+    IDC_SET_ROUTINE_HISTORY = 6189,
+    IDC_SET_ROUTINE_LOG = 6190,
+    IDC_SET_ROUTINE_OPEN_LOG = 6191,
     IDC_SET_TRIAGE_MODE = 6064,
     IDC_SET_TRIAGE_LLM_MODE = 6065,
     IDC_SET_TRIAGE_KIND_BASE = 6066, // 6066..6070
@@ -1296,6 +1312,7 @@ struct DashboardState {
     int usageBucketSec[kUsageBucketRanges] = {60, 600, 1800, 3600};  // per range, see kUsageBucketDefaultSec
     std::atomic<int> usageBucketSecAtomic[kUsageBucketRanges];
     int64_t llmMaxEvents = kDefaultLlmMaxEvents;  // events kept per stream tracker; -1 = unlimited
+    bool resourceResolveLinks = false; // also compare the real path behind junctions (resource locks)
     bool resourceLocks = true; // task queue resource locks (doc/obsoleted/resource-locks.md)
     bool showHiddenTasks = false; // include internal (e.g. Chat handler) jobs in the task list
     int64_t memoryMaxBytes = 0; // memory/ capacity limit in bytes; 0 = unlimited
@@ -6802,6 +6819,9 @@ static std::wstring TaskQueueStateLabelJson(const std::string& state, const nloh
                   L"Esperando LLM (clic derecho para responder)");
     }
     if (state == "paused") return Tr(L"一時停止", L"Paused", L"En pausa");
+    if (state == "closed" && !JsonStr(job, "skipped_by", "").empty()) {
+        return Tr(L"スキップ (条件不成立)", L"Skipped (condition not met)", L"Omitido (condición no cumplida)");
+    }
     if (state == "closed") return Tr(L"クローズ (無効)", L"closed", L"cerrado");
     if (state == "takenOver") return Tr(L"引き取り済み", L"Taken over", L"Tomado");
     if (jobPaused) {
@@ -6826,11 +6846,7 @@ static std::wstring TaskQueueStateLabelJson(const std::string& state, const nloh
     for (const auto& dep : TaskQueueDepListJson(job)) {
         auto it = stateById.find(dep.first);
         std::string depState = (it == stateById.end()) ? "" : it->second;
-        bool satisfied = (dep.second == "done")
-            ? (depState == "succeeded" || depState == "failed" || depState == "cancelled" ||
-               depState == "closed")
-            : (depState == "succeeded");
-        if (!satisfied) {
+        if (!DependencyStateSatisfies(depState, dep.second)) {
             waitingForDeps = true;
             break;
         }
@@ -6861,6 +6877,9 @@ static std::wstring TaskQueueStateLabel(const std::string& state, const std::str
         return Tr(L"一時停止", L"Paused", L"En pausa");
     }
     if (state == "closed") {
+        if (!JsonGetString(jobJson, "skipped_by", "").empty()) {
+            return Tr(L"スキップ (条件不成立)", L"Skipped (condition not met)", L"Omitido (condición no cumplida)");
+        }
         return Tr(L"クローズ (無効)", L"closed", L"cerrado");
     }
     if (state == "takenOver") {
@@ -6891,11 +6910,7 @@ static std::wstring TaskQueueStateLabel(const std::string& state, const std::str
     for (const auto& dep : TaskQueueDepList(jobJson)) {
         auto it = stateById.find(dep.first);
         std::string depState = (it == stateById.end()) ? "" : it->second;
-        bool satisfied = (dep.second == "done")
-            ? (depState == "succeeded" || depState == "failed" || depState == "cancelled" ||
-               depState == "closed")
-            : (depState == "succeeded");
-        if (!satisfied) {
+        if (!DependencyStateSatisfies(depState, dep.second)) {
             waitingForDeps = true;
             break;
         }
@@ -11035,11 +11050,7 @@ static void RefreshTaskQueueData(DashboardState* st, bool force = false, bool us
         for (const auto& dep : TaskQueueDepListJson(job)) {
             auto it = stateById.find(dep.first);
             std::string depState = (it == stateById.end()) ? "" : it->second;
-            bool satisfied = (dep.second == "done")
-                ? (depState == "succeeded" || depState == "failed" || depState == "cancelled" ||
-                   depState == "closed")
-                : (depState == "succeeded");
-            if (!satisfied) return false;
+            if (!DependencyStateSatisfies(depState, dep.second)) return false;
         }
         return true;
     };
@@ -17844,6 +17855,7 @@ static void LoadShellConfig(DashboardState* st) {
     st->llmMaxEvents = ClampLlmMaxEvents(JsonGetInt(content, "llm_max_events", kDefaultLlmMaxEvents));
     SetLlmMaxEvents(st->llmMaxEvents);
     st->resourceLocks = JsonGetBool(content, "resource_locks", true);
+    st->resourceResolveLinks = JsonGetBool(content, "resource_resolve_links", false);
     const bool oldShowHidden = st->showHiddenTasks;
     st->showHiddenTasks = JsonGetBool(content, "show_hidden_tasks", false);
     if (st->showHiddenTasks != oldShowHidden) {
@@ -18040,6 +18052,7 @@ static void SaveShellConfig(const DashboardState* st) {
         << "  \"usage_bucket_24h_sec\": " << st->usageBucketSec[3] << ",\n"
         << "  \"llm_max_events\": " << st->llmMaxEvents << ",\n"
         << "  \"resource_locks\": " << (st->resourceLocks ? "true" : "false") << ",\n"
+        << "  \"resource_resolve_links\": " << (st->resourceResolveLinks ? "true" : "false") << ",\n"
         << "  \"memory_max_bytes\": " << st->memoryMaxBytes << ",\n"
         << "  \"process_list_font_px\": " << st->processListFontPx << ",\n"
         << "  \"task_list_font_px\": " << st->taskListFontPx << ",\n"
@@ -19577,7 +19590,8 @@ static int ThemeButtonId(UiTheme theme) {
     }
 }
 
-static constexpr int kSettingsTabCount = 13;
+static constexpr int kSettingsTabCount = 14;
+static constexpr int kSettingsRoutineTab = 13;
 
 struct SettingsDlgState {
     DashboardState* dash = nullptr;
@@ -19630,6 +19644,8 @@ struct SettingsDlgState {
     HWND lblUsageBucket[kUsageBucketRanges] = {};
     HWND cmbUsageBucket[kUsageBucketRanges] = {};
       HWND chkResourceLocks = nullptr;
+      HWND chkResourceResolveLinks = nullptr;
+      HWND lblResourceResolveLinks = nullptr;
       HWND chkShowHiddenTasks = nullptr;
       HWND chkActivityStyle = nullptr;
       HWND lblEventRetention = nullptr;
@@ -19788,6 +19804,40 @@ struct SettingsDlgState {
         HWND btnPermitRevoke = nullptr;
         HWND btnPermitRefresh = nullptr;
         std::vector<permit::Entry> permitVisibleRows;
+        // Routines page: list and schedule form on top, run history and log below.
+        HWND lblRoutineList = nullptr;
+        HWND lstRoutines = nullptr;
+        HWND lblRoutineStatus = nullptr;
+        HWND btnRoutineRun = nullptr;
+        HWND btnRoutineDetails = nullptr;
+        HWND btnRoutineDelete = nullptr;
+        HWND btnRoutineRefresh = nullptr;
+        HWND lblRoutineSchedule = nullptr;
+        HWND chkRoutineEnabled = nullptr;
+        HWND lblRoutineMode = nullptr;
+        HWND cmbRoutineMode = nullptr;
+        HWND lblRoutineEvery = nullptr;
+        HWND editRoutineEvery = nullptr;
+        HWND lblRoutineTime = nullptr;
+        HWND editRoutineTime = nullptr;
+        HWND chkRoutineDays[7] = {};
+        HWND chkRoutineCatchUp = nullptr;
+        HWND btnRoutineSave = nullptr;
+        HWND lblRoutineHistory = nullptr;
+        HWND lstRoutineHistory = nullptr;
+        HWND lblRoutineLog = nullptr;
+        HWND editRoutineLog = nullptr;
+        HWND btnRoutineOpenLog = nullptr;
+        struct RoutineRow {
+            std::string name;
+            std::string cwd;           // empty: the Core's own folder
+            std::string status;        // "approved", "proposed" or "missing" (definition is gone)
+            std::string summary;
+            nlohmann::json schedule;   // null when the routine has no schedule
+        };
+        std::vector<RoutineRow> routineRows;
+        std::vector<nlohmann::json> routineRuns;  // newest first, same order as lstRoutineHistory
+        std::string routineLogFile;               // log of the first failed job, or of the last job
 };
 
 static std::string LlmSelectedList(SettingsDlgState* ds) {
@@ -19971,6 +20021,352 @@ static LRESULT CALLBACK SettingsTabSubclassProc(HWND hwnd, UINT msg, WPARAM wPar
 }
 
 static void UpdateSettingsDialogTexts(HWND hwnd);
+
+// ---- Routines page ----
+
+static const char* const kRoutineDayKeys[7] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
+
+static const wchar_t* RoutineDayLabel(int day) {
+    switch (day) {
+        case 0: return Tr(L"日", L"Sun", L"Dom");
+        case 1: return Tr(L"月", L"Mon", L"Lun");
+        case 2: return Tr(L"火", L"Tue", L"Mar");
+        case 3: return Tr(L"水", L"Wed", L"Mié");
+        case 4: return Tr(L"木", L"Thu", L"Jue");
+        case 5: return Tr(L"金", L"Fri", L"Vie");
+        default: return Tr(L"土", L"Sat", L"Sáb");
+    }
+}
+
+static std::string JsonText(const nlohmann::json& j, const char* key) {
+    if (!j.is_object()) return "";
+    const auto it = j.find(key);
+    return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+static std::wstring RoutineRunStateLabel(const std::string& state) {
+    if (state == "succeeded") return Tr(L"成功", L"succeeded", L"correcto");
+    if (state == "failed") return Tr(L"失敗", L"failed", L"falló");
+    if (state == "running") return Tr(L"実行中", L"running", L"en ejecución");
+    if (state == "cancelled") return Tr(L"取り消し", L"cancelled", L"cancelado");
+    if (state == "lost") return Tr(L"記録なし", L"no record", L"sin registro");
+    return Utf8ToWide(state);
+}
+
+static std::wstring RoutineScheduleLabel(const nlohmann::json& schedule) {
+    if (!schedule.is_object()) return Tr(L"定期起動なし", L"no schedule", L"sin programación");
+    if (!schedule.value("enabled", false)) return Tr(L"定期起動 停止中", L"schedule off", L"programación desactivada");
+    const std::string mode = JsonText(schedule, "mode");
+    if (mode == "interval") {
+        const std::wstring n = std::to_wstring(schedule.value("everyMinutes", 0));
+        return std::wstring(Tr(L"", L"every ", L"cada ")) + n + Tr(L" 分ごと", L" min", L" min");
+    }
+    const std::wstring time = Utf8ToWide(JsonText(schedule, "time"));
+    if (mode == "daily") return std::wstring(Tr(L"毎日 ", L"daily ", L"diario ")) + time;
+    std::wstring days;
+    for (int d = 0; d < 7; ++d) {
+        for (const auto& item : schedule.value("days", nlohmann::json::array())) {
+            if (item != kRoutineDayKeys[d]) continue;
+            if (!days.empty()) days += Tr(L"・", L",", L",");
+            days += RoutineDayLabel(d);
+        }
+    }
+    return days + L" " + time;
+}
+
+static SettingsDlgState::RoutineRow* SelectedRoutine(SettingsDlgState* ds) {
+    const LRESULT sel = SendMessageW(ds->lstRoutines, LB_GETCURSEL, 0, 0);
+    if (sel < 0 || sel >= static_cast<LRESULT>(ds->routineRows.size())) return nullptr;
+    return &ds->routineRows[static_cast<size_t>(sel)];
+}
+
+static nlohmann::json RoutineRequest(const char* action, const SettingsDlgState::RoutineRow& row) {
+    nlohmann::json req = {{"action", action}, {"name", row.name}};
+    if (!row.cwd.empty()) req["cwd"] = row.cwd;
+    return req;
+}
+
+// Sends a routine request and shows the error when it fails.
+static bool RoutineCall(SettingsDlgState* ds, const nlohmann::json& req, nlohmann::json& resp) {
+    std::string error;
+    if (GuiIpcCall(ds->dash, req, resp, &error) && resp.is_object() && resp.value("ok", false)) return true;
+    const std::string detail = JsonText(resp, "error");
+    if (!detail.empty()) error = detail;
+    MessageBoxW(ds->hwnd, Utf8ToWide(error.empty() ? "Core did not answer" : error).c_str(),
+                Tr(L"ルーチン", L"Routines", L"Rutinas"), MB_OK | MB_ICONWARNING);
+    return false;
+}
+
+static void SetRoutineLogText(SettingsDlgState* ds, const std::wstring& text) {
+    // The edit control needs CRLF; logs mix both kinds of line ends.
+    std::wstring out;
+    out.reserve(text.size() + text.size() / 16);
+    for (wchar_t ch : text) {
+        if (ch == L'\r') continue;
+        if (ch == L'\n') out += L'\r';
+        out += ch;
+    }
+    SetWindowTextW(ds->editRoutineLog, out.c_str());
+}
+
+// Shows the steps of the selected run and the end of each job's log.
+static void ShowSelectedRoutineRun(SettingsDlgState* ds) {
+    ds->routineLogFile.clear();
+    EnableWindow(ds->btnRoutineOpenLog, FALSE);
+    const SettingsDlgState::RoutineRow* row = SelectedRoutine(ds);
+    const LRESULT sel = SendMessageW(ds->lstRoutineHistory, LB_GETCURSEL, 0, 0);
+    if (!row || sel < 0 || sel >= static_cast<LRESULT>(ds->routineRuns.size())) {
+        SetRoutineLogText(ds, L"");
+        return;
+    }
+    const nlohmann::json& run = ds->routineRuns[static_cast<size_t>(sel)];
+    std::wostringstream text;
+    text << Utf8ToWide(JsonText(run, "runId")) << L"  [" << RoutineRunStateLabel(JsonText(run, "state")) << L"]\n"
+         << Tr(L"開始: ", L"Started: ", L"Inicio: ") << Utf8ToWide(JsonText(run, "startedAt")) << L"\n"
+         << Tr(L"終了: ", L"Finished: ", L"Fin: ") << Utf8ToWide(JsonText(run, "finishedAt")) << L"\n"
+         << Tr(L"タスク: ", L"Task: ", L"Tarea: ") << Utf8ToWide(JsonText(run, "taskId")) << L"\n";
+    nlohmann::json req = RoutineRequest("routine_run_log", *row);
+    req["runId"] = JsonText(run, "runId");
+    nlohmann::json resp;
+    if (!GuiIpcCall(ds->dash, req, resp) || !resp.is_object() || !resp.value("ok", false)) {
+        text << L"\n" << Tr(L"ログを取得できませんでした: ", L"Could not read the log: ", L"No se pudo leer el registro: ")
+             << Utf8ToWide(JsonText(resp, "error"));
+        SetRoutineLogText(ds, text.str());
+        return;
+    }
+    bool failedLogFound = false;
+    int jobCount = 0;
+    for (const auto& node : resp.value("nodes", nlohmann::json::array())) {
+        for (const auto& job : node.value("jobs", nlohmann::json::array())) {
+            ++jobCount;
+            const std::string state = JsonText(job, "state");
+            text << L"\n===== " << Utf8ToWide(JsonText(node, "node")) << L"  ["
+                 << RoutineRunStateLabel(state) << L"]  "
+                 << job.value("duration_ms", static_cast<int64_t>(0)) / 1000 << L" s";
+            if (job.contains("exit_code") && job["exit_code"].is_number_integer()) {
+                text << L"  exit " << job["exit_code"].get<int>();
+            }
+            text << L"\n";
+            const std::string command = JsonText(job, "command");
+            if (!command.empty()) text << L"> " << Utf8ToWide(command) << L"\n";
+            const std::string logFile = JsonText(job, "log_file");
+            if (job.value("log_exists", false)) {
+                text << Utf8ToWide(JsonText(job, "log_tail")) << L"\n";
+                if (!failedLogFound) ds->routineLogFile = logFile;
+                if (state == "failed") failedLogFound = true;
+            } else {
+                text << Tr(L"(ログファイルはありません)", L"(no log file)", L"(sin archivo de registro)") << L"\n";
+            }
+        }
+    }
+    if (jobCount == 0) {
+        text << L"\n" << Tr(L"この実行のジョブ記録はありません (まだ始まっていないか、整理済みです)。",
+                            L"No job records for this run (not started yet, or already cleaned up).",
+                            L"No hay registros de trabajos para esta ejecución (sin iniciar o ya eliminados).");
+    }
+    SetRoutineLogText(ds, text.str());
+    EnableWindow(ds->btnRoutineOpenLog, ds->routineLogFile.empty() ? FALSE : TRUE);
+}
+
+static void RefreshRoutineHistory(SettingsDlgState* ds) {
+    ds->routineRuns.clear();
+    SendMessageW(ds->lstRoutineHistory, LB_RESETCONTENT, 0, 0);
+    if (const SettingsDlgState::RoutineRow* row = SelectedRoutine(ds)) {
+        nlohmann::json resp;
+        if (GuiIpcCall(ds->dash, RoutineRequest("routine_history", *row), resp) && resp.is_object() &&
+            resp.value("ok", false)) {
+            for (const auto& run : resp.value("runs", nlohmann::json::array())) {
+                if (!run.is_object()) continue;
+                const std::wstring text =
+                    Utf8ToWide(JsonText(run, "startedAt").substr(0, 19)) + L"  " +
+                    RoutineRunStateLabel(JsonText(run, "state")) + L"  (" +
+                    (JsonText(run, "trigger") == "schedule" ? Tr(L"定期", L"scheduled", L"programada")
+                                                            : Tr(L"手動", L"manual", L"manual")) + L")";
+                SendMessageW(ds->lstRoutineHistory, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+                ds->routineRuns.push_back(run);
+            }
+        }
+    }
+    if (!ds->routineRuns.empty()) SendMessageW(ds->lstRoutineHistory, LB_SETCURSEL, 0, 0);
+    ShowSelectedRoutineRun(ds);
+}
+
+static const char* SelectedRoutineMode(SettingsDlgState* ds) {
+    switch (SendMessageW(ds->cmbRoutineMode, CB_GETCURSEL, 0, 0)) {
+        case 0: return "interval";
+        case 2: return "weekly";
+        default: return "daily";
+    }
+}
+
+// Only the fields that the chosen mode uses can be edited.
+static void UpdateRoutineFormEnabled(SettingsDlgState* ds) {
+    const SettingsDlgState::RoutineRow* row = SelectedRoutine(ds);
+    const bool usable = row && row->status == "approved";
+    const std::string mode = SelectedRoutineMode(ds);
+    EnableWindow(ds->chkRoutineEnabled, usable);
+    EnableWindow(ds->cmbRoutineMode, usable);
+    EnableWindow(ds->editRoutineEvery, usable && mode == "interval");
+    EnableWindow(ds->editRoutineTime, usable && mode != "interval");
+    for (HWND h : ds->chkRoutineDays) EnableWindow(h, usable && mode == "weekly");
+    EnableWindow(ds->chkRoutineCatchUp, usable);
+    EnableWindow(ds->btnRoutineSave, usable);
+    EnableWindow(ds->btnRoutineRun, usable);
+    EnableWindow(ds->btnRoutineDelete, row != nullptr);
+}
+
+static std::wstring RoutineStatusText(const SettingsDlgState::RoutineRow& row) {
+    std::wstring text = Utf8ToWide(row.summary);
+    if (row.status == "proposed") {
+        text += Tr(L"\r\n承認待ちです。「詳細・承認」で内容を確認して承認すると、実行と定期起動ができます。",
+                   L"\r\nWaiting for approval. Review and approve it in \"Details / approve\" to run or schedule it.",
+                   L"\r\nPendiente de aprobación. Revísela y apruébela en \"Detalles / aprobar\".");
+    } else if (row.status == "missing") {
+        text += Tr(L"\r\n定義ファイルが見つかりません。「削除」で定期起動の設定を消せます。",
+                   L"\r\nThe definition file is gone. \"Delete\" removes the leftover schedule.",
+                   L"\r\nFalta el archivo de definición. \"Eliminar\" quita la programación.");
+    }
+    const nlohmann::json& s = row.schedule;
+    if (!s.is_object()) return text;
+    if (!row.cwd.empty()) text += std::wstring(Tr(L"\r\nフォルダ: ", L"\r\nFolder: ", L"\r\nCarpeta: ")) + Utf8ToWide(row.cwd);
+    const std::string next = JsonText(s, "nextRun");
+    text += Tr(L"\r\n次回: ", L"\r\nNext: ", L"\r\nPróxima: ");
+    text += next.empty() ? L"-" : Utf8ToWide(next);
+    const std::string result = JsonText(s, "lastResult");
+    if (!result.empty()) {
+        text += Tr(L"    前回の定期起動: ", L"    Last scheduled start: ", L"    Último inicio programado: ");
+        text += Utf8ToWide(JsonText(s, "lastFiredAt")) + L" ";
+        if (result == "started") text += RoutineRunStateLabel(JsonText(s, "lastRunState"));
+        else if (result == "skipped") text += Tr(L"見送り (前の実行が続いている)", L"skipped (previous run still active)", L"omitida (la anterior sigue activa)");
+        else if (result == "missed") text += Tr(L"時刻を過ぎたため見送り", L"missed", L"perdida");
+        else text += std::wstring(Tr(L"起動エラー: ", L"start error: ", L"error de inicio: ")) + Utf8ToWide(JsonText(s, "lastError"));
+    }
+    return text;
+}
+
+static void RoutineFillSelected(SettingsDlgState* ds) {
+    const SettingsDlgState::RoutineRow* row = SelectedRoutine(ds);
+    const nlohmann::json none = nlohmann::json::object();
+    const nlohmann::json& s = row && row->schedule.is_object() ? row->schedule : none;
+    const auto check = [](HWND h, bool on) { SendMessageW(h, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0); };
+    // A new schedule starts with the box ticked, so saving the form is enough to turn it on.
+    check(ds->chkRoutineEnabled, s.value("enabled", true));
+    check(ds->chkRoutineCatchUp, s.value("catchUp", false));
+    const std::string mode = s.value("mode", std::string("daily"));
+    SendMessageW(ds->cmbRoutineMode, CB_SETCURSEL, mode == "interval" ? 0 : mode == "weekly" ? 2 : 1, 0);
+    SetWindowTextW(ds->editRoutineEvery, std::to_wstring(s.value("everyMinutes", 60)).c_str());
+    SetWindowTextW(ds->editRoutineTime, Utf8ToWide(s.value("time", std::string("09:00"))).c_str());
+    const nlohmann::json days = s.value("days", nlohmann::json::array());
+    for (int d = 0; d < 7; ++d) {
+        check(ds->chkRoutineDays[d], std::find(days.begin(), days.end(), kRoutineDayKeys[d]) != days.end());
+    }
+    SetWindowTextW(ds->lblRoutineStatus, row ? RoutineStatusText(*row).c_str()
+        : Tr(L"ルーチンはまだありません。CLI の routine save / routine ask か、Web UI の Routines で作れます。",
+             L"No routines yet. Create one with the CLI (routine save / routine ask) or in the Web UI Routines tab.",
+             L"Aún no hay rutinas. Cree una con la CLI (routine save / routine ask) o en la pestaña Routines de la Web UI."));
+    UpdateRoutineFormEnabled(ds);
+    RefreshRoutineHistory(ds);
+}
+
+static void RefreshRoutineRows(SettingsDlgState* ds) {
+    if (!ds || !ds->lstRoutines) return;
+    std::string selectedName, selectedCwd;
+    if (const auto* row = SelectedRoutine(ds)) {
+        selectedName = row->name;
+        selectedCwd = row->cwd;
+    }
+    nlohmann::json listed, scheduled;
+    if (!RoutineCall(ds, {{"action", "routine_list"}}, listed) ||
+        !RoutineCall(ds, {{"action", "routine_schedule_list"}}, scheduled)) return;
+
+    std::vector<nlohmann::json> schedules;
+    for (const auto& s : scheduled.value("schedules", nlohmann::json::array())) schedules.push_back(s);
+    ds->routineRows.clear();
+    for (const auto& item : listed.value("routines", nlohmann::json::array())) {
+        SettingsDlgState::RoutineRow row;
+        row.name = JsonText(item, "name");
+        row.status = JsonText(item, "status") == "proposed" ? "proposed" : "approved";
+        row.summary = JsonText(item, "summary");
+        const std::wstring path = Utf8ToWide(JsonText(item, "path"));
+        for (auto it = schedules.begin(); it != schedules.end(); ++it) {
+            if (_wcsicmp(path.c_str(), Utf8ToWide(JsonText(*it, "path")).c_str()) != 0) continue;
+            row.schedule = *it;
+            row.cwd = JsonText(*it, "cwd");
+            schedules.erase(it);
+            break;
+        }
+        ds->routineRows.push_back(std::move(row));
+    }
+    // Schedules of routines in other project folders, or whose definition is gone.
+    for (const auto& s : schedules) {
+        SettingsDlgState::RoutineRow row;
+        row.name = JsonText(s, "name");
+        row.cwd = JsonText(s, "cwd");
+        row.status = s.value("definitionExists", false) ? "approved" : "missing";
+        row.schedule = s;
+        ds->routineRows.push_back(std::move(row));
+    }
+
+    SendMessageW(ds->lstRoutines, LB_RESETCONTENT, 0, 0);
+    int select = ds->routineRows.empty() ? -1 : 0;
+    for (size_t i = 0; i < ds->routineRows.size(); ++i) {
+        const auto& row = ds->routineRows[i];
+        std::wstring text = Utf8ToWide(row.name) + L"   " + RoutineScheduleLabel(row.schedule);
+        if (row.status == "proposed") text += Tr(L"   [承認待ち]", L"   [needs approval]", L"   [pendiente]");
+        if (row.status == "missing") text += Tr(L"   [定義なし]", L"   [definition missing]", L"   [sin definición]");
+        SendMessageW(ds->lstRoutines, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        if (row.name == selectedName && (row.cwd == selectedCwd || selectedCwd.empty())) select = static_cast<int>(i);
+    }
+    SendMessageW(ds->lstRoutines, LB_SETCURSEL, static_cast<WPARAM>(select), 0);
+    RoutineFillSelected(ds);
+}
+
+static void SaveRoutineSchedule(SettingsDlgState* ds) {
+    const SettingsDlgState::RoutineRow* row = SelectedRoutine(ds);
+    if (!row) return;
+    const auto text = [](HWND h) {
+        wchar_t buf[64] = {};
+        GetWindowTextW(h, buf, 64);
+        return std::wstring(buf);
+    };
+    const auto checked = [](HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED; };
+    const std::string mode = SelectedRoutineMode(ds);
+    nlohmann::json req = RoutineRequest("routine_schedule_set", *row);
+    req["mode"] = mode;
+    req["enabled"] = checked(ds->chkRoutineEnabled);
+    req["catchUp"] = checked(ds->chkRoutineCatchUp);
+    if (mode == "interval") {
+        req["everyMinutes"] = _wtoi(text(ds->editRoutineEvery).c_str());
+    } else {
+        req["time"] = WideToUtf8(text(ds->editRoutineTime));
+    }
+    if (mode == "weekly") {
+        nlohmann::json days = nlohmann::json::array();
+        for (int d = 0; d < 7; ++d) {
+            if (checked(ds->chkRoutineDays[d])) days.push_back(kRoutineDayKeys[d]);
+        }
+        req["days"] = std::move(days);
+    }
+    nlohmann::json resp;
+    if (RoutineCall(ds, req, resp)) RefreshRoutineRows(ds);
+}
+
+static void DeleteSelectedRoutine(SettingsDlgState* ds) {
+    const SettingsDlgState::RoutineRow* row = SelectedRoutine(ds);
+    if (!row) return;
+    const bool missing = row->status == "missing";
+    const std::wstring question = Utf8ToWide(row->name) + L"\n\n" +
+        (missing ? Tr(L"定期起動の設定を削除しますか？", L"Remove this schedule?", L"¿Quitar esta programación?")
+                 : Tr(L"このルーチンと定期起動の設定を削除しますか？\n定義ファイルは .removed フォルダに移します。実行履歴は残ります。",
+                      L"Delete this routine and its schedule?\nThe definition file is moved to the .removed folder. The run history stays.",
+                      L"¿Eliminar esta rutina y su programación?\nEl archivo se mueve a la carpeta .removed. El historial se conserva."));
+    if (MessageBoxW(ds->hwnd, question.c_str(), Tr(L"ルーチンの削除", L"Delete routine", L"Eliminar rutina"),
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    nlohmann::json resp;
+    if (RoutineCall(ds, RoutineRequest(missing ? "routine_schedule_remove" : "routine_delete", *row), resp)) {
+        RefreshRoutineRows(ds);
+    }
+}
 
 // Labels for the sample grid rows; same order as kJobStateKinds.
 static const wchar_t* const kSampleJobNames[kJobStateKindCount][3] = {
@@ -21780,6 +22176,32 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
     SetWindowTextW(ds->chkUsageGraph, Tr(L"Usageグラフを provider/model 積み上げ表示", L"Usage graph: stack by provider/model", L"Gráfico de uso: apilar por proveedor/modelo"));
     SetWindowTextW(ds->chkRestoreUsageGraph, Tr(L"終了後もUsageグラフを復元する", L"Restore usage graph after exit", L"Restaurar gráfico de uso tras salir"));
     SetWindowTextW(ds->chkResourceLocks, Tr(L"タスクキュー: リソースが競合するジョブを同時に実行しない", L"Task queue: never run jobs with conflicting resources together", L"Cola de tareas: no ejecutar a la vez trabajos con recursos en conflicto"));
+    SetWindowTextW(ds->chkResourceResolveLinks, Tr(
+        L"タスクキュー: リソースの比較で、ジャンクション／シンボリックリンクの実体のパスも調べる",
+        L"Task queue: also compare the real path behind junctions and symbolic links",
+        L"Cola de tareas: comparar también la ruta real de uniones y enlaces simbólicos"));
+    SetWindowTextW(ds->lblResourceResolveLinks, Tr(
+        L"オフ（既定）: ジョブに書かれたパスの名前だけで比べます。フォルダを別のディスクへ移してジャンクションを残し、"
+        L"以前と同じパスを使い続ける場合は、オフのままで問題ありません。\n"
+        L"オン: 同じフォルダを 2 つの名前（例: C:\\ws\\proj と、その移動先の D:\\proj）で使うときに選びます。"
+        L"どちらの名前で書いても同じ場所と見なし、書き込みが重なるジョブを同時に実行しません。\n"
+        L"・全ジョブ（キュー、BT、チャット）の resources に効きます。実行するフォルダや、指示・設定に書いたパスは変わりません。\n"
+        L"・リモートのジョブとネットワークドライブは、書かれた名前だけで比べます。範囲の途中（** の下）にあるリンクは調べません。\n"
+        L"・上の「リソースが競合するジョブを同時に実行しない」がオフのときは、効果がありません。",
+        L"Off (default): paths are compared only by the name written in the job. Keep it off when you moved a folder to another "
+        L"disk, left a junction behind and keep using the old path.\n"
+        L"On: for a folder that is used under two names (for example C:\\ws\\proj and its new place D:\\proj). Both names count as the "
+        L"same place, so jobs whose writes overlap do not run together.\n"
+        L"- Applies to the resources of every job (queue, BT, chat). The folder a job runs in and the paths you wrote do not change.\n"
+        L"- Remote jobs and network drives are compared by name only. Links below a wildcard (**) are not looked up.\n"
+        L"- Has no effect while \"never run jobs with conflicting resources together\" above is off.",
+        L"Desactivado (predeterminado): las rutas se comparan solo por el nombre escrito en el trabajo. Déjalo así si moviste una "
+        L"carpeta a otro disco, dejaste una unión y sigues usando la ruta anterior.\n"
+        L"Activado: para una carpeta que se usa con dos nombres (por ejemplo C:\\ws\\proj y su nuevo lugar D:\\proj). Ambos cuentan como "
+        L"el mismo lugar y no se ejecutan a la vez trabajos cuyas escrituras coinciden.\n"
+        L"- Se aplica a los recursos de todos los trabajos (cola, BT, chat). No cambia la carpeta de ejecución ni las rutas escritas.\n"
+        L"- Los trabajos remotos y las unidades de red se comparan solo por nombre. No se buscan enlaces bajo un comodín (**).\n"
+        L"- No tiene efecto si la opción de recursos en conflicto de arriba está desactivada."));
     SetWindowTextW(ds->chkActivityStyle, Tr(L"実行状態監視ペイン: 行を色分けし、アイコンを表示", L"Execution monitor pane: colour rows and show icons", L"Panel de ejecución: colorear filas y mostrar iconos"));
     SetWindowTextW(ds->chkShowHiddenTasks, Tr(L"hidden タスクも表示", L"Show hidden tasks", L"Mostrar tareas ocultas"));
     if (ds->chkShowProcessKpi) {
@@ -21871,6 +22293,7 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
             Tr(L"KPI", L"KPI", L"KPI"),
             Tr(L"用語", L"Terms", L"Términos"),
             Tr(L"ID接頭語", L"ID Prefixes", L"Prefijos ID"),
+            Tr(L"ルーチン", L"Routines", L"Rutinas"),
         };
         for (int t = 0; t < kSettingsTabCount; ++t) {
             std::wstring name = tabNames[t];
@@ -21879,6 +22302,34 @@ static void UpdateSettingsDialogTexts(HWND hwnd) {
             ti.pszText = name.data();
             TabCtrl_SetItem(ds->tabCtrl, t, &ti);
         }
+    }
+    if (ds->lstRoutines) {
+        SetWindowTextW(ds->lblRoutineList, Tr(L"ルーチン一覧", L"Routines", L"Rutinas"));
+        SetWindowTextW(ds->btnRoutineRun, Tr(L"今すぐ実行", L"Run now", L"Ejecutar"));
+        SetWindowTextW(ds->btnRoutineDetails, Tr(L"詳細・承認...", L"Details / approve...", L"Detalles / aprobar..."));
+        SetWindowTextW(ds->btnRoutineDelete, Tr(L"削除", L"Delete", L"Eliminar"));
+        SetWindowTextW(ds->btnRoutineRefresh, Tr(L"更新", L"Refresh", L"Actualizar"));
+        SetWindowTextW(ds->lblRoutineSchedule, Tr(L"定期起動", L"Periodic start", L"Inicio periódico"));
+        SetWindowTextW(ds->chkRoutineEnabled, Tr(L"定期起動する", L"Start periodically", L"Iniciar periódicamente"));
+        SetWindowTextW(ds->lblRoutineMode, Tr(L"いつ", L"When", L"Cuándo"));
+        const int mode = static_cast<int>(SendMessageW(ds->cmbRoutineMode, CB_GETCURSEL, 0, 0));
+        SendMessageW(ds->cmbRoutineMode, CB_RESETCONTENT, 0, 0);
+        for (const wchar_t* item : { Tr(L"一定間隔", L"At an interval", L"A intervalos"),
+                                     Tr(L"毎日", L"Every day", L"Cada día"),
+                                     Tr(L"曜日指定", L"On chosen days", L"Días elegidos") }) {
+            SendMessageW(ds->cmbRoutineMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+        }
+        SendMessageW(ds->cmbRoutineMode, CB_SETCURSEL, mode < 0 ? 1 : mode, 0);
+        SetWindowTextW(ds->lblRoutineEvery, Tr(L"間隔 (分)", L"Interval (minutes)", L"Intervalo (minutos)"));
+        SetWindowTextW(ds->lblRoutineTime, Tr(L"時刻 (HH:MM)", L"Time (HH:MM)", L"Hora (HH:MM)"));
+        for (int d = 0; d < 7; ++d) SetWindowTextW(ds->chkRoutineDays[d], RoutineDayLabel(d));
+        SetWindowTextW(ds->chkRoutineCatchUp, Tr(L"停止中・スリープ中に過ぎた分を後で 1 回実行",
+                                                 L"Run once later if the time was missed",
+                                                 L"Ejecutar una vez si se perdió la hora"));
+        SetWindowTextW(ds->btnRoutineSave, Tr(L"定期起動を保存", L"Save schedule", L"Guardar programación"));
+        SetWindowTextW(ds->lblRoutineHistory, Tr(L"実行履歴 (新しい順・50 件まで)", L"Run history (newest first, up to 50)", L"Historial (hasta 50)"));
+        SetWindowTextW(ds->lblRoutineLog, Tr(L"実行結果とログ (各ジョブの末尾 200 行)", L"Result and log (last 200 lines per job)", L"Resultado y registro (últimas 200 líneas)"));
+        SetWindowTextW(ds->btnRoutineOpenLog, Tr(L"ログファイルを開く", L"Open log file", L"Abrir registro"));
     }
     if (ds->hwndAboutTitle) SetWindowTextW(ds->hwndAboutTitle, L"Hancho");
     if (ds->hwndAboutVersion) {
@@ -22434,6 +22885,14 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 18, 242, 520, 24, hwnd, (HMENU)IDC_SET_RESOURCE_LOCKS, hInst, nullptr);
             SendMessageW(ds->chkResourceLocks, BM_SETCHECK,
                 ds->dash->resourceLocks ? BST_CHECKED : BST_UNCHECKED, 0);
+
+            ds->chkResourceResolveLinks = CreateWindowExW(0, L"BUTTON", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                18, 540, 820, 24, hwnd, (HMENU)IDC_SET_RESOURCE_RESOLVE_LINKS, hInst, nullptr);
+            SendMessageW(ds->chkResourceResolveLinks, BM_SETCHECK,
+                ds->dash->resourceResolveLinks ? BST_CHECKED : BST_UNCHECKED, 0);
+            ds->lblResourceResolveLinks = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                38, 568, 900, 200, hwnd, nullptr, hInst, nullptr);
 
             ds->chkActivityStyle = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                 18, 266, 510, 24, hwnd, (HMENU)IDC_SET_ACTIVITY_STYLE, hInst, nullptr);
@@ -23051,6 +23510,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 Tr(L"同じリソース（ファイルやデバイス）を使うジョブを同時に実行しないようにします。\n競合による失敗を防ぎます。",
                    L"Prevents jobs that use the same resource (file or device) from running at once.\nAvoids failures caused by contention.",
                    L"Evita ejecutar a la vez trabajos que usan el mismo recurso (archivo o dispositivo).\nPreviene fallos por conflicto."));
+            helpId(IDC_SET_RESOURCE_RESOLVE_LINKS,
+                Tr(L"同じフォルダを 2 つの名前で使うときだけオンにします。\n比較のときだけ実体のパスも調べます。実行するフォルダは変わりません。",
+                   L"Turn on only when one folder is used under two names.\nThe real path is used for comparing only; the folder a job runs in does not change.",
+                   L"Actívalo solo si una carpeta se usa con dos nombres.\nLa ruta real solo se usa para comparar; la carpeta de ejecución no cambia."));
             helpId(IDC_SET_ACTIVITY_STYLE,
                 Tr(L"実行状態監視ペインの行を状態別に色分けし、アイコンを表示します。\n失敗や待機がひと目で分かります。",
                    L"Colors rows in the execution monitor pane by state and shows icons.\nFailures and waits stand out at a glance.",
@@ -23297,6 +23760,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                              ds->btnDeepPurple, ds->btnPastelPurple, ds->btnDeepYellow, ds->btnPastelYellow,
                              ds->btnShell, ds->btnReset, ds->btnClear, ds->editDataDir, ds->btnDataDirChange, ds->btnClose, ds->chkSound, ds->editSound,
                              ds->btnBrowseSound, ds->btnTestSound, ds->chkHideEnded, ds->chkUsageGraph, ds->chkRestoreUsageGraph,
+                             ds->chkResourceResolveLinks, ds->lblResourceResolveLinks,
                              ds->chkResourceLocks, ds->chkActivityStyle, ds->chkShowHiddenTasks, ds->lblEventRetention, ds->editEventRetention,
                              ds->lblRefreshInterval, ds->editRefreshInterval,
                              ds->lblUsageRefreshInterval, ds->editUsageRefreshInterval,
@@ -23504,6 +23968,79 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                             ds->lblPermitScope, ds->lblPermitNote })
                 SendMessageW(h, WM_SETFONT, (WPARAM)ds->dash->hFontUi, TRUE);
 
+            // Routines page: what to start and when (top), what happened (bottom).
+            {
+                auto& page = ds->tabPages[kSettingsRoutineTab];
+                const auto add = [&](const wchar_t* cls, DWORD style, int x, int y, int w, int h, int id,
+                                     HFONT font = nullptr, DWORD exStyle = 0) {
+                    HWND ctl = CreateWindowExW(exStyle, cls, L"", WS_CHILD | style, x, y, w, h, hwnd,
+                                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst, nullptr);
+                    SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : ds->dash->hFontUi), TRUE);
+                    page.push_back(ctl);
+                    return ctl;
+                };
+                const HFONT bold = ds->dash->hFontUiBold;
+                const DWORD list = WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
+                                   LBS_OWNERDRAWFIXED | LBS_HASSTRINGS;
+                const DWORD push = BS_OWNERDRAW | WS_TABSTOP;
+                const DWORD check = BS_AUTOCHECKBOX | WS_TABSTOP;
+                ds->lblRoutineList = add(L"STATIC", 0, 18, 84, 560, 20, 0, bold);
+                ds->lstRoutines = add(L"LISTBOX", list, 18, 106, 580, 180, IDC_SET_ROUTINE_LIST);
+                ds->lblRoutineStatus = add(L"STATIC", SS_NOPREFIX, 18, 294, 580, 76, 0);
+                ds->btnRoutineRun = add(L"BUTTON", push, 18, 378, 130, 28, IDC_SET_ROUTINE_RUN);
+                ds->btnRoutineDetails = add(L"BUTTON", push, 156, 378, 170, 28, IDC_SET_ROUTINE_DETAILS);
+                ds->btnRoutineDelete = add(L"BUTTON", push, 334, 378, 110, 28, IDC_SET_ROUTINE_DELETE);
+                ds->btnRoutineRefresh = add(L"BUTTON", push, 452, 378, 110, 28, IDC_SET_ROUTINE_REFRESH);
+
+                ds->lblRoutineSchedule = add(L"STATIC", 0, 620, 84, 340, 20, 0, bold);
+                ds->chkRoutineEnabled = add(L"BUTTON", check, 620, 108, 340, 24, IDC_SET_ROUTINE_ENABLED);
+                ds->lblRoutineMode = add(L"STATIC", 0, 620, 144, 150, 20, 0);
+                ds->cmbRoutineMode = add(L"COMBOBOX", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                                         776, 140, 184, 160, IDC_SET_ROUTINE_MODE, nullptr, WS_EX_CLIENTEDGE);
+                ds->lblRoutineEvery = add(L"STATIC", 0, 620, 180, 150, 20, 0);
+                ds->editRoutineEvery = add(L"EDIT", ES_NUMBER | WS_TABSTOP, 776, 176, 80, 24,
+                                           IDC_SET_ROUTINE_EVERY, nullptr, WS_EX_CLIENTEDGE);
+                ds->lblRoutineTime = add(L"STATIC", 0, 620, 212, 150, 20, 0);
+                ds->editRoutineTime = add(L"EDIT", WS_TABSTOP, 776, 208, 80, 24,
+                                          IDC_SET_ROUTINE_TIME, nullptr, WS_EX_CLIENTEDGE);
+                for (int d = 0; d < 7; ++d) {
+                    ds->chkRoutineDays[d] = add(L"BUTTON", check, 620 + (d % 4) * 84, 244 + (d / 4) * 26, 80, 24,
+                                                IDC_SET_ROUTINE_DAY + d);
+                }
+                ds->chkRoutineCatchUp = add(L"BUTTON", check | BS_MULTILINE | BS_TOP, 620, 304, 340, 44,
+                                            IDC_SET_ROUTINE_CATCH_UP);
+                ds->btnRoutineSave = add(L"BUTTON", push, 620, 378, 180, 28, IDC_SET_ROUTINE_SAVE);
+
+                ds->lblRoutineHistory = add(L"STATIC", 0, 18, 428, 300, 20, 0, bold);
+                ds->lstRoutineHistory = add(L"LISTBOX", list, 18, 450, 300, 440, IDC_SET_ROUTINE_HISTORY);
+                ds->lblRoutineLog = add(L"STATIC", 0, 334, 428, 440, 20, 0, bold);
+                ds->btnRoutineOpenLog = add(L"BUTTON", push, 800, 418, 160, 28, IDC_SET_ROUTINE_OPEN_LOG);
+                ds->editRoutineLog = add(L"EDIT", WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | ES_MULTILINE | ES_READONLY |
+                                                      ES_AUTOVSCROLL | ES_AUTOHSCROLL,
+                                         334, 450, 626, 440, IDC_SET_ROUTINE_LOG, nullptr, WS_EX_CLIENTEDGE);
+                SendMessageW(ds->editRoutineLog, EM_SETLIMITTEXT, 0, 0);  // no 32 KB limit
+                for (HWND box : {ds->lstRoutines, ds->lstRoutineHistory}) {
+                    SendMessageW(box, LB_SETITEMHEIGHT, 0, 22);
+                }
+
+                helpId(IDC_SET_ROUTINE_MODE,
+                    Tr(L"いつ起動するかを選びます。\n一定間隔は保存した時点から数えます。毎日と曜日指定は、この PC の時刻で動きます。",
+                       L"Chooses when the routine starts.\nAn interval counts from the moment you save. Daily and chosen days use this PC's local time.",
+                       L"Elige cuándo se inicia la rutina.\nEl intervalo cuenta desde que se guarda. Diario y días usan la hora local."));
+                helpId(IDC_SET_ROUTINE_CATCH_UP,
+                    Tr(L"Hancho が止まっていた間や PC のスリープ中に起動時刻を過ぎたとき、戻ってから 1 回だけ実行します。\n何回分過ぎていても 1 回です。オフなら次の時刻まで待ちます。",
+                       L"If the start time passed while Hancho was stopped or the PC slept, runs once afterwards,\nhowever many starts were missed. When off, waits for the next time.",
+                       L"Si la hora pasó con Hancho detenido o el PC en suspensión, ejecuta una sola vez después.\nSi está desactivado, espera a la próxima hora."));
+                helpId(IDC_SET_ROUTINE_SAVE,
+                    Tr(L"選んだルーチンの定期起動を保存します。Core が動いている間だけ起動します。\n前の実行がまだ続いているときは、その回を見送ります。",
+                       L"Saves the schedule of the selected routine. It starts only while the Core is running.\nA start is skipped while the previous run is still active.",
+                       L"Guarda la programación. Solo se inicia mientras el Core está en ejecución.\nSe omite si la ejecución anterior sigue activa."));
+                helpId(IDC_SET_ROUTINE_OPEN_LOG,
+                    Tr(L"失敗したジョブのログ全体を開きます。失敗がなければ最後のジョブのログを開きます。",
+                       L"Opens the full log of the failed job, or of the last job when nothing failed.",
+                       L"Abre el registro completo del trabajo fallido o, si no hay fallos, del último."));
+            }
+
             // Sort the controls into their tab pages.
             {
                 auto& appearance = ds->tabPages[0];
@@ -23535,6 +24072,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     ds->hwndSoundLabel, ds->chkSound, ds->editSound, ds->btnBrowseSound, ds->btnTestSound,
                     ds->hwndSoundHint, ds->chkHideEnded, ds->chkUsageGraph, ds->chkRestoreUsageGraph,
                     ds->chkResourceLocks, ds->chkActivityStyle, ds->chkShowHiddenTasks,
+                    ds->chkResourceResolveLinks, ds->lblResourceResolveLinks,
                     ds->lblEventRetention, ds->editEventRetention,
                     ds->chkEndBlink, ds->lblEndBlinkSec, ds->editEndBlinkSec,
                     ds->chkSupervisorHints, ds->lblHintAutoDismissSec, ds->editHintAutoDismissSec,
@@ -23624,6 +24162,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 if (TabCtrl_GetCurSel(ds->tabCtrl) == 9) RefreshPermitRows(ds);
                 if (TabCtrl_GetCurSel(ds->tabCtrl) == 11) RefreshUiTermsHint(ds);
                 if (TabCtrl_GetCurSel(ds->tabCtrl) == 12) RefreshIdPrefsHint(ds);
+                if (TabCtrl_GetCurSel(ds->tabCtrl) == kSettingsRoutineTab) RefreshRoutineRows(ds);
                 return 0;
             }
             break;
@@ -23669,6 +24208,32 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 return 0;
             }
             if (!ds) return 0;
+            if (id >= IDC_SET_ROUTINE_LIST && id <= IDC_SET_ROUTINE_OPEN_LOG) {
+                const int code = HIWORD(wParam);
+                if (id == IDC_SET_ROUTINE_LIST) {
+                    if (code == LBN_SELCHANGE) RoutineFillSelected(ds);
+                } else if (id == IDC_SET_ROUTINE_HISTORY) {
+                    if (code == LBN_SELCHANGE) ShowSelectedRoutineRun(ds);
+                } else if (id == IDC_SET_ROUTINE_MODE) {
+                    if (code == CBN_SELCHANGE) UpdateRoutineFormEnabled(ds);
+                } else if (code == BN_CLICKED) {
+                    if (id == IDC_SET_ROUTINE_REFRESH) RefreshRoutineRows(ds);
+                    else if (id == IDC_SET_ROUTINE_DETAILS) ShowRoutinesDialog(ds->dash);
+                    else if (id == IDC_SET_ROUTINE_DELETE) DeleteSelectedRoutine(ds);
+                    else if (id == IDC_SET_ROUTINE_SAVE) SaveRoutineSchedule(ds);
+                    else if (id == IDC_SET_ROUTINE_OPEN_LOG && !ds->routineLogFile.empty()) {
+                        // Always as text: a log file must never be run by its extension.
+                        const std::wstring arg = L"\"" + Utf8ToWide(ds->routineLogFile) + L"\"";
+                        ShellExecuteW(hwnd, L"open", L"notepad.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+                    } else if (id == IDC_SET_ROUTINE_RUN) {
+                        if (const auto* row = SelectedRoutine(ds)) {
+                            nlohmann::json resp;
+                            if (RoutineCall(ds, RoutineRequest("routine_run", *row), resp)) RefreshRoutineHistory(ds);
+                        }
+                    }
+                }
+                return 0;
+            }
             if (id == IDC_SET_LLM_LIST && HIWORD(wParam) == CBN_SELCHANGE) {
                 RefreshLlmRows(ds);
                 return 0;
@@ -23897,6 +24462,13 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 ds->dash->resourceLocks =
                     (SendMessageW(ds->chkResourceLocks, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 SetResourceLocksEnabledIpc(ds->dash, ds->dash->resourceLocks);
+                ScheduleSaveShellConfig(ds->dash);
+                return 0;
+            }
+            if (id == IDC_SET_RESOURCE_RESOLVE_LINKS) {
+                ds->dash->resourceResolveLinks =
+                    (SendMessageW(ds->chkResourceResolveLinks, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                // The core applies the setting when the saved config reaches it (config_set).
                 ScheduleSaveShellConfig(ds->dash);
                 return 0;
             }
@@ -24252,6 +24824,27 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         case WM_DRAWITEM: {
             auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
             if (!dis || !ds) break;
+            if (dis->CtlType == ODT_LISTBOX) {
+                const bool selected = (dis->itemState & ODS_SELECTED) != 0;
+                const COLORREF bg = selected ? g_theme.rowSelected : g_theme.panel;
+                HBRUSH brush = CreateSolidBrush(bg);
+                FillRect(dis->hDC, &dis->rcItem, brush);
+                DeleteObject(brush);
+                if (dis->itemID == static_cast<UINT>(-1)) return TRUE;  // focus on an empty list
+                const LRESULT length = SendMessageW(dis->hwndItem, LB_GETTEXTLEN, dis->itemID, 0);
+                std::wstring text(static_cast<size_t>(length > 0 ? length : 0) + 1, L'\0');
+                SendMessageW(dis->hwndItem, LB_GETTEXT, dis->itemID, reinterpret_cast<LPARAM>(text.data()));
+                SetBkMode(dis->hDC, TRANSPARENT);
+                SetTextColor(dis->hDC, selected ? ListRowTextFor(bg) : g_theme.text);
+                HGDIOBJ oldFont = SelectObject(dis->hDC, ds->dash->hFontUi);
+                RECT textRc = dis->rcItem;
+                InflateRect(&textRc, -6, 0);
+                DrawTextW(dis->hDC, text.c_str(), -1, &textRc,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(dis->hDC, oldFont);
+                if (dis->itemState & ODS_FOCUS) DrawFocusRect(dis->hDC, &dis->rcItem);
+                return TRUE;
+            }
             if (dis->CtlType == ODT_TAB) {
                 wchar_t text[256] = {};
                 TCITEMW tie = {};
@@ -24362,6 +24955,11 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             GetClientRect(hwnd, &rc);
             FillRect(hdc, &rc, g_dialogBgBrush);
             return 1;
+        }
+        case WM_CTLCOLORLISTBOX: {
+            const HWND box = reinterpret_cast<HWND>(lParam);
+            if (!ds || (box != ds->lstRoutines && box != ds->lstRoutineHistory)) break;
+            return reinterpret_cast<LRESULT>(g_dialogBgBrush);
         }
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLOREDIT: {

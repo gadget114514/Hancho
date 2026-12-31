@@ -123,6 +123,11 @@ bool IsConditionType(const std::string& t) {
 
 void CollectFailedLeaves(const BtNode& node, std::vector<const BtNode*>& out, int depth) {
     if (depth > 64) return;
+    // An expired time limit is the failure itself; a step that failed under it earlier is not.
+    if (node.type == "timeout" && node.state == "failed" && node.hasFailureDiagnostic) {
+        out.push_back(&node);
+        return;
+    }
     bool leaf = node.children.empty() && !node.condChild && !node.thenChild && !node.elseChild &&
                 !node.singleChild && !node.untilChild && !node.otherwiseChild && node.catchHandlers.empty();
     if (leaf && node.state == "failed") out.push_back(&node);
@@ -138,13 +143,14 @@ void CollectFailedLeaves(const BtNode& node, std::vector<const BtNode*>& out, in
     }
 }
 
-// The failure a catch handler inspects: the last failed job/worker leaf under the child.
+// The failure a catch handler inspects: the last failed job/worker leaf or expired time limit
+// under the child.
 const BtNode* CatchFailureLeaf(const BtNode& child) {
     std::vector<const BtNode*> leaves;
     CollectFailedLeaves(child, leaves, 0);
     for (auto it = leaves.rbegin(); it != leaves.rend(); ++it) {
         if ((*it)->hasFailureDiagnostic &&
-            ((*it)->type == "exec" || (*it)->type == "agent")) return *it;
+            ((*it)->type == "exec" || (*it)->type == "agent" || (*it)->type == "timeout")) return *it;
     }
     for (auto it = leaves.rbegin(); it != leaves.rend(); ++it) {
         if ((*it)->type == "exec" || (*it)->type == "agent") return *it;
@@ -965,6 +971,31 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
         return;
     }
 
+    if (t == "task") {
+        if (node.state == "idle") {
+            if (!checkNodeRunLimit()) return;
+            node.hasStatus = true;
+            node.runs++;
+            node.detail.clear();
+            std::string taskId, undefVar;
+            if (!ExpandString(bt, node.targetTask, false, taskId, undefVar)) {
+                failNodeUndef(undefVar);
+                return;
+            }
+            // Only the wait is recorded here. BtManager looks at the task (outside its lock, since it
+            // may start cards) and ends the node with FinishTaskWait.
+            node.state = "running";
+            node.waitingTaskId = taskId;
+            node.startEpochMs = nowMs;
+            node.taskDeadlineMs = node.timeoutSec > 0
+                ? nowMs + static_cast<int64_t>(node.timeoutSec) * 1000 : 0;
+            node.detail = "waiting for task " + taskId;
+            bt.vars_[(node.id.empty() ? node.nodeKey : node.id) + ".taskId"] = taskId;
+            bt.EmitEvent(nowMs, "nodeStarted", node.nodeKey, node.state, node.detail, node.runs);
+        }
+        return;
+    }
+
     if (t == "probe") {
         if (node.state == "idle") {
             if (!checkNodeRunLimit()) return;
@@ -1378,7 +1409,8 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                 if (bt.state_ == "failed" || bt.state_ == "cancelled") return;
             }
             if (child->state == "running") return;
-            if (isSeq && child->state == "failed") {
+            // A skipped step was cancelled before it finished, so the sequence cannot succeed.
+            if (isSeq && (child->state == "failed" || child->state == "skipped")) {
                 node.state = "failed";
                 node.detail = child->detail;
                 bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
@@ -1736,6 +1768,8 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
         TickNode(bt, *node.singleChild, nowMs);
         if (bt.state_ == "failed" || bt.state_ == "cancelled" || node.singleChild->state == "running") return;
         node.timeoutDeadlineMs = 0;
+        // Left from an expiry before `bt retry` started again inside this node.
+        if (node.hasFailureDiagnostic) ApplyFailureDiagnostic(bt, node, "", true, nowMs);
         node.state = node.singleChild->state;
         node.detail = node.singleChild->detail;
         bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);

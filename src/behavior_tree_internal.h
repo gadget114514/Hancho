@@ -169,6 +169,13 @@ struct BtNode {
     std::vector<BtEngineChoice> fallbackCandidates;  // consult-list proxy answer candidates
     size_t fallbackCandidateIndex = 0;
 
+    // Task leaf: runs or waits for another Hancho task.
+    std::string targetTask;      // "taskId" as written, may hold ${var}
+    bool taskStartCards = true;  // mode "run" (default) or "wait"
+    bool taskForce = false;
+    std::string waitingTaskId;   // expanded id while running (persisted)
+    int64_t taskDeadlineMs = 0;  // epoch ms, persisted so a restart does not extend the limit
+
     // Set leaf
     std::string setVar;
     std::string setValue;
@@ -364,6 +371,8 @@ struct BehaviorTree::Impl {
 
     // Execution helpers (behavior_tree_exec.cpp)
     void ResetSubtreeForRun(BehaviorTree& bt, BtNode& node, bool resetHistory);
+    // Makes a cancelled ("skipped") branch run again. Finished steps of a cancelled sequence are kept.
+    void ReopenCancelled(BehaviorTree& bt, BtNode& node, bool resetHistory);
     void CancelSubtreeJobs(BehaviorTree& bt, BtNode& node, bool markSkipped);
     // 093-2: expands a foreach node's `do` template into one child per glob match. On failure
     // the node is failed and a nodeFinished event is emitted; on success children are ready to tick.

@@ -229,8 +229,12 @@ MCP SERVER SETUP:
     - resources: jobs whose write/read sets overlap never run together (read/read is
       fine). Paths/globs resolve against cwd; "@name" is a named lock.
     - Success is verified: exit code AND optional filesNewer / outputRegex.
+      This does not prove the work is right; you decide whether to look closer.
+    - dependsOn: ["id"] or [{id, on}]. on: checkPassed (default, older name success),
+      checkFailed (only when the checks did not pass) or done (either way).
     - States: waiting = queued and ready; pending = dependencies not satisfied;
-      blocked = a dependency failed; running; succeeded; failed; cancelled.
+      blocked = a dependency failed; running; succeeded; failed; cancelled;
+      closed with skipped_by = skipped, its start condition was not met.
     - Observe with taskqueue_wait / taskqueue_list / taskqueue_graph; after fixing
       the cause use taskqueue_retry (blocked dependents resume automatically).
 

@@ -422,6 +422,33 @@ inline const char* const kCardTemplate = R"JSON({
   }
 })JSON";
 
+inline const char* const kTaskOrchestratorTemplate = R"JSON({
+  "id": "task-orchestrator",
+  "summary": "Run several Hancho tasks in order; ask the supervisor when one fails",
+  "intent": "Run whole tasks as steps of one tree; replace <...> placeholders before validation",
+  "root": {
+    "type": "fallback",
+    "id": "tasks_guard",
+    "children": [
+      {
+        "type": "sequence",
+        "id": "tasks",
+        "children": [
+          { "type": "task", "id": "first", "taskId": "<task_1>", "timeoutSec": 21600 },
+          { "type": "task", "id": "second", "taskId": "<task_2>", "timeoutSec": 21600 }
+        ]
+      },
+      {
+        "type": "escalate",
+        "id": "gate",
+        "question": "Step ${bt.failedStep} failed (${bt.failedClass}): ${bt.failedLogTail}. The tasks after it have not started.",
+        "guidance": "Read the task with task show <id> --why. Answer stop, fix or redo the failed card, then run bt retry --from <step> to go on from there. Answer takeover to run the remaining tasks yourself; the tree then ends without them.",
+        "expect": ["stop", "takeover"]
+      }
+    ]
+  }
+})JSON";
+
 inline std::vector<BtTemplateEntry> BtTemplateEntries() {
     return {
         {"resilient-agent",
@@ -431,7 +458,9 @@ inline std::vector<BtTemplateEntry> BtTemplateEntries() {
         {"test-suite",
          "Build targets with ${foreach:...}, then run each tests/*_smoke.cpp via a foreach node (mode all)."},
         {"card",
-         "Task card flow: impl agent -> build -> test (both blaming impl), with engine switching and catch."}
+         "Task card flow: impl agent -> build -> test (both blaming impl), with engine switching and catch."},
+        {"task-orchestrator",
+         "Run whole Hancho tasks as steps (type task) in order, with a supervisor gate when one fails."}
     };
 }
 
@@ -441,6 +470,7 @@ inline nlohmann::json BtTemplateDefinition(const std::string& name) {
     else if (name == "card-sequence") text = kCardSequenceTemplate;
     else if (name == "test-suite") text = kTestSuiteTemplate;
     else if (name == "card") text = kCardTemplate;
+    else if (name == "task-orchestrator") text = kTaskOrchestratorTemplate;
     else return nullptr;
     return nlohmann::json::parse(text, nullptr, false);
 }

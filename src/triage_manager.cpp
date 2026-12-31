@@ -1353,10 +1353,13 @@ std::string TriageManager::DecideInternal(const std::string& id, const std::stri
             if (closed.is_object() && !closed.value("ok", false))
                 closeErr = closed.value("error", closeErr);
         }
-        if (!closeErr.empty())
+        if (!closeErr.empty()) {
             result = "Recorded " + candidateId + "; direction close failed: " + closeErr;
-        else if (btm_)
-            btm_->EndTreeOfClosedCard(directionId);
+        } else if (btm_) {
+            // Outside every TriageManager/TaskQueueManager lock: ends the card's tree wait and starts
+            // the cards after it when the decision closed the card as a success (rule R7).
+            btm_->NotifyDirectionClosed(directionId, TriageDecisionCloseResult(candidateId));
+        }
     } else if (candidateId == "retry" || candidateId == "retry_raise_timeout") {
         const std::string routineName = GetString(target, "routine");
         if (candidateId == "retry" && !routineName.empty()) {

@@ -1016,6 +1016,23 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
             std::string engErr;
             if (!ctx.catalog->Knows(effEngine, node->model, engErr)) ctx.AddError(path, engErr);
         }
+    } else if (t == "task") {
+        if (j.contains("taskId") && j.contains("task")) {
+            ctx.AddError(path, "'task' accepts only one of 'taskId' and 'task'");
+        }
+        ReqStr(j, j.contains("task") && !j.contains("taskId") ? "task" : "taskId", path, t,
+               node->targetTask, ctx);
+        if (j.contains("summary") && j["summary"].is_string()) node->summary = j["summary"].get<std::string>();
+        if (j.contains("mode")) {
+            const std::string mode = j["mode"].is_string() ? j["mode"].get<std::string>() : std::string();
+            if (mode == "wait") node->taskStartCards = false;
+            else if (mode != "run") ctx.AddError(path + ".mode", "must be 'run' or 'wait'");
+        }
+        if (j.contains("force")) {
+            if (!j["force"].is_boolean()) ctx.AddError(path + ".force", "must be a boolean");
+            else node->taskForce = j["force"].get<bool>();
+        }
+        if (j.contains("timeoutSec")) ReqPosInt(j, "timeoutSec", path, t, node->timeoutSec, ctx);
     } else if (t == "wait") {
         if (!j.contains("sec") || !j["sec"].is_number_integer() || j["sec"].get<int>() < 0) {
             ctx.AddError(path, "'wait' requires non-negative integer 'sec'");

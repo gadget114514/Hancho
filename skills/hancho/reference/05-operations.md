@@ -44,7 +44,7 @@ hancho-cli.exe chat wait --peer builder --since 41 --timeout 120
 hancho-cli.exe chat handler
 ```
 
-`audience`: `human` = shown to a person (not passed to the LLM handler); `peer` = another LLM or Hancho may process it (alias: `agent`); if omitted, it is `human`. Between peers, use `--from-peer` / `--to-peer` / `--reply-to` (aliases: `--from-agent` / `--to-agent`), and loop by using the `last_id` from `chat wait` as the next `--since`. Incoming messages are handled by the answering LLM as jobs in `handler.taskqueue` (default `chat`). They appear in the task and job lists; `chat handler --hidden-jobs on` (or "Hide jobs in lists" in the Chat settings) hides them. Failed chat jobs are not triaged. When `cwd` is a junction, the job runs in the real folder. The Chat window also has a peer filter above the message list; a reply header shows the peer's host when it differs from the nickname.
+`audience`: `human` = shown to a person (not passed to the LLM handler); `peer` = another LLM or Hancho may process it (alias: `agent`); if omitted, it is `human`. Between peers, use `--from-peer` / `--to-peer` / `--reply-to` (aliases: `--from-agent` / `--to-agent`), and loop by using the `last_id` from `chat wait` as the next `--since`. Incoming messages are handled by the answering LLM as jobs in `handler.taskqueue` (default `chat`). They appear in the task and job lists; `chat handler --hidden-jobs on` (or "Hide jobs in lists" in the Chat settings) hides them. Failed chat jobs are not triaged. The Chat window also has a peer filter above the message list; a reply header shows the peer's host when it differs from the nickname.
 
 ### Investigation, memory, usage, and export
 

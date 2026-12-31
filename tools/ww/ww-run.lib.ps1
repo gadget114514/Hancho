@@ -9,6 +9,10 @@
 # the same folder inside the worktree.
 # Watch comes from <data>\config.json, e.g. { "watch": ["src", "Tools"] }: the folders (relative
 # to root) whose changes count as run progress. Empty means the whole checkout except the data folder.
+# TestCommands ("testCommands") are the commands a -Shared / -Worktree run may use to compile and test.
+# EditorLock ("editorLock") names a tool that exists only once, such as a Unity Editor:
+#   { "name": "@unity-editor", "modes": ["unity"], "paths": ["Assets"], "main": true }
+# ww-enqueue takes the lock for a card whose 'Mode:' is in modes or that edits something under paths.
 function Resolve-WwPaths {
     param([string]$Root = $env:WW_ROOT, [string]$DataDir = $env:WW_DATA_DIR)
     if (-not $Root) {
@@ -25,11 +29,24 @@ function Resolve-WwPaths {
     $rel = if ($DataDir.StartsWith("$Root\", [StringComparison]::OrdinalIgnoreCase)) { $DataDir.Substring($Root.Length + 1) }
            else { "ww-data" }
     $watch = @()
+    $testCommands = @()
+    $editorLock = $null
     $configFile = Join-Path $DataDir "config.json"
     if (Test-Path -LiteralPath $configFile) {
-        try { $config = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json }
+        try { $config = Get-Content -LiteralPath $configFile -Raw -Encoding UTF8 | ConvertFrom-Json }
         catch { throw "cannot read ${configFile}: $($_.Exception.Message)" }
         $watch = @(@($config.watch) | Where-Object { $_ } | ForEach-Object { ([string]$_ -replace '\\', '/').Trim('/') })
+        $testCommands = @(@($config.testCommands) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        if ($config.editorLock) {
+            $lock = $config.editorLock
+            if (-not $lock.name) { throw "${configFile}: editorLock needs a name, for example `"@unity-editor`"" }
+            $editorLock = [pscustomobject]@{
+                Name  = [string]$lock.name
+                Modes = @(@($lock.modes) | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() })
+                Paths = @(@($lock.paths) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+                Main  = [bool]$lock.main
+            }
+        }
     }
     return [pscustomobject]@{
         Root    = $Root
@@ -37,6 +54,8 @@ function Resolve-WwPaths {
         RelData = $rel
         RelUrl  = $rel -replace '\\', '/'
         Watch   = $watch
+        TestCommands = $testCommands
+        EditorLock   = $editorLock
     }
 }
 
@@ -378,6 +397,23 @@ function Get-EngineCommand {
     throw "unknown engine '$Engine' (agy, opencode, claude, codex)"
 }
 
+# opencode can exit 1 while it closes an MCP pipe ("EPIPE: broken pipe, write") after a run that
+# finished. Only when every signal agrees is that a success: exit code 1, the last event is a normal
+# stop, and stderr holds EPIPE and no other "error:" line. Anything else keeps the raw code, so a
+# real failure never becomes 0. Reason is "" or "epipe-at-shutdown".
+function Resolve-WorkerExitCode {
+    param([int]$RawExit, [string]$LastEventLine = "", [string]$StderrText = "")
+    $raw = [pscustomobject]@{ ExitCode = $RawExit; Reason = "" }
+    if ($RawExit -ne 1 -or $StderrText -notmatch 'EPIPE') { return $raw }
+    try { $evt = $LastEventLine | ConvertFrom-Json -ErrorAction Stop } catch { return $raw }
+    if (-not $evt -or $evt.type -ne 'step_finish' -or $evt.part.reason -ne 'stop') { return $raw }
+    # Node stack frames and code excerpts belong to the EPIPE block; another "error:" line does not.
+    foreach ($m in [regex]::Matches($StderrText, '(?im)^[ \t]*(?:\w*error)\s*:\s*([^\r\n]*)')) {
+        if ($m.Groups[1].Value -notmatch 'EPIPE') { return $raw }
+    }
+    return [pscustomobject]@{ ExitCode = 0; Reason = "epipe-at-shutdown" }
+}
+
 # Worktree runs are recognised from the prompt/command line that ww-run puts into opencode or agy.
 # Keeping this in one place makes "a worktree run never blocks the main run" testable.
 function Test-WorktreeCommandLine([string]$CommandLine) {
@@ -552,6 +588,20 @@ function Format-CmdArg([string]$Value) {
     return $Value
 }
 
+# Success of a card job: the engine ended well AND the report says so. The exit code alone also
+# passes a card that reported BLOCKED or wrote no report. The regex is the one of
+# 'hancho-cli bt template card-sequence'; (?![\s\S]) is the end of the file.
+$WwReportDoneRegex = '^Status:\s*DONE[ \t]*(\r?\n|(?![\s\S]))[\s\S]*<!--\s*hancho:report-complete\s*-->\s*(?![\s\S])'
+function New-CardSuccess {
+    param([Parameter(Mandatory = $true)][string]$ReportFile)
+    return [pscustomobject][ordered]@{
+        exitCode     = 0
+        engineResult = $true
+        contentFile  = ($ReportFile -replace '\\', '/')
+        contentRegex = $WwReportDoneRegex
+    }
+}
+
 function New-HanchoCliJob {
     param(
         [Parameter(Mandatory = $true)][string]$Task,
@@ -567,8 +617,10 @@ function New-HanchoCliJob {
         [switch]$Worktree,
         $Edits = @(),
         $Reads = @(),
-        [string[]]$DependsOn = @()
+        [string[]]$DependsOn = @(),
+        [string]$ReportFile = ""      # default: <Root>\ww-data\reports\<Task>.md
     )
+    if (-not $ReportFile) { $ReportFile = Join-Path $Root "ww-data\reports\$Task.md" }
     $title =if ($CardName) { [System.IO.Path]::GetFileNameWithoutExtension($CardName) } else { $Task }
     $parts = @((Format-CmdArg $RunCmd), $Task, $(if ($Worktree) { "-Worktree" } else { "-Shared" }), "-Engine", $Engine)
     if ($Provider) { $parts += @("-Provider", (Format-CmdArg $Provider)) }
@@ -581,6 +633,9 @@ function New-HanchoCliJob {
         timeoutSec    = $TimeoutSec
         cwd           = $Root
         command       = ($parts -join ' ')
+        success       = (New-CardSuccess -ReportFile $ReportFile)
+        # A card that reported BLOCKED is not run again by itself; the supervisor decides.
+        maxAttempts   = 1
         engine_switch = $true
         # An LLM job even when the command names no model: Hancho then reports a silent start as
         # startup_hang and a run out of time as timeout, and counts the usage under "agent".
@@ -601,6 +656,53 @@ function New-HanchoCliJob {
         $job.resources = [pscustomobject][ordered]@{ write = $w; read = $r }
     }
     return [pscustomobject]$job
+}
+
+# The text under a '## <Heading>' line (a regex), up to the next '## ' line.
+function Get-CardSectionText {
+    param([Parameter(Mandatory = $true)][string]$CardPath, [Parameter(Mandatory = $true)][string]$Heading)
+    $out = New-Object System.Collections.Generic.List[string]
+    $inside = $false
+    foreach ($line in @(Get-Content -LiteralPath $CardPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ($line -match "^##\s+(?:$Heading)(?:\s|\(|:|$)") { $inside = $true; continue }
+        if ($inside -and $line -match '^##\s') { break }
+        if ($inside) { $out.Add($line) }
+    }
+    return ($out -join "`n")
+}
+
+# File name of the card's report: the reports/<name>.md that 'Done when' names (one that starts with
+# the card id wins over others), else <id>.md. ww-run tells the agent this name, and the success
+# check reads the same file.
+function Get-CardReportName {
+    param([string]$CardPath, [Parameter(Mandatory = $true)][string]$Task)
+    if ($CardPath -and (Test-Path -LiteralPath $CardPath)) {
+        $text = Get-CardSectionText -CardPath $CardPath -Heading 'Done when'
+        $names = @([regex]::Matches($text, 'reports[\\/]([\w-][\w.-]*\.md)') | ForEach-Object { $_.Groups[1].Value })
+        $own = @($names | Where-Object { $_ -match "^$([regex]::Escape($Task))(?![A-Za-z0-9])" })
+        if ($own.Count -gt 0) { return $own[0] }
+        if ($names.Count -gt 0) { return $names[0] }
+    }
+    return "$Task.md"
+}
+
+# The card line '- Mode: unity' in lower case; "" when there is none.
+function Get-CardMode {
+    param([Parameter(Mandatory = $true)][string]$CardPath)
+    foreach ($line in @(Get-Content -LiteralPath $CardPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ($line -match '^\s*(?:-\s+)?Mode:\s*`?([\w-]+)') { return $Matches[1].ToLowerInvariant() }
+    }
+    return ""
+}
+
+# How a -Shared / -Worktree run may compile and test. Without testCommands in config.json it skips
+# them: a tool bound to one checkout (an open editor) cannot serve parallel runs.
+function Get-VerificationRule {
+    param([string[]]$TestCommands = @())
+    $list = @(@($TestCommands) | Where-Object { $_ })
+    if ($list.Count -eq 0) { return "Skip compile/tests; list them under 'Verification pending' in the report." }
+    $quoted = ($list | ForEach-Object { '`' + $_ + '`' }) -join ', '
+    return "Compile and test only with these commands: $quoted. Replace each <...> in them with values for this card. List every check they cannot do under 'Verification pending' in the report."
 }
 
 # Card ids this card depends on, from 'Depends on: 012, 013' (also 'Requires:', '依存:', '前提:')
@@ -738,19 +840,72 @@ function Get-EventEditPaths {
     return @($out)
 }
 
+# Hancho's setting resource_resolve_links (<data-dir>\config.json, off by default).
+function Test-HanchoResolveLinks([string]$HanchoDataDir, [string]$Root) {
+    $dir = if ($HanchoDataDir) { $HanchoDataDir } else { Join-Path $Root ".hancho" }
+    $file = Join-Path $dir "config.json"
+    if (-not (Test-Path -LiteralPath $file)) { return $false }
+    try { $cfg = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $false }
+    return ($cfg.resource_resolve_links -eq $true)
+}
+
+# The real path behind junctions and symlinks of a local absolute path. Parts that do not exist
+# yet are kept; a link to a network path is not followed.
+function Resolve-WwRealPath([string]$Path) {
+    $p = $Path -replace '/', '\'
+    for ($hop = 0; $hop -lt 32; $hop++) {
+        if ($p -notmatch '^[A-Za-z]:\\') { return $p }
+        $segs = @($p.Substring(3).Split('\') | Where-Object { $_ })
+        $cur = $p.Substring(0, 3)
+        $next = $null
+        for ($i = 0; $i -lt $segs.Count; $i++) {
+            $child = Join-Path $cur $segs[$i]
+            $item = Get-Item -LiteralPath $child -Force -ErrorAction SilentlyContinue
+            if (-not $item) { break }
+            if ($item.LinkType -in @('Junction', 'SymbolicLink')) {
+                $target = ([string]@($item.Target)[0]) -replace '^\\\?\?\\', ''
+                if ($target -and $target -notmatch '^([A-Za-z]:)?\\') { $target = Join-Path $cur $target }
+                if ($target -match '^[A-Za-z]:\\') {
+                    $rest = @($segs | Select-Object -Skip ($i + 1))
+                    $next = (@($target.TrimEnd('\')) + $rest) -join '\'
+                    break
+                }
+            }
+            $cur = $child
+        }
+        if (-not $next) { return $p }
+        $p = [System.IO.Path]::GetFullPath($next)
+    }
+    return $p
+}
+
+# An absolute pattern with the part before its first wildcard resolved, in ConvertTo-WwPattern form.
+function ConvertTo-WwRealPattern([string]$Pattern) {
+    $segs = @(($Pattern -replace '\\', '/').Split('/'))
+    $n = 0
+    while ($n -lt $segs.Count -and $segs[$n] -notmatch '[*?]') { $n++ }
+    $real = (Resolve-WwRealPath (@($segs | Select-Object -First $n) -join '/')) -replace '\\', '/'
+    return ((@($real.TrimEnd('/')) + @($segs | Select-Object -Skip $n)) -join '/').ToLowerInvariant()
+}
+
 # Edited files outside the declared Authorised edits (paths under the data folder are allowed).
 # Edited paths are made relative to WorkDir; those outside it are reported as they are.
+# -ResolveLinks also accepts an edit whose real path matches the real path of an allowed one.
 function Get-EditViolations {
     param(
         [Parameter(Mandatory = $true)][string]$EventsFile,
         [Parameter(Mandatory = $true)][string]$WorkDir,
         $Edits = @(),
-        [string]$RelData = "ww-data"
+        [string]$RelData = "ww-data",
+        [switch]$ResolveLinks
     )
     if (-not (Test-Path -LiteralPath $EventsFile)) { return @() }
     $allowed = @(@($Edits) | Where-Object { $_ } | ForEach-Object { ConvertTo-WwPattern $_ })
     $allowed += (ConvertTo-WwPattern "$RelData/**")
     $base = (($WorkDir -replace '\\', '/').TrimEnd('/') + '/').ToLowerInvariant()
+    $allowedReal = @(if ($ResolveLinks) {
+        $allowed | ForEach-Object { ConvertTo-WwRealPattern $(if ($_ -match '^[a-z]:/') { $_ } else { $base + $_ }) }
+    })
     $seen = New-Object System.Collections.Generic.List[string]
     foreach ($line in [System.IO.File]::ReadAllLines($EventsFile)) {
         foreach ($p in @(Get-EventEditPaths -Line $line)) {
@@ -760,6 +915,10 @@ function Get-EditViolations {
             if ($seen.Contains($n)) { continue }
             $ok = $false
             foreach ($a in $allowed) { if (Test-PathPatternOverlap $a $n) { $ok = $true; break } }
+            if (-not $ok -and $ResolveLinks) {
+                $nReal = ConvertTo-WwRealPattern $(if ($n -match '^[a-z]:/') { $n } else { $base + $n })
+                foreach ($a in $allowedReal) { if (Test-PathPatternOverlap $a $nReal) { $ok = $true; break } }
+            }
             if (-not $ok) { $seen.Add($n) }
         }
     }
@@ -1065,7 +1224,8 @@ function Get-ReportsWritten {
     param(
         [Parameter(Mandatory = $true)][string]$ReportsDir,
         $Started = $null,
-        [Parameter(Mandatory = $true)][string]$Task
+        [Parameter(Mandatory = $true)][string]$Task,
+        [string]$ReportName = ""
     )
     if (-not (Test-Path -LiteralPath $ReportsDir)) { return @() }
     $start = $null
@@ -1073,7 +1233,7 @@ function Get-ReportsWritten {
     elseif ($Started) { try { $start = [datetime]::Parse([string]$Started) } catch {} }
     $files = @(Get-ChildItem -LiteralPath $ReportsDir -File -ErrorAction SilentlyContinue)
     if ($start) { $files = @($files | Where-Object { $_.LastWriteTime -ge $start }) }
-    return @($files | Where-Object { $_.Name -like "phase-*.md" -or $_.Name -like "$Task*.md" } | ForEach-Object { $_.Name })
+    return @($files | Where-Object { $_.Name -like "phase-*.md" -or $_.Name -like "$Task*.md" -or $_.Name -eq $ReportName } | ForEach-Object { $_.Name })
 }
 
 function Test-ProcessAlive([int]$Id) {

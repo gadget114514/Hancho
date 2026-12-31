@@ -8,7 +8,7 @@
 
 MCP ツールの一覧は [doc/mcp-tools.md](doc/mcp-tools.md) を参照してください。
 
-バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.12.11）。
+バージョンは `hancho-cli.exe --version` で確認できます（現在: 0.12.12）。
 
 ### 対象ユーザー
 
@@ -79,13 +79,14 @@ Hancho には、1 コマンドだけ、順番のあるジョブのキュー、�
 - **時間切れは成功になりません。** ビルドやテストの時間切れは `timeout` となり、カードは gate に進みます。制限時間は `task create --card-defaults` かカードの `--params` の `buildTimeoutSec` / `testTimeoutSec` で決め、`bt retry --id <id> --from build|test` でそのステップだけをやり直せます。
 - **自動の再試行には上限があります。** ビルド出力のロックでは、ビルドだけを 1 回やり直します。ビルドやテストの誤りは agent に 1 回だけ戻し、同じ失敗が 2 回続くとカードは失敗で終わります。
 - **一時停止と再開が対応します。** `bt pause` はツリーのキューも止めます。`bt retry`・`bt resume`・`direction run` は、そのツリー自身が止めたキューだけを再開し、それ以外は使うべきコマンドを示して拒否します。
+- **開始条件の名前は、Hancho に分かることだけを表します。** 依存関係（`dependsOn: [{"id": "build", "on": "checkFailed"}]`、`taskqueue link --on ...`）で次のジョブが始まる条件は、`checkPassed`（既定。旧名 `success`）、`checkFailed`、`done`（結果は問わない）の 3 つです。ここでの確認とは、ジョブの `success` の設定（終了コード、ファイル、テスト、報告の `Status` 行）のことです。仕事の中身が正しいかは Hancho には判定できません。レビュー用のジョブなどで念入りに確認するかどうかは、費用と見合うかを supervisor の LLM が決めます。必要なくなった `checkFailed` のジョブは、失敗ではなくスキップと表示します。
 
 ### 刷新されたビヘイビアツリーノード（exec / agent）
 
 BT の末端ノード名を用語刷新に揃えました:
 - **`exec`**: 1 つの OS コマンドを実行（旧名・別名: `job`）。
 - **`agent`**: エンジン・モデル・自動切り替えを持つ LLM エージェントにタスクを委託（旧名・別名: `worker`）。
-- 決まった定型作業は名前付き**ルーチン**（`routine list/show/run/save/check/ask/approve/reject`）として保存し、LLM なしで一意の実行 ID で繰り返し実行できます。実行は必ず 1 つのタスクの下に 1 つの direction として載ります。`--task <id>`（MCP `routine_run` の `task`）を渡すと既存のオープンタスクに追加し、省略すると Hancho がタスクを自動生成します。詳しくは [ビヘイビアツリーとルーチン](skills/hancho/reference/04-behavior-tree-ja.md)。
+- 決まった定型作業は名前付き**ルーチン**（`routine list/show/run/save/check/ask/approve/reject`）として保存し、LLM なしで一意の実行 ID で繰り返し実行できます。実行は必ず 1 つのタスクの下に 1 つの direction として載ります。`--task <id>`（MCP `routine_run` の `task`）を渡すと既存のオープンタスクに追加し、省略すると Hancho がタスクを自動生成します。一定間隔・毎日・曜日指定で**定期起動**もできます（`routine schedule <name> --daily 09:00`）。過去の実行とジョブのログは `routine history` / `routine log` で見られます。詳しくは [ビヘイビアツリーとルーチン](skills/hancho/reference/04-behavior-tree-ja.md)。
 - 単体の BT 定義は、実行せずに既存タスクへ未実行登録できます: `hancho-cli bt register --file plan.json --task <id>`（MCP `bt_register`）。ジョブは作られず、UI 上では未実行カード（**予定**）と区別するため **待機**（色詳細タブで独立して背景色変更可能）として表示されます。後で同じ定義で `bt start` すると同じ direction を再利用します。
 - 実行中または planned のツリーは、JSON 全体を書き直さずにノード単位で構造編集できます:
   - `hancho-cli bt append --id <id> [--node <parent>] --bt '<node_json>'`（MCP `bt_append`）: 複合ノード（省略時は `root`）の末尾に子ノードを追加。
@@ -97,8 +98,10 @@ BT の末端ノード名を用語刷新に揃えました:
 
 - **3 行 KPI カードと設定の KPI タブ**: プロセス、タスク、ジョブの各 KPI 行を独立して表示。設定ダイアログの「KPI」タブから各行の表示／非表示を個別に切り替えられます（「プロセス KPI 行を表示」「タスク KPI 行を表示」「ジョブ KPI 行を表示」）。
 - **ルーチン管理ダイアログ**: ツールバーの「ルーチン」ボタン（`IDC_BTN_ROUTINES`）からルーチン管理ダイアログを開き、定義確認、実行履歴、入力鮮度チェック、実行を行えます。
+- **設定の「ルーチン」タブ**: ルーチンと定期起動をまとめて管理します。上半分には次回の起動と前回の結果が付いた一覧があり、定期起動（一定間隔・毎日・曜日指定、過ぎた分を後で 1 回実行するオプション）を設定できます。下半分には実行履歴（手動か定期か）と、選んだ実行の手順ごとの結果とジョブのログが出ます。定期起動は Core が動いている間だけ働きます。
 - **タスク一覧の「全部閉じる」と展開状態の保持**: ツールバーの「全部閉じる」（`IDC_BTN_COLLAPSE_ALL_TASKS`）ボタンで、すべてのタスク・direction グループを一括で折りたためます。展開／折りたたみ状態は一覧の定期更新後も安定して保持されます（`taskExpandedOverrides`）。
-- **チャットの相手フィルタと返信見出し**: チャットウィンドウのメッセージ一覧の上に相手フィルタを付け、1 人の相手のメッセージだけを表示できます。返信の見出しには、ニックネームとホスト名が違うとき相手のホストも表示します。
+- **チャットの相手フィルタと返信見出し**: チャットウィンドウのメッセージ一覧の上に相手フィルタを付け、1 人の相手のメッセージだけを表示できます。返信の見出しには、ニックネームとホスト名が違うとき相手のホストも表示します。チャットに答えるジョブはタスクやジョブの一覧に出ます。隠すには `chat handler --hidden-jobs on` を使います。
+- **ジャンクション越しの資源ロック**: ロックのパスは書かれた名前で比べます。設定の `resource_resolve_links`（既定オフ）をオンにすると、ジャンクションやシンボリックリンクの実体のパスも比べます。
 - **WinConsoleServer の接続先表示**: リモート待ち受けを有効にすると、WinConsoleServer の GUI がクライアントから接続できる host:port を表示します（ワイルドカード待ち受けのときはこのマシンの LAN IPv4 アドレス）。ポートやリモートのチェックを変えると表示が更新されます。
 
 CI（Jenkins や GitHub Actions のセルフホストランナー）での利用は [CI ガイド](doc/ci-ja.md)（[English](doc/ci.md)）を参照してください。`run --ephemeral`、`run --bt`、`--wait-scope direction`、`--cancel-on-exit`、`--follow`、`--logs-dir`、`--report-output`、`--timeout`、`HANCHO_AUTOSTART`、`HANCHO_NO_DIALOGS` はすべてオプトインで、付けなければ従来の既定動作のままです。`--host <name>` を付けると `run --file` / `run --bt` はそのリモートコアに送られ、`--logs-dir` はリモートコアからジョブのログを取得します。`--ephemeral`、`--seed-from`、`--triage`、`--cancel-on-exit` はローカルコア専用で、`--host` と併用するとエラーになります。

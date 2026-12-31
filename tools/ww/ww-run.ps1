@@ -61,7 +61,8 @@ MODES (one card per run; the same card never runs twice)
              '## Authorised edits' paths are written, '## Read-only' (or '## Reads') paths are
              read. Read/read is fine; an edit of a path another run edits or reads is refused.
              A card without Authorised edits locks the whole checkout. The agent is told to
-             edit only its Authorised edits, skip compile/tests, and commit only those paths
+             edit only its Authorised edits, skip compile/tests (or use only the testCommands of
+             ww-data\config.json), and commit only those paths
              plus its report with a narrow `git add` (retry on a concurrent index lock). Edits
              outside the declaration are reported (EditViolations in ww-data\running\<id>.last.json).
              Run the build/tests afterwards, on their own.
@@ -89,6 +90,9 @@ HANCHO-CLI JOBS (-Jobs)
   resources.write and its Read-only paths as resources.read, so hancho-cli only starts cards
   that do not overlap (ww-run checks the same rule again). With -Worktree the jobs use
   -Worktree and declare no resources.
+  A card job succeeds only when its report (ww-data\reports\<id>.md, or the reports/<name>.md that
+  'Done when' names) starts with 'Status: DONE' and ends with the completion marker.
+  To run cards one after another with a decision point after each failure, use ww-enqueue.cmd.
   Cards without Authorised edits and cards that overlap each other are reported on stderr
   (they will run one after another).
   -Queue       also add the jobs to this hancho-cli task queue (hancho-cli.exe from HANCHO_CLI or PATH);
@@ -201,7 +205,8 @@ if ($Jobs) {
             exit 1
         }
         $list.Add((New-HanchoCliJob -Task $id -CardName $c.Name -Root $root -RunCmd $runCmd -Engine $Engine -Provider $Provider -Model $Model -Agent $Agent `
-            -TimeoutSec $TimeoutSec -EstimateSec $estSec -Worktree:$Worktree -Edits $e -Reads $r -DependsOn $deps))
+            -TimeoutSec $TimeoutSec -EstimateSec $estSec -Worktree:$Worktree -Edits $e -Reads $r -DependsOn $deps `
+            -ReportFile (Join-Path $reportsDir (Get-CardReportName -CardPath $c.FullName -Task $id))))
         $declared += [pscustomobject]@{ Task = $id; Locks = (Get-RunLocks ([pscustomobject]@{ Shared = $true; Edits = $e; Reads = $r })) }
     }
     if (-not $Worktree) {
@@ -395,6 +400,8 @@ if ($Worktree -and -not $DryRun) {
 # opencode.json is copied too when missing (never overwritten). The report is written inside the
 # worktree and copied back to the main ww-data/reports after the run.
 $promptCard = $cardPath
+$reportName = Get-CardReportName -CardPath $(if ($card) { $card.FullName } else { "" }) -Task $Task
+$testRule = Get-VerificationRule -TestCommands $paths.TestCommands
 if ($Worktree) {
     if (-not $DryRun) {
         $wtTasks = Join-Path (Join-Path $plan.Path $paths.RelData) "tasks"
@@ -416,13 +423,14 @@ $scopeRule = "Read AGENTS.md in the project first. Do not read or write files ou
 $prompt = "Execute $promptCard. $scopeRule $Extra".Trim()
 $workDir = $root
 if ($Shared) {
-    $prompt += " SHARED RUN: other runs edit this checkout in parallel. Edit only the files listed under Authorised edits. Skip compile/tests; list them under 'Verification pending' in the report. Commit only your Authorised edits and your report with a narrow git add that names those paths (never git add -A or other files); use git add -f for the report, and if git reports an index lock, wait a moment and retry. Do not push."
+    $prompt += " SHARED RUN: other runs edit this checkout in parallel. Edit only the files listed under Authorised edits. $testRule Commit only your Authorised edits and your report with a narrow git add that names those paths (never git add -A or other files); use git add -f for the report, and if git reports an index lock, wait a moment and retry. Do not push."
 }
 if ($Worktree) {
     $workDir = $plan.Path
-    $prompt += " WORKTREE RUN: work only inside the worktree $($plan.Path). Skip compile/tests; list them under 'Verification pending' in the report. Write the report to $($paths.RelUrl)/reports/$Task.md inside the worktree and commit it with git add -f; do not merge to main. The copied task card is for reading only; do not commit it."
+    $prompt += " WORKTREE RUN: work only inside the worktree $($plan.Path). $testRule Write the report to $($paths.RelUrl)/reports/$reportName inside the worktree and commit it with git add -f; do not merge to main. The copied task card is for reading only; do not commit it."
 }
 # The task queue checks the report content, not only its mtime, so the worker has to finish it.
+if (-not $Worktree) { $prompt += " Write the report to $((Join-Path $reportsDir $reportName) -replace '\\', '/')." }
 $prompt += " The first line of the report must be exactly one of: Status: DONE, Status: BLOCKED or Status: FAILED (with no extra text or parenthetical notes on line 1; DONE only when every Done-when item is finished and verified, otherwise use BLOCKED or FAILED). Write the report in one pass, not as headings you fill in later, and make the exact line <!-- hancho:report-complete --> the last line of the report."
 
 if ($DryRun) {
@@ -439,6 +447,8 @@ if ($DryRun) {
     Write-Host "  edits       : $(if ($Worktree) { 'n/a (worktree)' } elseif ($Shared -and $edits.Count) { $edits -join ', ' } else { '** (whole checkout)' })"
     Write-Host "  reads       : $(if ($Shared -and $reads.Count) { $reads -join ', ' } else { '-' })"
     Write-Host "  card        : $cardDisplay"
+    Write-Host "  report      : $reportName"
+    Write-Host "  tests       : $(if ($paths.TestCommands.Count) { $paths.TestCommands -join ' | ' } else { '-' })"
     Write-Host "  working dir : $workDir"
     Write-Host "  branch      : $(if ($Worktree) { "$($plan.Branch) from $($plan.Base)" } else { 'n/a (main checkout)' })"
     Write-Host "  run record  : $taskRunFile"
@@ -456,6 +466,7 @@ $log = Join-Path $logDir "$Task-$stamp.log"
 $progress = Join-Path $logDir "$Task-$stamp.progress.log"
 $events = Join-Path $logDir "$Task-$stamp.events.jsonl"
 $promptFile = Join-Path $logDir "$Task-$stamp.prompt.txt"
+$stderrLog = Join-Path $logDir "$Task-$stamp.stderr.log"
 $start = Get-Date
 $record = @{
     Task        = $Task
@@ -489,6 +500,15 @@ $exit = 0
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($events, "", $utf8)
 [System.IO.File]::WriteAllText($progress, ("{0}  start  task {1}" -f $start.ToString("HH:mm:ss"), $Task) + "`r`n", $utf8)
+# Handles the finished $errPending line and returns the next read, or $null at the end of stderr.
+function Receive-StderrLine {
+    $text = $errPending.Result
+    if ($null -eq $text) { return $null }
+    $null = $errText.AppendLine($text)
+    [System.IO.File]::AppendAllText($stderrLog, $text + "`r`n", $utf8)
+    [Console]::Error.WriteLine($text)
+    return $errReader.ReadLineAsync()
+}
 Push-Location $workDir
 try {
     "started $($start.ToString('s')) prompt: $prompt" | Set-Content -Encoding UTF8 $log
@@ -499,7 +519,8 @@ try {
     while ($true) {
         # The prompt rides in a UTF-8 file so quotes/backslashes in it cannot break the command line.
         # -EncodedCommand avoids cmd.exe quoting entirely; the child closes stdin immediately (below).
-        # stderr is left on the console (raw); JSON errors on stdout still reach the progress log.
+        # stderr goes to the console and to .stderr.log: opencode's EPIPE at exit shows up only there
+        # (Resolve-WorkerExitCode).
         $safePrompt = $promptFile.Replace("'", "''")
         $engineCommand = Get-EngineCommand -Engine $Engine -Model $Model -Provider $Provider -Agent $Agent -Resume $Resume
         # HOOK: ww-run.selftest.ps1 replaces the real engine with a fake one (a command line, not a path).
@@ -514,7 +535,9 @@ try {
         $psi.UseShellExecute = $false
         $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
         $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
         $psi.CreateNoWindow = $true
         # 091-7: deny (not ask, never --auto) everything outside the project for opencode. Hancho
         # passes approved permits as HANCHO_WORKER_PERMITS; turn them into allow rules here. The
@@ -560,12 +583,18 @@ try {
         # The run is over when the launcher has exited and its buffered output is drained (3 s grace).
         $reader = $proc.StandardOutput
         $pending = $reader.ReadLineAsync()
+        $errReader = $proc.StandardError
+        $errPending = $errReader.ReadLineAsync()
+        $errText = New-Object System.Text.StringBuilder
+        $lastLine = ""
         $exitedAt = $null
         while ($true) {
+            while ($errPending -and $errPending.IsCompleted) { $errPending = Receive-StderrLine }
             if ($pending.Wait(500)) {
                 $line = $pending.Result
                 if ($null -eq $line) { break }
                 $exitedAt = $null
+                if ($line.Trim()) { $lastLine = $line }
                 [System.IO.File]::AppendAllText($events, $line + "`r`n", $utf8)
                 # 091-7: remember the engine session so a permission denial can be resumed with
                 # -Resume <id> (opencode run --session / claude --resume).
@@ -604,7 +633,15 @@ try {
         Stop-EngineJob -Job $job
         if (-not $proc.HasExited) { & taskkill /PID $proc.Id /T /F | Out-Null }
         $proc.WaitForExit()
-        $exit = $proc.ExitCode
+        # The pipe is closed or about to be; a child outside the job may still hold it, so do not wait for EOF.
+        while ($errPending -and $errPending.Wait(500)) { $errPending = Receive-StderrLine }
+        $resolved = Resolve-WorkerExitCode -RawExit $proc.ExitCode -LastEventLine $lastLine -StderrText $errText.ToString()
+        $exit = $resolved.ExitCode
+        if ($resolved.Reason) {
+            $epipeMsg = "[ww-run] engine exit $($proc.ExitCode) treated as ${exit}: EPIPE at shutdown (see $stderrLog)"
+            Write-Host $epipeMsg -ForegroundColor Yellow
+            $epipeMsg | Add-Content -Encoding UTF8 $log
+        }
 
         if ($exit -eq 0) { break }
 
@@ -645,18 +682,20 @@ try {
     Pop-Location
     # The agent wrote the report inside the worktree; bring it back for the main checkout.
     if ($Worktree) {
-        $wtReport = Join-Path (Join-Path $plan.Path $paths.RelData) "reports\$Task.md"
-        if (Test-Path -LiteralPath $wtReport) {
+        $wtReport = Join-Path (Join-Path $plan.Path $paths.RelData) "reports\$reportName"
+        # Only a report of this run: git gives the old report of a new worktree a fresh date, and a
+        # copy of it would pass the success check of the queue.
+        if ((Test-Path -LiteralPath $wtReport) -and (Get-Item -LiteralPath $wtReport).LastWriteTime -ge $start) {
             New-Item -ItemType Directory -Force $reportsDir | Out-Null
-            Copy-Item -LiteralPath $wtReport -Destination (Join-Path $reportsDir "$Task.md") -Force
+            Copy-Item -LiteralPath $wtReport -Destination (Join-Path $reportsDir $reportName) -Force
         }
     }
     $end = Get-Date
     $mins = [math]::Round(($end - $start).TotalMinutes, 1)
-    $reports = @(Get-ReportsWritten -ReportsDir $reportsDir -Started $start -Task $Task)
+    $reports = @(Get-ReportsWritten -ReportsDir $reportsDir -Started $start -Task $Task -ReportName $reportName)
     $violations = @()
     if ($edits.Count -gt 0) {
-        try { $violations = @(Get-EditViolations -EventsFile $events -WorkDir $workDir -Edits $edits -RelData $paths.RelData) } catch {}
+        try { $violations = @(Get-EditViolations -EventsFile $events -WorkDir $workDir -Edits $edits -RelData $paths.RelData -ResolveLinks:(Test-HanchoResolveLinks -HanchoDataDir $HanchoDataDir -Root $root)) } catch {}
         if ($violations.Count -gt 0) {
             Write-Host "[ww-run] WARNING: edited outside Authorised edits: $($violations -join ', ')" -ForegroundColor Yellow
             "edit violations: $($violations -join ', ')" | Add-Content -Encoding UTF8 $log

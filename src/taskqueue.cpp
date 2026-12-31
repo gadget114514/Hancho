@@ -2445,6 +2445,22 @@ static std::string EnvToJson(const std::map<std::string, std::string>& env) {
     return oss.str();
 }
 
+// True when more than the exit code decides whether the job passed.
+static bool HasSuccessCheck(const TaskQueueSuccess& s) {
+    return !s.filesNewer.empty() || !s.outputRegex.empty() || !s.testReport.empty() ||
+           !s.contentFile.empty() || !s.contentRegex.empty() || s.minBytes > 0 || s.engineResult;
+}
+
+// True for a command that only searches text for a "Status" line (findstr, find, grep, rg,
+// Select-String), also when it is started through cmd or PowerShell.
+static bool IsStatusSearchCommand(const std::string& command) {
+    static const std::regex re(
+        R"re(^\s*(?:"?(?:[^\s"]*[\\/])?(?:cmd|powershell|pwsh)(?:\.exe)?"?\s+(?:[-/]\S+\s+)*)?["']?)re"
+        R"re((?:findstr|find|grep|rg|select-string|sls)(?:\.exe)?["']?\s[^]*\bstatus\b)re",
+        std::regex::icase);
+    return command.size() < 2000 && std::regex_search(command, re);
+}
+
 static std::string DepsToJson(const std::vector<TaskQueueDependency>& deps) {
     std::ostringstream oss;
     oss << "[";
@@ -2884,6 +2900,7 @@ static TaskQueueJob ParseJob(const std::string& j) {
         job.attempts.push_back(ParseAttempt(attJson));
     }
     job.blockedBy = JsonFieldStr(j, "blocked_by", "");
+    job.skippedBy = JsonFieldStr(j, "skipped_by", "");
     job.createdAt = JsonFieldStr(j, "created_at", "");
     job.updatedAt = JsonFieldStr(j, "updated_at", "");
     job.notes = JsonFieldStr(j, "notes", "");
@@ -2994,6 +3011,14 @@ TaskQueueManager::TaskQueueManager() {
         bootId_ = std::to_string(GetCurrentProcessId()) + "-" +
                   std::to_string(GetNowTickMs()) + "-" +
                   std::to_string(++bootSeq);
+    }
+    {
+        // Read before any job can start, so a headless core uses the setting from the first tick.
+        const nlohmann::json cfg = nlohmann::json::parse(
+            ReadFileUtf8Wide(PathJoinWide(GetEffectiveDataDirectoryWide(), L"config.json")), nullptr, false);
+        SetResourceLinkResolution(cfg.is_object() && cfg.contains("resource_resolve_links") &&
+                                  cfg["resource_resolve_links"].is_boolean() &&
+                                  cfg["resource_resolve_links"].get<bool>());
     }
     taskStore_.Open(PathJoinWide(GetEffectiveDataDirectoryWide(), L"tasks"));
     directionStore_.Open(PathJoinWide(GetEffectiveDataDirectoryWide(), L"directions"));
@@ -4273,6 +4298,8 @@ std::string TaskQueueManager::JobToJson(const TaskQueueJob& job, bool includeIns
         << ",\"blocked_by\":";
     if (job.blockedBy.empty()) oss << "null";
     else oss << "\"" << JsonEscape(job.blockedBy) << "\"";
+    if (!job.skippedBy.empty())
+        oss << ",\"skipped_by\":\"" << JsonEscape(job.skippedBy) << "\"";
     oss << ",\"created_at\":\"" << JsonEscape(job.createdAt) << "\""
         << ",\"updated_at\":\"" << JsonEscape(job.updatedAt) << "\""
         << ",\"notes\":\"" << JsonEscape(job.notes) << "\""
@@ -4531,13 +4558,20 @@ bool TaskQueueManager::IsDepSatisfied(const TaskQueueJob& dep, const std::string
         // is completed; only a recorded "succeeded" result satisfies a success dependency.
         if (!dep.takeover.present || dep.takeover.result.empty()) return false;
         if (on == "done") return true;
+        if (on == "checkFailed") return dep.takeover.result == "failed";
         return dep.takeover.result == "succeeded";
     }
-    if (on == "done") {
-        return dep.state == "succeeded" || dep.state == "failed" || dep.state == "cancelled" ||
-               dep.state == "closed";
-    }
-    return dep.state == "succeeded";
+    return DependencyStateSatisfies(dep.state, on);
+}
+
+bool TaskQueueManager::IsDepConditionMissed(const TaskQueueJob& dep, const std::string& on) {
+    if (on == "done") return false;
+    // A skipped job never ran, so neither its success nor its failure branch starts.
+    if (dep.state == "closed" && !dep.skippedBy.empty()) return true;
+    if (on != "checkFailed") return false;
+    if (dep.state == "takenOver") return dep.takeover.present && dep.takeover.result == "succeeded";
+    return dep.state == "succeeded" || dep.state == "cancelled" || dep.state == "closed" ||
+           dep.state == "blocked";
 }
 
 // ---------------------------------------------------------------------------
@@ -4758,6 +4792,88 @@ static bool HasWildcard(const std::string& s) {
     return s.find_first_of("*?") != std::string::npos;
 }
 
+static std::atomic<bool> g_resolveResourceLinks{false};
+// Real paths by normalized path. Entries are looked up again after kRealPathTtl, because a
+// junction can be created or re-pointed while the core runs.
+static std::mutex g_realPathMutex;
+struct RealPathEntry {
+    std::string real;
+    std::chrono::steady_clock::time_point at;
+};
+static std::unordered_map<std::string, RealPathEntry> g_realPaths;
+
+void SetResourceLinkResolution(bool enabled) {
+    g_resolveResourceLinks.store(enabled);
+    std::lock_guard<std::mutex> lock(g_realPathMutex);
+    g_realPaths.clear();
+}
+
+bool ResourceLinkResolutionEnabled() { return g_resolveResourceLinks.load(); }
+
+// Follows junctions and symlinks in the part of a normalized path before its first wildcard.
+// A file that does not exist yet is resolved through its nearest existing folder. Paths that are
+// not on a local drive are returned unchanged, so an unreachable share cannot block the scheduler.
+static std::string RealResourcePath(const std::string& norm) {
+#ifdef _WIN32
+    if (norm.size() < 3 || norm[1] != ':' || norm[2] != '/') return norm;
+    size_t cut = norm.find_first_of("*?");
+    if (cut == std::string::npos) cut = norm.size();
+    else cut = norm.rfind('/', cut);
+    const std::string literal = norm.substr(0, cut);
+
+    static constexpr auto kRealPathTtl = std::chrono::seconds(30);
+    static constexpr size_t kMaxEntries = 4096;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(g_realPathMutex);
+        auto it = g_realPaths.find(literal);
+        if (it != g_realPaths.end() && now - it->second.at < kRealPathTtl) {
+            return it->second.real + norm.substr(cut);
+        }
+    }
+    std::string real = literal;
+    const UINT drive = GetDriveTypeW(Utf8ToWide(literal.substr(0, 2) + "\\").c_str());
+    if (drive == DRIVE_FIXED || drive == DRIVE_REMOVABLE || drive == DRIVE_RAMDISK) {
+        size_t end = literal.size();
+        while (end > 2 && !PathExistsWide(Utf8ToWide(literal.substr(0, end)))) {
+            end = literal.rfind('/', end - 1);
+        }
+        if (end != std::string::npos && end > 2) {
+            real = NormalizeResourcePath(
+                       WideToUtf8(ResolveFinalPathWide(Utf8ToWide(literal.substr(0, end))))) +
+                   literal.substr(end);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_realPathMutex);
+        if (g_realPaths.size() >= kMaxEntries) g_realPaths.clear();
+        g_realPaths[literal] = {real, now};
+    }
+    return real + norm.substr(cut);
+#else
+    return norm;
+#endif
+}
+
+// Adds a resource in comparable form. With resource_resolve_links the real path is added as a
+// second form next to the written one: a conflict found without the setting is never lost.
+static void AppendResourceForms(const std::string& resource, const std::string& cwd,
+                                const std::string& host, std::vector<std::string>& raw,
+                                std::vector<std::string>& norm) {
+    const std::string written = NormalizeResource(resource, cwd, host);
+    raw.push_back(resource);
+    norm.push_back(written);
+    if (!g_resolveResourceLinks.load() || !host.empty() || written.empty()) return;
+    // A named lock has a path only in its {cwd} / {root} part.
+    const std::string real =
+        written[0] == '@'
+            ? NormalizeResource(resource, RealResourcePath(NormalizeResourcePath(TrimJsonStr(cwd))), host)
+            : RealResourcePath(written);
+    if (real == written) return;
+    raw.push_back(resource);
+    norm.push_back(real);
+}
+
 // One glob segment against a literal segment: '*' is any run of characters, '?' one character.
 static bool SegmentGlobMatch(const std::string& p, size_t pi, const std::string& t, size_t ti) {
     while (pi < p.size()) {
@@ -4859,13 +4975,12 @@ bool FindResourceConflict(const TaskQueueResources& a, const std::string& cwdA,
     // The same path means different things on different machines.
     if (hostA != hostB) return false;
     if (a.empty() || b.empty()) return false;
-    auto norm = [](const std::vector<std::string>& v, const std::string& cwd, const std::string& host) {
-        std::vector<std::string> out;
-        for (const auto& r : v) out.push_back(NormalizeResource(r, cwd, host));
-        return out;
-    };
-    std::vector<std::string> aw = norm(a.write, cwdA, hostA), ar = norm(a.read, cwdA, hostA);
-    std::vector<std::string> bw = norm(b.write, cwdB, hostB), br = norm(b.read, cwdB, hostB);
+    std::vector<std::string> aw, ar, bw, br;
+    std::vector<std::string> awRaw, arRaw, bwRaw, brRaw;
+    for (const auto& r : a.write) AppendResourceForms(r, cwdA, hostA, awRaw, aw);
+    for (const auto& r : a.read) AppendResourceForms(r, cwdA, hostA, arRaw, ar);
+    for (const auto& r : b.write) AppendResourceForms(r, cwdB, hostB, bwRaw, bw);
+    for (const auto& r : b.read) AppendResourceForms(r, cwdB, hostB, brRaw, br);
     auto check = [&](const std::vector<std::string>& x, const std::vector<std::string>& xRaw,
                      const std::vector<std::string>& y) {
         for (size_t i = 0; i < x.size(); ++i) {
@@ -4875,7 +4990,13 @@ bool FindResourceConflict(const TaskQueueResources& a, const std::string& cwdA,
         }
         return false;
     };
-    return check(aw, a.write, bw) || check(aw, a.write, br) || check(ar, a.read, bw);
+    return check(aw, awRaw, bw) || check(aw, awRaw, br) || check(ar, arRaw, bw);
+}
+
+void TaskQueueManager::SetResourceResolveLinks(bool enabled) {
+    if (ResourceLinkResolutionEnabled() == enabled) return;
+    SetResourceLinkResolution(enabled);
+    RequestSchedulerTick();
 }
 
 void TaskQueueManager::SetResourceLocksEnabled(bool enabled) {
@@ -5086,12 +5207,10 @@ TaskQueueManager::ResourceWaitIndex TaskQueueManager::BuildResourceWaitIndexLock
         e.job = &job;
         e.host = job.host;
         for (const auto& r : job.resources.write) {
-            e.norm.writeRaw.push_back(r);
-            e.norm.write.push_back(NormalizeResource(r, job.cwd, job.host));
+            AppendResourceForms(r, job.cwd, job.host, e.norm.writeRaw, e.norm.write);
         }
         for (const auto& r : job.resources.read) {
-            e.norm.readRaw.push_back(r);
-            e.norm.read.push_back(NormalizeResource(r, job.cwd, job.host));
+            AppendResourceForms(r, job.cwd, job.host, e.norm.readRaw, e.norm.read);
         }
         return e;
     };
@@ -5122,12 +5241,10 @@ std::string TaskQueueManager::ResourceWaitLocked(const TaskQueueJob& job, bool a
     // The waiting job's own paths, normalized once here.
     ResourceNorm mine;
     for (const auto& r : job.resources.write) {
-        mine.writeRaw.push_back(r);
-        mine.write.push_back(NormalizeResource(r, job.cwd, job.host));
+        AppendResourceForms(r, job.cwd, job.host, mine.writeRaw, mine.write);
     }
     for (const auto& r : job.resources.read) {
-        mine.readRaw.push_back(r);
-        mine.read.push_back(NormalizeResource(r, job.cwd, job.host));
+        AppendResourceForms(r, job.cwd, job.host, mine.readRaw, mine.read);
     }
 
     // FindResourceConflict(a = job, b = other): the same three checks, on normalized paths.
@@ -5615,9 +5732,10 @@ static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue
                 if (t.size() >= 2 && t.front() == '{') {
                     TaskQueueDependency dep;
                     dep.id = JsonFieldStr(t, "id", "");
-                    dep.on = JsonFieldStr(t, "on", "success");
-                    if (dep.on != "success" && dep.on != "done") {
-                        err = "job '" + job.id + "': depends_on[].on must be 'success' or 'done'";
+                    dep.on = NormalizeDependencyOn(JsonFieldStr(t, "on", "success"));
+                    if (dep.on.empty()) {
+                        err = "job '" + job.id + "': depends_on[].on must be 'checkPassed' (or its older name "
+                              "'success'), 'checkFailed' or 'done'";
                         return false;
                     }
                     if (!dep.id.empty()) job.dependsOn.push_back(dep);
@@ -5682,6 +5800,46 @@ static std::wstring ResolveJobPathWide(const TaskQueueJob& job, const std::strin
     if (absolute) return ResolveAbsolutePathWide(Utf8ToWide(path));
     std::wstring base = job.cwd.empty() ? GetCurrentDirectoryWide() : ResolveAbsolutePathWide(Utf8ToWide(job.cwd));
     return ResolveAbsolutePathWide(PathJoinWide(base, Utf8ToWide(path)));
+}
+
+// Advice for jobs that work but have a better form. It never refuses a job.
+void TaskQueueManager::AppendUsageWarningsLocked(const std::vector<TaskQueueJob>& jobs,
+                                                 const TaskQueue* extraQueue,
+                                                 nlohmann::json& warnings) const {
+    auto warn = [&warnings](const std::string& job, const char* code, const std::string& other,
+                            const char* otherKey, const std::string& fix) {
+        warnings.push_back(nlohmann::json{
+            {"job", job}, {"code", code}, {"warning", code}, {otherKey, other}, {"fix", fix}});
+    };
+    std::set<std::string> warnedWorkers;
+    for (const auto& job : jobs) {
+        // A job that only searches a report for its Status line repeats what the job that wrote the
+        // report can check itself.
+        const bool statusCheck = IsStatusSearchCommand(job.command);
+        if (statusCheck && !job.dependsOn.empty()) {
+            const std::string& target = job.dependsOn.front().id;
+            warn(job.id, "status_check_job", target, "dependency",
+                 "This job only searches for a Status line. Remove it, set success.contentFile + "
+                 "success.contentRegex on '" + target + "', and let the next jobs depend on '" + target +
+                 "' directly. The failure and its retries then belong to the job that did the work.");
+        }
+        if (statusCheck) continue;
+        // An LLM worker exits 0 even when it reports a failure, so a job that starts on its outcome
+        // needs more than the exit code. Build and test commands are fine without this.
+        for (const auto& d : job.dependsOn) {
+            if (d.on == "done" || warnedWorkers.count(d.id)) continue;
+            const TaskQueueJob* dep = ResolveDepJobLocked(d.id, extraQueue);
+            // Not JobEngineModel: it needs a model name, and `claude -p ...` often has none.
+            if (!dep || HasSuccessCheck(dep->success)) continue;
+            if (dep->role != "agent" && !CommandLaunchesLlm(dep->command)) continue;
+            warnedWorkers.insert(d.id);
+            warn(d.id, "worker_result_unchecked", job.id, "dependent",
+                 "This LLM worker is judged by its exit code only, so '" + job.id +
+                 "' cannot tell a reported failure from a pass. Add success.contentFile + "
+                 "success.contentRegex for the report's Status line, or use on: done if the "
+                 "outcome does not matter.");
+        }
+    }
 }
 
 std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const std::string& jobsJson,
@@ -5830,11 +5988,7 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
                 addError("dependency-cycle", job.id, "dependency cycle detected", "");
             }
 
-            const bool hasSuccessCheck =
-                !job.success.filesNewer.empty() || !job.success.outputRegex.empty() ||
-                !job.success.testReport.empty() || !job.success.contentFile.empty() ||
-                !job.success.contentRegex.empty() || job.success.minBytes > 0 ||
-                job.success.engineResult;
+            const bool hasSuccessCheck = HasSuccessCheck(job.success);
             nlohmann::json row = {
                 {"id", job.id},
                 {"command", job.command},
@@ -5874,6 +6028,8 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
                             "reported as success."}});
             }
         }
+
+        AppendUsageWarningsLocked(parsed, &merged, warnings);
 
         int64_t totalEstimate = 0;
         for (const auto& row : jobsOut) {
@@ -6146,6 +6302,7 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
         }
         if (anyLineage) oss << "]";
     }
+    AppendUsageWarningsLocked(newJobs, nullptr, warnings);
     oss << ",\"concurrency\":" << queues_[taskqueue].concurrency
         << ",\"data_dir\":\"" << JsonEscape(WideToUtf8(GetEffectiveDataDirectoryWide())) << "\"";
     // 091-7: warn about declared permissions that have not been approved yet.
@@ -6688,6 +6845,7 @@ void TaskQueueManager::RequeueJobLocked(TaskQueue& tq, TaskQueueJob& job, bool r
     job.state = "pending";
     job.paused = false;
     job.blockedBy.clear();
+    job.skippedBy.clear();
     job.retryAtMs = 0;
     job.updatedAt = GetCurrentTimestampStr();
     MarkJobChangedLocked(job);
@@ -6768,6 +6926,7 @@ std::string TaskQueueManager::TaskQueueRetryFailed(const std::string& taskqueue,
             bool changed = false;
             for (auto& job : tq.jobs) {
                 if (job.state != "failed" && job.state != "closed") continue;
+                if (!job.skippedBy.empty()) continue;  // never ran; follows its dependency
                 if (sinceSec > 0) {
                     const int64_t ts = ParseTimestampStrToEpoch(job.updatedAt);
                     if (ts <= 0 || ts < cutoff) continue;
@@ -7189,6 +7348,7 @@ std::string TaskQueueManager::TaskQueueSupersede(const std::string& id, const st
     newJob.takeover = TaskQueueTakeoverInfo();
     newJob.attempts.clear();
     newJob.blockedBy.clear();
+    newJob.skippedBy.clear();
     newJob.createdAt = GetCurrentTimestampStr();
     newJob.updatedAt = newJob.createdAt;
     newJob.notes.clear();
@@ -7681,9 +7841,10 @@ std::string TaskQueueManager::TaskQueueClose(const std::string& id, std::string&
             outError = "job not found: " + id;
             return BuildError(outError);
         }
-        if (job->state == "closed") {
+        if (job->state == "closed" && job->skippedBy.empty()) {
             return "{\"ok\":true,\"job\":" + JobToJson(*job, true) + "}";
         }
+        job->skippedBy.clear();  // closed by a person from here on, so it is not reopened
         if (job->state == "running" && !job->attempts.empty()) {
             pid = job->attempts.back().processId;
             remoteHost = job->attempts.back().remoteHost;
@@ -8465,9 +8626,9 @@ std::string TaskQueueManager::TaskQueueLink(const std::string& jobId, const std:
             return BuildError(outError);
         }
     }
-    std::string onVal = on.empty() ? "success" : on;
-    if (onVal != "success" && onVal != "done") {
-        outError = "on must be 'success' or 'done'";
+    const std::string onVal = NormalizeDependencyOn(on);
+    if (onVal.empty()) {
+        outError = "on must be 'checkPassed' (or its older name 'success'), 'checkFailed' or 'done'";
         return BuildError(outError);
     }
     std::vector<TaskQueueDependency> newDeps = job->dependsOn;
@@ -8602,8 +8763,42 @@ void TaskQueueManager::RecountArmedPowerJobsLocked() {
 }
 
 bool TaskQueueManager::ReevaluateJob(TaskQueue& tq, TaskQueueJob& job) {
+    const bool wasSkipped = job.state == "closed" && !job.skippedBy.empty();
     if (job.state == "running" || job.state == "succeeded" || job.state == "cancelled" ||
-        job.state == "takenOver" || job.state == "closed") return false;
+        job.state == "takenOver" || (job.state == "closed" && !wasSkipped)) return false;
+
+    if (wasSkipped || job.state == "pending" || job.state == "blocked") {
+        std::string skipper;
+        bool depMissing = false;
+        for (const auto& d : job.dependsOn) {
+            const TaskQueueJob* dep = ResolveDepJobLocked(d.id, &tq);
+            if (!dep) { depMissing = true; continue; }
+            if (IsDepConditionMissed(*dep, d.on)) { skipper = dep->id; break; }
+        }
+        if (!skipper.empty()) {
+            if (job.skippedBy == skipper) return false;
+            job.state = "closed";
+            job.skippedBy = skipper;
+            job.blockedBy.clear();
+            job.retryAtMs = 0;
+            job.holdReason.clear();
+            job.updatedAt = GetCurrentTimestampStr();
+            MarkJobChangedLocked(job);
+            if (!wasSkipped) EmitEventLocked(tq, "jobSkipped", job.id, 0, &job);
+            RefreshJobStateChainLocked(job.directionId, job.taskId);
+            return true;
+        }
+        if (wasSkipped) {
+            // A purged dependency says nothing new: the job stays skipped.
+            if (depMissing) return false;
+            job.state = "pending";
+            job.skippedBy.clear();
+            job.updatedAt = GetCurrentTimestampStr();
+            MarkJobChangedLocked(job);
+            RefreshJobStateChainLocked(job.directionId, job.taskId);
+            return true;  // ReevaluateAll runs again and applies the block rules below
+        }
+    }
 
     std::string blocker;
     for (const auto& d : job.dependsOn) {
@@ -11138,6 +11333,12 @@ struct TaskNode {
     std::string takeoverResult; // result of a completed takeover, empty otherwise
 };
 
+// The job state the task/direction rules see. A job skipped by a dependency condition is stored as
+// "closed" but must not count as a failure.
+std::string AggregateJobState(const TaskQueueJob& job) {
+    return job.state == "closed" && !job.skippedBy.empty() ? std::string("skipped") : job.state;
+}
+
 enum class TaskCategory { Running, Failed, Cancelled, Succeeded };
 
 TaskCategory CategoryOfNode(const TaskNode& node) {
@@ -11150,7 +11351,7 @@ TaskCategory CategoryOfNode(const TaskNode& node) {
         return TaskCategory::Failed;
     }
     if (node.state == "cancelled") return TaskCategory::Cancelled;
-    if (node.state == "succeeded") return TaskCategory::Succeeded;
+    if (node.state == "succeeded" || node.state == "skipped") return TaskCategory::Succeeded;
     // pending, waiting, running, planned, waitingForPermit, and anything unknown: not finished.
     return TaskCategory::Running;
 }
@@ -11230,7 +11431,7 @@ std::vector<TaskNode> CollectTaskNodes(const std::map<std::string, TaskQueue>& q
             if (!inTask) continue;
             TaskNode node;
             node.id = job.id;
-            node.state = job.state;
+            node.state = AggregateJobState(job);
             node.supersededBy = job.supersededBy;
             node.paused = job.paused;
             node.takeoverResult = job.takeover.result;
@@ -11267,7 +11468,7 @@ std::vector<TaskNode> CollectDirectionNodes(const std::map<std::string, TaskQueu
             if (!match) continue;
             TaskNode node;
             node.id = job.id;
-            node.state = job.state;
+            node.state = AggregateJobState(job);
             node.supersededBy = job.supersededBy;
             node.paused = job.paused;
             node.takeoverResult = job.takeover.result;
@@ -11423,7 +11624,7 @@ void TaskQueueManager::RecordRemovedJobsLocked(const std::vector<TaskQueueJob>& 
     std::map<std::string, std::vector<nlohmann::json>> entriesByDirection;
     for (const auto& job : gone) {
         RecordJobTombstoneLocked(job.id, job.taskqueue);
-        const nlohmann::json entry = {{"id", job.id}, {"state", job.state},
+        const nlohmann::json entry = {{"id", job.id}, {"state", AggregateJobState(job)},
                                       {"supersedes", job.supersedes},
                                       {"supersededBy", job.supersededBy}};
         if (!job.taskId.empty()) entriesByTask[job.taskId].push_back(entry);
@@ -12078,7 +12279,7 @@ nlohmann::json TaskQueueManager::DirectionStateIndexedLocked(StateEvalIndex& idx
                 const TaskQueueJob& job = *jobIt->second;
                 TaskNode node;
                 node.id = job.id;
-                node.state = job.state;
+                node.state = AggregateJobState(job);
                 node.supersededBy = job.supersededBy;
                 node.paused = job.paused;
                 node.takeoverResult = job.takeover.result;
@@ -12092,7 +12293,7 @@ nlohmann::json TaskQueueManager::DirectionStateIndexedLocked(StateEvalIndex& idx
                 if (!job) continue;
                 TaskNode node;
                 node.id = job->id;
-                node.state = job->state;
+                node.state = AggregateJobState(*job);
                 node.supersededBy = job->supersededBy;
                 node.paused = job->paused;
                 node.takeoverResult = job->takeover.result;
@@ -12276,7 +12477,7 @@ nlohmann::json TaskQueueManager::TaskStateIndexedLocked(StateEvalIndex& idx,
                 if (!job) continue;
                 TaskNode node;
                 node.id = job->id;
-                node.state = job->state;
+                node.state = AggregateJobState(*job);
                 node.supersededBy = job->supersededBy;
                 node.paused = job->paused;
                 node.takeoverResult = job->takeover.result;
@@ -13569,6 +13770,13 @@ nlohmann::json TaskQueueManager::TaskStateLocked(const std::string& taskId,
     }
     if (closedDirections > 0) out["closedDirections"] = closedDirections;
     return out;
+}
+
+std::string TaskQueueManager::DirectionTaskId(const std::string& directionId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    nlohmann::json record;
+    if (directionId.empty() || !directionStore_.Get(directionId, record) || !record.is_object()) return "";
+    return record.value("taskId", std::string());
 }
 
 nlohmann::json TaskQueueManager::TaskState(const std::string& taskId) const {

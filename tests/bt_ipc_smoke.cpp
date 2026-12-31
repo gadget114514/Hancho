@@ -144,7 +144,7 @@ int main() {
                   "IpcServer with null BtManager returns 'behavior trees are not available'");
         }
 
-        // Chat handler jobs: listed by default, never triaged, and run in the real folder.
+        // Chat handler jobs: listed by default, never triaged, and run in the folder as named.
         {
             WorkerEngineRegistry engines;
             std::string engineErr;
@@ -175,8 +175,8 @@ int main() {
             TaskQueueJob job;
             Check(runMessage(910001, job), "chat handler: a message becomes a job");
             Check(!job.hidden && !job.directionId.empty(), "chat handler: the job is visible by default");
-            Check(job.cwd == WideToUtf8(ResolveFinalPathWide(realDir)),
-                  "chat handler: a junction cwd resolves to the real folder: " + job.cwd);
+            Check(job.cwd == WideToUtf8(linkDir),
+                  "chat handler: a junction cwd keeps the name it was given: " + job.cwd);
             json dir;
             Check(h.tqm.DirectionGet(job.directionId, dir) && !dir.value("triage", true),
                   "chat handler: the direction is not triaged");
@@ -1719,6 +1719,63 @@ int main() {
             Check(rPurge.value("ok", false) && rPurge.contains("purged"), "task_purge ok");
         }
 
+        // TD-03: task-to-task dependencies over IPC, and the start of the next task on task_close.
+        {
+            auto idOf = [](const json& r) { return r.value("id", std::string()); };
+            const std::string a = idOf(h.Call({{"action", "task_create"}, {"title", "TD-03 A"}}));
+            const json defaults = {{"build", "cmd /c echo B"}, {"test", "cmd /c echo T"}, {"cwd", tempDirUtf8},
+                                   {"escalateFallback", {{"afterSec", 300}}}};
+            json rb = h.Call({{"action", "task_create"}, {"title", "TD-03 B"}, {"after", json::array({a})},
+                              {"cardDefaults", defaults}});
+            const std::string b = idOf(rb);
+            const std::string c = idOf(h.Call({{"action", "task_create"}, {"title", "TD-03 C"}, {"after", a},
+                                               {"afterAutoRun", false}, {"cardDefaults", defaults}}));
+            json shown = h.Call({{"action", "task_show"}, {"id", b}});
+            Check(rb.value("ok", false) && shown.value("after", json()) == json::array({a}) &&
+                      shown.value("waitingFor", json()) == json::array({a}),
+                  "TD-03: task_create stores after and shows what it waits for");
+            Check(!h.Call({{"action", "task_create"}, {"title", "x"}, {"after", json::array({"task_none"})}}).value("ok", true),
+                  "TD-03: an unknown prerequisite is refused");
+            Check(!h.Call({{"action", "task_create"}, {"title", "x"}, {"after", 5}}).value("ok", true),
+                  "TD-03: after of another type is refused, not ignored");
+            Check(!h.Call({{"action", "task_update"}, {"id", a}, {"after", json::array({b})}}).value("ok", true),
+                  "TD-03: a loop is refused");
+            for (const std::string& t : {b, c}) {
+                h.Call({{"action", "direction_add"}, {"taskId", t}, {"number", "1"}, {"title", "Card"}, {"body", "b"}});
+            }
+            auto cardState = [&](const std::string& t) {
+                const json s = h.Call({{"action", "task_show"}, {"id", t}});
+                const json cards = s.value("cards", json::array());
+                return cards.empty() ? std::string("none") : cards[0].value("state", std::string());
+            };
+            Check(cardState(b) == "planned" && cardState(c) == "planned", "TD-03: cards wait while A is open");
+            Check(h.Call({{"action", "task_close"}, {"id", a}, {"result", "succeeded"}, {"reason", "done"}}).value("ok", false),
+                  "TD-03: close A");
+            Check(cardState(b) != "planned", "TD-03: closing A starts B's card: " + cardState(b));
+            Check(cardState(c) == "planned", "TD-03: afterAutoRun=false waits for direction_run");
+            Check(h.Call({{"action", "task_update"}, {"id", c}, {"clearAfter", true}}).value("ok", false) &&
+                      h.Call({{"action", "task_show"}, {"id", c}}).value("after", json()) == json::array(),
+                  "TD-03: clearAfter removes the prerequisites");
+            // Adding an already finished prerequisite starts the task at once.
+            Check(h.Call({{"action", "task_update"}, {"id", c}, {"after", json::array({a})}, {"afterAutoRun", true}}).value("ok", false) &&
+                      cardState(c) != "planned", "TD-03: an already succeeded prerequisite starts the task");
+            h.Call({{"action", "bt_cancel"}, {"id", "card-" + b + "-1"}});
+            h.Call({{"action", "bt_cancel"}, {"id", "card-" + c + "-1"}});
+
+            // The last plain job of a task (no tree) also starts the next task.
+            const std::string j = idOf(h.Call({{"action", "task_create"}, {"title", "TD-03 J"}}));
+            const std::string k = idOf(h.Call({{"action", "task_create"}, {"title", "TD-03 K"}, {"after", json::array({j})},
+                                               {"cardDefaults", defaults}}));
+            h.Call({{"action", "direction_add"}, {"taskId", k}, {"number", "1"}, {"title", "Card"}, {"body", "b"}});
+            h.Call({{"action", "taskqueue_add"}, {"taskqueue", "td03"}, {"task", j},
+                    {"jobs", json::array({{{"id", "td03-job"}, {"summary", "s"}, {"command", "cmd /c exit 0"}, {"timeoutSec", 30}}})}});
+            Check(WaitForJobState(h, "td03-job", "succeeded", 10000), "TD-03: plain job succeeds");
+            std::string ks;
+            for (int i = 0; i < 100 && (ks = cardState(k)) == "planned"; ++i) Sleep(50);
+            Check(ks != "planned" && ks != "none", "TD-03: a finished plain job starts the next task: " + ks);
+            h.Call({{"action", "bt_cancel"}, {"id", "card-" + k + "-1"}});
+        }
+
         // 17. 100-3: automatic task log entries for bt_resume (escalate_answered) and triage_decide (triage_decided).
         {
             auto countKind = [](const json& shown, const std::string& kind) {
@@ -2021,6 +2078,18 @@ int main() {
               "PF-13: TimerLoop does not rewrite finished BT file on disk while idle");
 
         engine_health::MarkHealthy(ehPath, "claude", "", "test cleanup", engine_health::NowEpochMs());
+
+        // resource_resolve_links is off by default and takes effect through config_set.
+        {
+            json cfg0 = h.Call({{"action", "config_get"}});
+            Check(cfg0.contains("config") && !cfg0["config"].value("resource_resolve_links", true) &&
+                      !h.tqm.GetResourceResolveLinks(),
+                  "resource_resolve_links is off by default");
+            h.Call({{"action", "config_set"}, {"patch", {{"resource_resolve_links", true}}}});
+            Check(h.tqm.GetResourceResolveLinks(), "config_set turns resource_resolve_links on");
+            h.Call({{"action", "config_set"}, {"patch", {{"resource_resolve_links", false}}}});
+            Check(!h.tqm.GetResourceResolveLinks(), "config_set turns resource_resolve_links off");
+        }
 
         // GUI-01 (TEST-01): config_set persists window_placement and *_column_widths through Core IPC.
         json layoutCfg = {

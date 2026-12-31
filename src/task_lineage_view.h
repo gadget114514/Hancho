@@ -345,6 +345,8 @@ inline std::string ComputeImplicitTaskStatePtr(const std::vector<const nlohmann:
         const std::string supBy = j.value("superseded_by", std::string());
         if (!supBy.empty() && byIds.count(supBy)) continue;
         const std::string st = j.value("state", std::string());
+        // Skipped by a dependency condition: it never ran and is not a failure.
+        if (st == "closed" && j.contains("skipped_by")) continue;
         if (st == "pending" || st == "waiting" || st == "running" || st == "planned" ||
             (st == "waitingForPermit" || st == "waitingForUser") || IsWaitDecisionState(st) || st == "paused") {
             anyRunning = true;

@@ -579,7 +579,7 @@
             "type": "boolean"
           },
           "jobs": {
-            "description": "Job objects: id, command (or batch: [{id,command}, ...] with optional maxConcurrency (default 4) and failFast (default false) to run several independent commands in parallel inside one job/attempt with separate labelled log sections and per-command batch_results), summary, timeoutSec (required); cwd, env, dependsOn (['id'] or [{id,on}]), idle {outputSec,cpuSec}, maxAttempts, retryDelaySec, success {exitCode,filesNewer,outputRegex,testReport (JUnit/NUnit XML path: newer than the attempt, >=1 test, none failed),contentFile+contentRegex (one file such as a report must be newer and match the regex; its first line must be `Status: DONE`, `Status: BLOCKED` or `Status: FAILED`, and the last line `<!-- hancho:report-complete -->`; a headings-only file is not success; contentRegex is required with contentFile unless contentFileOnly:true, which also takes minBytes for the file alone),engineResult (the engine's final result must not report an error even if the exit code is 0)}, killExclude, resources {write:[...],read:[...]} (paths/globs relative to cwd or @name locks; @name:{root} is one lock per git checkout/worktree of cwd, @name:{cwd} one per cwd; a bare file name such as Foo.cs means **/Foo.cs; jobs with overlapping write/write or write/read never run together, read/read may), defer {exitCodes,delaySec,limit} (default [75],60,60: an attempt exiting with one of exitCodes means nothing ran; the job is re-run after delaySec without using up maxAttempts; {exitCodes:[]} turns it off), priority, suspendWhenDone, suspendDelaySec, suspendHibernate, instructionsFile or instructionsText. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on.",
+            "description": "Job objects: id, command (or batch: [{id,command}, ...] with optional maxConcurrency (default 4) and failFast (default false) to run several independent commands in parallel inside one job/attempt with separate labelled log sections and per-command batch_results), summary, timeoutSec (required); cwd, env, dependsOn (['id'] or [{id,on}]; on: checkPassed (default, older name success) | checkFailed | done; this is only what the success checks found, not whether the work is right; you decide whether to look closer, for example with a review job), idle {outputSec,cpuSec}, maxAttempts, retryDelaySec, success {exitCode,filesNewer,outputRegex,testReport (JUnit/NUnit XML path: newer than the attempt, >=1 test, none failed),contentFile+contentRegex (one file such as a report must be newer and match the regex; its first line must be `Status: DONE`, `Status: BLOCKED` or `Status: FAILED`, and the last line `<!-- hancho:report-complete -->`; a headings-only file is not success; contentRegex is required with contentFile unless contentFileOnly:true, which also takes minBytes for the file alone),engineResult (the engine's final result must not report an error even if the exit code is 0)}, killExclude, resources {write:[...],read:[...]} (paths/globs relative to cwd or @name locks; @name:{root} is one lock per git checkout/worktree of cwd, @name:{cwd} one per cwd; a bare file name such as Foo.cs means **/Foo.cs; jobs with overlapping write/write or write/read never run together, read/read may), defer {exitCodes,delaySec,limit} (default [75],60,60: an attempt exiting with one of exitCodes means nothing ran; the job is re-run after delaySec without using up maxAttempts; {exitCodes:[]} turns it off), priority, suspendWhenDone, suspendDelaySec, suspendHibernate, instructionsFile or instructionsText. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on.",
             "items": {
               "type": "object"
             },
@@ -1145,10 +1145,12 @@
             "type": "string"
           },
           "on": {
-            "description": "Start condition (default success)",
+            "description": "Start condition: checkPassed (default; success is its older name) = the dependency's success checks passed, checkFailed = they did not, done = it ended either way",
             "enum": [
-              "success",
-              "done"
+              "checkPassed",
+              "checkFailed",
+              "done",
+              "success"
             ],
             "type": "string"
           }
@@ -1201,6 +1203,17 @@
       "description": "Create a task record to group jobs and behavior trees with a shared title, intent and progress log. Returns the new task id.",
       "inputSchema": {
         "properties": {
+          "after": {
+            "description": "Ids of the tasks that must succeed before this task runs. Its cards start only after all of them succeeded",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "afterAutoRun": {
+            "description": "true (default): this task's planned cards start by themselves once every task in after succeeded. false: wait for direction_run",
+            "type": "boolean"
+          },
           "cardDefaults": {
             "description": "Default card template parameters (build, test, engines, cwd)",
             "type": "object"
@@ -1230,12 +1243,27 @@
       "name": "task_create"
     },
     {
-      "description": "Update a task's title, intent, or cardDefaults.",
+      "description": "Update a task's title, intent, cardDefaults, or prerequisite tasks.",
       "inputSchema": {
         "properties": {
+          "after": {
+            "description": "New ids of the tasks that must succeed before this task runs. Its cards start only after all of them succeeded",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "afterAutoRun": {
+            "description": "true (default): this task's planned cards start by themselves once every task in after succeeded. false: wait for direction_run",
+            "type": "boolean"
+          },
           "cardDefaults": {
             "description": "New default card template parameters (build, test, engines, cwd)",
             "type": "object"
+          },
+          "clearAfter": {
+            "description": "true: remove every prerequisite task",
+            "type": "boolean"
           },
           "id": {
             "description": "Task id",
@@ -2103,7 +2131,7 @@
       "inputSchema": {
         "properties": {
           "name": {
-            "description": "Template name (resilient-agent, card-sequence, test-suite, or card; resilient-worker is an alias); omit to list templates",
+            "description": "Template name (resilient-agent, card-sequence, test-suite, card, or task-orchestrator; resilient-worker is an alias); omit to list templates",
             "type": "string"
           }
         },

@@ -118,6 +118,12 @@ core/routine_approve       future: routine approve/reject (proposal flow); MCP l
 core/routine_ask           future: routine ask (LLM-generated routine); requires LLM run
 core/routine_reject        future: routine approve/reject
 core/routine_save_from_bt  future: save a routine from an existing BT id
+core/routine_schedule_list   covered by tests/routine_smoke.cpp (periodic start)
+core/routine_schedule_set    covered by tests/routine_smoke.cpp (periodic start)
+core/routine_schedule_remove covered by tests/routine_smoke.cpp (periodic start)
+core/routine_delete          covered by tests/routine_smoke.cpp
+core/routine_history         covered by tests/routine_smoke.cpp
+core/routine_run_log         covered by tests/routine_smoke.cpp
 
 # Triage extended operations
 core/triage_ack            future: triage ack/decide/handoff/manual scenarios planned for P4 extension

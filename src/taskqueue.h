@@ -129,8 +129,30 @@ bool ParseTestReport(const std::string& xml, TestReportSummary& out);
 
 struct TaskQueueDependency {
     std::string id;
+    // "success" (default; public name checkPassed), "checkFailed" or "done" (either).
     std::string on;
 };
+
+// Public start conditions: checkPassed, checkFailed, done. Hancho only knows whether the job's
+// success checks (exit code, files, report status, ...) passed, not whether the work is right, so the
+// names say "check". "success" is the older name of checkPassed and stays the stored form, because
+// saved queues and existing readers use it. Returns "" for an unknown condition.
+inline std::string NormalizeDependencyOn(const std::string& on) {
+    if (on.empty() || on == "success" || on == "checkPassed") return "success";
+    if (on == "checkFailed" || on == "done") return on;
+    return "";
+}
+
+// Whether a dependency in this state lets its dependent start. A taken-over job is not covered:
+// its recorded result decides (TaskQueueManager::IsDepSatisfied).
+inline bool DependencyStateSatisfies(const std::string& depState, const std::string& on) {
+    if (on == "done") {
+        return depState == "succeeded" || depState == "failed" || depState == "cancelled" ||
+               depState == "closed";
+    }
+    if (on == "checkFailed") return depState == "failed";
+    return depState == "succeeded";
+}
 
 // Declared resources (doc/obsoleted/resource-locks.md). "@name" is a named lock; anything else is a
 // path or glob, resolved against the job's cwd when relative. Jobs whose resources conflict
@@ -149,6 +171,11 @@ std::string NormalizeResource(const std::string& resource, const std::string& cw
 std::string NormalizeResource(const std::string& resource, const std::string& cwd,
                               const std::string& host);
 bool ResourcesOverlap(const std::string& a, const std::string& b); // both normalized
+// Setting resource_resolve_links (off by default). When on, FindResourceConflict and the resource
+// waits compare the real path behind a junction or symlink in addition to the path as written, so
+// two names of one folder conflict. Jobs keep their cwd and paths; remote hosts are not resolved.
+void SetResourceLinkResolution(bool enabled);
+bool ResourceLinkResolutionEnabled();
 bool FindResourceConflict(const TaskQueueResources& a, const std::string& cwdA,
                           const TaskQueueResources& b, const std::string& cwdB,
                           std::string& outResource);
@@ -716,6 +743,10 @@ struct TaskQueueJob {
     TaskQueueTakeoverInfo takeover;
     std::vector<TaskQueueAttempt> attempts;
     std::string blockedBy;
+    // Set only while state is "closed" because a dependency ended the other way (for example
+    // on "checkFailed" and its checks passed): the id of that dependency. Not a failure, and undone when
+    // the dependency's outcome changes.
+    std::string skippedBy;
     std::string createdAt;
     std::string updatedAt;
     std::string notes;
@@ -776,6 +807,7 @@ struct TaskQueueRunJob {
     std::string failureClass;
     std::string failureSummary;
     std::string blockedBy;
+    std::string skippedBy;
     bool interrupted = false;
     std::string supersededBy;
     std::string directionId;
@@ -793,6 +825,7 @@ struct TaskQueueRunJob {
         return state == "cancelled" || (interrupted && state != "failed" && state != "succeeded");
     }
     bool Failed() const { return state == "failed" || state == "blocked"; }
+    bool ConditionSkipped() const { return state == "closed" && !skippedBy.empty(); }
 };
 
 inline bool TaskQueueRunDrained(const std::vector<TaskQueueRunJob>& jobs) {
@@ -858,7 +891,9 @@ inline std::string TaskQueueRunXmlSanitize(const std::string& text) {
 
 inline std::string TaskQueueRunFailureMessage(const TaskQueueRunJob& job) {
     std::ostringstream oss;
-    if (job.state == "blocked") {
+    if (job.ConditionSkipped()) {
+        oss << "skipped: dependency condition not met by " << job.skippedBy;
+    } else if (job.state == "blocked") {
         oss << "blocked";
         if (!job.blockedBy.empty()) oss << " by " << job.blockedBy;
     } else {
@@ -885,7 +920,7 @@ inline std::string TaskQueueRunJUnitXml(const std::string& suiteName,
     size_t failures = 0;
     size_t skipped = 0;
     for (const auto& job : counted) {
-        if (job.Cancelled() || job.Unfinished()) ++skipped;
+        if (job.Cancelled() || job.Unfinished() || job.ConditionSkipped()) ++skipped;
         else if (job.Failed()) ++failures;
     }
     std::ostringstream oss;
@@ -912,7 +947,7 @@ inline std::string TaskQueueRunJUnitXml(const std::string& suiteName,
         }
         const std::string message = TaskQueueRunXmlEscape(TaskQueueRunFailureMessage(job));
         oss << ">\n";
-        if (job.Cancelled() || job.Unfinished()) {
+        if (job.Cancelled() || job.Unfinished() || job.ConditionSkipped()) {
             oss << "      <skipped message=\"" << message << "\"/>\n";
         } else {
             oss << "      <failure message=\"" << message << "\">" << message << "</failure>\n";
@@ -939,6 +974,9 @@ inline TaskQueueRunJob TaskQueueRunJobFromJson(const nlohmann::json& job) {
     }
     if (job.contains("blocked_by") && job["blocked_by"].is_string()) {
         out.blockedBy = job["blocked_by"].get<std::string>();
+    }
+    if (job.contains("skipped_by") && job["skipped_by"].is_string()) {
+        out.skippedBy = job["skipped_by"].get<std::string>();
     }
     if (job.contains("superseded_by") && job["superseded_by"].is_string()) {
         out.supersededBy = job["superseded_by"].get<std::string>();
@@ -1243,6 +1281,8 @@ public:
     // {"state":..., "paused":true when a latest job is paused, "result"/"reason" when closed}.
     // Works for a task without a record too (the implicit task of a lineage's first job).
     nlohmann::json TaskState(const std::string& taskId) const;
+    // Task a direction record belongs to, or "" (unknown direction, or no task).
+    std::string DirectionTaskId(const std::string& directionId) const;
     // Appends one entry to a task's log. Does nothing when taskId has no record. Takes only the
     // task store's lock, so it is safe to call with or without mutex_ held. The fields of `extra`
     // (an object) are added to the entry as they are.
@@ -1377,6 +1417,9 @@ public:
     // kept but ignored by the scheduler.
     void SetResourceLocksEnabled(bool enabled);
     bool GetResourceLocksEnabled() const { return resourceLocksEnabled_.load(); }
+    // Setting resource_resolve_links, read from config.json at start (see SetResourceLinkResolution).
+    void SetResourceResolveLinks(bool enabled);
+    bool GetResourceResolveLinks() const { return ResourceLinkResolutionEnabled(); }
 
     TaskQueueCounts GetJobCounts() const;
 
@@ -1476,6 +1519,12 @@ private:
     void CheckQueueNotices(TaskQueue& tq);
 
     static bool IsDepSatisfied(const TaskQueueJob& dep, const std::string& on);
+    // Adds advice about these new jobs to a warnings array. extraQueue holds jobs not registered yet.
+    void AppendUsageWarningsLocked(const std::vector<TaskQueueJob>& jobs, const TaskQueue* extraQueue,
+                                   nlohmann::json& warnings) const;
+    // True when the dependency ended the other way, so a dependent with this condition is
+    // skipped. A failed "success" dependency is not a skip: it blocks the dependent.
+    static bool IsDepConditionMissed(const TaskQueueJob& dep, const std::string& on);
     // A running job (any queue) whose resources conflict with job's; fills holder and resource.
     bool FindRunningResourceConflictLocked(const TaskQueueJob& job, std::string& outHolder,
                                            std::string& outResource) const;

@@ -359,7 +359,29 @@ void SetReopenRoleState(BtNode& node, BtNode* matched) {
     }
 }
 
+// `bt retry` starts a new run, so the time before it must not use up switchLimits.maxSec.
+// Loops inside a run keep the first start: their attempts share the limit.
+void ClearFirstStart(BtNode& node) {
+    node.firstStartMs = 0;
+    std::vector<BtNode*> ordered;
+    CollectExecOrderChildren(node, ordered);
+    for (BtNode* c : ordered) ClearFirstStart(*c);
+}
+
 } // namespace
+
+void BehaviorTree::Impl::ReopenCancelled(BehaviorTree& bt, BtNode& node, bool resetHistory) {
+    if (node.state != "skipped") return;
+    // A cancelled node gave its own workspace back, and a new one has none of the finished work.
+    if (node.type != "sequence" || node.workspace.configured) {
+        ResetSubtreeForRun(bt, node, resetHistory);
+        ClearFirstStart(node);
+        return;
+    }
+    node.state = "running";
+    node.detail.clear();
+    for (const auto& c : node.children) ReopenCancelled(bt, *c, resetHistory);
+}
 
 bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
                                                  BtNode* target, bool resetCounters) {
@@ -378,25 +400,27 @@ bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
     }
     if (targetIdx < 0) return false;
 
-    // An earlier step that a cancel stopped ("skipped") has no result. These nodes look only for
-    // failed children, so they would end as succeeded without it: run it again before going on.
-    // An earlier failure ends a serial node at once, before the target starts: run that again too.
-    const bool serial = cur->type == "sequence" ||
-                        (cur->type == "foreach" && !cur->foreachIsArrayMode && cur->foreachMode == "sequence");
-    if (serial || cur->type == "parallel" || cur->type == "foreach") {
-        for (size_t i = 0; i < static_cast<size_t>(targetIdx); ++i) {
-            const std::string& state = ordered[i]->state;
-            if (state == "skipped" || (serial && state == "failed")) {
-                ResetSubtreeForRun(bt, *ordered[i], resetCounters);
-            }
-        }
-    }
-
     // Everything after the target's child must be re-evaluated: later sequence/fallback/
     // parallel siblings, an if's other branch, a catch handler/otherwise, a repeat's until,
     // and — crucially — an escalate gate that ran only because an earlier branch failed.
     for (size_t i = static_cast<size_t>(targetIdx) + 1; i < ordered.size(); ++i) {
         ResetSubtreeForRun(bt, *ordered[i], resetCounters);
+        ClearFirstStart(*ordered[i]);
+    }
+    // A step before the target that was cancelled while it ran never finished. The target needs
+    // its result, so it runs again first, like a step that never started.
+    // An earlier failure ends a serial node at once, before the target starts: run that again too.
+    const bool serial = cur->type == "sequence" ||
+                        (cur->type == "foreach" && !cur->foreachIsArrayMode && cur->foreachMode == "sequence");
+    if (serial || cur->type == "parallel" || cur->type == "foreach") {
+        for (size_t i = 0; i < static_cast<size_t>(targetIdx); ++i) {
+            if (serial && ordered[i]->state == "failed") {
+                ResetSubtreeForRun(bt, *ordered[i], resetCounters);
+                ClearFirstStart(*ordered[i]);
+            } else {
+                ReopenCancelled(bt, *ordered[i], resetCounters);
+            }
+        }
     }
 
     cur->state = "running";
@@ -490,6 +514,11 @@ void BehaviorTree::Impl::CheckTimers(BehaviorTree& bt, BtNode& node, int64_t now
         }
         node.state = "failed";
         node.detail = "timeout";
+        // The same class as a `task` node past its limit, so a catch handler can match it.
+        ApplyFailureDiagnostic(bt, node,
+            json{{"class", "timed_out"},
+                 {"summary", "did not finish within " + std::to_string(node.sec) + " s"}}.dump(),
+            false, nowMs);
         bt.EmitEvent(nowMs, "nodeFinished", node.nodeKey, node.state, node.detail, node.runs);
         anyFired = true;
         return;
@@ -1241,6 +1270,7 @@ bool BehaviorTree::Retry(const std::string& fromNodeKey,
     }
 
     impl_->ResetSubtreeForRun(*this, *target, resetCounters);
+    ClearFirstStart(*target);
     impl_->ReopenAncestorsToTarget(*this, impl_->root.get(), target, resetCounters);
     if (resetCounters) {
         nodeRuns_ = 0;
@@ -1336,6 +1366,68 @@ bool BehaviorTree::FailStalled(const std::string& jobId, const std::string& deta
     info.isWorker = leaf->type == "agent";
     impl_->runningJobs[placeholder] = info;
     OnJobFinished(placeholder, false, -1, "", "", nowMs, "", "", detail, diagText);
+    return true;
+}
+
+namespace {
+
+void CollectTaskWaits(BtNode& node, std::vector<BtTaskWait>& out) {
+    if (node.state != "running") return;  // a running leaf has only running ancestors
+    if (node.type == "task" && !node.waitingTaskId.empty()) {
+        out.push_back(BtTaskWait{node.nodeKey, node.runs, node.waitingTaskId, node.taskStartCards,
+                                 node.taskForce, node.timeoutSec, node.taskDeadlineMs});
+        return;
+    }
+    std::vector<BtNode*> kids;
+    CollectExecOrderChildren(node, kids);
+    for (BtNode* k : kids) if (k) CollectTaskWaits(*k, out);
+}
+
+BtNode* RunningTaskNode(BtNode* node, int run) {
+    return node && node->type == "task" && node->state == "running" && node->runs == run &&
+                   !node->waitingTaskId.empty()
+               ? node : nullptr;
+}
+
+} // namespace
+
+std::vector<BtTaskWait> BehaviorTree::TaskWaits() const {
+    std::vector<BtTaskWait> out;
+    if (impl_ && impl_->root) CollectTaskWaits(*impl_->root, out);
+    return out;
+}
+
+bool BehaviorTree::NoteTaskWait(const std::string& nodeKey, int run, const std::string& detail,
+                                int64_t nowMs) {
+    BtNode* node = impl_ ? RunningTaskNode(impl_->FindNode(nodeKey, id_), run) : nullptr;
+    if (!node || node->detail == detail) return false;
+    node->detail = detail;
+    BumpVersion(nowMs);
+    return true;
+}
+
+bool BehaviorTree::FinishTaskWait(const std::string& nodeKey, int run, bool succeeded,
+                                  const std::string& taskState, const std::string& failureClass,
+                                  const std::string& detail, int64_t nowMs) {
+    if (state_ != "running" && !IsWaitDecisionState(state_)) return false;
+    BtNode* node = impl_ ? RunningTaskNode(impl_->FindNode(nodeKey, id_), run) : nullptr;
+    if (!node) return false;
+    const std::string prefix = node->id.empty() ? node->nodeKey : node->id;
+    vars_[prefix + ".state"] = taskState;
+    node->waitingTaskId.clear();
+    node->taskDeadlineMs = 0;
+    std::string diagText;
+    if (!succeeded) {
+        diagText = json{{"class", failureClass}, {"summary", detail},
+                        {"suggestedAction", "read the task with task show --why, fix it, then bt retry"}}.dump();
+    }
+    // Through a placeholder job entry, so a task ends a node the same way a job does.
+    const std::string placeholder = "task:" + prefix + ":" + std::to_string(run);
+    RunningJobInfo info;
+    info.node = node;
+    impl_->runningJobs[placeholder] = info;
+    OnJobFinished(placeholder, succeeded, succeeded ? 0 : -1, "", succeeded ? "" : detail, nowMs,
+                  "", "", detail, diagText);
     return true;
 }
 

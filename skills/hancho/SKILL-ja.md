@@ -51,11 +51,13 @@ worker                      … 実際に手を動かす子プロセス
 | カードの状態が実際と違う（古いジョブ／残骸の BT 行が結果を隠す） | `direction force-state <num\|dir_id> --state succeeded\|failed\|... [--result ...] [--reason "..."]`（`--clear` で計算状態に戻る） |
 | タスクをはじめて／タスクとして登録して | まず `task create --title "..." --intent "..."` で id を作り、`routine run --task <id>` / `bt start --task <id>` / `taskqueue add --task <id>`（MCP は `task`）で全投入に付ける。task なしの投入は禁止。 |
 | 複数ステップに順番・依存がある | `taskqueue add` + `taskqueue wait` |
+| 前のステップが確認に通った／落ちたときだけ実行したい | `dependsOn: [{"id": "<job>", "on": "checkPassed"}]`（既定）／ `"checkFailed"`。`"done"` は結果を問わない。確認に通っても中身が正しいとは限らない。念入りに見るかは自分で決める（[03-commands](reference/03-commands-ja.md)） |
 | 前の結果で次が変わる（分岐、修正ループ、if/else） | `bt start` + `bt wait` / `bt resume`。複数の木は `bt wait --all`（MCP `bt_wait_many`）でまとめて待ち、木ごとに wait をループしない |
 | サーバーや REPL が ready 行を出すまで待つ | `wait --wait-for <regex>` / `send --input "..." --wait-for <regex>`（MCP `wait_process` / `send_process_input` の `wait_for`） |
 | 小さな独立コマンドをまとめて 1 ジョブで流す | ジョブ／`exec` ノードの `batch`（1 ジョブ・1 試行の中で並列実行） |
 | 巨大ログで文脈を埋めない | `logs --id <n> --digest` / `taskqueue get <id> --digest`（行指定は `--lines A-B`） |
 | 毎回同じ定型作業（ビルド＋全スモークなど） | `routine run <name>`（BT を書き直さない）。実行は `--task <id>` の下に 1 つの direction として載り、省略時はタスクを自動生成する（MCP `routine_run` の `task`）。 |
+| ルーチンを定期起動する／過去の実行とログを見る | `routine schedule <name> --daily 02:00`（または `--every <分>`、`--weekly mon,fri --at HH:MM`）→ `routine schedules`。`routine history <name>` / `routine log <name>`。定期起動はユーザーに頼まれたときだけ設定する。 |
 | 定型作業を言葉で作らせたい／古くなったルーチンを直させたい | `routine ask "..."` → `routine show` → `routine approve`（提案は承認まで run 不可） |
 | 実行を一時的に止めたい（原因は直さない） | `taskqueue pause-job <id>` / `taskqueue pause <name>` / `bt pause --id <id>`（再開は resume） |
 | 始まらない、何を待っているのか知りたい | `task show <id> --why` / `taskqueue get <id>`（`hold_reason`）/ `bt get --id <id> --compact`（`waiting:` の行） |

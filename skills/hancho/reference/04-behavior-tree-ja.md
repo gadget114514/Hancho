@@ -36,7 +36,24 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 }
 ```
 
-ノード: `exec`（旧名 `job`。単一 `command` または `batch: [{"id":"a","command":"..."}, ...]`（任意で `maxConcurrency` 既定 4・`failFast` 既定 `false`）で 1 ジョブ・1 試行の並列実行に対応し、各結果を `${<node>.result}` で参照可能） / `agent`（旧名 `worker`） / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`。複合: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`**（glob のファイルごとに `do` を展開、`exclude` 対応）。装飾: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`。条件: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`。変数: `${name}`、`${<node>.state|exitCode|logFile|jobId|runs}`、`${<worker>.result}`、`${<escalate>.answer}`、失敗診断の `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`。詳細は `doc/bt-spec.md`。
+ノード: `exec`（旧名 `job`。単一 `command` または `batch: [{"id":"a","command":"..."}, ...]`（任意で `maxConcurrency` 既定 4・`failFast` 既定 `false`）で 1 ジョブ・1 試行の並列実行に対応し、各結果を `${<node>.result}` で参照可能） / `agent`（旧名 `worker`） / **`task`**（Hancho のタスクを丸ごと実行） / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`。複合: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`**（glob のファイルごとに `do` を展開、`exclude` 対応）。装飾: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`。条件: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`。変数: `${name}`、`${<node>.state|exitCode|logFile|jobId|runs}`、`${<worker>.result}`、`${<escalate>.answer}`、失敗診断の `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`。詳細は `doc/bt-spec.md`。
+
+#### `task`: タスクを丸ごと 1 ステップにする
+
+```json
+{ "type": "sequence", "children": [
+  { "type": "task", "id": "impl",    "taskId": "task_12", "timeoutSec": 21600 },
+  { "type": "task", "id": "release", "taskId": "task_13" }
+]}
+```
+
+- `mode: "run"`（既定）は、タスクの未開始カードをカード番号順に 1 枚ずつ始める。`after` のないカードも、`--after-planned` で追加したカードも含む。`mode: "wait"` は何も始めず、終わるのを待つだけ。
+- タスクが成功するか `succeeded` で閉じられると、ノードは成功する。失敗するのは、タスクが失敗した（`task_failed`。1 枚が失敗し、ほかに動くものがない時点でも）、取り消された（`cancelled`）、`timeoutSec` を過ぎた（`timed_out`）、実行できない（`task_error`: id がない、循環、カードを開始できない）とき。`catch` ではこのクラスを使う。`${<node>.state}` と `${<node>.taskId}` が入る。
+- タスク自身の `after` も守られ、ノードは先行タスクを待つ（`force: true` なら待たない）。タスクの中で始められるものがなければ、60 秒後に `stalled` で失敗する。
+- この方法で始めたカードは、`--after` と同じく無人で動く。`escalateFallback` を付けておかないと、supervisor への質問でカードが失敗する。
+- ツリーの取り消しや時間切れの後は、新しいカードを始めない。すでに動いているカードは続く。
+- `bt retry --from <node>` はタスクを見直すだけなので、先に失敗したカードを直すか `direction redo` する。
+- ひな形は `bt template task-orchestrator --json`。
 
 #### ツリーの失敗・やり直し・一時停止
 
@@ -78,7 +95,22 @@ hancho-cli.exe routine reject smoke-all --reason "不要になった"
 
 # 過去の BT から登録（人手は承認済み）
 hancho-cli.exe routine save --name from-past --from-bt <btId>
+
+# 定期起動する（この PC の時刻。Core が動いている間だけ）
+hancho-cli.exe routine schedule smoke-all --daily 02:00
+hancho-cli.exe routine schedule smoke-all --weekly mon,wed,fri --at 09:30 --catch-up on
+hancho-cli.exe routine schedule smoke-all --every 60      # 分
+hancho-cli.exe routine schedule smoke-all --off           # 設定は残して止める（--on で再開）
+hancho-cli.exe routine schedules                          # 次回の起動と前回の結果
+hancho-cli.exe routine unschedule smoke-all
+
+# 過去の実行とログ
+hancho-cli.exe routine history smoke-all
+hancho-cli.exe routine log smoke-all --lines 100          # 最新の実行。別の実行は --run <runId>
+hancho-cli.exe routine delete smoke-all                   # 定義は .removed/ に移り、定期起動も消える
 ```
+
+定期起動: 設定できるのは承認済みのルーチンだけ。ユーザーに頼まれたときだけ設定する。1 つの定期起動の実行は、すべて 1 つのタスクの direction になる。前の実行が続いている間は、その回を見送る。2 分を超えて過ぎた回（Core の停止、PC のスリープ）は見送る。`--catch-up on` なら、何回分過ぎていても後で 1 回だけ実行する。設定は `<data-dir>/routine-schedules.json` に保存され、設定画面の「ルーチン」タブでも変更できる。同じタブで実行履歴とログも見られる。定期起動・履歴・ログ・削除の MCP ツールはないので、CLI を使う。
 
 定義は `<cwd>/.hancho/routines/<name>.json`（project）または `<data-dir>/routines/<name>.json`（data）。実行ごとに `<name>-<yyyymmdd-hhmmss>` の ID が付き、ジョブ ID は衝突しない。実行は `--task` / `task` のタスクにぶら下がる 1 つの direction で、省略時はタスクを自動生成し、応答と実行記録に `taskId` が入る。MCP は `routine_list` / `routine_show` / `routine_run` / `routine_save` / `routine_check` / `routine_ask` / `routine_approve` / `routine_reject`。入力ファイルの変更で `stale` になっても実行は止まらないが、失敗した場合は triage の `routine_stale_failure` カード（`update_routine` 推奨）が出る。`update_routine` を選ぶと `routine ask`（直す）が起動し、結果は承認待ちの提案になる。
 

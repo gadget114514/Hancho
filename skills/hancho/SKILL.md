@@ -51,11 +51,13 @@ worker                      … the child process that does the actual work
 | A card shows the wrong state (old job / leftover BT row hides the real result) | `direction force-state <num\|dir_id> --state succeeded\|failed\|... [--result ...] [--reason "..."]` (add `--clear` to return to the computed state) |
 | Start a task / register work as a task | Create the task first with `task create --title "..." --intent "..."`, then attach that id to every submission: `routine run --task <id>`, `bt start --task <id>`, `taskqueue add --task <id>` (MCP: `task`). Never submit without a task. |
 | Multiple steps with order and dependencies | `taskqueue add` + `taskqueue wait` |
+| Run a step only when the previous one passed / failed its checks | `dependsOn: [{"id": "<job>", "on": "checkPassed"}]` (default) / `"checkFailed"`; `"done"` = either way. Passed checks do not prove the work is right: you decide whether to look closer ([03-commands](reference/03-commands.md)) |
 | The next step changes based on the previous result (branching, fix loops, if/else) | `bt start` + `bt wait` / `bt resume`; for several trees, one `bt wait --all` (MCP `bt_wait_many`) instead of one wait per tree |
 | Wait for a server or REPL to print a ready line | `wait --wait-for <regex>` / `send --input "..." --wait-for <regex>` (MCP `wait_process` / `send_process_input` with `wait_for`) |
 | Several small independent commands in one job | `batch` in a job or `exec` node (parallel inside one job/attempt) |
 | Read a huge log without flooding the context | `logs --id <n> --digest` / `taskqueue get <id> --digest` (or `--lines A-B`) |
 | The same routine work every time (build plus full smoke test, etc.) | `routine run <name>` (no need to rewrite the BT). It becomes one direction under `--task <id>`, or under a new task created automatically when omitted (MCP `routine_run`: `task`). |
+| Start a routine periodically / see its past runs and logs | `routine schedule <name> --daily 02:00` (or `--every <min>`, `--weekly mon,fri --at HH:MM`) → `routine schedules`; `routine history <name>` / `routine log <name>`. Only when the user asks for a schedule. |
 | Have an LLM create a routine from words / have an outdated routine fixed | `routine ask "..."` → `routine show` → `routine approve` (a proposal cannot run until approved) |
 | Temporarily stop execution (without fixing the cause) | `taskqueue pause-job <id>` / `taskqueue pause <name>` / `bt pause --id <id>` (resume with resume) |
 | Something does not start, or you want to know what it waits for | `task show <id> --why` / `taskqueue get <id>` (`hold_reason`) / `bt get --id <id> --compact` (`waiting:` line) |

@@ -423,6 +423,47 @@ int main() {
         Check(bt.State() == "failed" && bt.NodeState("lim10") == "failed" && bt.NodeDetail("lim10") == "timeout",
               "timeout node failed at deadline");
         Check(runner.WasCancelled("rep-wait-to-hung-1"), "timeout cancelled running job beneath it");
+        Check(bt.GetVar("lim10.failureClass") == "timed_out", "timeout records its failure class");
+
+        // The class belongs to the expiry: a later failure of the child itself must not keep it.
+        Check(bt.Retry("hung", false, 20000, err), "retry inside the expired timeout: " + err);
+        bt.OnJobFinished("rep-wait-to-hung-2", false, 1, "", "", 20100, "", "", "",
+                         R"({"class":"exit_nonzero","summary":"exit 1"})");
+        Check(bt.State() == "failed" && bt.GetVar("lim10.failureClass").empty(),
+              "timeout drops the class after a retry: " + bt.GetVar("lim10.failureClass"));
+    }
+
+    // 4c. catch sees an expired time limit, not a step that failed under it before
+    {
+        const std::string def = R"JSON({"id":"to-catch","root":{"type":"catch","id":"guard",
+            "child":{"type":"timeout","id":"limit","sec":10,"child":{"type":"fallback","children":[
+                {"type":"job","id":"first","summary":"First","command":"first","timeoutSec":60},
+                {"type":"job","id":"slow","summary":"Slow","command":"slow","timeoutSec":60}]}},
+            "handlers":[
+                {"class":"exit_nonzero","do":{"type":"set","var":"seen","value":"first"}},
+                {"class":"timed_out","do":{"type":"sequence","children":[
+                    {"type":"failure","node":"limit","class":"timed_out"},
+                    {"type":"set","var":"seen","value":"limit"}]}}]}})JSON";
+        for (const bool reload : {false, true}) {
+            FakeJobRunner runner;
+            BehaviorTree first, second;
+            std::string err;
+            Check(first.LoadDefinition(def, &catalog, err), "load to-catch BT: " + err);
+            first.SetJobRunner(&runner);
+            first.Start(1000);
+            first.OnJobFinished("to-catch-first-1", false, 1, "", "", 1100, "", "", "",
+                                R"({"class":"exit_nonzero","summary":"exit 1"})");
+            Check(first.NodeState("slow") == "running", "to-catch: the second step runs under the limit");
+            BehaviorTree* bt = &first;
+            if (reload) {
+                Check(second.LoadFromStateJson(first.ToStateJson(), &catalog, 5000, err), "to-catch: reload: " + err);
+                second.SetJobRunner(&runner);
+                bt = &second;
+            }
+            bt->OnTimer(reload ? 15000 : 11000);  // the limit starts again at the reload
+            Check(bt->State() == "succeeded" && bt->GetVar("seen") == "limit",
+                  "to-catch: the timed_out handler runs: " + bt->State() + " " + bt->GetVar("seen"));
+        }
     }
 
     // 5. Capture (regex + jsonFile), variable quoting in command, engine variables, undefinedVar
@@ -731,6 +772,54 @@ int main() {
             Check(bt.GetVar("impl.failureClass").empty(), "091-1: success clears ${impl.failureClass}");
             Check(bt.GetVar("impl.likelyCauses").empty(), "091-1: success clears ${impl.likelyCauses}");
             Check(bt.GetVar("impl.failureSummary").empty(), "091-1: success clears ${impl.failureSummary}");
+        }
+
+        // (3b) a step cancelled while it ran never finished: a retry from a later step runs it again
+        // first, keeps the finished steps, and the tree succeeds only after it did.
+        {
+            auto job = [](const std::string& id) {
+                return R"({"type":"job","id":")" + id + R"(","summary":"s","command":"c","timeoutSec":60})";
+            };
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            Check(bt.LoadDefinition(R"({"id":"rc","root":{"type":"sequence","children":[)"
+                                    R"({"type":"sequence","id":"work","children":[)" +
+                                        job("impl") + "," + job("build") + "]}," + job("test") + "]}}",
+                                    &catalog, err),
+                  "retry after cancel: load: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            bt.OnJobFinished("rc-impl-1", true, 0, "", "", 1100);
+            Check(bt.NodeState("build") == "running", "retry after cancel: build runs");
+            bt.Cancel(1200);
+            Check(bt.State() == "cancelled" && bt.NodeState("build") == "skipped", "retry after cancel: cancelled");
+            Check(bt.Retry("test", false, 1300, err), "retry after cancel: retry from test: " + err);
+            Check(bt.NodeState("impl") == "succeeded", "retry after cancel: the finished step is kept");
+            Check(bt.NodeState("build") == "running" && bt.NodeState("test") == "idle",
+                  "retry after cancel: the cancelled build runs before the test");
+            bt.OnJobFinished("rc-build-2", true, 0, "", "", 1400);
+            Check(bt.State() == "running" && bt.NodeState("test") == "running", "retry after cancel: then the test");
+            bt.OnJobFinished("rc-test-1", true, 0, "", "", 1500);
+            Check(bt.State() == "succeeded", "retry after cancel: succeeds after both: " + bt.State());
+        }
+
+        // (3c) the same for a parallel: a cancelled earlier branch does not fail the retry at once.
+        {
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            Check(bt.LoadDefinition(R"({"id":"rp","root":{"type":"parallel","children":[)"
+                                    R"({"type":"job","id":"a","summary":"s","command":"c","timeoutSec":60},)"
+                                    R"({"type":"job","id":"b","summary":"s","command":"c","timeoutSec":60}]}})",
+                                    &catalog, err),
+                  "retry after cancel: load parallel: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            bt.Cancel(1100);
+            Check(bt.Retry("b", false, 1200, err), "retry after cancel: retry from b: " + err);
+            Check(bt.State() == "running" && bt.NodeState("a") == "running" && bt.NodeState("b") == "running",
+                  "retry after cancel: both parallel branches run again");
         }
 
         // (4) escalate packet carries the diagnosis of failed include.logs nodes.
@@ -1442,6 +1531,52 @@ int main() {
             Check(btMs.State() == "waitForLLM(SV)",
                   "101-5: maxSec stop falls through to catch '*' escalate");
 
+            // 2b) `bt retry` starts a new run: the time the tree lay cancelled does not use up maxSec,
+            // whether the retry names the worker or a later step that needs it first.
+            for (const std::string from : {"w", "t"}) {
+                FakeJobRunner rNew;
+                BehaviorTree btNew;
+                Check(btNew.LoadDefinition(R"({"id":"ms-new","root":{"type":"sequence","children":[
+                          {"type":"worker","id":"w","summary":"s","prompt":"p","timeoutSec":60,
+                           "engines":[{"engine":"opencode","model":"m1"},{"engine":"agy","model":"m2"},
+                                      {"engine":"claude","model":"m3"}],
+                           "switchEngineOn":["root_cause_not_found"],"switchLimits":{"maxSec":10}},
+                          {"type":"job","id":"t","summary":"s","command":"c","timeoutSec":60}]}})", &catalog3, err),
+                      "maxSec after retry: load: " + err);
+                btNew.SetJobRunner(&rNew);
+                btNew.Start(1000);
+                btNew.Cancel(2000);
+                Check(btNew.Retry(from, false, 100000, err), "maxSec after retry: retry from " + from + ": " + err);
+                btNew.OnJobFinished("ms-new-w-2", false, 1, "", "", 101000, "", "{}", "r1",
+                                    R"({"class":"root_cause_not_found","summary":"nf1"})");
+                Check(rNew.startedWorkers.size() == 3 && rNew.startedWorkers[2].engine == "agy",
+                      "maxSec after retry: the cancelled time is not counted, from " + from);
+                btNew.OnJobFinished("ms-new-w-3", false, 1, "", "", 111000, "", "{}", "r2",
+                                    R"({"class":"root_cause_not_found","summary":"nf2"})");
+                Check(rNew.startedWorkers.size() == 3 && btNew.State() == "failed",
+                      "maxSec after retry: the limit still stops the new run, from " + from);
+            }
+
+            // 2c) A `retry` loop is the same run: its attempts share one maxSec.
+            {
+                FakeJobRunner rLoop;
+                BehaviorTree btLoop;
+                Check(btLoop.LoadDefinition(R"({"id":"ms-loop","root":{"type":"retry","max":2,"child":
+                          {"type":"worker","id":"w","summary":"s","prompt":"p","timeoutSec":60,
+                           "engines":[{"engine":"opencode","model":"m1"},{"engine":"agy","model":"m2"}],
+                           "switchEngineOn":["root_cause_not_found"],"switchLimits":{"maxSec":10}}}})", &catalog3, err),
+                      "maxSec in a loop: load: " + err);
+                btLoop.SetJobRunner(&rLoop);
+                btLoop.Start(1000);
+                btLoop.OnJobFinished("ms-loop-w-1", false, 1, "", "", 2000, "", "{}", "r1",
+                                     R"({"class":"exit_nonzero","summary":"exit 1"})");
+                Check(rLoop.startedWorkers.size() == 2, "maxSec in a loop: the second attempt starts");
+                btLoop.OnJobFinished("ms-loop-w-2", false, 1, "", "", 12000, "", "{}", "r2",
+                                     R"({"class":"root_cause_not_found","summary":"nf"})");
+                Check(rLoop.startedWorkers.size() == 2 && btLoop.State() == "failed",
+                      "maxSec in a loop: the time of the first attempt still counts");
+            }
+
             // 3) stopOnSameSymptom stops on matching failSignature and populates escalate packet.
             std::string symBt = R"({
                 "id": "bt-101-5-sym",
@@ -1704,9 +1839,9 @@ int main() {
         };
         nlohmann::json list = BtTemplateListJson();
         Check(list.value("ok", false) && list["templates"].is_array() &&
-              list["templates"].size() == 4 &&
+              list["templates"].size() == 5 &&
               list.value("note", std::string()).find("<...>") != std::string::npos,
-              "091-4/093-2/104-2: template list has four entries and a placeholder note");
+              "091-4/093-2/104-2: template list has five entries and a placeholder note");
         Check(BtTemplateDefinition("does-not-exist").is_null() &&
               !BtTemplateResult("does-not-exist").value("ok", true),
               "091-4: unknown template is rejected");
@@ -2487,6 +2622,76 @@ int main() {
         Check(bt.State() == "running" && runner.startedJobs.size() == 3 &&
                   runner.startedJobs.back().command.find("agy") != std::string::npos,
               "20261207: 2nd fix_failed switches to agy instead of consecutive-failure stop");
+    }
+
+    // `task` leaf (TD-04): the core records the wait; the end comes from FinishTaskWait.
+    {
+        std::string err;
+        for (const char* bad : {
+                 R"({"id":"t","root":{"type":"task","id":"a"}})",
+                 R"({"id":"t","root":{"type":"task","id":"a","taskId":"task_1","task":"task_2"}})",
+                 R"({"id":"t","root":{"type":"task","id":"a","taskId":"task_1","mode":"later"}})",
+                 R"({"id":"t","root":{"type":"task","id":"a","taskId":"task_1","force":"yes"}})",
+                 R"({"id":"t","root":{"type":"task","id":"a","taskId":"task_1","timeoutSec":0}})"}) {
+            Check(!BehaviorTree::ValidateJson(bad, &catalog, err), "TD-04: rejects " + std::string(bad));
+        }
+
+        const std::string seq = R"({"id":"tsk","vars":{"n":"7"},"root":{"type":"sequence","children":[
+            {"type":"task","id":"a","taskId":"task_${n}","timeoutSec":5},
+            {"type":"task","id":"b","task":"task_8","mode":"wait","force":true}]}})";
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        Check(bt.LoadDefinition(seq, &catalog, err), "TD-04: load sequence of tasks: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        auto w = bt.TaskWaits();
+        Check(bt.State() == "running" && w.size() == 1 && w[0].taskId == "task_7" && w[0].startCards &&
+                  !w[0].force && w[0].deadlineMs == 6000 && bt.GetVar("a.taskId") == "task_7",
+              "TD-04: the first task node waits for the expanded task id");
+        Check(bt.NoteTaskWait("a", 1, "running card 1", 1100) && !bt.NoteTaskWait("a", 1, "running card 1", 1200),
+              "TD-04: a note changes the tree only once");
+        Check(!bt.FinishTaskWait("a", 2, true, "succeeded", "", "", 1300), "TD-04: another run is not ended");
+
+        // Saved while waiting: the wait and its original deadline survive a restart.
+        BehaviorTree again;
+        Check(again.LoadFromStateJson(bt.ToStateJson(), &catalog, 4000, err), "TD-04: reload: " + err);
+        again.SetJobRunner(&runner);
+        w = again.TaskWaits();
+        Check(w.size() == 1 && w[0].taskId == "task_7" && w[0].deadlineMs == 6000,
+              "TD-04: the wait and its deadline survive a reload");
+        Check(again.FinishTaskWait("a", 1, true, "succeeded", "", "", 4100), "TD-04: first task ends");
+        w = again.TaskWaits();
+        Check(again.NodeState("a") == "succeeded" && again.GetVar("a.state") == "succeeded" && w.size() == 1 &&
+                  w[0].taskId == "task_8" && !w[0].startCards && w[0].force,
+              "TD-04: the next task node starts, in wait mode");
+        Check(again.FinishTaskWait("b", 1, true, "closed", "", "", 4200) && again.State() == "succeeded",
+              "TD-04: the tree succeeds after the last task");
+        Check(runner.startedJobs.empty() && runner.startedWorkers.empty(), "TD-04: task nodes start no process");
+
+        // A failure reaches catch by class, and the failed step's variables are set.
+        BehaviorTree c;
+        Check(c.LoadDefinition(R"({"id":"tc","root":{"type":"catch","child":{"type":"task","id":"a","taskId":"task_1"},
+            "handlers":[{"class":"task_failed","do":{"type":"set","var":"seen","value":"${bt.failedStep}"}}]}})",
+                               &catalog, err), "TD-04: load catch: " + err);
+        c.Start(1000);
+        Check(c.FinishTaskWait("a", 1, false, "failed", "task_failed", "task task_1 failed", 1100) &&
+                  c.GetVar("seen") == "a" && c.GetVar("a.state") == "failed" &&
+                  c.NodeDetail("a") == "task task_1 failed",
+              "TD-04: a failed task is caught by its class");
+
+        // Parallel: both wait at once. Cancel ends the waits.
+        BehaviorTree p;
+        Check(p.LoadDefinition(R"({"id":"tp","root":{"type":"parallel","children":[
+            {"type":"task","id":"a","taskId":"task_1"},{"type":"task","id":"b","taskId":"task_2"}]}})",
+                               &catalog, err), "TD-04: load parallel: " + err);
+        p.Start(1000);
+        Check(p.TaskWaits().size() == 2, "TD-04: parallel task nodes wait together");
+        p.Cancel(1100);
+        Check(p.TaskWaits().empty() && !p.FinishTaskWait("a", 1, true, "succeeded", "", "", 1200) &&
+                  p.State() == "cancelled", "TD-04: a cancelled tree no longer waits");
+
+        std::string tmpl = BtTemplateDefinition("task-orchestrator").dump();
+        Check(BehaviorTree::ValidateJson(tmpl, &catalog, err), "TD-05: task-orchestrator template is valid: " + err);
     }
 
     RemoveTempDirRecursive(tempDirW);
