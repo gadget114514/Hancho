@@ -1490,6 +1490,52 @@ int main() {
             Check(btMs.State() == "waitForLLM(SV)",
                   "101-5: maxSec stop falls through to catch '*' escalate");
 
+            // 2b) `bt retry` starts a new run: the time the tree lay cancelled does not use up maxSec,
+            // whether the retry names the worker or a later step that needs it first.
+            for (const std::string from : {"w", "t"}) {
+                FakeJobRunner rNew;
+                BehaviorTree btNew;
+                Check(btNew.LoadDefinition(R"({"id":"ms-new","root":{"type":"sequence","children":[
+                          {"type":"worker","id":"w","summary":"s","prompt":"p","timeoutSec":60,
+                           "engines":[{"engine":"opencode","model":"m1"},{"engine":"agy","model":"m2"},
+                                      {"engine":"claude","model":"m3"}],
+                           "switchEngineOn":["root_cause_not_found"],"switchLimits":{"maxSec":10}},
+                          {"type":"job","id":"t","summary":"s","command":"c","timeoutSec":60}]}})", &catalog3, err),
+                      "maxSec after retry: load: " + err);
+                btNew.SetJobRunner(&rNew);
+                btNew.Start(1000);
+                btNew.Cancel(2000);
+                Check(btNew.Retry(from, false, 100000, err), "maxSec after retry: retry from " + from + ": " + err);
+                btNew.OnJobFinished("ms-new-w-2", false, 1, "", "", 101000, "", "{}", "r1",
+                                    R"({"class":"root_cause_not_found","summary":"nf1"})");
+                Check(rNew.startedWorkers.size() == 3 && rNew.startedWorkers[2].engine == "agy",
+                      "maxSec after retry: the cancelled time is not counted, from " + from);
+                btNew.OnJobFinished("ms-new-w-3", false, 1, "", "", 111000, "", "{}", "r2",
+                                    R"({"class":"root_cause_not_found","summary":"nf2"})");
+                Check(rNew.startedWorkers.size() == 3 && btNew.State() == "failed",
+                      "maxSec after retry: the limit still stops the new run, from " + from);
+            }
+
+            // 2c) A `retry` loop is the same run: its attempts share one maxSec.
+            {
+                FakeJobRunner rLoop;
+                BehaviorTree btLoop;
+                Check(btLoop.LoadDefinition(R"({"id":"ms-loop","root":{"type":"retry","max":2,"child":
+                          {"type":"worker","id":"w","summary":"s","prompt":"p","timeoutSec":60,
+                           "engines":[{"engine":"opencode","model":"m1"},{"engine":"agy","model":"m2"}],
+                           "switchEngineOn":["root_cause_not_found"],"switchLimits":{"maxSec":10}}}})", &catalog3, err),
+                      "maxSec in a loop: load: " + err);
+                btLoop.SetJobRunner(&rLoop);
+                btLoop.Start(1000);
+                btLoop.OnJobFinished("ms-loop-w-1", false, 1, "", "", 2000, "", "{}", "r1",
+                                     R"({"class":"exit_nonzero","summary":"exit 1"})");
+                Check(rLoop.startedWorkers.size() == 2, "maxSec in a loop: the second attempt starts");
+                btLoop.OnJobFinished("ms-loop-w-2", false, 1, "", "", 12000, "", "{}", "r2",
+                                     R"({"class":"root_cause_not_found","summary":"nf"})");
+                Check(rLoop.startedWorkers.size() == 2 && btLoop.State() == "failed",
+                      "maxSec in a loop: the time of the first attempt still counts");
+            }
+
             // 3) stopOnSameSymptom stops on matching failSignature and populates escalate packet.
             std::string symBt = R"({
                 "id": "bt-101-5-sym",

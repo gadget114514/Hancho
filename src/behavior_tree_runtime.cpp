@@ -359,6 +359,15 @@ void SetReopenRoleState(BtNode& node, BtNode* matched) {
     }
 }
 
+// `bt retry` starts a new run, so the time before it must not use up switchLimits.maxSec.
+// Loops inside a run keep the first start: their attempts share the limit.
+void ClearFirstStart(BtNode& node) {
+    node.firstStartMs = 0;
+    std::vector<BtNode*> ordered;
+    CollectExecOrderChildren(node, ordered);
+    for (BtNode* c : ordered) ClearFirstStart(*c);
+}
+
 } // namespace
 
 void BehaviorTree::Impl::ReopenCancelled(BehaviorTree& bt, BtNode& node, bool resetHistory) {
@@ -366,6 +375,7 @@ void BehaviorTree::Impl::ReopenCancelled(BehaviorTree& bt, BtNode& node, bool re
     // A cancelled node gave its own workspace back, and a new one has none of the finished work.
     if (node.type != "sequence" || node.workspace.configured) {
         ResetSubtreeForRun(bt, node, resetHistory);
+        ClearFirstStart(node);
         return;
     }
     node.state = "running";
@@ -395,6 +405,7 @@ bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
     // and — crucially — an escalate gate that ran only because an earlier branch failed.
     for (size_t i = static_cast<size_t>(targetIdx) + 1; i < ordered.size(); ++i) {
         ResetSubtreeForRun(bt, *ordered[i], resetCounters);
+        ClearFirstStart(*ordered[i]);
     }
     // A step before the target that was cancelled while it ran never finished. The target needs
     // its result, so it runs again first, like a step that never started.
@@ -1246,6 +1257,7 @@ bool BehaviorTree::Retry(const std::string& fromNodeKey,
     }
 
     impl_->ResetSubtreeForRun(*this, *target, resetCounters);
+    ClearFirstStart(*target);
     impl_->ReopenAncestorsToTarget(*this, impl_->root.get(), target, resetCounters);
     if (resetCounters) {
         nodeRuns_ = 0;
