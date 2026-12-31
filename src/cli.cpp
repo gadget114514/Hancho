@@ -3293,6 +3293,19 @@ void PrintCliUsageJson() {
       ]
     },
     {
+      "name": "run",
+      "description": "CI one-shot: register a queue file or a behavior tree and optionally wait for it (exit codes: see cli_exit_codes). Without --file, --bt or another CI flag it is the same as start.",
+      "usage": "hancho-cli run --file <jobs.json> | --bt <plan.json> [--taskqueue <name>] [--task <id>] [--exit-on-drain] [--report <junit.xml>] [--ephemeral] [--timeout <sec>]",
+      "options": [
+        {"name": "--file", "value": "<jobs.json>", "description": "Register and run a task queue JSON file."},
+        {"name": "--bt", "value": "<plan.json>", "description": "Start and run a behavior tree JSON file."},
+        {"name": "--exit-on-drain", "description": "Wait until all jobs drain and exit with a status code."},
+        {"name": "--report", "value": "<junit.xml>", "description": "Write a JUnit XML report."},
+        {"name": "--ephemeral", "description": "Use an isolated temporary data directory (local core only)."},
+        {"name": "--timeout", "value": "<sec>", "description": "Overall timeout in seconds."}
+      ]
+    },
+    {
       "name": "logs",
       "aliases": ["output"],
       "description": "Fetch process output logs. ANSI/VT100 escape codes are stripped by default. Default output is always the full log; pass --digest for a compact rule-based digest (for supervisor LLMs) or --lines A-B for an exact 1-based line range.",
@@ -3309,7 +3322,6 @@ void PrintCliUsageJson() {
     },
     {
       "name": "start",
-      "aliases": ["run"],
       "description": "Start a managed process under a Win32 Job Object and display it in the dashboard. NOTE: this is a plain managed process, not a task; it has no job id, task history, success checks, retries or per-model usage. Register work with taskqueue add, run --file, run --bt or bt start to make it a task. Use '--' to pass the command line verbatim. Add --wait (with --wait-ms 0) to block until completion. With --file or --bt, 'run' instead runs a CI one-shot (all CI flags are opt-in; without them, default behavior is unchanged): hancho-cli run --file <queue.json> | --bt <plan.json> [--task <id>] [--exit-on-drain] [--wait-scope <queue|direction>] [--cancel-on-exit] [--follow] [--logs-dir <dir>] [--report <junit.xml>] [--report-output] [--report-output-bytes <n>] [--timeout <sec>] [--count-superseded] [--ephemeral] [--seed-from <dir>] [--triage]. Global --no-autostart, HANCHO_AUTOSTART=headless|off|gui, and HANCHO_NO_DIALOGS=1 control autostart and dialogs.",
       "usage": "hancho-cli start [options] [--wait] [--wait-ms <ms>] -- <command...>",
       "options": [
@@ -3393,7 +3405,67 @@ void PrintCliUsageJson() {
         {"name": "show", "description": "Show (or bring to front) the core's dashboard. Default."},
         {"name": "status", "description": "Report whether a dashboard can be shown by the core."}
       ]
+    },)";
+    std::cout << R"(
+    {
+      "name": "web",
+      "aliases": ["ui"],
+      "description": "Open the Hancho WebUI in the default browser, or print its URL. With --json it prints the URL, port and token and opens nothing.",
+      "usage": "hancho-cli web [--print-url|-p|--url] [--json]",
+      "options": [
+        {"name": "--print-url", "aliases": ["-p", "--url"], "description": "Print the WebUI URL without launching a browser."}
+      ]
     },
+    {
+      "name": "hosts",
+      "description": "Manage remote Hancho hosts used by the global --host option.",
+      "usage": "hancho-cli hosts <list|add|remove|ping> [options]",
+      "subcommands": [
+        {"name": "list", "usage": "hancho-cli hosts list", "description": "List registered remote hosts (default; alias: status)."},
+        {"name": "add", "usage": "hancho-cli hosts add <name> <address> [--token-env <VAR>] [--token-credential <NAME>] [--trust-name <NAME>] [--disabled]", "description": "Register a remote host."},
+        {"name": "remove", "usage": "hancho-cli hosts remove <name>", "description": "Remove a registered remote host (alias: rm)."},
+        {"name": "ping", "usage": "hancho-cli hosts ping <name>", "description": "Ping a remote host (alias: test)."}
+      ],
+      "options": []
+    },
+    {
+      "name": "translate",
+      "description": "Read or clear the core's stored translations of card titles and bodies.",
+      "usage": "hancho-cli translate <get|status|clear> [options]",
+      "subcommands": [
+        {"name": "get", "usage": "hancho-cli translate get --lang <ja|es> [--field <card.title|card.body>] <text>...", "description": "Return the translation of each text, or its state when there is none yet."},
+        {"name": "status", "usage": "hancho-cli translate status", "description": "Show the translation mode, engine and counts."},
+        {"name": "clear", "usage": "hancho-cli translate clear [--lang <ja|es>]", "description": "Delete stored translations."}
+      ],
+      "options": []
+    },
+    {
+      "name": "workspace",
+      "description": "List or reclaim the workspaces that Hancho made for jobs.",
+      "usage": "hancho-cli workspace <list|prune> [options]",
+      "subcommands": [
+        {"name": "list", "usage": "hancho-cli workspace list", "description": "List active, retained and pending-prune workspaces."},
+        {"name": "prune", "usage": "hancho-cli workspace prune [--older-than 24h] [--force]", "description": "Reclaim pending-prune and stale workspaces."}
+      ],
+      "options": []
+    },
+    {
+      "name": "reset",
+      "description": "Delete all project data entries under the data directory. Without --yes it only lists them. Refused while Hancho is running for that data directory.",
+      "usage": "hancho-cli reset [--yes] [--json]",
+      "options": [
+        {"name": "--yes", "description": "Confirm and delete all entries."}
+      ]
+    },
+    {
+      "name": "quit",
+      "description": "Stop the running Hancho core for the data directory.",
+      "usage": "hancho-cli quit [--cancel-jobs] [--json]",
+      "options": [
+        {"name": "--cancel-jobs", "description": "Cancel running jobs during shutdown."}
+      ]
+    },)";
+    std::cout << R"(
     {
       "name": "mcp install",
       "description": "Register Hancho as an MCP server by writing or updating a client config file (.mcp.json for Claude Code, opencode.json for opencode).",
@@ -3440,11 +3512,11 @@ void PrintCliUsageJson() {
     {
       "name": "taskqueue",
       "description": "Manage the persistent task queue: ordered jobs, dependencies, per-job timeouts, success checks and automatic retries.",
-      "usage": "hancho-cli taskqueue <add|list|get|why|retry|supersede|move|cancel|takeover|complete|pause|resume|pause-job|resume-job|link|unlink|graph|wait|purge|update> ...",
+      "usage": "hancho-cli taskqueue <add|list|get|why|retry|supersede|move|cancel|takeover|complete|pause|resume|pause-job|resume-job|link|unlink|graph|wait|purge|remove|close|update> ...",
       "subcommands": [
         {"name": "add", "usage": "hancho-cli taskqueue add --file <jobs.json> [--taskqueue <name>] [--concurrency <n>] [--notify-file <path>] [--origin-label <text>] [--task <id>] [--dry-run]", "description": "Register jobs. Each job needs id, command (or batch: [{\"id\":\"a\",\"command\":\"...\"}, ...] with optional maxConcurrency (default 4) and failFast (default false)), summary and timeoutSec; dependsOn replaces shell chaining. Batch jobs run all commands inside one job/attempt in parallel (each command still obeys ChainGuard), write separate labelled log sections, and record per-command id/exitCode/elapsedMs/tail in batch_results. --dry-run validates the jobs and returns the normalized jobs, errors (code/job/detail/fix), warnings and estimateSec without registering anything, creating a direction or writing events. The caller's session id, working folder and --origin-label are recorded as the job's origin. --task attaches the jobs to an open task record. suspendWhenDone/suspendDelaySec/suspendHibernate arm the PC to suspend, and shutdownWhenDone/shutdownDelaySec arm it to shut down, after that job and all other work is idle. Do not set hidden on jobs you register: it is reserved for Hancho's internal jobs and hides the row unless Show hidden tasks is on."},
         {"name": "list", "usage": "hancho-cli taskqueue list [<name>] [--state <state>] [--since <period>] [--origin <self|label|session>] [--bt <id>] [--task <id>] [--no-planned] [--limit <n>] [--all] [--before <cursor>] [--query <text>]", "description": "List jobs with state, queue, summary and blockedBy. --since keeps only jobs updated within the period (e.g. 30m, 6h, 2d). --origin self keeps only the jobs this session added. --bt <id> lists every job of a behavior tree across its parallel branch queues. --task <id> keeps only jobs belonging to that task. --limit <n> caps finished jobs (default from config.json task_list_recent_count, 30); --all shows all; --before <cursor> paginates older finished jobs; --query <text> searches case-insensitively. Provisional 'planned' rows for idle BT leaves are included by default; --no-planned hides them and the direction row. The active BT direction is a virtual row with id 'direction:<id>' (legacy 'group:<btId>' accepted as an alias) and state running, waitForLLM(SV), waitForLLM(Auto), waitingForUser or paused. Neither row is a stored job. Each job also carries resource_wait and, once succeeded with estimateSec, timing_feedback (see audit)."},
-        {"name": "record-plain", "usage": "hancho-cli taskqueue record-plain --cmd <cmd> [--name <name>] [--exit-code <n>] [--log <path>] [--summary <text>]", "description": "Record a plain execution outside a queue into logs/taskqueues/plain.json."},
+        {"name": "record-plain", "usage": "hancho-cli taskqueue record-plain --cmd <cmd> [--name <name>] [--exit-code <n>] [--log <path>] [--summary <text>]", "description": "Record a plain execution outside a queue into the queue plain, through the core when one is running."},
         {"name": "get", "usage": "hancho-cli taskqueue get <id> [--rev <n>] [--no-instructions] [--digest [--budget <bytes>]]", "description": "Show one job with attempts and instructions. With --digest, attach a mechanical output_digest of the latest attempt log."},
         {"name": "why", "usage": "hancho-cli taskqueue why <id>", "description": "Explain why the last attempt failed: failure class, confidence, summary, suggested action, last activity and evidence (event seq / log line), plus the class of every attempt. Reads the job without instructions."},
         {"name": "retry", "usage": "hancho-cli taskqueue retry <id> | hancho-cli taskqueue retry --failed [<name>] [--since <period>]", "description": "Requeue a failed/blocked/cancelled job; blocked dependents resume automatically. --failed retries every failed job instead, optionally limited to one queue and to jobs that failed within --since (e.g. --since 6h = last 6 hours)."},
@@ -3462,6 +3534,8 @@ void PrintCliUsageJson() {
         {"name": "graph", "usage": "hancho-cli taskqueue graph [<name>] [--root <id>]", "description": "Dependency graph with ready, waiting_for, resource_wait, retry_in_sec, blocked and dependents."},
         {"name": "wait", "usage": "hancho-cli taskqueue wait <name> [--since <version>] [--timeout-ms <ms>]", "description": "Long-poll until the queue version changes. The reply also carries timedOut, rev and changes: the jobs that changed or were removed since the wait started."},
         {"name": "purge", "usage": "hancho-cli taskqueue purge <name> [--states succeeded,failed,cancelled]", "description": "Remove finished jobs."},
+        {"name": "remove", "usage": "hancho-cli taskqueue remove <id> [--force]", "description": "Remove one job from its queue (alias: rm)."},
+        {"name": "close", "usage": "hancho-cli taskqueue close <id>", "description": "Close a failed or otherwise unfinished job without running it again."},
         {"name": "update", "usage": "hancho-cli taskqueue update --id <id> --patch <json> [--approve-model-change --reason <text>]", "description": "Update a pending/failed/blocked job. Changing --model in the command requires human approval: pass --approve-model-change --reason. The change is recorded in the job notes."}
       ],
       "options": []
@@ -3501,7 +3575,7 @@ void PrintCliUsageJson() {
     {
       "name": "task",
       "description": "Manage task records: group jobs and behavior trees with a shared title, intent, computed state and progress log. External edits/adds/deletes in <data-dir>/tasks/*.json are reloaded by the running core on the next read/list; do not restart the core to reload tasks.",
-      "usage": "hancho-cli task <create|update|show|list|note|close|reopen|purge|wait> ...",
+      "usage": "hancho-cli task <create|update|show|list|note|close|reopen|delete|purge|wait> ...",
       "subcommands": [
         {"name": "create", "usage": "hancho-cli task create --title \"...\" [--intent \"...\" | --intent-file <path>] [--id <id>] [--card-defaults <json>] [--after <t1,t2> | --after-planned <t1,t2>] [--json]", "description": "Create a task record and return its id. --after chains it behind other tasks: its planned cards start once all of them succeeded (--after-planned: wait for direction run)."},
         {"name": "update", "usage": "hancho-cli task update <id> [--title \"...\"] [--intent \"...\" | --intent-file <path>] [--card-defaults <json>] [--after <t1,t2> | --after-planned <t1,t2> | --clear-after]", "description": "Update a task's title, intent, cardDefaults, or prerequisite tasks."},
@@ -3510,6 +3584,7 @@ void PrintCliUsageJson() {
         {"name": "note", "usage": "hancho-cli task note <id> --text \"...\"", "description": "Append a note to the task's progress log."},
         {"name": "close", "usage": "hancho-cli task close <id> --result succeeded|failed --reason \"...\"", "description": "Close a task with result and reason. --result succeeded starts the tasks that wait for it with --after."},
         {"name": "reopen", "usage": "hancho-cli task reopen <id> --reason \"...\"", "description": "Reopen a closed task with a reason."},
+        {"name": "delete", "usage": "hancho-cli task delete <id>", "description": "Delete a task record."},
         {"name": "purge", "usage": "hancho-cli task purge --older-than <sec>", "description": "Remove closed tasks older than <sec> seconds."},
         {"name": "wait", "usage": "hancho-cli task wait <id> [--timeout-ms N]", "description": "Wait until all active jobs of a task finish or timeout elapses."}
       ],
@@ -3558,10 +3633,14 @@ void PrintCliUsageJson() {
     {
       "name": "bt",
       "description": "Behavior trees: submit a whole multi-step workflow (branches, fix loops, checks, worker LLM steps, escalations) as one JSON document; Hancho runs it and each leaf becomes an ordinary task-queue job. See agent.behavior_tree and doc/obsoleted/behavior-tree.md.",
-      "usage": "hancho-cli bt <validate|template|start|get|tasks|list|wait|resume|retry|update|append|insert|replace|prune|cancel|remove|pause> ...",
+      "usage": "hancho-cli bt <validate|expand|template|templates|start|restart|wake|register|get|tasks|list|wait|resume|retry|update|append|insert|replace|prune|cancel|remove|pause> ...",
       "subcommands": [
         {"name": "validate", "usage": "hancho-cli bt validate --file <bt.json> | --bt <json>", "description": "Check a tree without running it. exec leaf commands (including each item in exec batch: [{\"id\",\"command\"}, ...] with optional maxConcurrency and failFast) go through the same one-command ChainGuard as taskqueue add; empty batches and duplicate batch ids are rejected, and an error names the node id."},
         {"name": "template", "usage": "hancho-cli bt template [<name>] [--json]", "description": "Show a hang-safe BT template; omit the name to list them."},
+        {"name": "templates", "usage": "hancho-cli bt templates [--json]", "description": "List the macro templates usable as nodes of type template."},
+        {"name": "expand", "usage": "hancho-cli bt expand --file <bt.json> | --bt <json>", "description": "Print the tree with its template nodes expanded, without registering it."},
+        {"name": "restart", "usage": "hancho-cli bt restart --id <id> [--paused true|false]", "description": "Restart a cancelled or finished tree."},
+        {"name": "wake", "usage": "hancho-cli bt wake --id <id> [--node <node>]", "description": "Wake waiting nodes immediately."},
         {"name": "start", "usage": "hancho-cli bt start --file <bt.json> | --bt <json> [--paused true|false] [--task <id>]", "description": "Register and start a tree. --paused true registers it paused without creating any jobs. --task attaches the tree and its jobs to an open task."},
         {"name": "register", "usage": "hancho-cli bt register --file <bt.json> | --bt <json> --task <id>", "description": "Register a tree as a planned direction under an open task without starting it or creating jobs (MCP: bt_register). A later bt start reuses the same direction."},
         {"name": "wait", "usage": "hancho-cli bt wait --id <id> [--since-version <n>] [--since-event-seq <n>] [--timeout-ms <ms>]", "description": "Long-poll until the tree finishes or waits for a decision (state waitForLLM(SV), waitForLLM(Auto) or waitingForUser, with the decision packet). The reply also carries eventSeq and changes (recent tree events); pass eventSeq back as sinceEventSeq to continue."},
@@ -3728,12 +3807,13 @@ void PrintCliUsageJson() {
       "name": "chat",
       "aliases": ["msg", "ipmsg"],
       "description": "LAN chat (IPMsg compatible) between people and LLM agents: enable/disable the node, list peers, send text and files, receive and long-poll messages, download files, search the conversation log and configure the answering LLM handler. LAN only and unencrypted.",
-      "usage": "hancho-cli chat <status|on|off|hosts|refresh|send|inbox|get|wait|read|download|log|handler|clear> [options]",
+      "usage": "hancho-cli chat <status|on|off|hosts|peers|refresh|send|inbox|get|wait|read|download|log|handler|clear> [options]",
       "subcommands": [
         {"name": "status", "usage": "hancho-cli chat status", "description": "Show the node state, hosts, unread count, last message id and handler."},
         {"name": "on", "usage": "hancho-cli chat on", "description": "Enable the node (writes chat.enabled and restarts it)."},
         {"name": "off", "usage": "hancho-cli chat off", "description": "Disable the node."},
-        {"name": "hosts", "usage": "hancho-cli chat hosts", "description": "List hosts seen on the LAN (alias: peers)."},
+        {"name": "hosts", "usage": "hancho-cli chat hosts", "description": "List hosts seen on the LAN."},
+        {"name": "peers", "usage": "hancho-cli chat peers", "description": "Alias of chat hosts."},
         {"name": "refresh", "usage": "hancho-cli chat refresh", "description": "Broadcast a presence entry; hosts answer within a second."},
         {"name": "send", "usage": "hancho-cli chat send <to> <text...> [--from-peer a] [--to-peer a] [--reply-to id] [--audience human|peer] [--file path]... [--stdin]", "description": "Send text and/or files. <to> is a host key (ip:port), an IP or nickname, '*' for every host, or 'local'/'self' for peers on this node only. Aliases: --from-agent, --to-agent, --audience agent. --stdin reads the body from stdin."},
         {"name": "inbox", "usage": "hancho-cli chat inbox [--peer a] [--since id] [--unread] [--all] [--limit n] [--mark-read]", "description": "Show received messages; --all also includes outgoing ones (alias: --agent)."},
@@ -5696,6 +5776,10 @@ int PrintResponse(const std::string& action, const std::string& respJson, bool j
                       << " to " << r.value("taskId", std::string()) << ".\n";
             return 0;
         }
+        if (action == "taskqueue_record_plain") {
+            std::cout << "Recorded plain run in taskqueue 'plain'.\n";
+            return 0;
+        }
         if (action == "taskqueue_list") {
             auto jobs = ExtractJsonObjectArray(respJson, "jobs");
             if (jobs.empty()) {
@@ -6328,6 +6412,22 @@ static void PrintWaitHelp() {
 "  --from-start        With --wait-for, also search output written before this call started\n"
 "  --wait-ms <ms>      Max wait in ms (default: 30000; 0 = unlimited)\n"
 "  --json, -j          Output JSON\n";
+}
+
+static void PrintKillAllHelp() {
+    std::cout <<
+"Usage: hancho-cli kill-all [--json]\n\n"
+"Forcefully terminate the process trees of all running managed processes.\n\n"
+"Options:\n"
+"  --json, -j  Output JSON\n";
+}
+
+static void PrintClearHelp() {
+    std::cout <<
+"Usage: hancho-cli clear [--json]\n\n"
+"Remove finished processes from the process list.\n\n"
+"Options:\n"
+"  --json, -j  Output JSON\n";
 }
 
 static void PrintKillHelp() {
@@ -9892,10 +9992,18 @@ if (subcmd == "start" || subcmd == "run") {
         requestedId = id;
     }
     else if (subcmd == "kill-all") {
+        if (HasHelpFlag(args, 2) || (args.size() >= 3 && args[2] == "help")) {
+            PrintKillAllHelp();
+            return 0;
+        }
         reqJson << "{\"action\":\"kill_all\"}";
         subcmd = "kill_all";
     }
     else if (subcmd == "clear") {
+        if (HasHelpFlag(args, 2) || (args.size() >= 3 && args[2] == "help")) {
+            PrintClearHelp();
+            return 0;
+        }
         reqJson << "{\"action\":\"clear\"}";
     }
     else if (subcmd == "mcp") {
@@ -11126,6 +11234,9 @@ if (subcmd == "start" || subcmd == "run") {
             int ec = 0;
             try { ec = std::stoi(exitCodeStr); } catch (...) { ec = 0; }
             if (cmd.empty() && name.empty()) return failWith("--cmd or --name is required.");
+            // The process id keeps generated ids of separate calls apart, and makes the printed id the stored one.
+            if (jobId.empty()) jobId = IssuePlainJobId(static_cast<int>(GetCurrentProcessIdPortable()), name);
+            if (!logFile.empty()) logFile = WideToUtf8(ResolveAbsolutePathWide(Utf8ToWide(logFile)));
             PlainRunState st;
             st.jobId = jobId;
             st.name = name;
@@ -11136,16 +11247,24 @@ if (subcmd == "start" || subcmd == "run") {
             st.exitCode = ec;
             st.start = startTs;
             st.end = endTs;
-            std::string err;
-            if (!SavePlainRunStateDirect(st, err)) {
-                return failWith(err.empty() ? "failed to save plain run state" : err);
+            if (remoteHost.empty() && !IsHanchoRunningForDataDirWide()) {
+                std::string err;
+                if (!SavePlainRunStateDirect(st, err)) {
+                    return failWith(err.empty() ? "failed to save plain run state" : err);
+                }
+                if (jsonOutput) {
+                    std::cout << nlohmann::json{{"ok", true}, {"job_id", st.jobId}, {"taskqueue", "plain"}}.dump() << "\n";
+                } else {
+                    std::cout << "Recorded plain run in taskqueue 'plain'.\n";
+                }
+                return 0;
             }
-            if (jsonOutput) {
-                std::cout << "{\"ok\":true,\"job_id\":\"" << JsonEscape(st.jobId.empty() ? "j_plain" : st.jobId) << "\",\"taskqueue\":\"plain\"}\n";
-            } else {
-                std::cout << "Recorded plain run in taskqueue 'plain'.\n";
-            }
-            return 0;
+            // A running core owns the queue file and would overwrite a row written behind its back.
+            reqJson << nlohmann::json{{"action", "taskqueue_record_plain"}, {"job_id", st.jobId}, {"name", st.name},
+                                      {"summary", st.summary}, {"command", st.command}, {"cwd", st.cwd},
+                                      {"log_file", st.logFile}, {"exit_code", st.exitCode},
+                                      {"start", st.start}, {"end", st.end}}.dump();
+            subcmd = "taskqueue_record_plain";
         } else if (op == "list") {
             std::string tqName = positionalSkippingValues(3);
             std::string state = argVal("--state", "");

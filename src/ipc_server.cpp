@@ -3889,6 +3889,12 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                     resp = tqm_.DirectionShow(id, err);
                 }
             }
+        } else if (action == "card_list") {
+            // Card Markdown import, export and translate read the "cards" array of this answer.
+            std::string taskId = JsonGetString(reqJson, "taskId", "");
+            if (taskId.empty()) taskId = JsonGetString(reqJson, "task_id", "");
+            if (taskId.empty()) taskId = JsonGetString(reqJson, "task", "");
+            resp = tqm_.CardList(taskId, err);
         } else if (dirAction == "direction_list") {
             const int64_t sinceVer = req.contains("since_version") ? req.value("since_version", int64_t(-1))
                                                                  : req.value("sinceVersion", int64_t(-1));
@@ -4687,6 +4693,22 @@ std::string IpcServer::HandleRequestJson(const std::string& reqJson) {
                                           JsonGetString(reqJson, "report", ""),
                                           JsonGetString(reqJson, "result", "succeeded"),
                                           JsonGetString(reqJson, "reason", ""), err);
+        } else if (action == "taskqueue_record_plain") {
+            PlainRunState run;
+            run.jobId = JsonGetString(reqJson, "job_id", "");
+            run.name = JsonGetString(reqJson, "name", "");
+            run.summary = JsonGetString(reqJson, "summary", "");
+            run.command = JsonGetString(reqJson, "command", "");
+            run.cwd = JsonGetString(reqJson, "cwd", "");
+            run.logFile = JsonGetString(reqJson, "log_file", "");
+            run.start = JsonGetString(reqJson, "start", "");
+            run.end = JsonGetString(reqJson, "end", "");
+            run.exitCode = static_cast<int>(JsonGetInt(reqJson, "exit_code", 0));
+            if (run.jobId.empty()) {
+                err = "job_id is required";
+            } else if (tqm_.RecordPlainRun(run, err)) {
+                resp = nlohmann::json{{"ok", true}, {"job_id", run.jobId}, {"taskqueue", "plain"}}.dump();
+            }
         } else if (action == "taskqueue_pause" || action == "taskqueue_resume") {
             const bool paused = (action == "taskqueue_pause");
             const std::string name = JsonGetString(reqJson, "taskqueue", "");
