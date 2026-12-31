@@ -1500,11 +1500,18 @@ const std::vector<Scenario>& Scenarios() {
             w.Cancel(0); w.Watch(1000);
             w.Retry(0, "test"); w.Watch(9000);
         }},
-        {"10 failed build left alone", [](World& w) {
+        {"10 failed build left alone, then retried from the test", [](World& w) {
             w.Plan(0, "build", "fail");
             w.Run(0);
             w.Need(w.WaitStep(0, "fail build", 15000), "the build fails");
             w.Watch(12000);
+            // A retry from the step after the failed one runs the failed one again first (R5).
+            w.Cancel(0); w.Plan(0, "build", "ok");
+            const int builds = w.Lines(0, "start build");
+            w.Retry(0, "test");
+            w.Need(w.WaitFor(1, kEnded, 25000), "both cards end after the retry");
+            w.Need(w.Lines(0, "start build") == builds + 1 && w.Lines(0, "ok test") == 1,
+                   "the build ran again before the test");
         }},
         {"11 stopped steps do no more work", [](World& w) {
             // A "late" step would write its result about 5 s after the start.

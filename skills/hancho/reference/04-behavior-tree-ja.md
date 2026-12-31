@@ -40,7 +40,7 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 
 #### ツリーの失敗・やり直し・一時停止
 
-- `bt retry --id <btid> --from <node>` は、そのノードと後続をやり直す。取り消しで途中で止まった前の手順があれば、先にそれを実行し直す。閉じたカードでは拒否されるので、先に `direction reopen <dir_id> --reason "..."` で開き直す。ツリーが実行中か回答待ちの間は拒否される。
+- `bt retry --id <btid> --from <node>` は、そのノードと後続をやり直す。前の手順に、取り消しで止まったものや失敗したものがあれば、先にそれを実行し直す。閉じたカードでは拒否されるので、先に `direction reopen <dir_id> --reason "..."` で開き直す。ツリーが実行中か回答待ちの間は拒否される。
 - `catch` の handler ごとに `maxRetries` を指定でき、`onExhausted: "fail"` を付けると `otherwise` に進まずそこで失敗する。一致した handler が変数を設定するだけだと **成功** で終わる。回復していないなら `fail` ノードで終える。`card`・`card-sequence`・`resilient-agent` テンプレートは、ハングと権限の失敗でそうしている。古いテンプレートから作った自分の BT も確認する。
 - クラス `stalled`: 実行中のツリーが 60 秒間進めなかったときに Hancho が送る。handler は `"class": "*"` でも再試行せず、gate から直接 supervisor に渡る。`bt.unattended` が `"1"` か、gate がないツリーは、理由付きで失敗する。
 - `bt pause` はツリーとそのキューを止め、誰が止めたかを記録する。再開の規則は `02-supervisor-rules-ja.md` の「一時停止は原因を直さない」を参照。

@@ -380,9 +380,15 @@ bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
 
     // An earlier step that a cancel stopped ("skipped") has no result. These nodes look only for
     // failed children, so they would end as succeeded without it: run it again before going on.
-    if (cur->type == "sequence" || cur->type == "parallel" || cur->type == "foreach") {
+    // An earlier failure ends a serial node at once, before the target starts: run that again too.
+    const bool serial = cur->type == "sequence" ||
+                        (cur->type == "foreach" && !cur->foreachIsArrayMode && cur->foreachMode == "sequence");
+    if (serial || cur->type == "parallel" || cur->type == "foreach") {
         for (size_t i = 0; i < static_cast<size_t>(targetIdx); ++i) {
-            if (ordered[i]->state == "skipped") ResetSubtreeForRun(bt, *ordered[i], resetCounters);
+            const std::string& state = ordered[i]->state;
+            if (state == "skipped" || (serial && state == "failed")) {
+                ResetSubtreeForRun(bt, *ordered[i], resetCounters);
+            }
         }
     }
 

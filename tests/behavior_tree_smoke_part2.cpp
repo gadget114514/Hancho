@@ -1023,6 +1023,32 @@ void RunPart2Tests(const std::string& tempDirUtf8, const std::wstring& tempDirW)
         Check(bt.State() == "succeeded", "cancel-retry " + type + ": the tree succeeds after b and c");
     }
 
+    // The same for a step that failed: it would end the sequence at once, and the retry would return
+    // ok without starting anything (rule R5).
+    {
+        FakeJobRunner runner;
+        BehaviorTree bt;
+        std::string err;
+        Check(bt.LoadDefinition(R"({"id":"bt-failed-retry","root":{"type":"sequence","children":[)"
+                                R"({"type":"job","id":"a","summary":"a","command":"a","timeoutSec":60},)"
+                                R"({"type":"job","id":"b","summary":"b","command":"b","timeoutSec":60},)"
+                                R"({"type":"job","id":"c","summary":"c","command":"c","timeoutSec":60}]}})",
+                                &catalog, err),
+              "failed-retry: load: " + err);
+        bt.SetJobRunner(&runner);
+        bt.Start(1000);
+        bt.OnJobFinished("bt-failed-retry-a-1", true, 0, "", "a ok", 1100);
+        bt.OnJobFinished("bt-failed-retry-b-1", false, 1, "", "b failed", 1200);
+        Check(bt.State() == "failed", "failed-retry: b fails the tree");
+        Check(bt.Retry("c", false, 2000, err), "failed-retry: retry from c: " + err);
+        Check(bt.State() == "running" && bt.NodeState("a") == "succeeded" && bt.NodeState("b") == "running" &&
+                  bt.NodeState("c") == "idle",
+              "failed-retry: a is kept and b runs again before c");
+        bt.OnJobFinished("bt-failed-retry-b-2", true, 0, "", "b ok", 2100);
+        bt.OnJobFinished("bt-failed-retry-c-1", true, 0, "", "c ok", 2200);
+        Check(bt.State() == "succeeded", "failed-retry: the tree succeeds after b and c");
+    }
+
     // 093-2: foreach node and ${foreach:...} expansion.
     {
         auto makeSuiteDir = [&](const std::string& name, const std::vector<std::string>& smokes) -> std::wstring {

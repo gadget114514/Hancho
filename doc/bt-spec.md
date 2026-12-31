@@ -175,7 +175,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 - `bt wait --id <id>` は完了、または `waitForLLM(SV)` / `waitForLLM(Auto)` / `waitingForUser`（escalate）で返る。
 - `bt get` は `pendingEstimateSec` と `plannedTasks` を返す。未開始ノードは provisional `planned` 行としてダッシュボード / CLI / Web UI に出る。
 - `bt retry --from <node>`、`bt resume`、`bt cancel`、`bt pause` で制御する。
-  - `bt retry --from <node>` は、そのノードと後続をやり直す。`bt cancel` で途中で止まった前の手順（`skipped`）があれば、結果がないので、先にそれを実行し直す。
+  - `bt retry --from <node>` は、そのノードと後続をやり直す。前の手順に、`bt cancel` で途中で止まったもの（`skipped`）や失敗したものがあれば、先にそれを実行し直す（成功した手順はそのまま残る）。
   - 閉じたカード（`direction close` 済み）の木では、`bt retry`、`bt resume` の回答、再開始を断る。続けるときは、先に `hancho-cli direction reopen <dir_id> --reason "..."` で開き直す。
   - カードを閉じると、gate で待っている木は `cancelled` として終わる。あとから届いた回答（代理 LLM など）で、閉じたカードの作業が始まらないようにするため。Core が途中で止まった場合は、次の起動時に終わらせる。
   - 上の 2 つは、あとで監査できるように、監査ログ（`<logs>/hancho_YYYY-MM-DD.log`）とタスクの進行ログの両方に残す。木を終わらせたときは `closed_card_tree_ended`（終わらせる前の状態と、close 時か起動時か）、再開を断ったときは `closed_card_restart_refused`。どちらにも木、direction、閉じた結果と時刻が入る（監査ログでは大文字の名前）。
