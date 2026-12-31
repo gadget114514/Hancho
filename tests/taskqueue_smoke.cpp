@@ -9986,7 +9986,7 @@ int main() {
                 return n;
             };
             const nlohmann::json cs = nlohmann::json::parse(
-                cfTqm.TaskQueueAdd("cf5", statusJobs, 1, "", e), nullptr, false);
+                cfTqm.TaskQueueAdd("cf4", statusJobs, 1, "", e), nullptr, false);
             Check(countStatus(cs) == 2, "dep on: findstr Status jobs get advice: " + cs.dump());
             cfTqm.TaskQueueCancel("CW_HOLD", e);
 
