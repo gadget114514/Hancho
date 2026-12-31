@@ -315,7 +315,7 @@ size_t CountOf(const std::string& text, const std::string& word) {
 void WriteStepScript() {
     // Steps of one tree may write at the same time, so a refused write is tried again.
     WriteFileAtomicWide(g_proj + L"\\step.bat",
-        "@echo off\r\nset L=%1\r\nset F=%2\r\nset R=0\r\n"
+        "@echo off\r\nset L=%~1\r\nset F=%2\r\nset R=0\r\n"
         "if \"%L:~0,3%\"==\"bad\" set R=1\r\n"
         "if \"%L:~0,5%\"==\"flaky\" (findstr /c:\"%L% end\" %F% >nul 2>nul || set R=1)\r\n"
         ":start\r\n(>>%F% echo %L% start) 2>nul || goto start\r\n"
