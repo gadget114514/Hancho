@@ -802,6 +802,69 @@ bool BehaviorTree::Impl::TrySwitchFromDownEngine(BehaviorTree& bt, BtNode& node,
                                   "engine down", true);
 }
 
+bool BehaviorTree::Impl::HasShortRateWaitHandler(const BtNode& node) const {
+    // Returns 0 = `node` is not under `cur`, 1 = found without a waiting handler, 2 = found with one.
+    std::function<int(const BtNode*)> find = [&](const BtNode* cur) -> int {
+        if (!cur) return 0;
+        if (cur == &node) return 1;
+        if (int r = find(cur->singleChild.get())) {
+            if (r == 2 || cur->type != "catch") return r;
+            const int idx = MatchCatchHandler(*cur, &node);
+            if (idx < 0) return 1;
+            const size_t i = static_cast<size_t>(idx);
+            const BtCatchHandler& h = cur->catchHandlers[i];
+            const bool shortWait = h.doNode && h.doNode->type == "wait" &&
+                                   h.doNode->sec <= kBtShortRateLimitWaitSec && h.thenRetry;
+            const int used = i < cur->catchHandlerRetries.size() ? cur->catchHandlerRetries[i] : 0;
+            const bool left = (h.maxRetries <= 0 || used < h.maxRetries) &&
+                              cur->catchRetries < cur->catchMaxRetries;
+            return shortWait && left ? 2 : 1;
+        }
+        for (const auto& c : cur->children) if (int r = find(c.get())) return r;
+        for (const BtNode* c : {cur->condChild.get(), cur->thenChild.get(), cur->elseChild.get(),
+                                cur->untilChild.get(), cur->otherwiseChild.get()}) {
+            if (int r = find(c)) return r;
+        }
+        for (const auto& h : cur->catchHandlers) if (int r = find(h.doNode.get())) return r;
+        return 0;
+    };
+    return find(root.get()) == 2;
+}
+
+// Rate limit that is not a short wait (doc/bt-spec.md "Rate limits"). A plan limit can cover a
+// whole engine family, so another engine is tried before a candidate of the same engine, and
+// those are tried last. Engines marked down or not approved are skipped. The picked candidate
+// is moved to the slot right after the current one so AdvanceEngineCandidate takes it; the
+// order of the remaining candidates is kept.
+bool BehaviorTree::Impl::TrySwitchRateLimited(BehaviorTree& bt, BtNode& node, const std::string& detail,
+                                              int64_t nowMs, const json& handoff) {
+    const int cur = node.engineCandidateIndex;
+    const int n = static_cast<int>(node.engineCandidates.size());
+    if (cur < 0 || cur >= n) return false;
+    const std::string curEngine = node.engineCandidates[static_cast<size_t>(cur)].engine;
+    auto usable = [&](const BtEngineChoice& c) {
+        if (bt.catalog_ && !bt.catalog_->IsApprovedForList("worker", c.engine, c.model)) return false;
+        if (bt.health_ && bt.health_->IsDown(c.engine, c.model)) return false;
+        return true;
+    };
+    int pick = -1;
+    for (int i = cur + 1; i < n && pick < 0; ++i) {
+        const auto& c = node.engineCandidates[static_cast<size_t>(i)];
+        if (c.engine != curEngine && usable(c)) pick = i;
+    }
+    for (int i = cur + 1; i < n && pick < 0; ++i) {
+        if (usable(node.engineCandidates[static_cast<size_t>(i)])) pick = i;
+    }
+    if (pick < 0) return false;
+    if (pick != cur + 1) {
+        BtEngineChoice chosen = node.engineCandidates[static_cast<size_t>(pick)];
+        node.engineCandidates.erase(node.engineCandidates.begin() + pick);
+        node.engineCandidates.insert(node.engineCandidates.begin() + cur + 1, chosen);
+    }
+    return AdvanceEngineCandidate(bt, node, "rate_limited", detail, nowMs, handoff, {}, true,
+                                  "rate limit", true);
+}
+
 void BehaviorTree::Impl::RunProbeLeaf(BehaviorTree& bt, BtNode& node, int64_t nowMs) {
     node.hasStatus = true;
     node.runs++;
@@ -1576,6 +1639,32 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
                     return;
                 }
                 int idx = MatchCatchHandler(node, failedLeaf);
+                // A rate limit whose reset is not short (doc/bt-spec.md "Rate limits") is never
+                // waited out by a handler's short `wait`: the engine switch already ran, so no
+                // candidate is left and the step stops with a report. A short reset keeps the handler's
+                // wait, and so does a longer `wait`, which a user wrote on purpose.
+                if (idx >= 0 && failedLeaf && failedLeaf->hasFailureDiagnostic &&
+                    failedLeaf->failureDiagnostic.value("class", std::string()) == "rate_limited" &&
+                    !IsShortRateLimitReset(BtRateLimitResetEpochSec(failedLeaf->failureDiagnostic),
+                                           BtWallClockEpochMs())) {
+                    const BtNode* handlerDo = node.catchHandlers[static_cast<size_t>(idx)].doNode.get();
+                    if (handlerDo && handlerDo->type == "wait" && handlerDo->sec <= kBtShortRateLimitWaitSec) {
+                        std::string engines;
+                        const BtNode* leaf = CatchFailureLeaf(*node.singleChild);
+                        if (leaf) {
+                            for (const auto& c : leaf->engineCandidates) {
+                                if (!engines.empty()) engines += ", ";
+                                engines += c.engine + "/" + c.model;
+                            }
+                        }
+                        const int64_t resetSec = BtRateLimitResetEpochSec(failedLeaf->failureDiagnostic);
+                        finishCatch(false, "rate_limited: reset is not short and no engine is left; stop and report. engines: " +
+                                               (engines.empty() ? std::string("none") : engines) +
+                                               (resetSec > 0 ? ", resetsAtEpochSec: " + std::to_string(resetSec)
+                                                             : std::string(", reset unknown")));
+                        return;
+                    }
+                }
                 if (idx >= 0 && node.catchHandlers[static_cast<size_t>(idx)].doNode) {
                     node.catchHandlerIndex = idx;
                     node.catchHandler = CatchHandlerLabel(node.catchHandlers[static_cast<size_t>(idx)], idx);

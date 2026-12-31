@@ -943,7 +943,23 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
 
     // 091-6: share the failure with the rest of Hancho so other jobs on this engine wait
     // instead of failing too, and the core can probe for recovery.
-    if (!succeeded && !node.lastEngine.empty() && health_ && health_->IsDownWorthy(failureClass)) {
+    // Rate limits (doc/bt-spec.md "Rate limits"): a known reset at most kBtShortRateLimitWaitSec
+    // away is waited out on the same engine by a catch handler, at most
+    // kBtShortRateLimitMaxRetries times (counted here). Such an engine is not marked down. Any
+    // other rate limit, or one that no handler waits out, switches engine at once.
+    const bool rateLimited = !succeeded && failureClass == "rate_limited";
+    bool shortRateWait = false;
+    if (rateLimited &&
+        IsShortRateLimitReset(BtRateLimitResetEpochSec(node.failureDiagnostic), BtWallClockEpochMs()) &&
+        impl_->HasShortRateWaitHandler(node)) {
+        int& shortWaits = node.switchFailCounts["rate_limited_short"];
+        if (shortWaits < kBtShortRateLimitMaxRetries) {
+            shortWaits++;
+            shortRateWait = true;
+        }
+    }
+    if (!succeeded && !node.lastEngine.empty() && health_ && health_->IsDownWorthy(failureClass) &&
+        !shortRateWait) {
         if (health_) health_->MarkDown(node.lastEngine, node.lastModel, failureClass,
                                        node.detail, nowMs);
     }
@@ -953,9 +969,14 @@ void BehaviorTree::OnJobFinished(const std::string& jobId,
     // the same node with the next candidate.
     bool switched = false;
     if (!succeeded && !node.engineCandidates.empty()) {
-        switched = impl_->TrySwitchEngine(*this, node, failureClass, node.detail, nowMs, workerHandoff) ||
-                   impl_->TrySwitchFromDownEngine(*this, node, failureClass, node.detail, nowMs,
-                                                  workerHandoff);
+        if (rateLimited) {
+            switched = !shortRateWait &&
+                       impl_->TrySwitchRateLimited(*this, node, node.detail, nowMs, workerHandoff);
+        } else {
+            switched = impl_->TrySwitchEngine(*this, node, failureClass, node.detail, nowMs, workerHandoff) ||
+                       impl_->TrySwitchFromDownEngine(*this, node, failureClass, node.detail, nowMs,
+                                                      workerHandoff);
+        }
     }
     if (!switched && info.isWorker) {
         RecordWorkerAttempt(node, succeeded ? "succeeded" : "failed",

@@ -72,6 +72,18 @@ void CheckSvWaitSurvivesRestore(const BehaviorTree& bt, FakeJobRunner& runner,
           tag + " restored tree neither relaunches Auto nor times out, got " + restored.State());
 }
 
+// Collects every catch handler object whose class is rate_limited, at any depth.
+void CollectRateLimitHandlers(const nlohmann::json& j, std::vector<nlohmann::json>& out) {
+    if (j.is_object()) {
+        if (j.contains("class") && j["class"].is_string() && j["class"].get<std::string>() == "rate_limited") {
+            out.push_back(j);
+        }
+        for (auto it = j.begin(); it != j.end(); ++it) CollectRateLimitHandlers(it.value(), out);
+    } else if (j.is_array()) {
+        for (const auto& e : j) CollectRateLimitHandlers(e, out);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1274,6 +1286,190 @@ int main() {
         Check(runner.startedWorkers.size() == 2 && dumps(runner.startedWorkers[1].prompt) &&
                   runner.startedWorkers[1].prompt.find("error C2065") != std::string::npos,
               "R29 the feedback prompt is valid UTF-8 and carries the error");
+    }
+
+    // R40. Rate limits (doc/bt-spec.md "Rate limits"). A known reset at most 60 s away keeps the
+    // engine and retries at most 3 times; any other rate limit switches engine at once (another
+    // provider first); with no candidate left the step stops and reports. An explicit user `wait`
+    // node keeps its length.
+    {
+        Check(kBtShortRateLimitWaitSec == 60 && kBtShortRateLimitMaxRetries == 3,
+              "R40 shared limits are 60 s and 3 retries");
+        const int64_t nowMs = 1000000000000LL;
+        Check(IsShortRateLimitReset(1000000060LL, nowMs), "R40 a reset 60 s away is short");
+        Check(!IsShortRateLimitReset(1000000061LL, nowMs), "R40 a reset 61 s away is not short");
+        Check(!IsShortRateLimitReset(0, nowMs), "R40 an unknown reset is not short");
+        const nlohmann::json withReset = {{"class", "rate_limited"}, {"detail", {{"resetsAtEpochSec", 1000000060}}}};
+        Check(BtRateLimitResetEpochSec(withReset) == 1000000060, "R40 reset is read from detail.resetsAtEpochSec");
+        Check(BtRateLimitResetEpochSec(nlohmann::json{{"class", "rate_limited"}}) == 0,
+              "R40 a diagnostic without a reset reads as unknown");
+
+        // The built-in templates wait the shared short limit, with the shared retry cap, and have no
+        // 600 s wait left.
+        for (const char* name : {"resilient-agent", "card", "card-sequence"}) {
+            const nlohmann::json def = BtTemplateDefinition(name);
+            std::vector<nlohmann::json> handlers;
+            CollectRateLimitHandlers(def, handlers);
+            bool ok = !handlers.empty();
+            for (const auto& h : handlers) {
+                ok = ok && h["do"].value("type", "") == "wait" &&
+                     h["do"].value("sec", 0) == kBtShortRateLimitWaitSec &&
+                     h.value("maxRetries", 0) == kBtShortRateLimitMaxRetries;
+            }
+            Check(ok, std::string("R40 ") + name + " rate_limited handler waits the short limit with the retry cap");
+            Check(def.dump().find("\"sec\":600") == std::string::npos,
+                  std::string("R40 ") + name + " template has no 600 s wait");
+        }
+
+        auto eng = [](const char* e, const char* m) { return nlohmann::json{{"engine", e}, {"model", m}}; };
+        const nlohmann::json threeCandidates = nlohmann::json::array(
+            {eng("agy", "m1"), eng("agy", "m2"), eng("opencode", "m3")});
+        const nlohmann::json oneCandidate = nlohmann::json::array({eng("agy", "m1")});
+        const int64_t nowSec = (BtWallClockEpochMs() + 999) / 1000;  // ceil: the reset is never early
+        auto resetClass = [](int64_t resetSec) {
+            return nlohmann::json{{"class", "rate_limited"}, {"detail", {{"resetsAtEpochSec", resetSec}}}}.dump();
+        };
+        auto startCard = [&](BehaviorTree& bt, FakeJobRunner& runner, const std::string& id,
+                             const nlohmann::json& engines, const std::string& label) {
+            auto card = makeCardWithAgent(id);
+            card["root"]["child"]["children"][0]["engines"] = engines;
+            std::string err;
+            Check(bt.LoadDefinition(card.dump(), &catalog, err), label + " load: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+        };
+
+        {
+            // A short reset waits and keeps the same model.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "rg-r40a", threeCandidates, "R40a");
+            bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, -1, "", "", 2000, "", "",
+                             "rate limited", resetClass(nowSec + 30));
+            Check(runner.startedWorkers.size() == 1, "R40a a short reset waits before the retry");
+            bt.OnTimer(62500);
+            Check(runner.startedWorkers.size() == 2 && runner.startedWorkers[1].engine == "agy" &&
+                      runner.startedWorkers[1].model == "m1",
+                  "R40a a short reset retries the same model");
+        }
+        {
+            // A reset 61 s away switches at once, to another provider before the same one.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "rg-r40b", threeCandidates, "R40b");
+            bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, -1, "", "", 2000, "", "",
+                             "rate limited", resetClass(nowSec + 61));
+            bt.OnTimer(2100);
+            Check(runner.startedWorkers.size() == 2 && runner.startedWorkers[1].engine == "opencode",
+                  "R40b a reset 61 s away switches to another provider first");
+        }
+        {
+            // A 5-hour plan limit switches at once.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "rg-r40c", threeCandidates, "R40c");
+            bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, -1, "", "", 2000, "", "",
+                             "rate limited", resetClass(nowSec + 18000));
+            bt.OnTimer(2100);
+            Check(runner.startedWorkers.size() == 2 && runner.startedWorkers[1].engine == "opencode",
+                  "R40c a 5-hour limit switches at once");
+        }
+        {
+            // An unknown reset switches at once.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "rg-r40d", threeCandidates, "R40d");
+            bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, -1, "", "", 2000, "", "",
+                             "rate limited", R"({"class":"rate_limited"})");
+            bt.OnTimer(2100);
+            Check(runner.startedWorkers.size() == 2 && runner.startedWorkers[1].engine == "opencode",
+                  "R40d an unknown reset switches at once");
+        }
+        {
+            // The fourth short limit in a row switches; the first three retried the same model.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "rg-r40e", threeCandidates, "R40e");
+            const std::string shortLimit = resetClass(nowSec + 30);
+            bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, -1, "", "", 2000, "", "", "rl", shortLimit);
+            bt.OnTimer(62500);
+            bt.OnJobFinished(runner.startedWorkers[1].proposedJobId, false, -1, "", "", 63000, "", "", "rl", shortLimit);
+            bt.OnTimer(125500);
+            bt.OnJobFinished(runner.startedWorkers[2].proposedJobId, false, -1, "", "", 126000, "", "", "rl", shortLimit);
+            bt.OnTimer(188500);
+            Check(runner.startedWorkers.size() == 4 && runner.startedWorkers[3].engine == "agy",
+                  "R40e three short limits keep the model");
+            bt.OnJobFinished(runner.startedWorkers[3].proposedJobId, false, -1, "", "", 189000, "", "", "rl", shortLimit);
+            bt.OnTimer(189500);
+            Check(runner.startedWorkers.size() == 5 && runner.startedWorkers[4].engine == "opencode",
+                  "R40e the fourth short limit in a row switches engine");
+        }
+        {
+            // No candidate left: the step stops and reports, and is not waited out.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            startCard(bt, runner, "rg-r40f", oneCandidate, "R40f");
+            bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, -1, "", "", 2000, "", "",
+                             "rate limited", resetClass(nowSec + 18000));
+            Check(bt.State() == "failed" && runner.startedWorkers.size() == 1,
+                  "R40f with no candidate left the card fails without a retry, got " + bt.State());
+            Check(bt.NodeDetail("impl_guard").find("stop and report") != std::string::npos,
+                  "R40f the failure report says stop and report: " + bt.NodeDetail("impl_guard"));
+        }
+        {
+            // No handler waits for the limit: a short reset must not keep the engine, or the step
+            // would fail although a candidate is left.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            const nlohmann::json def = {{"id", "rg-r40h"},
+                {"root", {{"type", "agent"}, {"id", "impl"}, {"summary", "impl"}, {"prompt", "p"},
+                          {"timeoutSec", 60}, {"engines", threeCandidates},
+                          {"switchEngineOn", {"rate_limited"}}}}};
+            Check(bt.LoadDefinition(def.dump(), &catalog, err), "R40h load: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, -1, "", "", 2000, "", "",
+                             "rate limited", resetClass(nowSec + 30));
+            bt.OnTimer(2100);
+            Check(runner.startedWorkers.size() == 2 && runner.startedWorkers[1].engine == "opencode",
+                  "R40h without a waiting handler a short reset switches engine, state " + bt.State());
+        }
+        {
+            // A handler wait longer than the short limit was written by a user: it is kept.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            auto card = makeCardWithAgent("rg-r40i");
+            card["root"]["child"]["children"][0]["engines"] = oneCandidate;
+            for (auto& h : card["root"]["handlers"]) {
+                if (h.value("class", nlohmann::json()) == "rate_limited") h["do"]["sec"] = 900;
+            }
+            Check(bt.LoadDefinition(card.dump(), &catalog, err), "R40i load: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            bt.OnJobFinished(runner.startedWorkers[0].proposedJobId, false, -1, "", "", 2000, "", "",
+                             "rate limited", resetClass(nowSec + 18000));
+            Check(bt.State() == "running" && runner.startedWorkers.size() == 1,
+                  "R40i a user's 900 s handler wait is kept, got " + bt.State());
+        }
+        {
+            // An explicit wait node the user wrote keeps its length.
+            FakeJobRunner runner;
+            BehaviorTree bt;
+            std::string err;
+            const char* def = R"JSON({"id":"rg-r40g","root":{"type":"sequence","children":[
+                {"type":"wait","id":"w","sec":600},
+                {"type":"job","id":"after","summary":"after","command":"after","timeoutSec":60}
+            ]}})JSON";
+            Check(bt.LoadDefinition(def, &catalog, err), "R40g load: " + err);
+            bt.SetJobRunner(&runner);
+            bt.Start(1000);
+            bt.OnTimer(600999);
+            Check(runner.startedJobs.empty(), "R40g explicit 600 s wait still holds the job");
+            bt.OnTimer(601000);
+            Check(runner.startedJobs.size() == 1, "R40g explicit 600 s wait releases the job at its deadline");
+        }
     }
 
     std::printf("%s (%d passed, %d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_passes, g_failures);

@@ -249,8 +249,16 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 - テンプレートの `catch` は `fast_exit`（30 秒以内の終了コード 1）を 1 回だけ自動再試行し、その後 `otherwise` の escalate へ入る。`maxRetries: 1`。
 - `card` テンプレートの失敗処理（card-task_38-GC-04）:
   - `build_collision`（非エージェントのジョブで、コンパイラ / リンカのエラーがすべて C1083 `Permission denied`、または `.obj` / `.lib` を開けない LNK1104 / LNK1181 のときだけ）は、build を内側の `catch`（`build_guard`）で囲んで 60 秒待ち、build だけを 1 回再実行する。impl は再実行しない。2 回目の衝突は `otherwise` が `"fail"` なので外側の catch へ渡り、gate に入る。
-  - `noUsableEngine`（エンジン候補が尽きた impl）は、600 秒待って再試行する。`maxRetries: 6`、`onExhausted: "fail"` なので、上限を超えると gate に入らず、detail に使ったエンジン候補（`engine/model`）を書いて失敗する。
-  - テンプレートの外側 `catch` の `maxRetries` は 8（rate_limited 1 + fast_exit 1 + noUsableEngine 6）。rate_limited と fast_exit には個別の `maxRetries: 1` を付けた。
+  - `noUsableEngine`（エンジン候補が尽きた impl）は待たない。`do` の `fail` で止め、gate へ渡して報告する（detail に `noUsableEngine: no engine left; stop and report`）。以前の 600 秒 × 6 回の待ちは廃止した。
+  - テンプレートの外側 `catch` の `maxRetries` は 8（rate_limited の短い待ち 3 + fast_exit 1 + impl_feedback 等）。rate_limited には `maxRetries: 3`、fast_exit には `maxRetries: 1` を個別に付けた。
+- rate_limited の自動待ちと再試行（card-task_39-RL-01）。共有の上限は `src/behavior_tree.h` の `kBtShortRateLimitWaitSec`（60 秒）と `kBtShortRateLimitMaxRetries`（3 回）。テンプレートは同じ値をリテラルで書き、テストで一致を確認している:
+  - 短い待ち: 制限の reset 時刻（`failureDiagnostic.detail.resetsAtEpochSec`）が分かっていて、今から 60 秒以内なら、同じエンジン・同じモデルのまま待って再試行する。1 つのステップで最大 3 回。外側の `catch` に、60 秒以内の `wait` と `thenRetry` で受けるハンドラがあるときだけ行う。受けるハンドラが無い木では、待たずに次の候補へ切り替える。4 回目の短い制限は、通常の制限と同じく次の候補へ切り替える（連続カウントは `switchFailCounts["rate_limited_short"]` で、エンジン切替で 0 に戻る）。
+  - それ以外（reset が 60 秒より先、プラン上限の窓、reset 時刻が不明、種類が不明）は、すぐ次のエンジン候補へ切り替える。切替先は別プロバイダー（別のエンジン名）を先に選び、同じエンジンの候補は後回し。`switchFailCounts` / 承認済みでない候補 / down 扱いのエンジンは飛ばす。
+  - 候補が残っていなければ待たずに止めて報告する（detail に試したエンジン候補と、分かっていれば reset 時刻。`rate_limited: reset is not short and no engine is left; stop and report`）。エンジンの回復は待たない。
+  - 短い待ちでは、そのエンジンを down とは記録しない。
+  - 対象は LLM を動かすジョブ（worker / agent）の rate_limited だけ。
+  - 利用者がツリーに書いた `wait` ノード、`defer` / `retry` の設定は長さに関係なくそのまま動く。catch のハンドラに書いた 60 秒より長い `wait` も、利用者の意図とみなしてそのまま待つ。60 秒以内の `wait`（テンプレートの自動待ち）は、reset が短くなければ使わず、上の報告で止める。
+  - Codex のメッセージから reset 時刻を読むことは未対応（reset は分からないものとして扱い、切り替える）。
 - `card` / `card-sequence` / `resilient-agent` の失敗処理（card-task_39-TO-01）:
   - `startup_hang` / `idle_stall` と `permission_denied` のハンドラは、`do` を `sequence`（変数を立ててから `fail`）にした。ハンドラの `do` が失敗すると catch は `otherwise`（gate）へ進むので、成功として終わらない。以前は `do` が成功して `thenRetry` が無いため、catch が成功で終わっていた。
   - 分類: `startup_hang` になるのは、LLM ワーカーのジョブが `timed_out` / `idle_timed_out` でイベントを 1 件も出さなかったとき、または `startup_timed_out`。LLM ワーカーとは、`role` が `agent` / `consult` のジョブ、または role が無くてもコマンド自体が LLM を起動するもの（実行プログラムの名前が claude / opencode / codex 等の LLM CLI、または `-Engine` と `-Model` の明示指定があるラッパー）。ジョブ名やパスに単語が含まれるだけでは LLM とみなさない。ビルドやテストのような普通のジョブの時間切れは `timeout`（`idle_timed_out` は `idle_stall`）になる。

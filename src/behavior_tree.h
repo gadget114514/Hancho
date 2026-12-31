@@ -7,6 +7,7 @@
 #include "bt_state.h"
 #include "nlohmann/json.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -23,6 +24,38 @@ constexpr size_t kBtVarPreviewBytes = 200;
 // Returns v unchanged when it fits in maxBytes; otherwise a UTF-8-safe prefix followed
 // by " ...[truncated, N bytes]".
 std::string BtVarPreview(const std::string& v, size_t maxBytes = kBtVarPreviewBytes);
+
+// Automatic wait-and-retry on a rate limit (doc/bt-spec.md "Rate limits"). Hancho waits and
+// retries on the same engine only when the reset is known and at most kBtShortRateLimitWaitSec
+// away, and at most kBtShortRateLimitMaxRetries times for one step. Every other rate limit
+// switches engine at once, or stops and reports when no candidate is left. The built-in
+// templates write these two numbers as literals; tests check that they match.
+constexpr int kBtShortRateLimitWaitSec = 60;
+constexpr int kBtShortRateLimitMaxRetries = 3;
+
+// Wall clock in epoch milliseconds (the reset time from a rate_limit event is epoch seconds).
+inline int64_t BtWallClockEpochMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// True when the reset time is known (> 0) and is at most kBtShortRateLimitWaitSec after
+// nowEpochMs. An unknown reset (0 or negative) is never short, so it switches engine.
+inline bool IsShortRateLimitReset(int64_t resetsAtEpochSec, int64_t nowEpochMs) {
+    if (resetsAtEpochSec <= 0) return false;
+    const int64_t remainMs = resetsAtEpochSec * 1000 - nowEpochMs;
+    return remainMs <= static_cast<int64_t>(kBtShortRateLimitWaitSec) * 1000;
+}
+
+// Reset time (epoch seconds) from a failure diagnostic (detail.resetsAtEpochSec); 0 when absent.
+inline int64_t BtRateLimitResetEpochSec(const nlohmann::json& diagnostic) {
+    if (!diagnostic.is_object() || !diagnostic.contains("detail") || !diagnostic["detail"].is_object()) {
+        return 0;
+    }
+    const auto& detail = diagnostic["detail"];
+    if (!detail.contains("resetsAtEpochSec") || !detail["resetsAtEpochSec"].is_number_integer()) return 0;
+    return detail["resetsAtEpochSec"].get<int64_t>();
+}
 
 struct BtJobIdle {
     int outputSec = 0;

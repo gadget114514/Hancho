@@ -399,6 +399,13 @@ struct BehaviorTree::Impl {
     // still apply.
     bool TrySwitchFromDownEngine(BehaviorTree& bt, BtNode& node, const std::string& failureClass,
                                  const std::string& detail, int64_t nowMs, const json& handoff);
+    // A rate limit that is not a short wait: switch at once to the next usable candidate, another
+    // engine before the same engine. Returns false when no candidate is left (the step stops).
+    bool TrySwitchRateLimited(BehaviorTree& bt, BtNode& node, const std::string& detail,
+                              int64_t nowMs, const json& handoff);
+    // True when a catch around `node` waits out this failure for at most kBtShortRateLimitWaitSec
+    // and runs the step again. Without one, keeping the engine would only fail the step.
+    bool HasShortRateWaitHandler(const BtNode& node) const;
     // 091-6: hold a leaf while its engine is down instead of failing it.
     bool TryRecoverDownEngine(BehaviorTree& bt, const BtNode& node, const std::string& engine,
                               const std::string& model, int64_t nowMs);
