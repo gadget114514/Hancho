@@ -1426,9 +1426,26 @@ const std::vector<Scenario>& Scenarios() {
                    "card a waits at its gate");
             w.Close(0);
             w.Need(w.StateOf(0) == "closed", "card a is closed");
+            // No work starts again on a closed card, whichever way it is asked for (R4).
+            BtManager& btm = *w.Harness().btm;
+            const std::string btId = w.BtIdOf("a");
+            const auto refused = [](const std::string& r) {
+                const json j = json::parse(r, nullptr, false);
+                return !j.value("ok", true) && j.value("error", std::string()).find("card is closed") != std::string::npos;
+            };
+            const int starts = w.Lines(0, "start");
+            w.Need(refused(btm.Resume(btId, "gate", "continue", "go on", "")), "an answer at a closed card is refused");
+            w.Cancel(0);
+            w.Need(refused(btm.Retry(btId, "build")), "a retry of a closed card is refused");
+            w.Need(refused(btm.Restart(btId)), "a restart of a closed card is refused");
             w.WaitFor(1, kEnded, 20000);
             w.Need(w.StateOf(1) == "succeeded", "card b runs to its end");
-            w.Watch(1000);
+            w.Need(w.Lines(0, "start") == starts, "no step of the closed card started");
+            std::string err;
+            w.Harness().tqm.DirectionReopen(w.DirIdOf("a"), "look again", err);
+            w.Need(err.empty() && json::parse(btm.Retry(btId, "build"), nullptr, false).value("ok", false),
+                   "a reopened card can be retried");
+            w.Need(w.WaitStep(0, "start", 10000, starts + 1), "the retried step starts");
         }},
         {"6 restart while paused", [](World& w) {
             w.Plan(0, "impl", "slow");

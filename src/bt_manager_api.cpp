@@ -464,7 +464,7 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
         if (st == "running" || IsWaitDecisionState(st) || st == "paused") {
             return MakeErrorJson("behavior tree '" + btId + "' is already active");
         }
-        if (std::string refusal = TakenOverRefusalLocked(*existing->second); !refusal.empty()) return refusal;
+        if (std::string refusal = RestartRefusalLocked(*existing->second); !refusal.empty()) return refusal;
         if (st == "planned" && !existing->second->tree->DirectionId().empty()) {
             // Promoting a planned card starts its work: refuse before anything changes when its
             // queue is paused by someone else, and resume it when this tree's own pause holds it.
@@ -1130,8 +1130,15 @@ bool BtManager::TakeOverCardLocked(TreeEntry& entry, const std::string& node, co
     return true;
 }
 
-std::string BtManager::TakenOverRefusalLocked(const TreeEntry& entry) const {
+std::string BtManager::RestartRefusalLocked(const TreeEntry& entry) const {
     const std::string dirId = entry.tree->DirectionId();
+    json record;
+    if (!dirId.empty() && tqm_.DirectionGet(dirId, record) && record.is_object() &&
+        record.contains("card") && record["card"].is_object() &&
+        record.contains("closed") && record["closed"].is_object()) {
+        return MakeErrorJson("restart refused: the card is closed. Reopen it first: hancho-cli direction reopen " +
+                             dirId + " --reason \"...\"");
+    }
     const std::string by = tqm_.DirectionTakenOverBy(dirId);
     if (by.empty()) return "";
     return MakeErrorJson("restart refused: the card is taken over by " + by +
@@ -1142,7 +1149,7 @@ std::string BtManager::TakenOverRefusalLocked(const TreeEntry& entry) const {
 std::string BtManager::PrepareTreeQueueForRestartLocked(TreeEntry& entry, bool& resumed) {
     resumed = false;
     // The worker must not start again on what the supervisor is working on.
-    if (std::string refusal = TakenOverRefusalLocked(entry); !refusal.empty()) return refusal;
+    if (std::string refusal = RestartRefusalLocked(entry); !refusal.empty()) return refusal;
     const std::string queue = entry.tree->TaskQueueName();
     if (!tqm_.TaskQueueIsPaused(queue)) return "";
     const std::string pausedBy = tqm_.TaskQueuePausedBy(queue);

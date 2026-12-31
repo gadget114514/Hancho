@@ -892,8 +892,9 @@ bool BtManager::OnTaskQueueBtRetry(const TaskQueueBtRef& ref, bool resetCounters
         return false;
     }
     TreeEntry& entry = *it->second;
-    if (!TakenOverRefusalLocked(entry).empty()) {
-        outError = "restart refused: the card is taken over; close it first with direction close";
+    if (const std::string refusal = RestartRefusalLocked(entry); !refusal.empty()) {
+        const nlohmann::json doc = nlohmann::json::parse(refusal, nullptr, false);
+        outError = doc.is_object() ? doc.value("error", refusal) : refusal;
         return false;
     }
     activeLaunchingQueueName_ = entry.tree->TaskQueueName();

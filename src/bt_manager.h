@@ -194,8 +194,9 @@ private:
     // (the answer is then an ordinary one); otherwise `out` is the reply.
     bool TakeOverCardLocked(TreeEntry& entry, const std::string& node, const std::string& rationale,
                             const std::map<std::string, std::string>& extraVars, nlohmann::json& out);
-    // Error JSON when the tree's card is taken over and not closed, "" otherwise.
-    std::string TakenOverRefusalLocked(const TreeEntry& entry) const;
+    // Error JSON when no work may start again in the tree, "" otherwise: its card is closed (a closed
+    // card must not have a live job, rule R4), or taken over and not closed yet.
+    std::string RestartRefusalLocked(const TreeEntry& entry) const;
     // Shared guard for every call that restarts work in a tree (retry, resume, start of a
     // planned card). Call it before the tree changes. A queue paused by this tree's own
     // `bt pause` is resumed (resumed=true). A queue paused by anyone else is refused with an
