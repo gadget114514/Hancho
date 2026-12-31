@@ -3,11 +3,14 @@
 #include "task_lineage_view.h"
 #include "common.h"
 #include "engine_health.h"
+#include "llm_config.h"
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <sstream>
+#include <utility>
 
 namespace pc {
 
@@ -1506,13 +1509,53 @@ bool ApplyCardParamsToNode(nlohmann::json& node,
         }
         node["prompt"] = prompt;
 
-        if (effectiveParams.contains("engines") && effectiveParams["engines"].is_array() &&
-            !effectiveParams["engines"].empty()) {
-            node["engines"] = effectiveParams["engines"];
+        bool fallbackToList = LoadAppConfig().autoFallbackAgentList;
+        if (effectiveParams.contains("fallbackToAgentList") &&
+            effectiveParams["fallbackToAgentList"].is_boolean()) {
+            fallbackToList = effectiveParams["fallbackToAgentList"].get<bool>();
+        }
+
+        nlohmann::json resolvedEngines = nlohmann::json::array();
+        std::set<std::pair<std::string, std::string>> seenEngines;
+
+        if (effectiveParams.contains("engines") && effectiveParams["engines"].is_array()) {
+            for (const auto& item : effectiveParams["engines"]) {
+                if (!item.is_object()) continue;
+                if (!item.contains("engine") || !item["engine"].is_string() ||
+                    !item.contains("model") || !item["model"].is_string()) {
+                    continue;
+                }
+                const std::string eng = item["engine"].get<std::string>();
+                const std::string mod = item["model"].get<std::string>();
+                if (eng.empty() || mod.empty()) continue;
+                if (seenEngines.insert({eng, mod}).second) {
+                    resolvedEngines.push_back(item);
+                }
+            }
+        }
+
+        if (resolvedEngines.empty() || fallbackToList) {
+            llm::Config llmCfg;
+            std::string llmErr;
+            if (llm::Load(llm::DefaultPath(), llmCfg, llmErr)) {
+                for (const auto& e : llm::Usable(llmCfg, llm::kWorker)) {
+                    if (e.engine.empty() || e.model.empty()) continue;
+                    if (seenEngines.insert({e.engine, e.model}).second) {
+                        resolvedEngines.push_back({{"engine", e.engine}, {"model", e.model}});
+                    }
+                }
+            }
+        }
+
+        const size_t engineCount = resolvedEngines.size();
+        if (engineCount > 0) {
+            node["engines"] = std::move(resolvedEngines);
         } else {
             node.erase("engines");
         }
-        if (!node.contains("engines") || !node["engines"].is_array() || node["engines"].size() < 2) {
+        node["fallbackToAgentList"] = fallbackToList;
+
+        if (!fallbackToList && engineCount < 2) {
             node.erase("switchEngineOn");
         }
     }
@@ -1560,6 +1603,8 @@ std::string FindUnfilledBuildOrTestCommand(const nlohmann::json& node) {
     }
     return std::string();
 }
+
+} // namespace
 
 bool BuildCardBtDefinition(const std::string& taskId,
                            const nlohmann::json& taskCardDefaults,
@@ -1645,8 +1690,6 @@ bool BuildCardBtDefinition(const std::string& taskId,
     outBtDef = std::move(btDef);
     return true;
 }
-
-} // namespace
 
 std::string BtManager::CardRun(const std::string& taskId,
                                const std::string& number,

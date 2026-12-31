@@ -959,6 +959,75 @@ int main() {
     Check(!CheckChainGuard("powershell -Command \"if (Test-Path X) { exit 1 }; Write-Output \\\"C:\\dir\\\\\"; Remove-Item x\"", guardMsg),
           "chain guard tail check does not treat backslash before quote as escape in PowerShell");
 
+    // --- TryParseSafeCommandChain -------------------------------------------------------------------
+    {
+        SafeChainNode tree;
+        std::string reason;
+
+        Check(TryParseSafeCommandChain("a.exe && b.exe \"x && y || z\" && c.exe", tree, reason),
+              "safe chain parses pure && chain");
+        Check(reason.empty(), "safe chain pure && has empty reason");
+        Check(tree.kind == SafeChainNode::Kind::Sequence && tree.children.size() == 3,
+              "pure && collapses into flat Sequence of 3");
+        Check(tree.children[0].kind == SafeChainNode::Kind::Leaf && tree.children[0].command == "a.exe" &&
+              tree.children[1].kind == SafeChainNode::Kind::Leaf &&
+              tree.children[1].command == "b.exe \"x && y || z\"" &&
+              tree.children[2].kind == SafeChainNode::Kind::Leaf && tree.children[2].command == "c.exe",
+              "pure && preserves leaf commands including quoted operators");
+
+        Check(TryParseSafeCommandChain("a.exe || b.exe || c.exe", tree, reason),
+              "safe chain parses pure || chain");
+        Check(tree.kind == SafeChainNode::Kind::Fallback && tree.children.size() == 3,
+              "pure || collapses into flat Fallback of 3");
+        Check(tree.children[0].command == "a.exe" && tree.children[1].command == "b.exe" &&
+              tree.children[2].command == "c.exe",
+              "pure || preserves leaf commands");
+
+        Check(TryParseSafeCommandChain("a.exe && b.exe || c.exe", tree, reason),
+              "safe chain parses mixed && then ||");
+        Check(tree.kind == SafeChainNode::Kind::Fallback && tree.children.size() == 2 &&
+              tree.children[0].kind == SafeChainNode::Kind::Sequence &&
+              tree.children[0].children.size() == 2 &&
+              tree.children[0].children[0].command == "a.exe" &&
+              tree.children[0].children[1].command == "b.exe" &&
+              tree.children[1].kind == SafeChainNode::Kind::Leaf &&
+              tree.children[1].command == "c.exe",
+              "a && b || c produces left-associative Fallback(Sequence(a, b), c)");
+
+        Check(TryParseSafeCommandChain("a.exe || b.exe && c.exe", tree, reason),
+              "safe chain parses mixed || then &&");
+        Check(tree.kind == SafeChainNode::Kind::Sequence && tree.children.size() == 2 &&
+              tree.children[0].kind == SafeChainNode::Kind::Fallback &&
+              tree.children[0].children.size() == 2 &&
+              tree.children[0].children[0].command == "a.exe" &&
+              tree.children[0].children[1].command == "b.exe" &&
+              tree.children[1].kind == SafeChainNode::Kind::Leaf &&
+              tree.children[1].command == "c.exe",
+              "a || b && c produces left-associative Sequence(Fallback(a, b), c)");
+
+        Check(!TryParseSafeCommandChain("a.exe", tree, reason) && reason.empty(),
+              "single command returns false with empty reason");
+
+        const char* unsafeChains[] = {
+            "cd build && a.exe",
+            "set FOO=1 && a.exe",
+            "pushd sub || a.exe",
+            "a.exe ; b.exe",
+            "a.exe & b.exe",
+            "a.exe && ",
+            "cmd /c \"a.exe && b.exe\"",
+        };
+        for (const char* cmd : unsafeChains) {
+            Check(!TryParseSafeCommandChain(cmd, tree, reason) && !reason.empty(),
+                  std::string("unsafe chain rejected with reason: ") + cmd);
+        }
+
+        Check(!CheckChainGuard("a.exe && b.exe", guardMsg),
+              "existing CheckChainGuard still rejects &&");
+        Check(!CheckChainGuard("a.exe || b.exe", guardMsg),
+              "existing CheckChainGuard still rejects ||");
+    }
+
     // --- dry-run validates the plan and leaves no state behind --------------------------------------
     {
         std::string dryErr;

@@ -375,6 +375,7 @@ struct AppConfig {
     int escalateFallbackAfterSec = kDefaultEscalateFallbackAfterSec;
     std::string escalateFallbackList = "supervisor";
     std::string theme;
+    bool autoFallbackAgentList = true;
 };
 AppConfig LoadAppConfig();
 int64_t GetTaskListRecentCount();
