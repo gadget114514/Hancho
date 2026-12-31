@@ -62,6 +62,7 @@ set(HANCHO_CORE_SOURCES
     src/task_store.cpp
     src/direction_store.cpp
     src/routine.cpp
+    src/routine_run.cpp
     src/routine_schedule.cpp
     src/triage.cpp
     src/triage_manager.cpp
@@ -1521,6 +1522,7 @@ add_executable(bt_ipc_smoke
     src/task_store.cpp
     src/direction_store.cpp
     src/routine.cpp
+    src/routine_run.cpp
     src/routine_schedule.cpp
     src/triage.cpp
     src/triage_manager.cpp
@@ -1583,6 +1585,7 @@ target_link_libraries(bt_ipc_smoke PRIVATE
 add_executable(routine_smoke
     tests/routine_smoke.cpp
     src/routine.cpp
+    src/routine_run.cpp
     src/routine_schedule.cpp
     src/ipc_server.cpp
     src/output_digest.cpp
@@ -1981,6 +1984,7 @@ add_executable(webui_config_smoke
     src/task_store.cpp
     src/direction_store.cpp
     src/routine.cpp
+    src/routine_run.cpp
     src/routine_schedule.cpp
     src/triage.cpp
     src/triage_manager.cpp
@@ -2159,6 +2163,7 @@ else()
         src/task_store.cpp
         src/direction_store.cpp
         src/routine.cpp
+        src/routine_run.cpp
         src/routine_schedule.cpp
         src/llm_config.cpp
         src/permit_config.cpp

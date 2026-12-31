@@ -2023,6 +2023,10 @@ AppConfig LoadAppConfig() {
     const std::string fallbackList = getString("escalate_fallback_list", "supervisor");
     if (!fallbackList.empty()) cfg.escalateFallbackList = fallbackList;
     cfg.theme = getString("theme", "");
+    auto itAutoFallback = doc.find("auto_fallback_agent_list");
+    if (itAutoFallback != doc.end() && itAutoFallback->is_boolean()) {
+        cfg.autoFallbackAgentList = itAutoFallback->get<bool>();
+    }
     return cfg;
 }
 

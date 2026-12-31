@@ -310,4 +310,12 @@ private:
     std::thread timerThread_;
 };
 
+bool BuildCardBtDefinition(const std::string& taskId,
+                           const nlohmann::json& taskCardDefaults,
+                           const nlohmann::json& showDoc,
+                           nlohmann::json& outBtDef,
+                           std::string& outBtId,
+                           std::string& outDirId,
+                           std::string& outError);
+
 } // namespace pc

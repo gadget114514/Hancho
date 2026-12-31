@@ -2943,6 +2943,156 @@ int main() {
         h.btm->Cancel("tn-slow");
     }
 
+    // EF-01: Auto-expand card BT engines with approved+enabled llms.json agent list entries
+    // and include "rate_limited" in switchEngineOn.
+    {
+        auto containsRateLimited = [](const json& arr) {
+            if (!arr.is_array()) return false;
+            for (const auto& item : arr) {
+                if (item.is_string() && item.get<std::string>() == "rate_limited") return true;
+            }
+            return false;
+        };
+
+        const json llmsDoc = {
+            {"worker", json::array({
+                {{"engine", "agy"}, {"model", "m2"}, {"rank", 2}, {"enabled", true}, {"status", "approved"}},
+                {{"engine", "opencode"}, {"model", "m1"}, {"rank", 1}, {"enabled", true}, {"status", "approved"}},
+                {{"engine", "claude"}, {"model", "m3"}, {"rank", 3}, {"enabled", false}, {"status", "approved"}},
+                {{"engine", "codex"}, {"model", "m4"}, {"rank", 4}, {"enabled", true}, {"status", "proposed"}}
+            })}
+        };
+        const json showDoc = {
+            {"direction", {{"id", "dir_ef01"}, {"title", "EF-01 card"}}},
+            {"card", {{"number", "EF-01-1"}, {"title", "EF-01 card"}, {"body", "Implement EF-01"}, {"template", "card"}}}
+        };
+
+        // Test 1: cardDefaults.engines has 1 primary (opencode/m1), llms.json has 2 approved + 1 disabled + 1 proposed.
+        {
+            const std::wstring subDirW = tempDirW + L"\\ef01_t1";
+            CreateDirectoryW(subDirW.c_str(), nullptr);
+            SetDataDirectoryOverride(subDirW);
+            WriteFileAtomicWide(subDirW + L"\\llms.json", llmsDoc.dump(2));
+
+            const json cardDefaults = {
+                {"build", "cmd.exe /c echo ok"},
+                {"test", "cmd.exe /c echo ok"},
+                {"cwd", tempDirUtf8},
+                {"engines", json::array({{{"engine", "opencode"}, {"model", "m1"}}})},
+                {"escalateFallback", {{"afterSec", 300}}}
+            };
+            json btDef;
+            std::string btId, dirId, err;
+            const bool ok = BuildCardBtDefinition("task_ef01", cardDefaults, showDoc, btDef, btId, dirId, err);
+            Check(ok, "EF-01 Test 1: BuildCardBtDefinition succeeds: " + err);
+            if (ok) {
+                const json& impl = btDef["root"]["child"]["children"][0];
+                Check(impl["engines"].is_array() && impl["engines"].size() == 2 &&
+                          impl["engines"][0]["engine"] == "opencode" && impl["engines"][0]["model"] == "m1" &&
+                          impl["engines"][1]["engine"] == "agy" && impl["engines"][1]["model"] == "m2",
+                      "EF-01 Test 1: engines expanded to [opencode/m1, agy/m2] excluding disabled/proposed: " +
+                          impl.value("engines", json()).dump());
+                Check(impl.contains("switchEngineOn") && containsRateLimited(impl["switchEngineOn"]),
+                      "EF-01 Test 1: switchEngineOn kept and includes rate_limited");
+                Check(impl.value("fallbackToAgentList", false) == true,
+                      "EF-01 Test 1: fallbackToAgentList is true");
+            }
+        }
+
+        // Test 2a: cardDefaults.fallbackToAgentList = false keeps only [opencode/m1] and erases switchEngineOn.
+        {
+            const std::wstring subDirW = tempDirW + L"\\ef01_t2a";
+            CreateDirectoryW(subDirW.c_str(), nullptr);
+            SetDataDirectoryOverride(subDirW);
+            WriteFileAtomicWide(subDirW + L"\\llms.json", llmsDoc.dump(2));
+
+            const json cardDefaults = {
+                {"build", "cmd.exe /c echo ok"},
+                {"test", "cmd.exe /c echo ok"},
+                {"cwd", tempDirUtf8},
+                {"engines", json::array({{{"engine", "opencode"}, {"model", "m1"}}})},
+                {"fallbackToAgentList", false},
+                {"escalateFallback", {{"afterSec", 300}}}
+            };
+            json btDef;
+            std::string btId, dirId, err;
+            const bool ok = BuildCardBtDefinition("task_ef01", cardDefaults, showDoc, btDef, btId, dirId, err);
+            Check(ok, "EF-01 Test 2a: BuildCardBtDefinition succeeds: " + err);
+            if (ok) {
+                const json& impl = btDef["root"]["child"]["children"][0];
+                Check(impl["engines"].is_array() && impl["engines"].size() == 1 &&
+                          impl["engines"][0]["engine"] == "opencode" && impl["engines"][0]["model"] == "m1",
+                      "EF-01 Test 2a: engines kept as [opencode/m1] only");
+                Check(!impl.contains("switchEngineOn"),
+                      "EF-01 Test 2a: switchEngineOn erased when fallbackToAgentList=false and <2 engines");
+                Check(impl.value("fallbackToAgentList", true) == false,
+                      "EF-01 Test 2a: fallbackToAgentList is false");
+            }
+        }
+
+        // Test 2b: config.json "auto_fallback_agent_list": false keeps only [opencode/m1] and erases switchEngineOn.
+        {
+            const std::wstring subDirW = tempDirW + L"\\ef01_t2b";
+            CreateDirectoryW(subDirW.c_str(), nullptr);
+            SetDataDirectoryOverride(subDirW);
+            WriteFileAtomicWide(subDirW + L"\\llms.json", llmsDoc.dump(2));
+            WriteFileAtomicWide(subDirW + L"\\config.json", json{{"auto_fallback_agent_list", false}}.dump(2));
+
+            const json cardDefaults = {
+                {"build", "cmd.exe /c echo ok"},
+                {"test", "cmd.exe /c echo ok"},
+                {"cwd", tempDirUtf8},
+                {"engines", json::array({{{"engine", "opencode"}, {"model", "m1"}}})},
+                {"escalateFallback", {{"afterSec", 300}}}
+            };
+            json btDef;
+            std::string btId, dirId, err;
+            const bool ok = BuildCardBtDefinition("task_ef01", cardDefaults, showDoc, btDef, btId, dirId, err);
+            Check(ok, "EF-01 Test 2b: BuildCardBtDefinition succeeds: " + err);
+            if (ok) {
+                const json& impl = btDef["root"]["child"]["children"][0];
+                Check(impl["engines"].is_array() && impl["engines"].size() == 1 &&
+                          impl["engines"][0]["engine"] == "opencode" && impl["engines"][0]["model"] == "m1",
+                      "EF-01 Test 2b: engines kept as [opencode/m1] only");
+                Check(!impl.contains("switchEngineOn"),
+                      "EF-01 Test 2b: switchEngineOn erased when auto_fallback_agent_list=false and <2 engines");
+                Check(impl.value("fallbackToAgentList", true) == false,
+                      "EF-01 Test 2b: fallbackToAgentList is false");
+            }
+        }
+
+        // Test 3: cardDefaults.engines omitted -> populated from llms.json in rank order.
+        {
+            const std::wstring subDirW = tempDirW + L"\\ef01_t3";
+            CreateDirectoryW(subDirW.c_str(), nullptr);
+            SetDataDirectoryOverride(subDirW);
+            WriteFileAtomicWide(subDirW + L"\\llms.json", llmsDoc.dump(2));
+
+            const json cardDefaults = {
+                {"build", "cmd.exe /c echo ok"},
+                {"test", "cmd.exe /c echo ok"},
+                {"cwd", tempDirUtf8},
+                {"escalateFallback", {{"afterSec", 300}}}
+            };
+            json btDef;
+            std::string btId, dirId, err;
+            const bool ok = BuildCardBtDefinition("task_ef01", cardDefaults, showDoc, btDef, btId, dirId, err);
+            Check(ok, "EF-01 Test 3: BuildCardBtDefinition succeeds: " + err);
+            if (ok) {
+                const json& impl = btDef["root"]["child"]["children"][0];
+                Check(impl["engines"].is_array() && impl["engines"].size() == 2 &&
+                          impl["engines"][0]["engine"] == "opencode" && impl["engines"][0]["model"] == "m1" &&
+                          impl["engines"][1]["engine"] == "agy" && impl["engines"][1]["model"] == "m2",
+                      "EF-01 Test 3: engines populated in rank order [opencode/m1 (rank 1), agy/m2 (rank 2)]: " +
+                          impl.value("engines", json()).dump());
+                Check(impl.contains("switchEngineOn") && containsRateLimited(impl["switchEngineOn"]),
+                      "EF-01 Test 3: switchEngineOn kept and includes rate_limited");
+            }
+        }
+
+        SetDataDirectoryOverride(tempDirW);
+    }
+
     stall_checks::RunAll();
 
     RemoveDirRecursive(tempDirW);

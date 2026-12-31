@@ -58,6 +58,7 @@ inline const char* const kResilientAgentTemplate = R"JSON({
             "startup_hang",
             "auth_error",
             "probe_failed",
+            "rate_limited",
             { "class": "fix_no_progress", "after": 1 },
             { "class": "fix_failed", "after": 2 },
             { "class": "root_cause_not_found", "after": 1 }
@@ -154,6 +155,7 @@ inline const char* const kCardSequenceTemplate = R"JSON({
             "startup_hang",
             "auth_error",
             "probe_failed",
+            "rate_limited",
             { "class": "fix_no_progress", "after": 1 },
             { "class": "fix_failed", "after": 2 },
             { "class": "root_cause_not_found", "after": 1 }
@@ -224,6 +226,7 @@ inline const char* const kCardSequenceTemplate = R"JSON({
             "startup_hang",
             "auth_error",
             "probe_failed",
+            "rate_limited",
             { "class": "fix_no_progress", "after": 1 },
             { "class": "fix_failed", "after": 2 },
             { "class": "root_cause_not_found", "after": 1 }
@@ -336,6 +339,7 @@ inline const char* const kCardTemplate = R"JSON({
             "startup_hang",
             "auth_error",
             "probe_failed",
+            "rate_limited",
             { "class": "fix_no_progress", "after": 1 },
             { "class": "fix_failed", "after": 2 },
             { "class": "root_cause_not_found", "after": 1 }
