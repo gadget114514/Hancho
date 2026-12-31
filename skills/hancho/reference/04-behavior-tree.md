@@ -52,13 +52,14 @@ Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."},
 - The task's own `after` still applies: the node waits for it, unless `force: true`. When nothing in the task can start, the node fails as `stalled` after 60 s.
 - Cards started this way run unattended, like `--after`: give them an `escalateFallback`, or a question to the supervisor fails the card.
 - Cancelling the tree, or a timeout, stops starting new cards. A card that already runs goes on.
-- `bt retry --from <node>` looks at the task again, so fix or `direction redo` the failed card first.
+- `bt retry --from <node>` looks at the task again, so fix or `direction redo` the failed card first. `retry` and `repeat` around a `task` node do the same: a task that has ended is not run again, its result is used.
 - Start from `bt template task-orchestrator --json`.
 
 #### Failures, retries and pauses in a tree
 
 - `bt retry --id <btid> --from <node>` repeats that node and what follows it. An earlier step that failed or that a cancel stopped runs again first. A closed card refuses it: reopen the card first with `direction reopen <dir_id> --reason "..."`. It is refused while the tree runs or waits for an answer.
 - Each `catch` handler can have its own `maxRetries`, and `onExhausted: "fail"` to end there instead of going to `otherwise`. A handler that matches but only sets a variable ends as **succeeded**: end it with a `fail` node when the work was not recovered. The `card`, `card-sequence` and `resilient-agent` templates do this for hangs and permission failures, so check your own copies of older templates.
+- Class `timed_out` is a `timeout` node that expired (or a `task` node past its `timeoutSec`). An `exec` or `agent` past its own `timeoutSec` has the class `timeout`. Name the right one in `catch`.
 - Class `stalled`: Hancho sends it when a running tree could not move for 60 s. Handlers do not retry it, not even `"class": "*"`; it goes to the gate, straight to the supervisor. With `bt.unattended` set to `"1"`, or without a gate, the tree fails with the reason.
 - `bt pause` stops the tree and its queue, and records who paused it. See "Pausing does not fix the cause" in `02-supervisor-rules.md` for the resume rule.
 

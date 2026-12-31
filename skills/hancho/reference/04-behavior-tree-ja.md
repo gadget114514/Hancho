@@ -52,13 +52,14 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 - タスク自身の `after` も守られ、ノードは先行タスクを待つ（`force: true` なら待たない）。タスクの中で始められるものがなければ、60 秒後に `stalled` で失敗する。
 - この方法で始めたカードは、`--after` と同じく無人で動く。`escalateFallback` を付けておかないと、supervisor への質問でカードが失敗する。
 - ツリーの取り消しや時間切れの後は、新しいカードを始めない。すでに動いているカードは続く。
-- `bt retry --from <node>` はタスクを見直すだけなので、先に失敗したカードを直すか `direction redo` する。
+- `bt retry --from <node>` はタスクを見直すだけなので、先に失敗したカードを直すか `direction redo` する。`task` ノードを `retry` や `repeat` で囲んでも同じで、終わったタスクは再実行せず、その結果を使う。
 - ひな形は `bt template task-orchestrator --json`。
 
 #### ツリーの失敗・やり直し・一時停止
 
 - `bt retry --id <btid> --from <node>` は、そのノードと後続をやり直す。前の手順に、取り消しで止まったものや失敗したものがあれば、先にそれを実行し直す。閉じたカードでは拒否されるので、先に `direction reopen <dir_id> --reason "..."` で開き直す。ツリーが実行中か回答待ちの間は拒否される。
 - `catch` の handler ごとに `maxRetries` を指定でき、`onExhausted: "fail"` を付けると `otherwise` に進まずそこで失敗する。一致した handler が変数を設定するだけだと **成功** で終わる。回復していないなら `fail` ノードで終える。`card`・`card-sequence`・`resilient-agent` テンプレートは、ハングと権限の失敗でそうしている。古いテンプレートから作った自分の BT も確認する。
+- クラス `timed_out` は、`timeout` ノードの時間切れ（または `task` ノードの `timeoutSec` 超過）。`exec` や `agent` が自分の `timeoutSec` を過ぎたときは `timeout`。`catch` では正しいほうを指定する。
 - クラス `stalled`: 実行中のツリーが 60 秒間進めなかったときに Hancho が送る。handler は `"class": "*"` でも再試行せず、gate から直接 supervisor に渡る。`bt.unattended` が `"1"` か、gate がないツリーは、理由付きで失敗する。
 - `bt pause` はツリーとそのキューを止め、誰が止めたかを記録する。再開の規則は `02-supervisor-rules-ja.md` の「一時停止は原因を直さない」を参照。
 
