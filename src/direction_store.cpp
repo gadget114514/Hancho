@@ -8,6 +8,7 @@
 #include <cwchar>
 #include <exception>
 #include <filesystem>
+#include <system_error>
 
 namespace pc {
 
@@ -127,16 +128,18 @@ bool JsonDirectoryWatch::Start(const std::wstring& dir) {
                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
     if (dir_ == INVALID_HANDLE_VALUE) return false;
-    gate_ = FindFirstChangeNotificationW(dir.c_str(), FALSE, kWatchFilter);
-    if (gate_ == INVALID_HANDLE_VALUE) {
+    port_ = CreateIoCompletionPort(dir_, nullptr, 0, 0);
+    if (!port_) {
+        Stop();
+        return false;
+    }
+    if (!StartGate(dir)) {
         Stop();
         return false;
     }
     for (Slot& slot : slots_) {
-        slot.ov = OVERLAPPED{};
-        slot.ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         slot.buffer.assign(kWatchBufferBytes, 0);
-        if (!slot.ov.hEvent || !Issue(slot)) {
+        if (!Issue(slot)) {
             Stop();
             return false;
         }
@@ -147,33 +150,81 @@ bool JsonDirectoryWatch::Start(const std::wstring& dir) {
 void JsonDirectoryWatch::Stop() {
     if (dir_ != INVALID_HANDLE_VALUE) {
         for (Slot& slot : slots_) {
-            if (!slot.pending) continue;
-            // Wait for the cancelled read so the OVERLAPPED and buffer outlive the request.
-            CancelIoEx(dir_, &slot.ov);
+            if (slot.pending) CancelIoEx(dir_, &slot.ov);
+        }
+        // Wait for the cancelled reads so the OVERLAPPEDs and buffers outlive the requests.
+        while (slots_[0].pending || slots_[1].pending) {
             DWORD ignored = 0;
-            GetOverlappedResult(dir_, &slot.ov, &ignored, TRUE);
-            slot.pending = false;
+            ULONG_PTR key = 0;
+            OVERLAPPED* done = nullptr;
+            GetQueuedCompletionStatus(port_, &ignored, &key, &done, INFINITE);
+            if (!done) break;  // the port itself failed
+            for (Slot& slot : slots_) {
+                if (done == &slot.ov) slot.pending = false;
+            }
         }
         CloseHandle(dir_);
         dir_ = INVALID_HANDLE_VALUE;
     }
-    if (gate_ != INVALID_HANDLE_VALUE) {
-        FindCloseChangeNotification(gate_);
-        gate_ = INVALID_HANDLE_VALUE;
+    if (port_) {
+        CloseHandle(port_);
+        port_ = nullptr;
     }
+    StopGate();
     names_.clear();
     anyEvent_ = false;
     overflow_ = false;
     for (Slot& slot : slots_) {
-        if (slot.ov.hEvent) CloseHandle(slot.ov.hEvent);
         slot.ov = OVERLAPPED{};
         slot.buffer.clear();
         slot.pending = false;
     }
 }
 
+bool JsonDirectoryWatch::StartGate(const std::wstring& dir) {
+    gateRequest_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    gateReply_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!gateRequest_ || !gateReply_) return false;
+    gateEnd_ = false;
+    try {
+        gateThread_ = std::thread([this, dir] {
+            gate_ = FindFirstChangeNotificationW(dir.c_str(), FALSE, kWatchFilter);
+            SetEvent(gateReply_);
+            while (WaitForSingleObject(gateRequest_, INFINITE) == WAIT_OBJECT_0 && !gateEnd_) {
+                FindNextChangeNotification(gate_);
+                SetEvent(gateReply_);
+            }
+        });
+    } catch (const std::system_error&) {
+        return false;
+    }
+    WaitForSingleObject(gateReply_, INFINITE);
+    return gate_ != INVALID_HANDLE_VALUE;
+}
+
+void JsonDirectoryWatch::StopGate() {
+    if (gateThread_.joinable()) {
+        gateEnd_ = true;
+        SetEvent(gateRequest_);
+        gateThread_.join();
+    }
+    if (gate_ != INVALID_HANDLE_VALUE) {
+        FindCloseChangeNotification(gate_);
+        gate_ = INVALID_HANDLE_VALUE;
+    }
+    for (HANDLE* h : {&gateRequest_, &gateReply_}) {
+        if (*h) CloseHandle(*h);
+        *h = nullptr;
+    }
+}
+
+void JsonDirectoryWatch::ArmGate() {
+    SetEvent(gateRequest_);
+    WaitForSingleObject(gateReply_, INFINITE);
+}
+
 bool JsonDirectoryWatch::Issue(Slot& slot) {
-    ResetEvent(slot.ov.hEvent);
+    slot.ov = OVERLAPPED{};
     DWORD ignored = 0;
     const BOOL ok = ReadDirectoryChangesW(dir_, slot.buffer.data(), kWatchBufferBytes, FALSE,
                                           kWatchFilter, &ignored, &slot.ov, nullptr);
@@ -193,31 +244,31 @@ void JsonDirectoryWatch::AddName(const std::wstring& name) {
 
 void JsonDirectoryWatch::RearmGate() {
     if (gate_ == INVALID_HANDLE_VALUE) return;
-    // FindNextChangeNotification clears the signaled state. A few tries cover a change that
+    // Arming clears the signaled state. A few tries cover a change that
     // lands between the wait and the re-arm.
     for (int i = 0; i < 4 && WaitForSingleObject(gate_, 0) == WAIT_OBJECT_0; ++i) {
-        FindNextChangeNotification(gate_);
+        ArmGate();
     }
 }
 
 bool JsonDirectoryWatch::Pump(DWORD waitMs, const std::wstring* match, bool* matched) {
     if (dir_ == INVALID_HANDLE_VALUE) return false;
-    HANDLE events[2] = {slots_[0].ov.hEvent, slots_[1].ov.hEvent};
-    const DWORD w = WaitForMultipleObjects(2, events, FALSE, waitMs);
-    if (w == WAIT_TIMEOUT) return false;
-    if (w != WAIT_OBJECT_0 && w != WAIT_OBJECT_0 + 1) {
+    DWORD bytes = 0;
+    ULONG_PTR key = 0;
+    OVERLAPPED* done = nullptr;
+    const BOOL ok = GetQueuedCompletionStatus(port_, &bytes, &key, &done, waitMs);
+    if (!done) {
+        if (GetLastError() == WAIT_TIMEOUT) return false;
         Stop();  // Stop() clears the pending state, so the overflow is recorded afterwards
         overflow_ = true;
         return false;
     }
-    Slot& slot = slots_[w - WAIT_OBJECT_0];
-    DWORD bytes = 0;
+    Slot& slot = done == &slots_[0].ov ? slots_[0] : slots_[1];
     slot.pending = false;
-    // ERROR_OPERATION_ABORTED: Windows cancelled the read because the thread that issued it has
-    // exited (the core has dynamic IPC workers). Events after the cancel are lost, so the caller
-    // must rescan. The read is issued again below, on this thread, so the watch keeps working.
+    // A failed read may have lost events, so the caller must rescan. The read is issued again
+    // below, so the watch keeps working.
     // bytes == 0 means the kernel buffer overflowed and individual events were lost.
-    if (!GetOverlappedResult(dir_, &slot.ov, &bytes, FALSE) || bytes == 0) {
+    if (!ok || bytes == 0) {
         overflow_ = true;
     } else {
         anyEvent_ = true;
@@ -272,7 +323,7 @@ void JsonDirectoryWatch::Collect(Changes& out) {
     }
     if (gate_ != INVALID_HANDLE_VALUE && WaitForSingleObject(gate_, 0) == WAIT_OBJECT_0) {
         // Re-arm the gate: changes from now on signal it again.
-        FindNextChangeNotification(gate_);
+        ArmGate();
         // The gate says something changed but no notification names it yet: give it a short
         // moment to be delivered. Still nothing means the change cannot be identified.
         // When overflow is already known (for example a read was aborted), the quiet wait cannot

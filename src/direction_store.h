@@ -11,6 +11,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace pc {
@@ -24,6 +25,10 @@ namespace pc {
 //    change itself, so a read right after a write sees it. It is the "something changed" gate;
 //  - ReadDirectoryChangesW supplies the names, but its completions can arrive a little after the
 //    change. Two reads stay outstanding so no event falls between a completed read and the next.
+//
+// The stores are used from short-lived threads, and Windows cancels the pending I/O of a thread that
+// exits. So the reads complete to an I/O completion port (they then survive the exit), and the gate,
+// which cannot use a port and would be signaled by the cancel, is armed on a thread of its own.
 class JsonDirectoryWatch {
 public:
     struct Changes {
@@ -62,11 +67,21 @@ private:
     // Appends a name to names_. Consecutive repeats are merged; a full list is dropped and
     // reported as overflow, so the caller rescans.
     void AddName(const std::wstring& name);
+    // Opens the gate on dir and starts the thread that arms it. Returns false when it cannot.
+    bool StartGate(const std::wstring& dir);
+    void StopGate();
+    // Clears the gate's signal and arms it again, on the gate thread. Returns when that is done.
+    void ArmGate();
     // Re-arms the gate while it is signaled, so it reports only changes made after this call.
     void RearmGate();
 
     HANDLE dir_ = INVALID_HANDLE_VALUE;
+    HANDLE port_ = nullptr;  // completion port of the reads on dir_
     HANDLE gate_ = INVALID_HANDLE_VALUE;
+    std::thread gateThread_;
+    HANDLE gateRequest_ = nullptr;  // auto-reset: ask the gate thread to arm, or to end
+    HANDLE gateReply_ = nullptr;    // auto-reset: the gate thread has done it
+    bool gateEnd_ = false;          // written before gateRequest_ is set
     Slot slots_[2];
     std::vector<std::wstring> names_;  // every name notified since the last Collect() (bounded)
     bool anyEvent_ = false;            // a notification was received since the gate was last re-armed
