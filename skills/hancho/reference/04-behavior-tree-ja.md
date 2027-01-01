@@ -36,7 +36,7 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 }
 ```
 
-ノード: `exec`（旧名 `job`。単一 `command` または `batch: [{"id":"a","command":"..."}, ...]`（任意で `maxConcurrency` 既定 4・`failFast` 既定 `false`）で 1 ジョブ・1 試行の並列実行に対応し、各結果を `${<node>.result}` で参照可能） / `agent`（旧名 `worker`） / **`task`**（Hancho のタスクを丸ごと実行） / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`。複合: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`**（glob のファイルごとに `do` を展開、`exclude` 対応）。装飾: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`。条件: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`。変数: `${name}`、`${<node>.state|exitCode|logFile|jobId|runs}`、`${<worker>.result}`、`${<escalate>.answer}`、失敗診断の `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`。詳細は `doc/bt-spec.md`。
+ノード: `exec`（旧名 `job`。単一 `command` または `batch: [{"id":"a","command":"..."}, ...]`（任意で `maxConcurrency` 既定 4・`failFast` 既定 `false`）で 1 ジョブ・1 試行の並列実行に対応し、各結果を `${<node>.result}` で参照可能） / `agent`（旧名 `worker`） / **`task`**（Hancho のタスクを丸ごと実行） / **`taskgraph`**（複数のタスクを依存関係の順に実行） / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`。複合: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`**（glob のファイルごとに `do` を展開、`exclude` 対応）。装飾: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`。条件: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`。変数: `${name}`、`${<node>.state|exitCode|logFile|jobId|runs}`、`${<worker>.result}`、`${<escalate>.answer}`、失敗診断の `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`。詳細は `doc/bt-spec.md`。
 
 #### `task`: タスクを丸ごと 1 ステップにする
 
@@ -54,6 +54,25 @@ test → 失敗なら修正 → 再ビルド → 再テスト、の例:
 - ツリーの取り消しや時間切れの後は、新しいカードを始めない。すでに動いているカードは続く。
 - `bt retry --from <node>` はタスクを見直すだけなので、先に失敗したカードを直すか `direction redo` する。`task` ノードを `retry` や `repeat` で囲んでも同じで、終わったタスクは再実行せず、その結果を使う。
 - ひな形は `bt template task-orchestrator --json`。
+
+#### `taskgraph`: 依存関係のある複数のタスク
+
+```json
+{ "type": "taskgraph", "goal": "task_70", "tasks": [
+  { "taskId": "task_65" },
+  { "taskId": "task_68", "after": ["task_65"] },
+  { "taskId": "task_70", "after": ["task_68"], "mode": "wait" }
+]}
+```
+
+- タスクどうしに依存関係があるときに使う。依存関係はツリーと一緒に保存され、Core を再起動しても残る。タスクの intent に文章で書いた前提は依存関係にならず、Hancho は守らない。
+- 各タスクは、`after` のタスクがすべて成功すると始まる。独立したタスクは同時に動くので、同じフォルダでビルドするなら `buildResource` を設定するか、`after` を足す。`tasks` に書く順番は関係ない。
+- `goal` は最後のタスクで、その結果がノードの結果になる。ほかのどのタスクからも依存されていない唯一のタスクでなければならない。そのようなタスクが 1 つだけなら省略できる。
+- 途中のタスクが失敗すると、新しいタスクは始まらず、ノードはそのタスクの失敗クラス（`task` を参照）ですぐ失敗する。すでに動いているタスクは続く。`bt retry --from <そのタスク>` でグラフの続きを動かす。
+- 始めたグラフのタスクと依存関係は変更できない。新しいツリーを始める。
+- 各要素には、`task` と同じ `mode`、`timeoutSec`、`force`、`summary` も書ける。手作業で進めて閉じるタスクなど、カードのないタスクには `"mode": "wait"` が必要。付けないと、60 秒後に `stalled` で失敗する。
+- 循環、グラフにないタスクへの `after`、同じタスクの重複、存在しないタスク id は、`bt validate` と `bt start` が拒否する。各タスクの手順名はタスク id になる（例: `bt retry --id <bt> --from task_68`）。
+- 順番を守るのは、このツリーの中だけ。だれが始めても先行タスクを待たせたいときは、`task update <id> --after <t1,t2>` を使う。
 
 #### ツリーの失敗・やり直し・一時停止
 

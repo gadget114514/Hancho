@@ -30,7 +30,7 @@ CI オプション・環境変数を付けない限り、既定のふるまい�
 - **共有コア**: `HANCHO_AUTOSTART=off`（または `--no-autostart`）、`HANCHO_NO_DIALOGS=1`、および `--wait-scope direction --cancel-on-exit`。
 - **進捗・ログ・レポート・制限時間**: `--follow`（進捗 1 行ずつ + 失敗末尾 20 行）、`--logs-dir <dir>`、`--report <junit.xml>` + `--report-output`（`<system-out>` 出力）、`--timeout <秒>`（超過時はキャンセルして終了コード 2）、`--task <id>`。
 - **ヘッドレス自動起動**: `HANCHO_AUTOSTART=headless`（または `off` / `gui`）。
-- **リモートコア（`--host <名前>`）**: `run --file` / `run --bt` はそのリモートコアに送られ、`--logs-dir <dir>` はリモートコアからジョブのログを取得します（`taskqueue_log_read`）。`--ephemeral`、`--seed-from`、`--triage`、`--cancel-on-exit` はローカルコア専用で、`--host` と併用するとエラーになります。
+- **リモートコア（`--host <名前>`）**: `run --file` / `run --bt` はそのリモートコアに送られ、`--logs-dir`、`--report-output`、`--follow` はリモートコアからジョブのログを読みます（`taskqueue_log_read`）。読めなかったログは標準エラーに警告を出します。待つコマンド（`wait`、`taskqueue wait`、`bt wait`、`start --wait`）は指定した時間だけ待ち、15 秒の制限は接続するときだけです。要求を送った後に接続が切れたときは、実行済みかもしれないので送り直しません。`--ephemeral`、`--seed-from`、`--triage`、`--cancel-on-exit` はローカルコア専用で、`--host` と併用するとエラーになります。
 
 ## 別名（0.9.x まで）
 

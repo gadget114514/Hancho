@@ -90,6 +90,7 @@ BT の末端ノード名を用語刷新に揃えました:
 - **`exec`**: 1 つの OS コマンドを実行（旧名・別名: `job`）。
 - **`agent`**: エンジン・モデル・自動切り替えを持つ LLM エージェントにタスクを委託（旧名・別名: `worker`）。
 - **`task`**: Hancho のタスクを丸ごと 1 ステップとして、カードを順に実行（`mode: "wait"` なら完了を待つだけ）。複数のタスクを順に実行し、失敗したら判断を仰ぐひな形は `bt template task-orchestrator`。
+- **`taskgraph`**: 複数の Hancho タスクを依存関係（`after`）の順に実行し、最後のタスク（`goal`）の結果をノードの結果にする。依存関係はツリーと一緒に保存され、Core を再起動しても残る。
 - 決まった定型作業は名前付き**ルーチン**（`routine list/show/run/save/check/ask/approve/reject`）として保存し、LLM なしで一意の実行 ID で繰り返し実行できます。実行は必ず 1 つのタスクの下に 1 つの direction として載ります。`--task <id>`（MCP `routine_run` の `task`）を渡すと既存のオープンタスクに追加し、省略すると Hancho がタスクを自動生成します。一定間隔・毎日・曜日指定で**定期起動**もできます（`routine schedule <name> --daily 09:00`）。過去の実行とジョブのログは `routine history` / `routine log` で見られます。詳しくは [ビヘイビアツリーとルーチン](skills/hancho/reference/04-behavior-tree-ja.md)。
 - 単体の BT 定義は、実行せずに既存タスクへ未実行登録できます: `hancho-cli bt register --file plan.json --task <id>`（MCP `bt_register`）。ジョブは作られず、UI 上では未実行カード（**予定**）と区別するため **待機**（色詳細タブで独立して背景色変更可能）として表示されます。後で同じ定義で `bt start` すると同じ direction を再利用します。
 - 実行中または planned のツリーは、JSON 全体を書き直さずにノード単位で構造編集できます:

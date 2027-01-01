@@ -2344,7 +2344,7 @@ void PrintCliUsage() {
 "  --brief                  JSON: shrink list responses, or produce the compact status digest\n"
 "  --fields <a,b,...>       JSON: keep only these fields (dot paths allowed; ok/error/hint kept)\n"
 "  --data-dir <path>        Use <path> as the data directory for this call\n"
-"  --host <host[:port]>     Send IPC request to a remote Hancho host\n"
+"  --host <name>            Send the request to a remote host registered with `hosts add`\n"
 "  --no-autostart           Fail instead of auto-starting Hancho core\n"
 "  -h, --help, --list       Show this summary (use `help <cmd>` for details)\n"
 "  -V, --version            Show version\n\n"
@@ -4068,7 +4068,7 @@ void PrintCliUsageJson() {
         "On failure read bt_get {id, compact: true}; fix the cause (bt_update changes a non-running node's definition) and call bt_retry {id, from}."
       ],
       "nodes": {
-        "leaves": "exec {command, summary, timeoutSec, success, capture, blame; alias: job}, agent {prompt, summary, timeoutSec, engine, model, engines, switchEngineOn, switchLimits, onSwitch, outputSchema; alias: worker}, task {taskId, mode: run|wait, force, timeoutSec; runs or waits for a whole Hancho task}, probe {engine, model, timeoutSec}, wait {sec}, set {var, value}, escalate {question, guidance, expect, include, timeoutSec, responder, fallback {afterSec, engine, model, list}}, fail, succeed",
+        "leaves": "exec {command, summary, timeoutSec, success, capture, blame; alias: job}, agent {prompt, summary, timeoutSec, engine, model, engines, switchEngineOn, switchLimits, onSwitch, outputSchema; alias: worker}, task {taskId, mode: run|wait, force, timeoutSec; runs or waits for a whole Hancho task}, taskgraph {tasks: [{taskId, after, mode, timeoutSec, force}], goal; runs several tasks by their dependencies, the result of goal is the result of the node}, probe {engine, model, timeoutSec}, wait {sec}, set {var, value}, escalate {question, guidance, expect, include, timeoutSec, responder, fallback {afterSec, engine, model, list}}, fail, succeed",
         "composites": "sequence, fallback (selector), parallel {success: all|any|n}, if {cond, then, else}, catch {child, handlers: [{class, do, thenRetry, maxRetries, onExhausted}], otherwise}, foreach {glob, as, do | items, itemVar, body; concurrency, onItemFailure}",
         "decorators": "retry {max}, repeat {max, until}, invert, forceSuccess, forceFailure, timeout {sec}",
         "conditions": "fileExists, fileNewer, outputMatches, exitCode, failure {node, class}, jsonValue, var, nodeState"
@@ -6331,6 +6331,7 @@ static void PrintRunHelp() {
 "  --report <junit.xml>       Write JUnit XML report\n"
 "  --report-output            Include job output in report\n"
 "  --report-output-bytes <n>  Max bytes of output per job in report\n"
+"  --host <name>              Run on a remote core (hosts.json); logs and report output are read from it\n"
 "  --timeout <sec>            Overall timeout in seconds\n"
 "  --count-superseded         Include superseded jobs in summary counts\n"
 "  --ephemeral                Use an isolated ephemeral data directory (local core only)\n"

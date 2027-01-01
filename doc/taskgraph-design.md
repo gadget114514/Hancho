@@ -10,7 +10,7 @@
 - BT の新しいノード型 `taskgraph`。
 - 中身は `tasks` の配列（task id の集合）と、各 task が依存する先（`after`）。
 - 依存は `after` で表す。依存先が `succeeded` になってから、その task を開始する。
-- 依存先が `failed` / `cancelled` になった task は開始せず、`blocked` とする。
+- 1 つでも `failed` / `cancelled` になると代表は実行できないので、新しい task を始めず、taskgraph をすぐ失敗にする。すでに動いている task は止めない。
 - **代表タスク（goal）**: taskgraph の最後に実行されるゴール的なタスク。
   - 省略時は、依存グラフの sink（他から依存されていない task）を代表とする。
   - sink が複数ある場合は `goal` を必須にする。
@@ -41,7 +41,7 @@ BT の既存の保存先 `behaviortrees/<btId>.json` の、ノード定義に含
 
 ## 検証（parse / validate）
 
-- 未知の task id は、parse 時にエラーにする。
+- 未知の task id は、core の `bt_validate` / `bt_start` でエラーにする（parse は task の一覧を知らないため）。
 - 依存に循環があれば、エラーにする。
 - `goal` が `tasks` に無い、または sink が複数で `goal` が無い場合は、エラーにする。
 - `after` が自分自身を指す場合は、循環としてエラーにする。
@@ -49,7 +49,9 @@ BT の既存の保存先 `behaviortrees/<btId>.json` の、ノード定義に含
 ## 実行（exec）
 
 - 既存の `task` ノードと同じ経路で、タスクを開始・待機する。
-- taskgraph は、依存が満たされた task だけを開始する（同時実行数は既存の制約に従う）。
+- taskgraph は、依存が満たされた task を同時に開始する（同時実行数は既存のキューとエンジンの上限に従う）。
+- 開始後に task や依存関係を変更することはできない。
+- カードのない task は `mode: "wait"` を付けて、閉じられるのを待つ。
 - 代表タスクの結果を、taskgraph の state（`succeeded` / `failed`）に反映する。
 
 ## 既存コードとの接点

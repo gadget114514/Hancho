@@ -116,6 +116,7 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 | `exec`（旧 `job`） | 1コマンド | `command`, `timeoutSec`, `success`, `blame`, `engines` |
 | `agent`（旧 `worker`） | LLM ワーカー | `prompt`, `model`, `timeoutSec`, `engines`, `outputSchema` |
 | `task` | Hancho のタスクを丸ごと実行、または完了待ち（4.5） | `taskId`（別名 `task`）, `mode`, `force`, `timeoutSec` |
+| `taskgraph` | 複数のタスクを依存関係の順に実行（4.6） | `tasks`, `goal` |
 | `probe` | エンジン健全性チェック | `engine`, `model` |
 | `wait` | 待機 | `sec` |
 | `set` | 変数設定 | `var`, `value` |
@@ -205,6 +206,20 @@ BT 側も `SaveStateFileLocked` 時に `SetDirectionBtState` で `btState` / `bt
 - 木が一時停止中なら、カードを始めず、結果も渡さない。再開後に見直す。木の取り消しや時間切れは、すでに動いているカードを止めない。
 - 始めたカードは `--after` の自動開始と同じ無人扱い（`bt.unattended`）になる。
 - 待っているタスクと期限は木の状態ファイル（`waitingTaskId`、`taskDeadlineMs`）に残り、Core の再起動後も続く。期限は延びない。
+
+### 4.6 taskgraph（依存関係のあるタスク）
+
+| フィールド | 意味 |
+| --- | --- |
+| `tasks` | 必須。`{"taskId", "after": [taskId...]}` の配列。`task` の `mode` / `timeoutSec` / `force` / `summary` も書ける |
+| `goal` | 代表タスク。ほかのどのタスクからも依存されていない唯一のタスク。1 つしかなければ省略できる |
+
+- 読み込み時に、依存の順に並べた `task` ノードを子として作る。子は `after` のタスクがすべて成功すると始まるので、独立したタスクは同時に動く。同時実行数は既存のキューとエンジンの上限に従う。
+- 代表タスクが最後になるので、ノードの成否は代表タスクの成否と一致する。1 つでも失敗すると代表タスクは動けないので、ノードはすぐ失敗し、新しいタスクを始めない。動いているタスクのカードは止めない。
+- 開始後に `tasks` / `goal` や中のタスクを変更する操作は拒否する。
+- 子ノードの id はタスク id（`${var}` を含むときは付けない）。定義は書いたままの形で木の状態ファイルに残り、Core の再起動後も同じ順番で続く。
+- エラー: `tasks` が空、`taskId` の重複、1 つの木の中で同じタスクを 2 つの taskgraph に入れること、グラフにないタスクや自分自身への `after`、循環、`goal` が不正、代表の候補が複数で `goal` がない。
+- 存在しないタスク id（`${var}` を含まないもの）は、Core の `bt_validate` と `bt_start` が何も始める前に拒否する。
 
 ## 5. 実行と状態
 

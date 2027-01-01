@@ -29,6 +29,8 @@ Hancho decides everything it can decide from its own records. You decide what ne
 | Work is paused on purpose | Leaves it alone, and never escalates it | Resume it when you want |
 | A build or test runs out of time | Class `timeout` (not `startup_hang`), and the card goes to its gate. It never ends as succeeded | Raise the step limit if it was simply too short, then repeat only that step |
 | An LLM worker prints nothing at the start | Class `startup_hang`, for LLM jobs only | Follow `nextSteps` in `taskqueue why <id>` |
+| An LLM hits a rate limit | Waits only when the reset is known and at most 60 s away, and at most 3 times. Otherwise it switches at once to the next engine of the step, another provider first. With no engine left, the step stops and reports | Nothing. If every engine is used up, name another one or run it later: a longer wait is your decision |
+| A queue job has no `cwd` | Runs it in the folder of whoever added it, and not in the Core's own folder | Set `cwd` when the job belongs to another folder |
 | A build output is locked by another process (`build_collision`) | Waits 60 s and repeats only the build, once | Set `buildResource` so that it cannot happen again |
 | A build or test finds an error in the code | Gives the error to the `impl` agent once and runs it again. The same failure twice ends the card as failed | Read the error, then `direction redo` with better instructions |
 

@@ -36,7 +36,7 @@ Example: test → on failure, fix → rebuild → re-test:
 }
 ```
 
-Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."}, ...]` with optional `maxConcurrency` default 4 and `failFast` default `false`, running all commands in one job/attempt and exposing per-command results in `${<node>.result}`) / `agent` / **`task`** (runs a whole Hancho task) / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`. Composites: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`** (expands `do` for each file matching a glob, with `exclude` support). Decorators: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`. Conditions: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`. Variables: `${name}`, `${<node>.state|exitCode|logFile|jobId|runs}`, `${<agent>.result}`, `${<escalate>.answer}`, and the failure diagnostics `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`. For details see `doc/bt-spec.md`.
+Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."}, ...]` with optional `maxConcurrency` default 4 and `failFast` default `false`, running all commands in one job/attempt and exposing per-command results in `${<node>.result}`) / `agent` / **`task`** (runs a whole Hancho task) / **`taskgraph`** (runs several tasks by their dependencies) / `probe` / `wait` / `set` / `escalate` / `fail` / `succeed`. Composites: `sequence` / `fallback` / `parallel` / `if` / **`catch`** / **`foreach`** (expands `do` for each file matching a glob, with `exclude` support). Decorators: `retry` / `repeat` / `invert` / `forceSuccess` / `forceFailure` / `timeout`. Conditions: `fileExists` / `fileNewer` / `outputMatches` / `exitCode` / **`failure`** / `jsonValue` / `var` / `nodeState`. Variables: `${name}`, `${<node>.state|exitCode|logFile|jobId|runs}`, `${<agent>.result}`, `${<escalate>.answer}`, and the failure diagnostics `${<node>.failureClass|failureSummary|likelyCauses|suggestedAction|retryAt|engine|model}`. For details see `doc/bt-spec.md`.
 
 #### `task`: a whole task as one step
 
@@ -54,6 +54,25 @@ Nodes: `exec` (supports single `command` or `batch: [{"id":"a","command":"..."},
 - Cancelling the tree, or a timeout, stops starting new cards. A card that already runs goes on.
 - `bt retry --from <node>` looks at the task again, so fix or `direction redo` the failed card first. `retry` and `repeat` around a `task` node do the same: a task that has ended is not run again, its result is used.
 - Start from `bt template task-orchestrator --json`.
+
+#### `taskgraph`: several tasks with dependencies
+
+```json
+{ "type": "taskgraph", "goal": "task_70", "tasks": [
+  { "taskId": "task_65" },
+  { "taskId": "task_68", "after": ["task_65"] },
+  { "taskId": "task_70", "after": ["task_68"], "mode": "wait" }
+]}
+```
+
+- Use it when tasks depend on each other. The dependencies are saved with the tree and survive a Core restart. Text in a task's intent is not a dependency: Hancho does not act on it.
+- Each task starts when all tasks in its `after` succeeded. Independent tasks run at the same time, so set `buildResource` when they build in the same folder, or add an `after`. The order in `tasks` does not matter.
+- `goal` is the last task, and its result is the result of the node. It must be the only task that no other task depends on. It may be omitted when there is exactly one such task.
+- When a task fails, no new task starts, and the node fails at once with the class of that task (see `task`). Tasks that already run go on. `bt retry --from <that task>` continues the graph.
+- The tasks and dependencies of a started graph cannot be changed. Start a new tree instead.
+- Each entry also takes the `task` options `mode`, `timeoutSec`, `force` and `summary`. A task without cards, such as one you do by hand and then close, needs `"mode": "wait"`. Otherwise the node fails as `stalled` after 60 s.
+- `bt validate` and `bt start` refuse a loop, an `after` outside the graph, a task used twice, and a task id that does not exist. The step name of each task is its task id, for example `bt retry --id <bt> --from task_68`.
+- It only orders the tasks inside this tree. To make a task wait for others whoever starts it, use `task update <id> --after <t1,t2>`.
 
 #### Failures, retries and pauses in a tree
 
