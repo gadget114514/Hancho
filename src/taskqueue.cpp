@@ -5452,8 +5452,17 @@ static bool RefreshJobSummaryTranslation(TaskQueueJob& job) {
     return job.summary != before;
 }
 
+// A local job with no cwd runs in the working folder of whoever added it. Without this it ran in the
+// core's own folder (C:\WINDOWS\system32 when the core starts like a service), where relative paths
+// fail and an LLM CLI refuses to read the project because it is outside its working folder.
+// A remote job keeps an empty cwd: the caller's folder means nothing on the other host.
+static void ApplyOriginCwd(TaskQueueJob& job, const std::string& originCwd) {
+    if (job.cwd.empty() && job.host.empty()) job.cwd = originCwd;
+}
+
 static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue,
                         int defaultMaxAttempts, int maxTimeoutSec,
+                        const std::string& originCwd,
                         TaskQueueJob& job, std::string& err,
                         bool skipTranslation = false) {
     const std::string j = NormalizeJobJsonKeys(rawJson);
@@ -5557,6 +5566,7 @@ static bool ParseNewJob(const std::string& rawJson, const std::string& taskqueue
     }
     job.cwd = JsonFieldStr(j, "cwd", "");
     job.host = JsonFieldStr(j, "host", "");
+    ApplyOriginCwd(job, originCwd);
     job.resumeSession = JsonFieldStr(j, "resume_session", "");
     if (!job.host.empty() && !job.batch.empty()) {
         err = "job '" + job.id + "': batch is not supported on remote hosts";
@@ -5904,7 +5914,7 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
             const std::string jobId = JsonFieldStr(normalized, "id", "");
             TaskQueueJob job;
             std::string err;
-            if (!ParseNewJob(jo, taskqueue, tq.defaultMaxAttempts, tq.maxTimeoutSec, job, err,
+            if (!ParseNewJob(jo, taskqueue, tq.defaultMaxAttempts, tq.maxTimeoutSec, origin.cwd, job, err,
                              /*skipTranslation=*/true)) {
                 std::string detail = err;
                 const std::string prefix = "job '" + jobId + "': ";
@@ -6054,7 +6064,7 @@ std::string TaskQueueManager::TaskQueueAdd(const std::string& taskqueue, const s
     for (const auto& jo : jobObjs) {
         TaskQueueJob job;
         std::string err;
-        if (!ParseNewJob(jo, taskqueue, tq.defaultMaxAttempts, tq.maxTimeoutSec, job, err)) {
+        if (!ParseNewJob(jo, taskqueue, tq.defaultMaxAttempts, tq.maxTimeoutSec, origin.cwd, job, err)) {
             outError = err;
             return BuildError(outError);
         }
@@ -6366,7 +6376,7 @@ std::string TaskQueueManager::AddBtJob(const std::string& taskqueue, const std::
 
     TaskQueueJob job;
     std::string err;
-    if (!ParseNewJob(jo, taskqueue, /*defaultMaxAttempts=*/1, /*maxTimeoutSec=*/0, job, err)) {
+    if (!ParseNewJob(jo, taskqueue, /*defaultMaxAttempts=*/1, /*maxTimeoutSec=*/0, /*originCwd=*/"", job, err)) {
         outError = err;
         return BuildError(outError);
     }
@@ -7400,6 +7410,7 @@ std::string TaskQueueManager::TaskQueueSupersede(const std::string& id, const st
         }
         newJob.host = h;
     }
+    ApplyOriginCwd(newJob, newJob.origin.cwd);
     if (HasJsonKey(patchJson, "timeout_sec")) {
         int t = static_cast<int>(JsonFieldInt(patchJson, "timeout_sec", 0));
         if (t <= 0) {

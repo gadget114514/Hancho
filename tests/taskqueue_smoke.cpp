@@ -2369,6 +2369,21 @@ int main() {
         std::string got = tqm.TaskQueueGet("O1", false, 0, err);
         Check(got.find("\"origin\":{\"label\":\"Release Work\"") != std::string::npos, "origin returned by get: " + got);
         Check(tqm.TaskQueueGet("O2", false, 0, err).find("\"origin\"") == std::string::npos, "no origin field when none given");
+        // A local job without cwd runs in the caller's folder, not in the core's own folder.
+        // An explicit cwd wins, and a remote job does not get a local folder.
+        {
+            const std::string cwdOrigin = "{\"client\":\"t\",\"cwd\":\"" + JsonEscape(workUtf8) + "\"}";
+            const std::string cwdJobs =
+                R"([{"id":"OC1","command":"cmd /c cd","summary":"no cwd","timeoutSec":30},)"
+                R"({"id":"OC2","command":"cmd /c exit 0","summary":"own cwd","timeoutSec":30,"cwd":"C:\\Windows"},)"
+                R"({"id":"OC3","command":"cmd /c exit 0","summary":"remote","timeoutSec":30,"host":"nohost"}])";
+            Check(JsonGetBool(tqm.TaskQueueAdd("origincwdq", cwdJobs, 0, "", err, cwdOrigin), "ok", false),
+                  "origin cwd jobs added: " + err);
+            TaskQueueJob snap;
+            Check(tqm.GetJobSnapshot("OC1", snap) && snap.cwd == workUtf8, "a job without cwd gets the origin cwd: " + snap.cwd);
+            Check(tqm.GetJobSnapshot("OC2", snap) && snap.cwd == "C:\\Windows", "an explicit cwd is kept: " + snap.cwd);
+            Check(tqm.GetJobSnapshot("OC3", snap) && snap.cwd.empty(), "a remote job gets no origin cwd: " + snap.cwd);
+        }
         std::string saved = ReadFileUtf8Wide(TaskQueueManager::GetTaskQueueFileWide("originq"));
         Check(saved.find("\"session\":\"121bb3dd-40e2-4acb\"") != std::string::npos, "origin persisted");
 
