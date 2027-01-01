@@ -26,6 +26,7 @@ struct ParseContext {
     std::set<std::string> seenKeys; // ids and path keys, for validating node references
     std::set<std::string> workerIds; // ids of worker nodes, for validating job.blame (101-3)
     std::set<std::string> blamedWorkers; // worker ids referenced by job.blame (101-6)
+    std::set<std::string> taskGraphTasks; // task ids already used by a taskgraph node (one graph each)
     int nodeCount = 0;
     bool insideForeach = false;
     permit::Config permitCfg;
@@ -494,6 +495,120 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
         }
         outSlot = ParseNode(j[key], path + "." + key, childRole, depth + 1, ctx, queueScope);
     };
+
+    if (t == "taskgraph") {
+        // taskgraph: task leaves with dependencies (after). It is lowered here to a sequence of task
+        // leaves in dependency order. The goal is the only task with no dependents, so it runs last:
+        // the graph succeeds when the goal succeeds, and a failed task stops the tasks after it.
+        const size_t errBefore = ctx.errors.size();
+        std::vector<std::string> ids;
+        std::map<std::string, std::vector<std::string>> deps;
+        if (!j.contains("tasks") || !j["tasks"].is_array() || j["tasks"].empty()) {
+            ctx.AddError(path, "'taskgraph' requires a non-empty 'tasks' array");
+        } else {
+            size_t idx = 0;
+            for (const auto& tj : j["tasks"]) {
+                const std::string tPath = path + ".tasks[" + std::to_string(idx++) + "]";
+                if (!tj.is_object() || !tj.contains("taskId") || !tj["taskId"].is_string() ||
+                    tj["taskId"].get<std::string>().empty()) {
+                    ctx.AddError(tPath, "requires a non-empty string 'taskId'");
+                    continue;
+                }
+                const std::string id = tj["taskId"].get<std::string>();
+                if (std::find(ids.begin(), ids.end(), id) != ids.end()) {
+                    ctx.AddError(tPath, "duplicate taskId '" + id + "'");
+                    continue;
+                }
+                if (ctx.taskGraphTasks.count(id)) {
+                    ctx.AddError(tPath, "taskId '" + id + "' is already used by another taskgraph");
+                }
+                ctx.taskGraphTasks.insert(id);
+                ids.push_back(id);
+                deps[id];
+                if (tj.contains("after")) {
+                    if (!tj["after"].is_array()) {
+                        ctx.AddError(tPath + ".after", "must be an array of taskIds");
+                    } else {
+                        for (const auto& a : tj["after"]) {
+                            if (!a.is_string() || a.get<std::string>().empty()) {
+                                ctx.AddError(tPath + ".after", "entries must be non-empty taskId strings");
+                            } else {
+                                deps[id].push_back(a.get<std::string>());
+                            }
+                        }
+                    }
+                }
+            }
+            auto isMember = [&](const std::string& x) {
+                return std::find(ids.begin(), ids.end(), x) != ids.end();
+            };
+            for (const auto& id : ids) {
+                for (const auto& d : deps[id]) {
+                    if (d == id) ctx.AddError(path, "task '" + id + "' cannot depend on itself");
+                    else if (!isMember(d)) ctx.AddError(path, "task '" + id + "' depends on '" + d + "', which is not in this taskgraph");
+                }
+            }
+            // Dependency order (repeated selection; graphs are small). Cycles stop the loop.
+            std::vector<std::string> order;
+            std::set<std::string> placed;
+            while (order.size() < ids.size()) {
+                bool progressed = false;
+                for (const auto& id : ids) {
+                    if (placed.count(id)) continue;
+                    bool ready = true;
+                    for (const auto& d : deps[id]) {
+                        if (isMember(d) && d != id && !placed.count(d)) { ready = false; break; }
+                    }
+                    if (ready) {
+                        order.push_back(id);
+                        placed.insert(id);
+                        progressed = true;
+                    }
+                }
+                if (!progressed) {
+                    ctx.AddError(path, "taskgraph has a dependency cycle");
+                    break;
+                }
+            }
+            // Sinks: tasks that no other task depends on.
+            std::vector<std::string> sinks;
+            for (const auto& id : ids) {
+                bool used = false;
+                for (const auto& o : ids) {
+                    for (const auto& d : deps[o]) if (d == id && o != id) used = true;
+                }
+                if (!used) sinks.push_back(id);
+            }
+            if (j.contains("goal")) {
+                if (!j["goal"].is_string() || j["goal"].get<std::string>().empty()) {
+                    ctx.AddError(path + ".goal", "must be a non-empty taskId string");
+                } else {
+                    const std::string goal = j["goal"].get<std::string>();
+                    if (!isMember(goal)) {
+                        ctx.AddError(path + ".goal", "goal '" + goal + "' is not a task of this taskgraph");
+                    } else if (sinks.size() != 1 || sinks[0] != goal) {
+                        ctx.AddError(path + ".goal", "goal must be the only task that no other task depends on");
+                    }
+                }
+            } else if (sinks.size() != 1) {
+                ctx.AddError(path, "taskgraph has " + std::to_string(sinks.size()) +
+                                   " tasks that no other task depends on; set 'goal'");
+            }
+            if (ctx.errors.size() == errBefore && order.size() == ids.size()) {
+                node->type = "sequence";
+                for (const auto& id : order) {
+                    json leaf = json::object();
+                    leaf["type"] = "task";
+                    leaf["taskId"] = id;
+                    node->children.push_back(ParseNode(leaf, path + ".order[" + id + "]", "",
+                                                       depth + 1, ctx, queueScope));
+                }
+                return node;
+            }
+        }
+        node->type = "sequence";
+        return node;
+    }
 
     if (t == "sequence" || t == "fallback" || t == "parallel") {
         if (!j.contains("children") || !j["children"].is_array() || j["children"].empty()) {
