@@ -2886,6 +2886,28 @@ int main() {
         Check(cardState(f, "c2") == "planned" && cardState(n, "c1") == "planned",
               "TD-05: nothing after the failed card started");
 
+        // taskgraph: dependencies decide the order, and the result of the goal is the result of the tree.
+        const std::string g1 = makeTask("Graph first", ok, 1), g2 = makeTask("Graph goal", ok, 1);
+        start("tg-ok", {{"type", "taskgraph"}, {"goal", g2}, {"tasks", json::array({
+            {{"taskId", g2}, {"after", json::array({g1})}}, {{"taskId", g1}}})}});
+        r = waitEnd("tg-ok", 60000);
+        Check(r.value("state", std::string()) == "succeeded" && cardState(g1, "c1") == "succeeded" &&
+                  cardState(g2, "c1") == "succeeded", "taskgraph: both tasks ran and the graph succeeded: " + r.dump());
+        const std::string g3 = makeTask("Graph bad", "cmd.exe /c exit 1", 1), g4 = makeTask("Graph goal 2", ok, 1);
+        start("tg-fail", {{"type", "taskgraph"}, {"tasks", json::array({
+            {{"taskId", g4}, {"after", json::array({g3})}}, {{"taskId", g3}}})}});
+        r = waitEnd("tg-fail", 60000);
+        Check(r.value("state", std::string()) == "failed" && cardState(g4, "c1") == "planned",
+              "taskgraph: a failed prerequisite fails the graph and the goal stays planned: " + r.dump());
+        const json unknown = {{"id", "tg-unknown"}, {"cwd", tempDirUtf8}, {"root", {{"type", "sequence"},
+            {"children", json::array({{{"type", "taskgraph"}, {"tasks", json::array({
+                {{"taskId", "task_no_such"}, {"after", json::array({g1})}}, {{"taskId", g1}}})}}})}}}};
+        for (const std::string& resp : {h.btm->Validate(unknown.dump()), h.btm->Start(unknown.dump())}) {
+            const json refused = json::parse(resp, nullptr, false);
+            Check(!refused.value("ok", true) && refused.value("error", std::string()).find("task_no_such") != std::string::npos,
+                  "taskgraph: an unknown task is refused before anything runs: " + resp);
+        }
+
         // mode wait starts nothing; closing the task by hand ends the node.
         const std::string m = makeTask("Node M", ok, 1);
         json waitNode = taskNode("m", m);

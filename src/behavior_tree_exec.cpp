@@ -1492,17 +1492,29 @@ void BehaviorTree::Impl::TickNode(BehaviorTree& bt, BtNode& node, int64_t nowMs)
         return;
     }
 
-    if (t == "parallel") {
+    if (t == "parallel" || t == "taskgraph") {
         if (node.state == "idle") {
             node.hasStatus = true;
             node.state = "running";
             node.runs++;
             bt.EmitEvent(nowMs, "nodeStarted", node.nodeKey, node.state, "", node.runs);
         }
+        // In a taskgraph a child waits for the siblings it depends on. They come before it, so one
+        // pass starts everything that can start. Nothing new starts once a task has failed.
+        bool graphFailed = false;
         for (const auto& child : node.children) {
+            if (t == "taskgraph" && (child->state == "failed" || child->state == "skipped")) graphFailed = true;
+        }
+        for (const auto& child : node.children) {
+            if (child->state == "idle") {
+                bool ready = !graphFailed;
+                for (size_t i : child->graphAfter) ready = ready && node.children[i]->state == "succeeded";
+                if (!ready) continue;
+            }
             if (child->state == "idle" || child->state == "running") {
                 TickNode(bt, *child, nowMs);
                 if (bt.state_ == "failed" || bt.state_ == "cancelled") return;
+                if (t == "taskgraph" && child->state == "failed") graphFailed = true;
             }
         }
         int total = static_cast<int>(node.children.size());

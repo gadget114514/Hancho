@@ -385,6 +385,36 @@ json BuildTreeResponseJson(const BehaviorTree& tree, TreeView view, const TaskQu
 
 } // namespace
 
+// A taskgraph must name existing tasks. The tree itself cannot know them, and without this check a
+// wrong id would only show when its turn came, after the tasks before it had already run.
+std::string BtManager::UnknownTaskGraphTasks(const json& node) const {
+    std::string unknown;
+    const auto add = [&unknown](const std::string& ids) {
+        if (!ids.empty()) unknown += (unknown.empty() ? "" : ", ") + ids;
+    };
+    if (node.is_array()) {
+        for (const auto& item : node) add(UnknownTaskGraphTasks(item));
+        return unknown;
+    }
+    if (!node.is_object()) return unknown;
+    const auto type = node.find("type");
+    if (type != node.end() && type->is_string() && type->get<std::string>() == "taskgraph") {
+        const auto tasks = node.find("tasks");
+        if (tasks == node.end() || !tasks->is_array()) return unknown;
+        for (const auto& t : *tasks) {
+            if (!t.is_object() || !t.contains("taskId") || !t["taskId"].is_string()) continue;
+            const std::string id = t["taskId"].get<std::string>();
+            json rec;
+            if (id.find("${") == std::string::npos && !tqm_.TaskGet(id, rec)) add(id);
+        }
+        return unknown;
+    }
+    for (const auto& item : node.items()) {
+        if (item.value().is_structured()) add(UnknownTaskGraphTasks(item.value()));
+    }
+    return unknown;
+}
+
 std::string BtManager::Validate(const std::string& jsonText, bool strict) {
     std::lock_guard<std::mutex> lock(mutex_);
     json doc = json::parse(jsonText, nullptr, false);
@@ -394,7 +424,16 @@ std::string BtManager::Validate(const std::string& jsonText, bool strict) {
         if (!ExpandBtTemplates(doc, GetEffectiveDataDirectoryWide(), expanded, expErr)) {
             return json{{"ok", false}, {"valid", false}, {"error", expErr}, {"errors", json::array({expErr})}, {"warnings", json::array()}}.dump();
         }
-        return BehaviorTree::ValidateResponse(expanded.dump(), this, strict);
+        const std::string response = BehaviorTree::ValidateResponse(expanded.dump(), this, strict);
+        const std::string unknown = UnknownTaskGraphTasks(expanded.value("root", json()));
+        json result = json::parse(response, nullptr, false);
+        if (unknown.empty() || !result.is_object() || !result.value("ok", false)) return response;
+        const std::string unknownErr = "taskgraph names tasks that do not exist: " + unknown;
+        result["ok"] = false;
+        result["valid"] = false;
+        result["error"] = unknownErr;
+        result["errors"] = json::array({unknownErr});
+        return result.dump();
     }
     return BehaviorTree::ValidateResponse(jsonText, this, strict);
 }
@@ -452,6 +491,11 @@ std::string BtManager::StartLocked(const std::string& jsonTextIn, bool paused, b
     const json& defDoc = hasExpandedDoc ? expandedDoc : def;
     if (!tree->LoadDefinitionJson(defDoc, this, err, &warnings)) {
         return MakeErrorJson(err);
+    }
+
+    if (defDoc.is_object()) {
+        const std::string unknown = UnknownTaskGraphTasks(defDoc.value("root", json()));
+        if (!unknown.empty()) return MakeErrorJson("taskgraph names tasks that do not exist: " + unknown);
     }
 
     const std::string btId = tree->Id();

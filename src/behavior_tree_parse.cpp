@@ -497,12 +497,14 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
     };
 
     if (t == "taskgraph") {
-        // taskgraph: task leaves with dependencies (after). It is lowered here to a sequence of task
-        // leaves in dependency order. The goal is the only task with no dependents, so it runs last:
-        // the graph succeeds when the goal succeeds, and a failed task stops the tasks after it.
+        // taskgraph: task leaves with dependencies (after). The children are task leaves in dependency
+        // order; each starts when the tasks in its `after` succeeded, so independent tasks run at the
+        // same time. The goal is the only task with no dependents, so it runs last: the graph succeeds
+        // when the goal succeeds, and fails as soon as one task fails, since the goal then cannot run.
         const size_t errBefore = ctx.errors.size();
         std::vector<std::string> ids;
         std::map<std::string, std::vector<std::string>> deps;
+        std::map<std::string, json> leaves;
         if (!j.contains("tasks") || !j["tasks"].is_array() || j["tasks"].empty()) {
             ctx.AddError(path, "'taskgraph' requires a non-empty 'tasks' array");
         } else {
@@ -525,6 +527,13 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
                 ctx.taskGraphTasks.insert(id);
                 ids.push_back(id);
                 deps[id];
+                // The entry becomes a `task` leaf, so the leaf's own options work here too.
+                json& leaf = leaves[id];
+                leaf = {{"type", "task"}, {"taskId", id}};
+                if (id.find('$') == std::string::npos) leaf["id"] = id;  // shown as the step name
+                for (const char* key : {"mode", "timeoutSec", "force", "summary"}) {
+                    if (tj.contains(key)) leaf[key] = tj[key];
+                }
                 if (tj.contains("after")) {
                     if (!tj["after"].is_array()) {
                         ctx.AddError(tPath + ".after", "must be an array of taskIds");
@@ -595,18 +604,17 @@ std::unique_ptr<BtNode> ParseNode(const json& j, const std::string& path, const 
                                    " tasks that no other task depends on; set 'goal'");
             }
             if (ctx.errors.size() == errBefore && order.size() == ids.size()) {
-                node->type = "sequence";
+                std::map<std::string, size_t> position;
                 for (const auto& id : order) {
-                    json leaf = json::object();
-                    leaf["type"] = "task";
-                    leaf["taskId"] = id;
-                    node->children.push_back(ParseNode(leaf, path + ".order[" + id + "]", "",
+                    position[id] = node->children.size();
+                    node->children.push_back(ParseNode(leaves[id], path + ".tasks[" + id + "]", "",
                                                        depth + 1, ctx, queueScope));
+                    BtNode& child = *node->children.back();
+                    child.inTaskGraph = true;
+                    for (const auto& d : deps[id]) child.graphAfter.push_back(position[d]);
                 }
-                return node;
             }
         }
-        node->type = "sequence";
         return node;
     }
 

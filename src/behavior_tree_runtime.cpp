@@ -299,7 +299,7 @@ BtNode* FindDeepestFailedNode(BtNode* cur) {
 // discarded so the branch is re-evaluated from the target onwards.
 void CollectExecOrderChildren(BtNode& node, std::vector<BtNode*>& out) {
     const std::string& t = node.type;
-    if (t == "sequence" || t == "fallback" || t == "parallel" || t == "foreach") {
+    if (t == "sequence" || t == "fallback" || t == "parallel" || t == "taskgraph" || t == "foreach") {
         for (const auto& c : node.children) if (c) out.push_back(c.get());
         return;
     }
@@ -409,7 +409,8 @@ bool BehaviorTree::Impl::ReopenAncestorsToTarget(BehaviorTree& bt, BtNode* cur,
     }
     // A step before the target that was cancelled while it ran never finished. The target needs
     // its result, so it runs again first, like a step that never started.
-    if (cur->type == "sequence" || cur->type == "parallel" || cur->type == "foreach") {
+    if (cur->type == "sequence" || cur->type == "parallel" || cur->type == "taskgraph" ||
+        cur->type == "foreach") {
         for (size_t i = 0; i < static_cast<size_t>(targetIdx); ++i) {
             ReopenCancelled(bt, *ordered[i], resetCounters);
         }
@@ -1255,7 +1256,7 @@ bool SubtreeContains(BtNode& cur, const BtNode* target) {
 }
 
 // The failed step that blocks a retry of `target`: the first failed child, in execution order,
-// of a sequence (or a sequence-mode foreach) that runs before the branch holding `target`. A failed
+// of a sequence (or a sequence-mode foreach, or a taskgraph, which needs every task) that runs before the branch holding `target`. A failed
 // branch is named by its failed step inside it. Returns nullptr when nothing before the target failed.
 BtNode* FindFailedStepBeforeTarget(BtNode& cur, const BtNode* target) {
     if (&cur == target) return nullptr;
@@ -1270,7 +1271,7 @@ BtNode* FindFailedStepBeforeTarget(BtNode& cur, const BtNode* target) {
     }
     if (targetIdx == ordered.size()) return nullptr;
 
-    const bool sequential = cur.type == "sequence" ||
+    const bool sequential = cur.type == "sequence" || cur.type == "taskgraph" ||
                             (cur.type == "foreach" && cur.foreachMode == "sequence");
     if (sequential) {
         for (size_t i = 0; i < targetIdx; ++i) {

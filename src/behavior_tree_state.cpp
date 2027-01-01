@@ -835,6 +835,17 @@ bool CheckJsonShapeMatchesNode(const BtNode& oldNode,
         return false;
     }
 
+    // The children of a taskgraph are made from `tasks`, and their results belong to that order.
+    if (oldNode.type == "taskgraph") {
+        for (const char* key : {"tasks", "goal"}) {
+            if (jNew.value(key, json()) != oldNode.rawDef.value(key, json())) {
+                err = oldNode.pathKey + ": cannot change '" + key + "' of a taskgraph that was started; start a new tree";
+                return false;
+            }
+        }
+        return true;
+    }
+
     // A foreach node's children are runtime-expanded copies, not authored shape: updates may
     // change the glob/do definition and the children are rebuilt on the next expansion.
     if (oldNode.type != "foreach" &&
@@ -1127,6 +1138,10 @@ bool BehaviorTree::UpdateDefinition(const std::string& jsonText,
         target = impl_->FindNode(targetNodeKey, id_);
         if (!target) {
             err = "node not found: " + targetNodeKey;
+            return false;
+        }
+        if (target->inTaskGraph) {
+            err = "cannot change task '" + target->nodeKey + "' inside a taskgraph; start a new tree";
             return false;
         }
     }
@@ -1453,6 +1468,10 @@ bool BehaviorTree::ReplaceNode(const std::string& targetNodeKey,
     BtNode* target = impl_->FindNode(targetNodeKey, id_);
     if (!target) {
         err = "node not found: " + targetNodeKey;
+        return false;
+    }
+    if (target->inTaskGraph) {
+        err = "cannot change task '" + target->nodeKey + "' inside a taskgraph; start a new tree";
         return false;
     }
     if (HasActiveSubtreeState(*target)) {

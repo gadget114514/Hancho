@@ -172,6 +172,10 @@ struct BtNode {
     // Task leaf: runs or waits for another Hancho task.
     std::string targetTask;      // "taskId" as written, may hold ${var}
     bool taskStartCards = true;  // mode "run" (default) or "wait"
+    // Child of a taskgraph: the indexes of the siblings that must succeed before it starts. The
+    // graph's `tasks` array is what is saved, so such a child cannot be edited on its own.
+    bool inTaskGraph = false;
+    std::vector<size_t> graphAfter;
     bool taskForce = false;
     std::string waitingTaskId;   // expanded id while running (persisted)
     int64_t taskDeadlineMs = 0;  // epoch ms, persisted so a restart does not extend the limit

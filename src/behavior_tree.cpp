@@ -403,7 +403,7 @@ void BehaviorTree::Impl::ResetSubtreeForRun(BehaviorTree& bt, BtNode& node, bool
         node.switchStoppedReason.clear();
     } else if (node.type == "retry" || node.type == "repeat" ||
                node.type == "sequence" || node.type == "fallback" ||
-               node.type == "parallel" || node.type == "foreach" ||
+               node.type == "parallel" || node.type == "taskgraph" || node.type == "foreach" ||
                node.type == "if" || node.type == "catch") {
         node.runs = 0;
     }

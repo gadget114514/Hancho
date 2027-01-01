@@ -1408,6 +1408,7 @@ std::string ExportBtNodeDescription(const nlohmann::json& node, const std::strin
     if (type == "sequence") return "Steps, in order.";
     if (type == "fallback" || type == "selector") return "Try each child until one succeeds.";
     if (type == "parallel") return "Run children in parallel.";
+    if (type == "taskgraph") return "Run tasks by their dependencies.";
     if (type == "if") return "Branch on a condition.";
     if (type == "retry") return "Retry the child up to " + ExportBtScalar(node, "max") + " time(s).";
     if (type == "repeat") return "Repeat the child up to " + ExportBtScalar(node, "max") + " time(s).";

@@ -266,6 +266,8 @@ private:
     bool TaskWaitActive(const std::string& btId, const BtTaskWait& wait) const;
     // True when `taskId` waits, through task nodes or `after`, for `targetTaskId`.
     bool TaskWaitsFor(const std::string& taskId, const std::string& targetTaskId) const;
+    // The task ids in `taskgraph` nodes below `node` that have no task record, joined by ", ".
+    std::string UnknownTaskGraphTasks(const nlohmann::json& node) const;
     static std::string TaskWaitKey(const std::string& btId, const BtTaskWait& wait);
     void OnTaskQueueJobFinished(const TaskQueueJob& job, const std::string& finalState);
     bool OnTaskQueueBtRetry(const TaskQueueBtRef& ref, bool resetCounters, std::string& outError);

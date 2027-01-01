@@ -2690,6 +2690,91 @@ int main() {
         Check(p.TaskWaits().empty() && !p.FinishTaskWait("a", 1, true, "succeeded", "", "", 1200) &&
                   p.State() == "cancelled", "TD-04: a cancelled tree no longer waits");
 
+        // `taskgraph` (task_67): task leaves in dependency order, whatever order they are written in.
+        const auto graph = [](const std::string& body) {
+            return R"({"id":"tg","root":{"type":"taskgraph",)" + body + "}}";
+        };
+        const struct { const char* body; const char* expect; } badGraphs[] = {
+            {R"("tasks":[])", "non-empty 'tasks'"},
+            {R"("tasks":[{"after":["task_1"]}])", "taskId"},
+            {R"("tasks":[{"taskId":"task_1"},{"taskId":"task_1"}])", "duplicate taskId"},
+            {R"("tasks":[{"taskId":"task_1","after":["task_1"]}])", "depend on itself"},
+            {R"("tasks":[{"taskId":"task_1","after":["task_9"]}])", "not in this taskgraph"},
+            {R"("tasks":[{"taskId":"task_1","after":"task_2"},{"taskId":"task_2"}])", "must be an array"},
+            {R"("goal":"task_3","tasks":[{"taskId":"task_1","after":["task_2"]},{"taskId":"task_2","after":["task_1"]},{"taskId":"task_3","after":["task_1"]}])", "cycle"},
+            {R"("tasks":[{"taskId":"task_1"},{"taskId":"task_2"}])", "set 'goal'"},
+            {R"("goal":"task_9","tasks":[{"taskId":"task_1"}])", "is not a task"},
+            {R"("goal":"task_1","tasks":[{"taskId":"task_1"},{"taskId":"task_2","after":["task_1"]}])", "only task"},
+            {R"("tasks":[{"taskId":"task_1","mode":"later"}])", "mode"},
+        };
+        for (const auto& b : badGraphs) {
+            err.clear();
+            const bool valid = BehaviorTree::ValidateJson(graph(b.body), &catalog, err);
+            Check(!valid && err.find(b.expect) != std::string::npos,
+                  std::string("taskgraph: rejects ") + b.body + ": " + err);
+        }
+        Check(!BehaviorTree::ValidateJson(R"({"id":"tg","root":{"type":"sequence","children":[
+                  {"type":"taskgraph","tasks":[{"taskId":"task_1"}]},
+                  {"type":"taskgraph","tasks":[{"taskId":"task_1"}]}]}})", &catalog, err),
+              "taskgraph: rejects one task in two graphs");
+
+        const std::string diamond = graph(R"("goal":"task_4","tasks":[
+            {"taskId":"task_4","after":["task_2","task_3"],"mode":"wait"},
+            {"taskId":"task_3","after":["task_1"]},{"taskId":"task_2","after":["task_1"]},{"taskId":"task_1"}])");
+        {
+            BehaviorTree g;
+            Check(g.LoadDefinition(diamond, &catalog, err), "taskgraph: load: " + err);
+            g.Start(1000);
+            const auto waiting = [](const BehaviorTree& tree) {
+                std::set<std::string> ids;
+                for (const auto& w : tree.TaskWaits()) ids.insert(w.taskId);
+                return ids;
+            };
+            const auto finish = [](BehaviorTree& tree, const std::string& id, bool ok) {
+                tree.FinishTaskWait(id, 1, ok, ok ? "succeeded" : "failed", ok ? "" : "task_failed",
+                                    ok ? "" : id + " failed", 2000);
+            };
+            using Ids = std::set<std::string>;
+            Check(waiting(g) == Ids{"task_1"}, "taskgraph: only the task without prerequisites starts");
+            finish(g, "task_1", true);
+            Check(waiting(g) == (Ids{"task_2", "task_3"}), "taskgraph: independent tasks run at the same time");
+
+            // A failure: the graph fails at once, and the goal never starts.
+            BehaviorTree f;
+            Check(f.LoadFromStateJson(g.ToStateJson(), &catalog, 2000, err), "taskgraph: reload: " + err);
+            finish(f, "task_2", false);
+            Check(f.State() == "failed" && f.TaskWaits().empty() && f.NodeState("task_4") == "idle",
+                  "taskgraph: a failed task fails the graph and the goal never starts");
+            Check(!f.Retry("task_4", false, 2100, err) && err.find("task_2") != std::string::npos,
+                  "taskgraph: a retry after the failed task is refused: " + err);
+            Check(f.Retry("task_2", false, 2200, err) && waiting(f) == (Ids{"task_2", "task_3"}),
+                  "taskgraph: a retry of the failed task also waits for the other one again: " + err);
+
+            // Saved while two tasks run: the order, the goal and the positions survive a restart.
+            finish(g, "task_3", true);
+            const std::string saved = g.ToStateJson();
+            Check(g.LoadFromStateJson(saved, &catalog, 2000, err), "taskgraph: reload again: " + err);
+            Check(waiting(g) == Ids{"task_2"} && g.NodeState("task_3") == "succeeded" &&
+                      g.NodeState("task_4") == "idle", "taskgraph: the goal waits for every prerequisite after a restart");
+            Check(!g.UpdateNode("task_4", R"({"mode":"run"})", 2300, err) &&
+                      !g.AppendNode("", R"({"type":"task","taskId":"task_9"})", 2300, err),
+                  "taskgraph: its tasks cannot be edited after the start");
+            finish(g, "task_2", true);
+            Check(g.TaskWaits().size() == 1 && g.TaskWaits()[0].taskId == "task_4" && !g.TaskWaits()[0].startCards,
+                  "taskgraph: the goal comes last and keeps its mode");
+            finish(g, "task_4", true);
+            Check(g.State() == "succeeded", "taskgraph: the graph succeeds with its goal");
+        }
+        {
+            BehaviorTree g;
+            Check(g.LoadDefinition(diamond, &catalog, err), "taskgraph: load again: " + err);
+            g.Start(1000);
+            const auto wait = g.TaskWaits()[0];
+            g.FinishTaskWait(wait.nodeKey, wait.run, false, "failed", "task_failed", "task_1 failed", 1100);
+            Check(g.State() == "failed" && g.TaskWaits().empty() && g.NodeState("task_4") == "idle",
+                  "taskgraph: a failed prerequisite fails the graph and the goal never starts");
+        }
+
         std::string tmpl = BtTemplateDefinition("task-orchestrator").dump();
         Check(BehaviorTree::ValidateJson(tmpl, &catalog, err), "TD-05: task-orchestrator template is valid: " + err);
     }
