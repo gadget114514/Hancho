@@ -75,6 +75,7 @@ public:
 
 private:
     void Refresh();
+    void RefreshGuarded();
     void RefreshIfStale();
     void Loop();
     void SaveLocked();

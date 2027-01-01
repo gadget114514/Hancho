@@ -1480,6 +1480,59 @@ int main() {
         CreateDirectoryW(tempDir.c_str(), nullptr);
         SetDataDirectoryOverride(tempDir);
 
+        // A tool that writes in the system code page (MSVC on Japanese Windows) leaves output that is not UTF-8.
+        // A failed job with such output is loaded from disk here, as on a core start: the refresh once threw
+        // and ended the core.
+        {
+            CreateDirectoryW((tempDir + L"\\taskqueues").c_str(), nullptr);
+            const std::wstring tail = tempDir + L"\\cp932.tail.txt";
+            {
+                std::ofstream out(tail, std::ios::binary);
+                out << "probe.exe : fatal error LNK1120: 3 \x8c\x8f\x82\xcc\x96\xa2\x89\xf0\x8c\x88\r\n";
+            }
+            json attempt = {{"n", 1}, {"process_id", 1}, {"start", "2026-12-31 17:38:47"}, {"end", "2026-12-31 17:40:01"},
+                            {"reason", "failed"}, {"exit_code", 2}, {"last_lines_file", WideToUtf8(tail)}};
+            json job = {{"id", "cp932-fail"}, {"taskqueue", "cp932"}, {"name", "probe"}, {"summary", "Output is not UTF-8"},
+                        {"command", "cmd /c exit 2"}, {"cwd", WideToUtf8(tempDir)}, {"max_attempts", 1}, {"timeout_sec", 30},
+                        {"state", "failed"}, {"created_at", "2026-12-31 17:38:47"}, {"updated_at", "2026-12-31 17:40:01"}};
+            job["attempts"] = json::array();
+            job["attempts"].push_back(attempt);
+            json queue = {{"name", "cp932"}, {"concurrency", 1}, {"paused", false}, {"version", 1}};
+            queue["jobs"] = json::array();
+            queue["jobs"].push_back(job);
+            const std::wstring queueFile = tempDir + L"\\taskqueues\\cp932.json";
+            {
+                std::ofstream out(queueFile, std::ios::binary);
+                out << queue.dump(2);
+            }
+            WriteFileAtomicWide(tempDir + L"\\config.json", R"({"triage_llm_mode":"manual"})");
+            {
+                ProcessManager pm;
+                TaskQueueManager tqm;
+                tqm.SetProcessManager(&pm);
+                BtManager btm(pm, tqm);
+                bool started = true;
+                std::string cards;
+                try {
+                    TriageManager tm(pm, tqm, &btm);
+                    tm.Start();
+                    cards = tm.List("all", -1, true);
+                    tm.Stop();
+                } catch (const std::exception& e) {
+                    std::printf("  %s\n", e.what());
+                    started = false;
+                }
+                Check(started, "TriageManager starts when the output of a failed job is not UTF-8");
+                Check(json::parse(cards, nullptr, false).is_object() &&
+                          cards.find("fatal error LNK1120: 3 ") != std::string::npos,
+                      "the card of that job shows its last output line");
+                btm.Shutdown();
+                tqm.ShutdownTaskQueueManager();
+            }
+            removeDirRecursive(removeDirRecursive, tempDir);
+            CreateDirectoryW(tempDir.c_str(), nullptr);
+        }
+
         {
             ProcessManager pm;
             TaskQueueManager tqm;

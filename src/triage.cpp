@@ -117,6 +117,8 @@ std::vector<std::string> SplitLines(const std::string& text, bool dropPartialLas
 }
 
 // The first kEvidenceReadBytes of a file, as lines.
+// A log holds whatever bytes the tool wrote, for example text in the system code page. Lines go into JSON,
+// which accepts only UTF-8, so they are converted here (and in TailLines).
 std::vector<std::string> ReadLines(const std::string& path) {
     if (path.empty()) return {};
     std::ifstream input(Utf8ToWide(path), std::ios::binary);
@@ -125,7 +127,7 @@ std::vector<std::string> ReadLines(const std::string& path) {
     input.read(text.data(), static_cast<std::streamsize>(text.size()));
     const size_t got = static_cast<size_t>(input.gcount());
     text.resize(got);
-    return SplitLines(text, got == kEvidenceReadBytes);
+    return SplitLines(ToValidUtf8(text), got == kEvidenceReadBytes);
 }
 
 // The lines of a log for evidence lookups, reused while the file's stamp (mtime, size) is unchanged,
@@ -153,7 +155,7 @@ std::vector<std::string> TailLines(const std::string& path, size_t maxLines) {
     // The bounded read may start in the middle of a line: one extra line is requested and the
     // first line of the result is then dropped when it is more than maxLines.
     std::vector<std::string> lines = SplitLines(
-        ReadFileTailLinesWide(Utf8ToWide(path), maxLines + 1, kTailReadBytes), false);
+        ToValidUtf8(ReadFileTailLinesWide(Utf8ToWide(path), maxLines + 1, kTailReadBytes)), false);
     if (lines.size() > maxLines) lines.erase(lines.begin(), lines.end() - static_cast<std::ptrdiff_t>(maxLines));
     return lines;
 }

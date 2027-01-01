@@ -318,7 +318,7 @@ TriageManager::~TriageManager() {
 
 void TriageManager::Start() {
     if (running_.exchange(true)) return;
-    Refresh();
+    RefreshGuarded();
     thread_ = std::thread(&TriageManager::Loop, this);
 }
 
@@ -331,6 +331,13 @@ void TriageManager::Stop() {
     if (thread_.joinable()) thread_.join();
 }
 
+// A refresh that fails must not end the core, neither on start nor in the loop; the next one tries again.
+void TriageManager::RefreshGuarded() {
+    try { Refresh(); }
+    catch (const std::exception& e) { WriteAuditLog("TRIAGE_REFRESH_ERR", e.what()); }
+    catch (...) { WriteAuditLog("TRIAGE_REFRESH_ERR", "unknown exception"); }
+}
+
 void TriageManager::Loop() {
     std::unique_lock<std::mutex> lock(stopMutex_);
     while (running_) {
@@ -339,9 +346,7 @@ void TriageManager::Loop() {
             break;
         }
         lock.unlock();
-        try { Refresh(); }
-        catch (const std::exception& e) { WriteAuditLog("TRIAGE_REFRESH_ERR", e.what()); }
-        catch (...) { WriteAuditLog("TRIAGE_REFRESH_ERR", "unknown exception"); }
+        RefreshGuarded();
         lock.lock();
     }
 }
