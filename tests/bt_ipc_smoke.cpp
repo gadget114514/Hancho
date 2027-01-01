@@ -14,6 +14,7 @@
 #include "nlohmann/json.hpp"
 #include "process_manager.h"
 #include "remote_client.h"
+#include "remote_hosts.h"
 #include "remote_ws_test.h"
 #include "taskqueue.h"
 
@@ -987,6 +988,55 @@ int main() {
                 // Cleanup client
                 client.Close();
                 Check(!client.IsConnected(), "WebSocketClient is closed");
+
+                // 14d. A request that waits on the host is not cut off by a shorter response timeout.
+                auto responseMs = [](const json& q) { return remote::RemoteResponseTimeoutMs(q.dump(), 15000); };
+                Check(responseMs({{"action", "ping"}}) == 15000, "14d: a plain request keeps the default timeout");
+                Check(responseMs({{"action", "wait"}, {"id", 1}, {"wait_ms", 30000}}) == 45000,
+                      "14d: wait gets its wait time plus the margin");
+                Check(responseMs({{"action", "taskqueue_wait"}, {"timeout_ms", 120000}}) == 135000 &&
+                          responseMs({{"action", "bt_wait"}, {"timeoutMs", 120000}}) == 135000,
+                      "14d: taskqueue_wait and bt_wait get their wait time plus the margin");
+                Check(responseMs({{"action", "bt_wait"}}) == 75000 && responseMs({{"action", "taskqueue_wait"}}) == 45000,
+                      "14d: a wait without a time uses the host's default");
+                Check(responseMs({{"action", "start"}, {"wait", true}, {"wait_ms", 0}}) > 24 * 3600 * 1000 &&
+                          responseMs({{"action", "start"}, {"wait", false}, {"wait_ms", 0}}) == 15000,
+                      "14d: only start --wait without a limit waits without a limit");
+                Check(remote::RemoteResponseTimeoutMs("{\"action\":\"wait\",\"wait_ms\":99999999999}", 15000) > 0,
+                      "14d: a huge wait time does not overflow");
+
+                remote::RemoteListener slow;
+                slow.SetHandler([](const std::string&, const std::string&) {
+                    Sleep(900);
+                    return std::string("{\"ok\":true,\"slow\":true}");
+                });
+                std::string slowErr;
+                Check(slow.Start("127.0.0.1", 0, "", slowErr), "14d: slow listener starts: " + slowErr);
+                RemoteHost slowHost;
+                slowHost.name = "slow";
+                slowHost.address = slow.Endpoint();
+                std::string slowResp;
+                Check(remote::CallHost(slowHost, "{\"action\":\"wait\",\"id\":1,\"wait_ms\":800}", slowResp, slowErr, 200),
+                      "14d: CallHost waits for a host that waits: " + slowErr);
+                Check(!remote::CallHost(slowHost, "{\"action\":\"list\"}", slowResp, slowErr, 200),
+                      "14d: CallHost still gives up on a request that does not wait");
+                slow.Stop();
+
+                // 14e. A silent connection survives longer than the 15 s limit for a stalled message,
+                // on both ends, and a request that was sent is not sent again after a lost answer.
+                std::atomic<int> startCount{0};
+                remote::RemoteListener quiet;
+                quiet.SetHandler([&startCount](const std::string& q, const std::string&) {
+                    if (q.find("\"start\"") != std::string::npos) startCount.fetch_add(1);
+                    Sleep(17000);
+                    return std::string("{\"ok\":true}");
+                });
+                Check(quiet.Start("127.0.0.1", 0, "", slowErr), "14e: quiet listener starts: " + slowErr);
+                slowHost.address = quiet.Endpoint();
+                Check(remote::CallHost(slowHost, "{\"action\":\"start\",\"wait\":true,\"wait_ms\":0}", slowResp, slowErr),
+                      "14e: start --wait longer than 15 s gets its answer: " + slowErr);
+                Check(startCount.load() == 1, "14e: the start request was carried out once");
+                quiet.Stop();
             }
 
             listener.Stop();

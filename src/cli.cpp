@@ -6962,7 +6962,8 @@ static int RunMemoryCompareInject(const std::vector<std::string>& args, bool jso
 }
 
 // remoteHost (from --host) sends a core request to that host instead of the local core.
-// timeoutMs is the remote response timeout; local IPC keeps its blocking behavior.
+// timeoutMs is the remote response timeout (CallHost raises it for a request that waits on the host);
+// local IPC keeps its blocking behavior.
 static bool SendRunRequest(const std::string& remoteHost, const std::string& reqJson,
                            std::string& outResp, std::string& outErr, bool autoStartGui,
                            int timeoutMs = 15000) {
@@ -7007,6 +7008,8 @@ static std::vector<std::string> ReadLogTailLines(const std::string& pathUtf8, si
 }
 
 // Reads a task queue attempt log from the remote core. maxBytes == 0 fetches the whole log.
+// A job that never started (attempt 0) has no log and returns false quietly. Any other failure is
+// reported on stderr: an empty output in the report must not look like a job that printed nothing.
 static bool ReadRemoteTaskQueueLog(const std::string& remoteHost, const TaskQueueRunJob& job,
                                    size_t maxBytes, std::string& outContent) {
     if (remoteHost.empty() || job.id.empty() || job.attempt <= 0) return false;
@@ -7016,13 +7019,18 @@ static bool ReadRemoteTaskQueueLog(const std::string& remoteHost, const TaskQueu
     req["attempt"] = job.attempt;
     req["max_bytes"] = static_cast<uint64_t>(maxBytes);
     std::string resp, err;
-    if (!SendRunRequest(remoteHost, req.dump(), resp, err, false, 30000)) return false;
-    nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
-    if (doc.is_discarded() || !doc.is_object() || !doc.value("ok", false) ||
-        !doc.value("exists", false)) {
+    const auto unreadable = [&](const std::string& why) {
+        std::cerr << "Warning: cannot read the log of job '" << job.id << "' (attempt " << job.attempt
+                  << ") from host '" << remoteHost << "': " << why << "\n";
         return false;
-    }
-    if (!doc.contains("content") || !doc["content"].is_string()) return false;
+    };
+    // 30 s: a whole log can be large and the link slow.
+    if (!SendRunRequest(remoteHost, req.dump(), resp, err, false, 30000)) return unreadable(err);
+    nlohmann::json doc = nlohmann::json::parse(resp, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object()) return unreadable("invalid response");
+    if (!doc.value("ok", false)) return unreadable(doc.value("error", std::string("request failed")));
+    if (!doc.value("exists", false)) return unreadable("the host has no log file for it");
+    if (!doc.contains("content") || !doc["content"].is_string()) return unreadable("the response has no content");
     outContent = doc["content"].get<std::string>();
     return true;
 }
@@ -7056,6 +7064,9 @@ static void CopyRunLogsToDir(const std::string& logsDir, const std::string& btId
             std::string content;
             if (!ReadRemoteTaskQueueLog(remoteHost, job, 0, content)) continue;
             WriteFileAtomicWide(dst.wstring(), content);
+            if (!std::filesystem::is_regular_file(dst, ec)) {
+                std::cerr << "Warning: cannot write the log file " << WideToUtf8(dst.wstring()) << "\n";
+            }
             continue;
         }
         if (job.logFile.empty()) continue;
@@ -7382,7 +7393,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
             wreq["timeoutMs"] = waitMs;
             wreq["compact"] = true;
             std::string wresp, werr;
-            if (!SendRunRequest(remoteHost, wreq.dump(), wresp, werr, true, waitMs + 15000)) {
+            if (!SendRunRequest(remoteHost, wreq.dump(), wresp, werr, true)) {
                 if (jsonOutput) {
                     json out = {{"ok", false}, {"error", werr}, {"exitCode", 2}};
                     std::cout << out.dump() << "\n";
@@ -7620,7 +7631,7 @@ static int RunTaskQueueFileCommand(const std::vector<std::string>& args, bool js
         req["timeout_ms"] = waitMs;
         std::string resp;
         std::string err;
-        if (!SendRunRequest(remoteHost, req.dump(), resp, err, true, waitMs + 15000)) {
+        if (!SendRunRequest(remoteHost, req.dump(), resp, err, true)) {
             // Losing the server mid-run means the run was interrupted.
             if (jsonOutput) {
                 json out;

@@ -25,7 +25,15 @@ bool WebSocketRequest(const std::string& address, const std::string& token,
                       const std::string& requestJson, std::string& outResponse,
                       std::string& outError, int timeoutMs = 15000);
 
-// Looks the host up in <data-dir>/hosts.json, resolves its token and calls it.
+// How long to wait for the response to this request. A request that waits on the host (wait_ms,
+// timeout_ms, timeoutMs, or the host's own default for a wait action) gets that time plus
+// kRemoteResponseMarginMs, so the connection never gives up before the host answers. `start` with
+// wait and no time limit waits as long as the connection lives. Never shorter than timeoutMs.
+constexpr int kRemoteResponseMarginMs = 15000;
+int RemoteResponseTimeoutMs(const std::string& requestJson, int timeoutMs);
+
+// Looks the host up in <data-dir>/hosts.json, resolves its token and calls it. timeoutMs is raised
+// for a request that waits (RemoteResponseTimeoutMs).
 bool CallHost(const std::string& hostName, const std::string& requestJson,
               std::string& outResponse, std::string& outError, int timeoutMs = 15000);
 

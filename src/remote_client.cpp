@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <string>
@@ -28,6 +29,8 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -108,6 +111,43 @@ bool SetBlocking(socket_t s, bool blocking) {
     if (blocking) flags &= ~O_NONBLOCK;
     else flags |= O_NONBLOCK;
     return fcntl(s, F_SETFL, flags) == 0;
+#endif
+}
+
+// Longest pause inside one message, and longest silence of a client that has not logged in.
+constexpr int kStalledMessageMs = 15000;
+constexpr const char* kClosedBeforeAnswer = "connection closed by server";
+
+// A long wait must notice a host that vanished without closing the connection.
+void EnableKeepAlive(socket_t s) {
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&on), sizeof(on));
+#ifdef TCP_KEEPIDLE
+    int idleSec = 30;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, reinterpret_cast<const char*>(&idleSec), sizeof(idleSec));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intervalSec = 10;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, reinterpret_cast<const char*>(&intervalSec), sizeof(intervalSec));
+#endif
+}
+
+// Waits until there is something to read. False only when timeoutMs passed without any data; true on
+// a closed or broken socket, so that the next recv reports it.
+bool WaitReadable(socket_t s, int timeoutMs) {
+#ifdef _WIN32
+    fd_set readSet;
+    FD_ZERO(&readSet);
+    FD_SET(s, &readSet);
+    timeval tv = {};
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    return ::select(0, &readSet, nullptr, nullptr, &tv) != 0;
+#else
+    pollfd p = {};
+    p.fd = s;
+    p.events = POLLIN;
+    return ::poll(&p, 1, timeoutMs) != 0;
 #endif
 }
 
@@ -808,7 +848,10 @@ bool WebSocketClient::Connect(const std::string& address, const std::string& tok
         return false;
     }
 
-    SetTimeouts(s, 0);
+    // The receive timeout only ends a message that stalls halfway. Between messages the connection
+    // may be silent for as long as the host works on a request (see the read loop below).
+    SetTimeouts(s, kStalledMessageMs);
+    EnableKeepAlive(s);
 
     impl_->sock = s;
     impl_->address = address;
@@ -822,9 +865,10 @@ bool WebSocketClient::Connect(const std::string& address, const std::string& tok
         SockBuf reader;
         reader.s = implCopy->sock;
         reader.buffer = std::move(leftover);
-        reader.timeoutMs = 0;
+        reader.timeoutMs = kStalledMessageMs;
 
         while (implCopy->connected.load()) {
+            if (reader.buffer.empty() && !WaitReadable(reader.s, kStalledMessageMs)) continue;
             std::string message;
             std::string readErr;
             if (!ReadWebSocketMessage(reader, true, message, readErr, &implCopy->sendMutex)) {
@@ -881,7 +925,7 @@ bool WebSocketClient::Connect(const std::string& address, const std::string& tok
             for (auto& kv : implCopy->pendingRequests) {
                 std::lock_guard<std::mutex> plock(kv.second->mtx);
                 kv.second->done = true;
-                kv.second->error = "connection closed by server";
+                kv.second->error = kClosedBeforeAnswer;
                 kv.second->cv.notify_one();
             }
             implCopy->pendingRequests.clear();
@@ -1044,6 +1088,16 @@ static std::mutex g_clientPoolMutex;
 static std::unordered_map<std::string, std::shared_ptr<WebSocketClient>> g_clientPool;
 } // namespace
 
+static bool IsWaitOnlyRequest(const std::string& requestJson) {
+    const nlohmann::json req = nlohmann::json::parse(requestJson, nullptr, false);
+    if (!req.is_object()) return false;
+    const auto it = req.find("action");
+    if (it == req.end() || !it->is_string()) return false;
+    const std::string action = it->get<std::string>();
+    return action == "wait" || action == "taskqueue_wait" || action == "task_wait" ||
+           action == "bt_wait" || action == "bt_wait_many";
+}
+
 bool WebSocketMultiplexRequest(const std::string& address, const std::string& token,
                                const std::string& requestJson, std::string& outResponse,
                                std::string& outError, int timeoutMs) {
@@ -1060,8 +1114,10 @@ bool WebSocketMultiplexRequest(const std::string& address, const std::string& to
         }
     }
 
+    // Only the response may take long. An unreachable host must still fail within the usual time.
+    const int connectMs = timeoutMs > 0 ? std::min(timeoutMs, kRemoteResponseMarginMs) : timeoutMs;
     if (!client->IsConnected()) {
-        if (!client->Connect(address, token, timeoutMs, &outError)) {
+        if (!client->Connect(address, token, connectMs, &outError)) {
             return false;
         }
     }
@@ -1071,8 +1127,14 @@ bool WebSocketMultiplexRequest(const std::string& address, const std::string& to
     }
 
     if (!client->IsConnected() || outError.find("closed") != std::string::npos) {
+        // Once sent, the request may have been carried out although the answer was lost. Sending it
+        // again could start a job twice, so only a request that just waits is repeated.
+        if (outError == kClosedBeforeAnswer && !IsWaitOnlyRequest(requestJson)) {
+            outError += "; the request may have been carried out, check before repeating it";
+            return false;
+        }
         client->Close();
-        if (client->Connect(address, token, timeoutMs, &outError)) {
+        if (client->Connect(address, token, connectMs, &outError)) {
             return client->SendRequest(requestJson, outResponse, outError, timeoutMs);
         }
     }
@@ -1093,10 +1155,37 @@ bool WebSocketRequest(const std::string& address, const std::string& token,
     return WebSocketMultiplexRequest(address, token, requestJson, outResponse, outError, timeoutMs);
 }
 
+int RemoteResponseTimeoutMs(const std::string& requestJson, int timeoutMs) {
+    const nlohmann::json req = nlohmann::json::parse(requestJson, nullptr, false);
+    if (!req.is_object()) return timeoutMs;
+    const auto actionIt = req.find("action");
+    const std::string action = actionIt != req.end() && actionIt->is_string()
+                                   ? actionIt->get<std::string>() : std::string();
+    int64_t waitMs = -1;
+    for (const char* key : {"wait_ms", "timeout_ms", "timeoutMs"}) {
+        const auto it = req.find(key);
+        if (it != req.end() && it->is_number_integer()) waitMs = std::max(waitMs, it->get<int64_t>());
+    }
+    constexpr int64_t kNoLimit = std::numeric_limits<int>::max();
+    if (action == "start" && waitMs <= 0) {
+        const auto it = req.find("wait");
+        if (it != req.end() && it->is_boolean() && it->get<bool>()) return static_cast<int>(kNoLimit);
+    }
+    if (waitMs < 0) {
+        // Defaults of the host (HandleRequestJson in ipc_server.cpp) when the request names no time.
+        if (action == "wait" || action == "taskqueue_wait" || action == "task_wait") waitMs = 30000;
+        else if (action == "bt_wait" || action == "bt_wait_many") waitMs = 60000;
+        else return timeoutMs;
+    }
+    const int64_t needed = std::min(kNoLimit, std::min(waitMs, kNoLimit) + kRemoteResponseMarginMs);
+    return static_cast<int>(std::max<int64_t>(needed, timeoutMs));
+}
+
 bool CallHost(const RemoteHost& host, const std::string& requestJson,
               std::string& outResponse, std::string& outError, int timeoutMs) {
     outResponse.clear();
     outError.clear();
+    timeoutMs = RemoteResponseTimeoutMs(requestJson, timeoutMs);
     if (!host.enabled) {
         outError = "host '" + host.name + "' is disabled";
         return false;
@@ -1482,8 +1571,9 @@ void HandleRemoteClient(std::shared_ptr<RemoteListener::State> state, socket_t c
         return;
     }
 
-    SetTimeouts(client, 0);
-    reader.timeoutMs = 0;
+    SetTimeouts(client, kStalledMessageMs);
+    EnableKeepAlive(client);
+    reader.timeoutMs = kStalledMessageMs;
 
     bool authenticated = false;
     if (state->token.empty()) {
@@ -1534,6 +1624,12 @@ void HandleRemoteClient(std::shared_ptr<RemoteListener::State> state, socket_t c
     auto authShared = std::make_shared<std::atomic<bool>>(authenticated);
 
     while (state->running.load()) {
+        // A logged-in client is silent while it waits for an answer, so silence does not end its
+        // connection. One that never logs in may not hold the connection.
+        if (reader.buffer.empty() && !WaitReadable(client, kStalledMessageMs)) {
+            if (authShared->load() || activeInFlight->load() > 0) continue;
+            break;
+        }
         std::string request;
         std::string readErr;
         if (!ReadWebSocketMessage(reader, false, request, readErr, sendMutex.get())) {
